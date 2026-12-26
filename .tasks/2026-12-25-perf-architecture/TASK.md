@@ -25,6 +25,8 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 - H11, `Update` skip: an update with unchanged mute state still appends to `user_counts`, advances `last_update`, can finalize an expired grace session and drops the state of opted-out users (`dl-voice/src/tracker.rs`). The batched opt-out read is done.
 - H13: every voice event rewrites `voice_observed_at` and serves as heartbeat for the 240 s freshness window (`dl-bot/src/twitch_invites_voice.rs:143`), so unchanged events are not redundant.
 - H21, observation pruning: readers rely on the persistent sequence without a time window, pruning would change `voice_started_at` on rejoin. The clone-free readiness check is done.
+- S8, `coaching_requests/launch.rs`: the helpers of the launch step take a pool (`future_only.rs`, `coach_followups.rs`, `launch_plan.rs`) and their writes must commit before the step runs, so one held connection cannot serve the whole step. The `flow.rs` half is done.
+- H8, `faq.rs`: the second ownership read happens after waiting for the chat lock and can differ from the first one after a session cleanup or an erasure. The other three call sites are done.
 
 ## Known differences of Wave 2
 - S3: the pre-check reads the last committed privacy state. A message that arrives while an opt-in is still uncommitted is dropped instead of waiting for the commit.
@@ -32,6 +34,17 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 - W14: role permissions come from the gateway cache when it is confirmed ready and complete, otherwise from REST. Parallel cache misses each compute their own result.
 - C13: Discord calls in `dl-voice/src/glue.rs` that hung now fail after 15 s.
 - H3: expired detector entries of idle users stay in memory up to about 60 s longer. A cancelled detection releases its claim.
+
+## Known differences of Wave 3
+- H14: voice updates without a channel change (mute, deafen, stream) no longer trigger the coaching session check. The 60 s poll and join, leave and move events still do. `voice_last_seen_at` can be up to about 60 s older, which moves the end of a session by at most that.
+- W6: a session extension is written at most once per 60 s. A crash loses up to 60 s of extension. While Postgres is down, a page request inside that window is no longer answered with the retry page by the session check itself; the test `session_store_failure_on_the_dashboard_offers_a_retry` now uses a session whose write is due. A session row that is deleted outside of `dl-web` is not written back. Expired rows are deleted at startup.
+- W4 and W5: the parts of the dashboard start page may ask for up to three connections each while the pool stays at six. The effect under load is not measured. `overview` takes "now" before its queries.
+- W2 (tierlist): default settings are written once per process, so rows deleted by hand come back after a restart. API connects fail after 5 s. When two parallel reads fail, a different error may be logged.
+- S8: a failed opt-out read is reported before the coaching card is posted.
+- H8: the ownership warning is not logged for channels that already fail the private check.
+- W21/C13: Steam and retrieval clients keep connections alive. The oversize log carries `limit` instead of `bytes`.
+- W17 and W19: bulk statements drop earlier duplicates of the same key, can leave gaps in id sequences and report conversion errors before database errors. `detect_and_record_drift` has no production caller.
+- Joined reads: when one query fails, its siblings finish first.
 
 ## Failures that exist on `origin/main`
 - `dl-central-db`, `tests/scrim_db_foundation.rs:5343`: `scrim_privacy_registry_classifies_new_user_id_display_name_and_json_fields` and `scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety` fail on the untouched base with the same message. Four `core.privacy_field_registry` rows (`bot.twitch_streamer_invites.twitch_user_id`, `clip_studio.clips.external_id`, `clip_studio.clips.media_path`, `core.dm_optout.source`) carry labels without CHECK or FK support. The fix needs a migration, which this program excludes. Open follow-up for the maintainer.
@@ -44,3 +57,4 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 - W0-DB: remote clippy with `-D warnings` green. Database tests green in all 29 other test targets, only the two failures above remain.
 - W1 (DISCORD, BOT, BINS, AI): remote clippy on 16 crates exits 0, no new diagnostics on changed production lines. Database runs green for `dl-central-db` profile tests, `dl-discord`, `dl-ai`, `dl-bridges`, `dl-web`, `dl-verbinder`, `dl-community-points-sync`, the brain ingest test, `dl-bot` (622 passed, including the 11 ignored database tests) and `dl-knowledge` (142 passed). Not run, because the inputs do not exist on the build host: `golden_retrieval_corpus`, `golden_live_api` (`DL_DOCS_PATH`, `DL_GOLDEN_DIR`, live API) and `six_live_questions_against_approved_snapshot` (production snapshot). `release_root_probe_child` is a helper process, not a test of its own.
 - W2 (ACTIVITY, VOICE, MODERATION, BOTGLUE): remote clippy on 6 crates exits 0, no new diagnostics on changed lines. Database runs green for `dl-bot` (623 passed), `dl-voice` (477), `dl-moderation` (120), `dl-discord` (100) and the brain ingest test. `dl-activity`: 135 passed, the same 8 failures as on the base (listed above).
+- W3 (COMMUNITY, STATS, DASHBOARD, MISC): remote clippy on 8 crates exits 0, no new diagnostics on changed lines. Database runs green for `dl-community` (762 passed), `dl-stats` (23), `dl-tierlist` (13), `dl-dashboard` (235), `dl-web` (3), `dl-server-as-code` (69), `dl-squads` (63) and `dl-knowledge` (142, the three tests named above not run). The differential tests for `dl-stats`, `dl-tierlist`, `insights::engagement` and `scrims::load_overview` compare the JSON bytes with the previous implementation. `child_steam_token_contract` is a helper process started by `steam_token_comes_from_the_snapshot_not_the_environment` and fails by design when called directly, so the run skips it.
