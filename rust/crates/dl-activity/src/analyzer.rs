@@ -1070,11 +1070,10 @@ mod tests {
     async fn member_writer_klassifiziert_und_gated() -> Result<(), Box<dyn std::error::Error>> {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool();
-        sqlx::query!(
-            r#"
-            INSERT INTO bot.twitch_streamer_invites(streamer_login, guild_id, invite_code)
-            VALUES('coolstreamer', 1, 'ABC123')
-            "#
+        sqlx::query(
+            "INSERT INTO bot.twitch_streamer_invites
+             (streamer_login, guild_id, channel_id, twitch_user_id, invite_code)
+             VALUES ('coolstreamer', 1, 2, '918273645044', 'ABC123')",
         )
         .execute(pool)
         .await?;
