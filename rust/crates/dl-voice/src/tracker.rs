@@ -15,7 +15,7 @@
 
 mod reconcile;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -298,6 +298,35 @@ impl VoiceTracker {
         .unwrap_or(false)
     }
 
+    async fn opted_out_among(&self, user_ids: &[u64]) -> HashSet<u64> {
+        let ids: Vec<i64> = user_ids
+            .iter()
+            .filter_map(|&user_id| u64_to_i64("user_privacy.user_id", user_id).ok())
+            .collect();
+        if ids.is_empty() {
+            return HashSet::new();
+        }
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT user_id FROM core.user_privacy WHERE user_id = ANY($1) AND opted_out",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await;
+        if let Ok(rows) = rows {
+            return rows
+                .into_iter()
+                .filter_map(|user_id| u64::try_from(user_id).ok())
+                .collect();
+        }
+        let mut opted_out = HashSet::new();
+        for &user_id in user_ids {
+            if self.is_opted_out(user_id).await {
+                opted_out.insert(user_id);
+            }
+        }
+        opted_out
+    }
+
     /// Zentraler Event-Einstieg (Subscriber des Voice-Dispatchers).
     pub async fn handle_event(self: &Arc<Self>, event: VoiceEvent) {
         if let Some(observer) = self.activity_observer.read().await.clone() {
@@ -374,19 +403,17 @@ impl VoiceTracker {
             .unwrap_or_else(|| format!("Channel {channel_id}"));
 
         // Opt-outs vorab filtern (nie tracken)
-        let mut filtered = Vec::new();
-        for member in states {
-            if snapshot.members.get(&member.user_id) != Some(&channel_id) {
-                continue;
-            }
-            if member.is_bot || member.is_afk_channel {
-                continue;
-            }
-            if self.is_opted_out(member.user_id).await {
-                continue;
-            }
-            filtered.push(member);
-        }
+        let mut filtered: Vec<VoiceMemberState> = states
+            .into_iter()
+            .filter(|member| {
+                snapshot.members.get(&member.user_id) == Some(&channel_id)
+                    && !member.is_bot
+                    && !member.is_afk_channel
+            })
+            .collect();
+        let candidate_ids: Vec<u64> = filtered.iter().map(|member| member.user_id).collect();
+        let opted_out = self.opted_out_among(&candidate_ids).await;
+        filtered.retain(|member| !opted_out.contains(&member.user_id));
 
         let mut to_finalize: Vec<(Session, NaiveDateTime)> = Vec::new();
         {
@@ -1606,5 +1633,28 @@ mod tests {
         .await
         .expect("count");
         assert_eq!(rows, 2);
+    }
+
+    #[tokio::test]
+    async fn batched_opt_out_read_matches_the_single_read() {
+        let (_db, tracker, _snapshot) = setup().await;
+        sqlx::query(
+            "INSERT INTO core.user_privacy (user_id, opted_out, deleted_at)
+             VALUES (100, TRUE, NULL), (200, FALSE, NULL), (300, FALSE, now()), (400, TRUE, now())",
+        )
+        .execute(&tracker.pool)
+        .await
+        .expect("privacy rows");
+        let user_ids = [100, 200, 300, 400, 500, u64::MAX, 100];
+        let batched = tracker.opted_out_among(&user_ids).await;
+        for user_id in user_ids {
+            assert_eq!(
+                batched.contains(&user_id),
+                tracker.is_opted_out(user_id).await,
+                "user {user_id}"
+            );
+        }
+        assert_eq!(batched, HashSet::from([100, 400]));
+        assert!(tracker.opted_out_among(&[]).await.is_empty());
     }
 }

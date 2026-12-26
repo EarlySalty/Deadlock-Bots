@@ -3,7 +3,8 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
+    time::Duration,
 };
 
 use dl_discord::dm_gate::{attach_optout_button, DmIntent};
@@ -327,6 +328,20 @@ fn raw_bot_messages_from_value(value: &Value, bot_id: u64) -> Vec<RawBotMessage>
     parsed
 }
 
+fn discord_http() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
 async fn recent_raw_bot_messages(
     adapter: &DiscordAdapter,
     channel_id: u64,
@@ -343,7 +358,7 @@ async fn recent_raw_bot_messages(
         "{DISCORD_API_BASE}/channels/{channel_id}/messages?limit={}",
         limit.min(100)
     );
-    let response = reqwest::Client::new()
+    let response = discord_http()?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, adapter.http.token())
         .send()
@@ -484,7 +499,7 @@ async fn send_router_message_payload(
     files: Vec<RouterPanelFile>,
 ) -> Result<RouterDiscordResponse, String> {
     let payload_text = serde_json::to_string(&body).map_err(|err| err.to_string())?;
-    let client = reqwest::Client::new();
+    let client = discord_http()?;
     let request = match method {
         "POST" => client.post(url),
         "PATCH" => client.patch(url),

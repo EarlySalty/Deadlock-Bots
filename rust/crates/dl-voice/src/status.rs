@@ -661,33 +661,41 @@ impl StatusStore {
                     .await?;
                 return Ok::<(), crate::db::VoiceDbError>(());
             }
-            let mut tx = self.pool.begin().await?;
-            for (steam_id, guild_id, channel_id) in &entries {
-                let guild_id = u64_to_i64("deadlock_voice_watch.guild_id", *guild_id)?;
-                let channel_id = u64_to_i64("deadlock_voice_watch.channel_id", *channel_id)?;
-                sqlx::query!(
-                    r#"
-                    INSERT INTO voice.deadlock_voice_watch (
-                        steam_id, guild_id, channel_id, updated_at
-                    )
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (steam_id) DO UPDATE SET
-                        guild_id = EXCLUDED.guild_id,
-                        channel_id = EXCLUDED.channel_id,
-                        updated_at = EXCLUDED.updated_at
-                    "#,
-                    steam_id,
-                    guild_id,
-                    channel_id,
-                    updated_at,
-                )
-                .execute(&mut *tx)
-                .await?;
+            let mut locations: HashMap<String, (i64, i64)> = HashMap::with_capacity(entries.len());
+            for (steam_id, guild_id, channel_id) in entries {
+                let guild_id = u64_to_i64("deadlock_voice_watch.guild_id", guild_id)?;
+                let channel_id = u64_to_i64("deadlock_voice_watch.channel_id", channel_id)?;
+                locations.insert(steam_id, (guild_id, channel_id));
             }
-            let keep: Vec<String> = entries
-                .iter()
-                .map(|(steam_id, _, _)| steam_id.clone())
-                .collect();
+            let mut keep: Vec<String> = Vec::with_capacity(locations.len());
+            let mut guild_ids: Vec<i64> = Vec::with_capacity(locations.len());
+            let mut channel_ids: Vec<i64> = Vec::with_capacity(locations.len());
+            for (steam_id, (guild_id, channel_id)) in locations {
+                keep.push(steam_id);
+                guild_ids.push(guild_id);
+                channel_ids.push(channel_id);
+            }
+            let mut tx = self.pool.begin().await?;
+            sqlx::query(
+                r#"
+                INSERT INTO voice.deadlock_voice_watch (
+                    steam_id, guild_id, channel_id, updated_at
+                )
+                SELECT entry.steam_id, entry.guild_id, entry.channel_id, $4
+                  FROM UNNEST($1::text[], $2::bigint[], $3::bigint[])
+                       AS entry(steam_id, guild_id, channel_id)
+                ON CONFLICT (steam_id) DO UPDATE SET
+                    guild_id = EXCLUDED.guild_id,
+                    channel_id = EXCLUDED.channel_id,
+                    updated_at = EXCLUDED.updated_at
+                "#,
+            )
+            .bind(&keep)
+            .bind(&guild_ids)
+            .bind(&channel_ids)
+            .bind(updated_at)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query!(
                 r#"
                 DELETE FROM voice.deadlock_voice_watch
@@ -809,14 +817,14 @@ impl VoiceStatusWorker {
         if channel_id == OFF_TOPIC_CHANNEL_ID {
             return;
         }
+        let status = self.port.channel_status(channel_id).await;
+        if classify_voice_channel_status(status.as_deref()) != VoiceStatusRoute::OffTopic {
+            return;
+        }
         let Some(members) = self.monitored_members(guild_id, channel_id).await else {
             return;
         };
         if !members.contains(&user_id) {
-            return;
-        }
-        let status = self.port.channel_status(channel_id).await;
-        if classify_voice_channel_status(status.as_deref()) != VoiceStatusRoute::OffTopic {
             return;
         }
         self.move_members_to_off_topic(guild_id, channel_id, &[user_id])
@@ -876,26 +884,16 @@ impl VoiceStatusWorker {
                     watch.insert(sid.clone(), (sid, *guild_id, *channel_id));
                 }
             }
-            self.process_channel(
-                *guild_id,
-                *channel_id,
-                name,
-                members,
-                &steam_map,
-                &presence_map,
-                now,
-            )
-            .await;
+            self.process_channel(*channel_id, name, members, &steam_map, &presence_map, now)
+                .await;
         }
         self.store
             .persist_voice_watch(watch.into_values().collect(), now)
             .await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn process_channel(
         self: &Arc<Self>,
-        guild_id: u64,
         channel_id: u64,
         name: &str,
         members: &[u64],
@@ -903,12 +901,7 @@ impl VoiceStatusWorker {
         presence_map: &HashMap<String, PresenceRow>,
         now: i64,
     ) {
-        let (fallback_base, _) = split_suffix(name);
-        let base_name = self
-            .port
-            .resolved_base_name(guild_id, channel_id, &fallback_base)
-            .await
-            .unwrap_or(fallback_base);
+        let (base_name, _) = split_suffix(name);
         if members.is_empty() {
             self.apply(channel_id, name, &base_name, None, None, None, None, None)
                 .await;
@@ -1034,6 +1027,14 @@ impl VoiceStatusWorker {
         if raw_count <= 0 || cohort_steam_ids.is_empty() {
             return raw_count;
         }
+        let member_count = members.len() as i64;
+        let unlinked = members
+            .iter()
+            .filter(|m| steam_map.get(m).map(|v| v.is_empty()).unwrap_or(true))
+            .count() as i64;
+        if raw_count >= 6 || unlinked == 0 || member_count <= raw_count {
+            return raw_count.min(6);
+        }
         let rows = self
             .store
             .party_rows_for_steam_ids(cohort_steam_ids.iter().cloned().collect(), now)
@@ -1052,14 +1053,10 @@ impl VoiceStatusWorker {
             .max()
             .unwrap_or(visible.len() as i64);
         let target = reported.max(raw_count).min(6);
-        let unlinked = members
-            .iter()
-            .filter(|m| steam_map.get(m).map(|v| v.is_empty()).unwrap_or(true))
-            .count() as i64;
         let inferred = (target - raw_count)
             .max(0)
             .min(unlinked)
-            .min((members.len() as i64 - raw_count).max(0));
+            .min((member_count - raw_count).max(0));
         (raw_count + inferred).min(6)
     }
 
@@ -1917,5 +1914,54 @@ mod tests {
                 .await
                 .expect("count");
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn voice_watch_batch_keeps_the_last_duplicate_and_prunes() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let store = StatusStore {
+            pool: db.pool().clone(),
+        };
+        let first = chrono::Utc::now().timestamp();
+        store
+            .persist_voice_watch(
+                vec![
+                    ("steam-a".to_string(), 1, 10),
+                    ("steam-old".to_string(), 1, 10),
+                ],
+                first,
+            )
+            .await;
+        let load = || {
+            sqlx::query_as::<_, (String, i64, i64, chrono::DateTime<chrono::Utc>)>(
+                "SELECT steam_id, guild_id, channel_id, updated_at
+                   FROM voice.deadlock_voice_watch ORDER BY steam_id",
+            )
+            .fetch_all(db.pool())
+        };
+        let second = first + 60;
+        store
+            .persist_voice_watch(
+                vec![
+                    ("steam-a".to_string(), 1, 20),
+                    ("steam-b".to_string(), 2, 30),
+                    ("steam-a".to_string(), 3, 40),
+                ],
+                second,
+            )
+            .await;
+        let updated_at = unix_to_utc("test", second).expect("timestamp");
+        let expected = vec![
+            ("steam-a".to_string(), 3, 40, updated_at),
+            ("steam-b".to_string(), 2, 30, updated_at),
+        ];
+        assert_eq!(load().await.expect("watch rows"), expected);
+
+        store
+            .persist_voice_watch(vec![("steam-c".to_string(), u64::MAX, 50)], second)
+            .await;
+        assert_eq!(load().await.expect("watch rows"), expected);
     }
 }
