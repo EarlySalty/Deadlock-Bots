@@ -28,6 +28,16 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 - S8, `coaching_requests/launch.rs`: the helpers of the launch step take a pool (`future_only.rs`, `coach_followups.rs`, `launch_plan.rs`) and their writes must commit before the step runs, so one held connection cannot serve the whole step. The `flow.rs` half is done.
 - H8, `faq.rs`: the second ownership read happens after waiting for the chat lock and can differ from the first one after a session cleanup or an erasure. The other three call sites are done.
 
+## Known differences of Wave 0 and Wave 1
+All limits below are the values of plan sections 2.1 and 2.2. Each one ends on the error path the call already had.
+- Database sessions now have a `statement_timeout`: 300 s for `dl-bot`, `dl-web`, `dl-knowledge` and the coaching launch, 30 s for `dl-ai-gateway` and the provider check, 900 s for batch jobs, none for migrations and the knowledge CLI. A statement or lock wait above that fails instead of waiting.
+- C11/C12: Discord REST calls of the bot end after 60 s (5 s connect). Only `send_attachment_public` (clips) uses a client without a total limit, with its own rate limiter. The moderation review card with evidence images stays on the 60 s client. Its images are collected within 5 s, so the upload is small, but `post_moderation_case` still drops a send error without a log, as before.
+- W13: a Brain question with an attached image fails with the existing image error when one image takes more than 10 s to download (5 s connect). A bad image is reported at once, before the wait for a Brain slot.
+- C13/C14/C16: the tournament proposal call ends after 60 s (3 s connect), vanity calls after 15 s. A timed out call that changes state may still have completed on the server.
+- `dl-ai`: 5 s connect limit and 90 s pool idle for all AI clients. The request limits are unchanged.
+- H10: when a member is not in the cache and the REST read fails, the nickname from the event payload is used.
+- A member page that takes more than 15 s ends the sweep of that guild until the next tick.
+
 ## Known differences of Wave 2
 - S3: the pre-check reads the last committed privacy state. A message that arrives while an opt-in is still uncommitted is dropped instead of waiting for the commit.
 - H5: a guide reply that is already being sent completes, other events are handled meanwhile.
@@ -52,6 +62,10 @@ Every wave is green on remote clippy and tests, including the 18 single-crate da
 - `cargo clippy -- -D warnings` is red on `origin/main` with the current stable toolchain: `double_must_use` from `async-trait` 0.1.x in port traits and `result_large_err` in `dl-server-as-code` and `dl-tierlist`. `origin/fix/workspace-lints` holds the dependency bump, which this program excludes. Waves are judged by diagnostics on changed lines.
 
 - `dl-activity` with `--features testing -- --include-ignored`: 8 tests fail on the untouched base (134 passed, 8 failed) and with Wave 2 (135 passed, 8 failed), same tests and same messages: `analyzer::tests::{member_writer_klassifiziert_und_gated, opt_out_leave_updates_only_qualified_membership_state}`, `lfg_freetext::tests::{idempotenter_outbox_treffer_verbraucht_keinen_invite_slot, invite_cap_begrenzt_einen_gesuchten_spieler_auf_zwei_einladungen, invite_cap_bleibt_auch_bei_fuenf_gesuchten_spielern_bei_sechs}`, `outbox::tests::dispatcher_stellt_registrierte_typen_zu_und_zaehlt_den_rest`, `survey_pulse::tests::{outbox_dispatch_rechecks_gate_and_accounts_only_successful_dm, wave_selects_recent_voice_users_and_exposes_every_skip_reason}`. Two of them report "DM suppression authority unavailable", because the test process installs no suppression keys. The causes of the others are not analysed. Open follow-up.
+
+## Branch review
+- One fresh reviewer read the whole branch: no high findings. Medium: the 10 s image limit and the 60 s limit on the evidence card, both plan values, now listed above. Low: the tournament, vanity and AI connect limits (same) and moved code comments (left).
+- First gate run: mechanical block before the critic, 93 duration literals in timeout lines. All of them are now named constants, shared ones in `dl_core::runtime_config`, others in the crate that uses them, because new dependencies are excluded. The pool profiles use three base profiles. A script compared all 14 profiles field by field with the previous commit: identical.
 
 ## Wave status
 - W0-DB: remote clippy with `-D warnings` green. Database tests green in all 29 other test targets, only the two failures above remain.

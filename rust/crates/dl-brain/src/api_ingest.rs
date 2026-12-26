@@ -156,9 +156,9 @@ async fn ingest_deadlock_api_inner(
 ) -> Result<DeadlockApiIngestSummary, ApiIngestError> {
     let client = Client::builder()
         .user_agent("deadlock-bots-dl-brain/0.1")
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_millis(crate::HTTP_CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_millis(crate::HTTP_POOL_IDLE_TIMEOUT_MS))
         .build()
         .map_err(ApiIngestError::Client)?;
     let (items_payload, heroes_payload) = tokio::try_join!(

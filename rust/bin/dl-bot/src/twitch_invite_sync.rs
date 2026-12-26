@@ -34,7 +34,7 @@ use std::{
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use dl_activity::join_source::classify;
-use dl_core::bot_config::BotConfig;
+use dl_core::{bot_config::BotConfig, runtime_config};
 use dl_discord::DiscordAdapter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -430,9 +430,15 @@ fn sync_client() -> reqwest::Result<reqwest::Client> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_millis(
+            runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(Duration::from_millis(
+            runtime_config::TWITCH_INVITE_SYNC_TIMEOUT_MS,
+        ))
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ))
         .build()?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }

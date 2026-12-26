@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dl_central_db::kv;
+use dl_core::runtime_config;
 use dl_discord::interactions::{ChannelMessage, ModalField, ModalSpec};
 use dl_discord::{
     BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, Dispatcher, InteractionHandler,
@@ -103,8 +104,12 @@ const ADMIN_COMMANDS: [&str; 6] = [
 
 fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_millis(
+            runtime_config::INTERNAL_API_CONNECT_TIMEOUT_MS,
+        ))
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ))
 }
 
 pub struct SteamBotClient {

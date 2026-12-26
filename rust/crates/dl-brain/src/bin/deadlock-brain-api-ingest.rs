@@ -3,6 +3,10 @@ use std::time::Duration;
 use dl_brain::api_ingest::ingest_deadlock_api;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+const ACQUIRE_TIMEOUT_SECS: u64 = 30;
+const IDLE_TIMEOUT_SECS: u64 = 30;
+const MAX_LIFETIME_SECS: u64 = 1_800;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -21,9 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ]);
     let pool = PgPoolOptions::new()
         .max_connections(2)
-        .acquire_timeout(Duration::from_secs(30))
-        .idle_timeout(Duration::from_secs(30))
-        .max_lifetime(Duration::from_secs(1800))
+        .acquire_timeout(Duration::from_secs(ACQUIRE_TIMEOUT_SECS))
+        .idle_timeout(Duration::from_secs(IDLE_TIMEOUT_SECS))
+        .max_lifetime(Duration::from_secs(MAX_LIFETIME_SECS))
         .connect_with(options)
         .await?;
     let summary = ingest_deadlock_api(&pool).await?;

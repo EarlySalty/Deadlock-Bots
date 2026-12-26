@@ -1,11 +1,14 @@
 use std::{sync::Arc, time::Duration};
 
+use dl_core::runtime_config::{
+    DISCORD_CLIENT_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_POOL_IDLE_TIMEOUT_MS,
+};
 use dl_discord::DiscordAdapter;
 use serenity::http::{Http, HttpBuilder};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(HTTP_CONNECT_TIMEOUT_MS);
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(DISCORD_CLIENT_TIMEOUT_MS);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_millis(HTTP_POOL_IDLE_TIMEOUT_MS);
 
 pub fn adapter(token: &str) -> Arc<DiscordAdapter> {
     DiscordAdapter::with_clients(timed(token), Some(build(token, None)))

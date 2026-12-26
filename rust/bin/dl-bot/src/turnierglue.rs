@@ -6,6 +6,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use dl_ai::{GenerateRequest, TextGenerator};
+use dl_core::runtime_config::{
+    HTTP_POOL_IDLE_TIMEOUT_MS, INTERNAL_API_CONNECT_TIMEOUT_MS, TURNIER_PROPOSAL_TIMEOUT_MS,
+};
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
     ModalField, ModalSpec,
@@ -20,9 +23,10 @@ const COMMUNITY_MOD_ROLE_ID: u64 = 1_401_891_955_931_222_110;
 const GOLD: u64 = 0xC8A86B;
 const COMPONENTS_V2: u64 = 32_768;
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
-const INTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const INTERNAL_API_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const PROPOSAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const INTERNAL_API_CONNECT_TIMEOUT: Duration =
+    Duration::from_millis(INTERNAL_API_CONNECT_TIMEOUT_MS);
+const INTERNAL_API_POOL_IDLE_TIMEOUT: Duration = Duration::from_millis(HTTP_POOL_IDLE_TIMEOUT_MS);
+const PROPOSAL_REQUEST_TIMEOUT: Duration = Duration::from_millis(TURNIER_PROPOSAL_TIMEOUT_MS);
 pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const PREFIX: &str = "turnier-proposal:";

@@ -37,13 +37,13 @@ const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_OPENAI_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_API_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const CONNECT_TIMEOUT_MS: u64 = 5_000;
+const POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
 
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .connect_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS))
+        .pool_idle_timeout(Duration::from_millis(POOL_IDLE_TIMEOUT_MS))
 }
 
 /// Content-Length is advisory; enforce the cap while receiving every chunk.

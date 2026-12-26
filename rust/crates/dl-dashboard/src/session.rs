@@ -20,7 +20,8 @@ use crate::token;
 
 const SESSION_KV_NAMESPACE: &str = "dl_dashboard_admin_session";
 const TOUCH_PERSIST_INTERVAL_SECS: f64 = 60.0;
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration =
+    Duration::from_millis(dl_core::runtime_config::DASHBOARD_SESSION_FLUSH_TIMEOUT_MS);
 
 static PERSISTENT_STORES: Mutex<Vec<Weak<StoreState>>> = Mutex::new(Vec::new());
 

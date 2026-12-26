@@ -1,4 +1,7 @@
 use chrono::{DateTime, Utc};
+use dl_core::runtime_config::{
+    DISCORD_REQUEST_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_POOL_IDLE_TIMEOUT_MS,
+};
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::collections::BTreeSet;
@@ -7,9 +10,9 @@ use std::time::Duration;
 
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
-const DISCORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DISCORD_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const DISCORD_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DISCORD_CONNECT_TIMEOUT: Duration = Duration::from_millis(HTTP_CONNECT_TIMEOUT_MS);
+const DISCORD_REQUEST_TIMEOUT: Duration = Duration::from_millis(DISCORD_REQUEST_TIMEOUT_MS);
+const DISCORD_POOL_IDLE_TIMEOUT: Duration = Duration::from_millis(HTTP_POOL_IDLE_TIMEOUT_MS);
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MEMBER_DIRECTORY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const VANITY_ATTRIBUTION_GRACE: Duration = Duration::from_secs(90);

@@ -472,8 +472,12 @@ fn retrieval_http() -> reqwest::Result<&'static reqwest::Client> {
         return Ok(client);
     }
     let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(500))
-        .timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::BRAIN_RETRIEVAL_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::BRAIN_RETRIEVAL_TIMEOUT_MS,
+        ))
         .build()?;
     Ok(RETRIEVAL_HTTP.get_or_init(|| client))
 }

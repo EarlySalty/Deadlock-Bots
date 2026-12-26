@@ -7,6 +7,15 @@ use crate::CentralDbError;
 const CENTRAL_DSN_ENV: &str = "DEADLOCK_CENTRAL_DSN";
 const MAX_CONNECTIONS: u32 = 8;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const ADMIN_TOOL_ACQUIRE_SECS: u64 = 30;
+const SERVICE_IDLE_SECS: u64 = 300;
+const JOB_IDLE_SECS: u64 = 30;
+const MAX_LIFETIME_SECS: u64 = 1_800;
+const SERVICE_STATEMENT_SECS: u64 = 300;
+const JOB_STATEMENT_SECS: u64 = 900;
+const AI_STATEMENT_SECS: u64 = 30;
+const AI_IDLE_IN_TRANSACTION_SECS: u64 = 60;
+const INSIGHTS_IDLE_IN_TRANSACTION_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolProfile {
@@ -22,172 +31,123 @@ pub struct PoolProfile {
 }
 
 impl PoolProfile {
+    const SERVICE: Self = Self {
+        application_name: "",
+        max_connections: 2,
+        min_connections: 0,
+        acquire_timeout: ACQUIRE_TIMEOUT,
+        idle_timeout: Duration::from_secs(SERVICE_IDLE_SECS),
+        max_lifetime: Duration::from_secs(MAX_LIFETIME_SECS),
+        statement_timeout: Duration::from_secs(SERVICE_STATEMENT_SECS),
+        lock_timeout: Duration::ZERO,
+        idle_in_transaction_timeout: Duration::ZERO,
+    };
+
+    const JOB: Self = Self {
+        application_name: "",
+        max_connections: 2,
+        min_connections: 0,
+        acquire_timeout: ACQUIRE_TIMEOUT,
+        idle_timeout: Duration::from_secs(JOB_IDLE_SECS),
+        max_lifetime: Duration::from_secs(MAX_LIFETIME_SECS),
+        statement_timeout: Duration::from_secs(JOB_STATEMENT_SECS),
+        lock_timeout: Duration::ZERO,
+        idle_in_transaction_timeout: Duration::ZERO,
+    };
+
+    const ADMIN_TOOL: Self = Self {
+        application_name: "",
+        max_connections: 2,
+        min_connections: 0,
+        acquire_timeout: Duration::from_secs(ADMIN_TOOL_ACQUIRE_SECS),
+        idle_timeout: Duration::from_secs(JOB_IDLE_SECS),
+        max_lifetime: Duration::from_secs(MAX_LIFETIME_SECS),
+        statement_timeout: Duration::ZERO,
+        lock_timeout: Duration::ZERO,
+        idle_in_transaction_timeout: Duration::ZERO,
+    };
+
     pub const BOT: Self = Self {
         application_name: "dl-bot",
         max_connections: 12,
         min_connections: 2,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(300),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(300),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::SERVICE
     };
 
     pub const WEB: Self = Self {
         application_name: "dl-web",
         max_connections: 6,
         min_connections: 1,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(300),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(300),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::SERVICE
     };
 
     pub const AI_GATEWAY: Self = Self {
         application_name: "dl-ai-gateway",
         max_connections: 4,
         min_connections: 1,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(300),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(30),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(60),
+        statement_timeout: Duration::from_secs(AI_STATEMENT_SECS),
+        idle_in_transaction_timeout: Duration::from_secs(AI_IDLE_IN_TRANSACTION_SECS),
+        ..Self::SERVICE
     };
 
     pub const KNOWLEDGE: Self = Self {
         application_name: "dl-knowledge",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(300),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(300),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::SERVICE
     };
 
     pub const KNOWLEDGE_USAGE: Self = Self {
         application_name: "dl-knowledge-usage",
         max_connections: 1,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(300),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(300),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::SERVICE
     };
 
     pub const AI_PROVIDER_CHECK: Self = Self {
         application_name: "dl-ai-provider-check",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(30),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(60),
+        statement_timeout: Duration::from_secs(AI_STATEMENT_SECS),
+        idle_in_transaction_timeout: Duration::from_secs(AI_IDLE_IN_TRANSACTION_SECS),
+        ..Self::JOB
     };
 
     pub const VERBINDER: Self = Self {
         application_name: "dl-verbinder",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::JOB
     };
 
     pub const INSIGHTS_SYNC: Self = Self {
         application_name: "dl-insights-sync",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(300),
+        idle_in_transaction_timeout: Duration::from_secs(INSIGHTS_IDLE_IN_TRANSACTION_SECS),
+        ..Self::JOB
     };
 
     pub const COMMUNITY_POINTS_SYNC: Self = Self {
         application_name: "dl-community-points-sync",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::JOB
     };
 
     pub const CENTRAL_SYNC: Self = Self {
         application_name: "dl-central-sync",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::JOB
     };
 
     pub const RECONCILIATION: Self = Self {
         application_name: "dl-reconciliation",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::JOB
     };
 
     pub const CENTRAL_MIGRATE: Self = Self {
         application_name: "dl-central-migrate",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(30),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::ZERO,
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::ADMIN_TOOL
     };
 
     pub const KNOWLEDGE_CLI: Self = Self {
         application_name: "dl-knowledge-cli",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(30),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::ZERO,
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        ..Self::ADMIN_TOOL
     };
 
     pub const BOT_COACHING_LAUNCH: Self = Self {
         application_name: "dl-bot-coaching-launch",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(10),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(300),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::ZERO,
+        statement_timeout: Duration::from_secs(SERVICE_STATEMENT_SECS),
+        ..Self::JOB
     };
 
     fn pool_options(&self) -> PgPoolOptions {

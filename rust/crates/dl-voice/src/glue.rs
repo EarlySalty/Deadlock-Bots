@@ -328,15 +328,19 @@ fn raw_bot_messages_from_value(value: &Value, bot_id: u64) -> Vec<RawBotMessage>
     parsed
 }
 
+const DISCORD_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+const DISCORD_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
 fn discord_http() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client);
     }
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_millis(DISCORD_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(DISCORD_REQUEST_TIMEOUT_MS))
+        .pool_idle_timeout(Duration::from_millis(DISCORD_POOL_IDLE_TIMEOUT_MS))
         .build()
         .map_err(|err| err.to_string())?;
     Ok(CLIENT.get_or_init(|| client))

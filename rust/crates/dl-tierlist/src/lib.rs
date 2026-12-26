@@ -48,7 +48,9 @@ pub type SharedApp = Arc<TierlistApp>;
 impl TierlistApp {
     pub fn new(pool: PgPool, dashboard: DashboardClient, api_base: impl Into<String>) -> SharedApp {
         let api = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("reqwest-Client bauen");

@@ -894,14 +894,18 @@ async fn auswertung() -> Result<()> {
     Ok(())
 }
 
+const STAFF_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const STAFF_REQUEST_TIMEOUT_MS: u64 = 30_000;
+const STAFF_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
 fn staff_client() -> reqwest::Result<&'static reqwest::Client> {
     if let Some(client) = STAFF_CLIENT.get() {
         return Ok(client);
     }
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_millis(STAFF_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(STAFF_REQUEST_TIMEOUT_MS))
+        .pool_idle_timeout(Duration::from_millis(STAFF_POOL_IDLE_TIMEOUT_MS))
         .build()?;
     Ok(STAFF_CLIENT.get_or_init(|| client))
 }

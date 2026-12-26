@@ -21,9 +21,7 @@ pub const IMAGE_COUNT_RANGE: RangeInclusive<usize> = 1..=MAX_QUERY_IMAGES;
 pub const DOWNLOAD_BYTES_MIN: u64 = 1;
 pub const EDGE_RANGE: RangeInclusive<u32> = MIN_EDGE..=MAX_DECODE_EDGE;
 pub const JPEG_QUALITY_RANGE: RangeInclusive<u8> = 40..=95;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DOWNLOAD_TIMEOUT_MS: u64 = 10_000;
 const MAX_CONCURRENT_PREPARATIONS: usize = 4;
 const MAX_REMEMBERED: usize = 512;
 const MAX_REMEMBERED_BYTES: usize = 64 * 1024 * 1024;
@@ -124,9 +122,9 @@ pub(crate) struct ImageFetcher {
 impl ImageFetcher {
     pub(crate) fn new(limits: ImageLimits) -> Result<Self, BrainError> {
         let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .connect_timeout(Duration::from_millis(crate::HTTP_CONNECT_TIMEOUT_MS))
+            .timeout(Duration::from_millis(DOWNLOAD_TIMEOUT_MS))
+            .pool_idle_timeout(Duration::from_millis(crate::HTTP_POOL_IDLE_TIMEOUT_MS))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
