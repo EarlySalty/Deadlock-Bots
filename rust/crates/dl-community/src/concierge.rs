@@ -10,7 +10,7 @@ use dl_discord::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::answer_support::acquire_stateful_support_turn;
 use crate::concierge_community as community;
@@ -1656,6 +1656,36 @@ async fn privacy_write_allowed(
     .fetch_one(&mut **tx)
     .await?;
     Ok(!opted_out)
+}
+
+async fn fallback_owner_on(
+    conn: &mut PgConnection,
+    channel_id: u64,
+) -> CommunityDbResult<Option<u64>> {
+    let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
+    let raw = sqlx::query_scalar::<_, i64>(
+        "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
+        .transpose()
+}
+
+fn fallback_owner_matches(
+    stored_owner: CommunityDbResult<Option<u64>>,
+    guild_id: u64,
+    channel_id: u64,
+    user_id: u64,
+) -> bool {
+    match stored_owner {
+        Ok(owner) => owner.is_none_or(|owner| owner == user_id),
+        Err(err) => {
+            tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
+            false
+        }
+    }
 }
 
 async fn upsert_profile(
@@ -3481,15 +3511,8 @@ impl ConciergeStore {
     }
 
     pub async fn fallback_owner(&self, channel_id: u64) -> CommunityDbResult<Option<u64>> {
-        let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
-        let raw = sqlx::query_scalar::<_, i64>(
-            "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
-        )
-        .bind(channel_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
-            .transpose()
+        let mut conn = self.pool.acquire().await?;
+        fallback_owner_on(&mut conn, channel_id).await
     }
 
     pub async fn save_fallback_channel(
@@ -5409,16 +5432,34 @@ impl Concierge {
         channel_id: u64,
         user_id: u64,
     ) -> bool {
-        let stored_owner = match self.store.fallback_owner(channel_id).await {
-            Ok(owner) => owner,
-            Err(err) => {
-                tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
-                return false;
-            }
-        };
-        if stored_owner.is_some() && stored_owner != Some(user_id) {
-            return false;
-        }
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                self.store.fallback_owner(channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn verified_private_fallback_on(
+        &self,
+        conn: &mut PgConnection,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> bool {
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                fallback_owner_on(conn, channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn private_fallback_channel(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
         self.port
             .private_channel_owned_by_user(
                 guild_id,
@@ -6367,7 +6408,12 @@ impl Concierge {
             Ok(ConciergeDmDelivery::CannotSend50007) => {
                 if let Some(channel_id) = profile.fallback_channel_id {
                     if !self
-                        .verified_private_fallback(profile.guild_id, channel_id, profile.user_id)
+                        .verified_private_fallback_on(
+                            &mut tx,
+                            profile.guild_id,
+                            channel_id,
+                            profile.user_id,
+                        )
                         .await
                     {
                         tracing::warn!(
@@ -13269,6 +13315,59 @@ mod tests {
 
         assert_eq!(*port.sent_channel_ids.lock().unwrap(), vec![100]);
         assert!(port.deleted_messages.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn kadenz_fallback_kommt_mit_einer_verbindung_aus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let store = ConciergeStore::new(db.pool().clone());
+        assert!(store
+            .ensure_profile(42, 1, Utc::now())
+            .await
+            .expect("profile"));
+        store
+            .save_fallback_channel(42, 100, Utc::now())
+            .await
+            .expect("fallback channel");
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(StdDuration::from_secs(2))
+            .connect_with((*db.pool().connect_options()).clone())
+            .await
+            .expect("single connection pool");
+        let port = Arc::new(MockConciergePort::default());
+        *port.dm_cannot_send.lock().expect("dm flag") = true;
+        let config = test_config(true, &[]);
+        port.private_channel_owners.lock().expect("owners").insert((
+            1,
+            100,
+            42,
+            config.fallback_category_id,
+        ));
+        let concierge = Concierge::new(single.clone(), port.clone(), config);
+        let mut profile = profile_at(Utc::now() - Duration::days(3));
+        profile.fallback_channel_id = Some(100);
+
+        assert!(
+            concierge
+                .send_cadence_message(
+                    &profile,
+                    v2_body(T7_TEXT, Vec::new()),
+                    "T7",
+                    CadenceAction::T7,
+                    Utc::now(),
+                )
+                .await
+        );
+
+        assert_eq!(
+            *port.sent_channel_ids.lock().expect("sent channels"),
+            vec![100]
+        );
+        single.close().await;
     }
 
     #[cfg(feature = "testing")]

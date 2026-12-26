@@ -8,6 +8,7 @@ use dl_discord::MessageEvent;
 use tokio::sync::OnceCell;
 
 const DECISION_TTL: Duration = Duration::from_secs(15 * 60);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BrainReplier {
@@ -31,6 +32,7 @@ type Decision = Arc<OnceCell<Option<BrainReplier>>>;
 pub struct BrainReplyOwners {
     owners: OnceLock<Vec<Arc<dyn BrainMessageOwner>>>,
     decisions: Mutex<HashMap<u64, (Instant, Decision)>>,
+    pruned_at: Mutex<Option<Instant>>,
 }
 
 impl BrainReplyOwners {
@@ -78,7 +80,12 @@ impl BrainReplyOwners {
             .decisions
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        decisions.retain(|_, (at, _)| now.saturating_duration_since(*at) < DECISION_TTL);
+        let live = |at: Instant| now.saturating_duration_since(at) < DECISION_TTL;
+        if self.prune_due(now) {
+            decisions.retain(|_, (at, _)| live(*at));
+        } else if decisions.get(&message_id).is_some_and(|(at, _)| !live(*at)) {
+            decisions.remove(&message_id);
+        }
         Some(
             decisions
                 .entry(message_id)
@@ -86,6 +93,18 @@ impl BrainReplyOwners {
                 .1
                 .clone(),
         )
+    }
+
+    fn prune_due(&self, now: Instant) -> bool {
+        let mut pruned_at = self
+            .pruned_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = pruned_at.is_none_or(|at| now.saturating_duration_since(at) >= PRUNE_INTERVAL);
+        if due {
+            *pruned_at = Some(now);
+        }
+        due
     }
 }
 

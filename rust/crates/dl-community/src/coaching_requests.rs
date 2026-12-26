@@ -27,7 +27,7 @@ use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
@@ -95,6 +95,15 @@ pub fn normalize_inline(value: &str, fallback: &str, limit: usize) -> String {
 const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
+
+type LoadedRequest = (
+    RequestData,
+    String,
+    Option<u64>,
+    Option<i64>,
+    Option<u64>,
+    Option<i64>,
+);
 
 async fn new_flow_request_settled(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1323,17 +1332,12 @@ impl CoachingRequests {
         });
     }
 
-    async fn load_request(
-        &self,
-        request_id: i64,
-    ) -> Option<(
-        RequestData,
-        String,
-        Option<u64>,
-        Option<i64>,
-        Option<u64>,
-        Option<i64>,
-    )> {
+    async fn load_request(&self, request_id: i64) -> Option<LoadedRequest> {
+        let mut conn = self.pool.acquire().await.ok()?;
+        Self::load_request_on(&mut conn, request_id).await
+    }
+
+    async fn load_request_on(conn: &mut PgConnection, request_id: i64) -> Option<LoadedRequest> {
         let request_id_i32 = i64_to_i32(request_id, "request_id").ok()?;
         let row = sqlx::query!(
             r#"
@@ -1358,7 +1362,7 @@ impl CoachingRequests {
             "#,
             request_id_i32,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .ok()??;
         let user_id = pg_i64_to_u64(row.discord_user_id, "discord_user_id").ok()?;
@@ -1407,8 +1411,29 @@ impl CoachingRequests {
     }
 
     async fn unavailable_coaches(&self, request_id: i64) -> Vec<u64> {
+        let coaches = match self.pool.acquire().await {
+            Ok(mut conn) => Self::unavailable_coaches_on(&mut conn, request_id).await,
+            Err(err) => Err(err),
+        };
+        match coaches {
+            Ok(coaches) => coaches,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    request_id,
+                    "Coaching-Opt-outs konnten nicht geladen werden"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn unavailable_coaches_on(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Vec<u64>, sqlx::Error> {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let rows = sqlx::query(
             r#"
@@ -1419,26 +1444,16 @@ impl CoachingRequests {
             "#,
         )
         .bind(request_id_i32)
-        .fetch_all(&self.pool)
-        .await;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    request_id,
-                    "Coaching-Opt-outs konnten nicht geladen werden"
-                );
-                return Vec::new();
-            }
-        };
-        rows.into_iter()
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
             .filter_map(|row| {
                 row.try_get::<i64, _>("coach_discord_id")
                     .ok()
                     .and_then(|value| pg_i64_to_u64(value, "coach_discord_id").ok())
             })
-            .collect()
+            .collect())
     }
 
     async fn toggle_unavailable(&self, request_id: i64, coach_id: u64) -> Result<bool, String> {
@@ -3369,10 +3384,8 @@ pub fn spawn(
                         }
                         | dl_discord::VoiceEvent::Move {
                             guild_id, user_id, ..
-                        }
-                        | dl_discord::VoiceEvent::Update {
-                            guild_id, user_id, ..
                         } => (guild_id, user_id),
+                        dl_discord::VoiceEvent::Update { .. } => continue,
                     };
                     if guild_id == coaching.guild_id {
                         coaching.survey_sessions_for_member(user_id).await;
