@@ -1095,7 +1095,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO activity.user_activity_patterns(\
                 user_id, typical_hours, typical_days, last_active_at, last_pinged_at, ping_count_30d\
-             ) SELECT user_id, '[20,21]'::jsonb, '[0]'::jsonb, $2, NULL, 0 \
+             ) SELECT user_id, '[18,19]'::jsonb, '[0]'::jsonb, $2, NULL, 0 \
              FROM generate_series(1, $1) AS users(user_id)",
         )
         .bind(count)
