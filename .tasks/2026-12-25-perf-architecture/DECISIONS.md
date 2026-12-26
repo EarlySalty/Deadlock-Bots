@@ -16,3 +16,20 @@
 - Choice: one mechanical `cargo fmt --all` commit before the waves, separate from every behaviour-relevant commit.
 - Reason: the final proof requires a green format check, and later diffs stay free of formatting noise.
 - Revert: `git revert` of that commit.
+
+## D4: Discord HTTP clients are built in `dl-bot`
+- Finding: `dl-discord` has `reqwest` only as a dev dependency, and manifests stay untouched.
+- Choice: `dl-bot/src/discord_http.rs` builds the timed clients and passes `Http` into `DiscordAdapter::with_clients`, `build_client` and `build_voice_worker_client`.
+- Public file uploads use a second client without a total timeout, because clips and recordings can take longer than 60 s. It keeps the 5 s connect timeout. This adds one separate rate limiter for that route.
+- Revert: `git revert` of the package commit.
+
+## D5: `deadlock-brain-api-ingest` pool
+- Finding: `dl-brain` does not depend on `dl-central-db`, and manifests stay untouched.
+- Choice: the binary sets the values of plan section 2.1 directly through sqlx. The unused `BRAIN_API_INGEST` constant is removed, so 14 constants remain.
+
+## D6: Batched ingest needs a database test
+- Finding: `dl-brain` has no database test harness.
+- Choice: `ingest_payloads` is public, and `dl-community/tests/brain_api_ingest_db.rs` proves counts, snapshot links and catalog rows.
+
+## D7: Image preparation limit
+- Choice: `dl-brain` prepares images for at most four turns at once. Before, the admission permit gave the same limit; the preparation now runs before that permit.
