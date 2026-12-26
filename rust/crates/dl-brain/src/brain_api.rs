@@ -109,26 +109,42 @@ impl BrainApiAnswerer {
         })
     }
 
+    async fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BrainError> {
+        self.admission.acquire().await.map_err(|_| backend_error())
+    }
+
+    async fn admit_with_images(
+        &self,
+        question: &str,
+        user_id: u64,
+        attached: &AttachedImages,
+        follow_up: bool,
+    ) -> Result<(tokio::sync::SemaphorePermit<'_>, Vec<QueryImage>), BrainError> {
+        let prepared = self.images.attached(user_id, attached).await?;
+        if crate::images::unusable_image_turn(question, attached, &prepared) {
+            return Err(classified_backend_error("bild"));
+        }
+        let permit = self.admit().await?;
+        let images = if attached.is_empty() && follow_up {
+            self.images.earlier(user_id, attached)
+        } else {
+            prepared
+        };
+        Ok((permit, images))
+    }
+
     async fn prepare_conversation(
         &self,
         request: &DiscordConversationRequest,
     ) -> Result<(tokio::sync::SemaphorePermit<'_>, BotTaskRequest), BrainError> {
-        let permit = self
-            .admission
-            .acquire()
-            .await
-            .map_err(|_| backend_error())?;
-        let images = self
-            .images
-            .for_turn(request.user_id, &request.images, follows_up(&request.task))
+        let (permit, images) = self
+            .admit_with_images(
+                conversation_text(&request.task),
+                request.user_id,
+                &request.images,
+                follows_up(&request.task),
+            )
             .await?;
-        if crate::images::unusable_image_turn(
-            conversation_text(&request.task),
-            &request.images,
-            &images,
-        ) {
-            return Err(classified_backend_error("bild"));
-        }
         let sequence = next_sequence(&self.sequence).ok_or_else(backend_error)?;
         let task_request = BotTaskRequest {
             contract_version: BOT_TASK_VERSION.to_owned(),
@@ -182,11 +198,7 @@ impl BrainApiAnswerer {
             return Err(classified_backend_error("anfrage"));
         }
         tokio::time::timeout(self.timeout, async {
-            let _permit = self
-                .admission
-                .acquire()
-                .await
-                .map_err(|_| backend_error())?;
+            let _permit = self.admit().await?;
             let query = self.query(question)?;
             let response = if !readable_channel_ids.is_empty() {
                 self.client
@@ -238,23 +250,12 @@ impl BrainApiAnswerer {
             return Err(classified_backend_error("anfrage"));
         }
         tokio::time::timeout(self.timeout, async {
-            let _permit = self
-                .admission
-                .acquire()
-                .await
-                .map_err(|_| backend_error())?;
-            let images = match asker {
+            let (_permit, images) = match asker {
                 Some((user_id, attached)) => {
-                    let images = self
-                        .images
-                        .for_turn(user_id, attached, !user_questions.is_empty())
-                        .await?;
-                    if crate::images::unusable_image_turn(question, attached, &images) {
-                        return Err(classified_backend_error("bild"));
-                    }
-                    images
+                    self.admit_with_images(question, user_id, attached, !user_questions.is_empty())
+                        .await?
                 }
-                None => Vec::new(),
+                None => (self.admit().await?, Vec::new()),
             };
             let mut query = self.query(question)?;
             query.images = images;

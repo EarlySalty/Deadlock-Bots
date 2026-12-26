@@ -126,6 +126,8 @@ impl TwitchApiClient {
         Ok(Arc::new(Self {
             http: reqwest::Client::builder()
                 .timeout(timeout)
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(90))
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

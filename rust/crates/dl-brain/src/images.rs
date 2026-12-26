@@ -21,6 +21,10 @@ pub const IMAGE_COUNT_RANGE: RangeInclusive<usize> = 1..=MAX_QUERY_IMAGES;
 pub const DOWNLOAD_BYTES_MIN: u64 = 1;
 pub const EDGE_RANGE: RangeInclusive<u32> = MIN_EDGE..=MAX_DECODE_EDGE;
 pub const JPEG_QUALITY_RANGE: RangeInclusive<u8> = 40..=95;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_CONCURRENT_PREPARATIONS: usize = 4;
 const MAX_REMEMBERED: usize = 512;
 const MAX_REMEMBERED_BYTES: usize = 64 * 1024 * 1024;
 
@@ -113,12 +117,16 @@ type RecentImages = HashMap<(u64, u64), (Instant, Vec<QueryImage>)>;
 pub(crate) struct ImageFetcher {
     client: Client,
     limits: ImageLimits,
+    preparations: tokio::sync::Semaphore,
     recent: std::sync::Mutex<RecentImages>,
 }
 
 impl ImageFetcher {
     pub(crate) fn new(limits: ImageLimits) -> Result<Self, BrainError> {
         let client = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
@@ -126,24 +134,32 @@ impl ImageFetcher {
         Ok(Self {
             client,
             limits: limits.bounded(),
+            preparations: tokio::sync::Semaphore::new(MAX_CONCURRENT_PREPARATIONS),
             recent: std::sync::Mutex::default(),
         })
     }
 
-    pub(crate) async fn for_turn(
+    pub(crate) fn earlier(&self, user_id: u64, images: &AttachedImages) -> Vec<QueryImage> {
+        if images.channel_id == 0 {
+            return Vec::new();
+        }
+        self.recall(user_id, images.channel_id)
+    }
+
+    pub(crate) async fn attached(
         &self,
         user_id: u64,
         images: &AttachedImages,
-        follow_up: bool,
     ) -> Result<Vec<QueryImage>, BrainError> {
         let channel_id = images.channel_id;
         if images.is_empty() {
-            return Ok(if follow_up && channel_id != 0 {
-                self.recall(user_id, channel_id)
-            } else {
-                Vec::new()
-            });
+            return Ok(Vec::new());
         }
+        let _preparation = self
+            .preparations
+            .acquire()
+            .await
+            .map_err(|_| image_error())?;
         let urls = &images.urls[..images.len().min(self.limits.max_images)];
         if urls.len() < images.len() {
             tracing::info!(

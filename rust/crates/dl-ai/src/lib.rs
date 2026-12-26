@@ -37,6 +37,14 @@ const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_OPENAI_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_API_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+}
 
 /// Content-Length is advisory; enforce the cap while receiving every chunk.
 async fn bounded_response(mut response: reqwest::Response, limit: u64) -> Option<Vec<u8>> {
@@ -266,7 +274,7 @@ impl MiniMaxClient {
         model: impl Into<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            http: reqwest::Client::builder()
+            http: http_client_builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_default(),
@@ -331,7 +339,7 @@ impl OpenAiClient {
         model: impl Into<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            http: reqwest::Client::builder()
+            http: http_client_builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_default(),
@@ -515,7 +523,8 @@ impl FireworksClient {
             .bearer_auth(&self.api_key)
             .json(&body);
         let metadata = request.try_clone()?.build().ok()?;
-        let mut attempt = usage::Attempt::begin_before(&metadata, deadline)
+        let model = body["model"].as_str()?;
+        let mut attempt = usage::Attempt::begin_before(metadata.url(), model, deadline)
             .await
             .ok()?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -570,7 +579,7 @@ impl FireworksClient {
     }
 
     fn http_client() -> Option<reqwest::Client> {
-        reqwest::Client::builder()
+        http_client_builder()
             .timeout(Duration::from_secs(60))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -648,7 +657,7 @@ impl GeminiClient {
         let model = get("AI_GEMINI_MODEL").unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_string());
         tracing::info!(%base_url, %model, "Gemini-Text-Client initialisiert");
         Some(Arc::new(Self {
-            http: reqwest::Client::builder()
+            http: http_client_builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_default(),

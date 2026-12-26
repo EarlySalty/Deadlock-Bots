@@ -139,11 +139,7 @@ impl super::steam::SteamBotClient {
                 Error::Unavailable
             })?;
         let url = format!("{}/internal/config", self.base_url);
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Error::Unavailable)?;
+        let http = self.operating_http.as_ref().ok_or(Error::Unavailable)?;
         let mut request = match save {
             Some(body) => http.patch(url).json(body),
             None => http.get(url),

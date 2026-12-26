@@ -159,21 +159,24 @@ pub struct Attempt {
 
 impl Attempt {
     pub async fn begin_before(
-        request: &reqwest::Request,
+        url: &reqwest::Url,
+        model: &str,
         deadline: Instant,
     ) -> Result<Self, ChatProviderError> {
         tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            Self::begin(request),
+            Self::begin(url, model),
         )
         .await
         .map_err(|_| ChatProviderError::Timeout)?
     }
 
-    pub async fn begin(request: &reqwest::Request) -> Result<Self, ChatProviderError> {
+    pub async fn begin(
+        #[cfg_attr(not(test), allow(unused_variables))] url: &reqwest::Url,
+        model: &str,
+    ) -> Result<Self, ChatProviderError> {
         #[cfg(test)]
-        if request
-            .url()
+        if url
             .host_str()
             .is_some_and(|host| host == "127.0.0.1" || host == "localhost")
             && !TRACK_LOCAL_FIXTURE
@@ -185,16 +188,10 @@ impl Attempt {
                 started: Instant::now(),
             });
         }
-        let model = request
-            .body()
-            .and_then(reqwest::Body::as_bytes)
-            .and_then(|body| serde_json::from_slice::<Value>(body).ok())
-            .and_then(|body| body["model"].as_str().map(str::to_owned))
-            .ok_or_else(ledger_unavailable)?;
         let purpose = PURPOSE
             .try_with(Clone::clone)
             .unwrap_or_else(|_| "direct_chat".into());
-        Self::begin_call("fireworks", &purpose, &model).await
+        Self::begin_call("fireworks", &purpose, model).await
     }
 
     pub async fn begin_call(
@@ -607,15 +604,19 @@ mod tests {
             .await
             .expect("Testfixture muss erfolgreich sein");
         let started = Instant::now();
-        let result =
-            Attempt::begin_before(&request, started + std::time::Duration::from_millis(100)).await;
+        let result = Attempt::begin_before(
+            request.url(),
+            "fixture-model",
+            started + std::time::Duration::from_millis(100),
+        )
+        .await;
         assert!(matches!(result, Err(ChatProviderError::Timeout)));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         lock.rollback()
             .await
             .expect("Testfixture muss erfolgreich sein");
 
-        let delayed = Attempt::begin(&request)
+        let delayed = Attempt::begin(request.url(), "fixture-model")
             .await
             .expect("Testfixture muss erfolgreich sein");
         let delayed_id = delayed
@@ -664,9 +665,12 @@ mod tests {
         .expect("Drop-Recovery liefert echte Fixtureusage nach");
         assert_eq!(total, 24);
 
-        let attempt = with_purpose("fixture.text", Attempt::begin(&request))
-            .await
-            .expect("Testfixture muss erfolgreich sein");
+        let attempt = with_purpose(
+            "fixture.text",
+            Attempt::begin(request.url(), "fixture-model"),
+        )
+        .await
+        .expect("Testfixture muss erfolgreich sein");
         let completion = attempt
             .completion
             .as_ref()
@@ -705,7 +709,7 @@ mod tests {
             recover(&missing).await,
             Err(sqlx::Error::RowNotFound)
         ));
-        let unknown = Attempt::begin(&request)
+        let unknown = Attempt::begin(request.url(), "fixture-model")
             .await
             .expect("Testfixture muss erfolgreich sein");
         let unknown_id = unknown
@@ -721,7 +725,7 @@ mod tests {
                 .await
                 .expect("Testfixture muss erfolgreich sein");
         assert_eq!(tokens, None);
-        let cancelled = Attempt::begin(&request)
+        let cancelled = Attempt::begin(request.url(), "fixture-model")
             .await
             .expect("Testfixture muss erfolgreich sein");
         let id = cancelled
@@ -815,7 +819,9 @@ mod tests {
             .execute(&pool)
             .await
             .expect("Testfixture muss erfolgreich sein");
-        assert!(Attempt::begin(&request).await.is_err());
+        assert!(Attempt::begin(request.url(), "fixture-model")
+            .await
+            .is_err());
         assert!(TRACK_LOCAL_FIXTURE
             .scope(
                 true,

@@ -35,7 +35,7 @@ pub fn gateway_base_url(lookup: &impl Fn(&str) -> Option<String>) -> String {
 }
 
 fn http_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client_builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()

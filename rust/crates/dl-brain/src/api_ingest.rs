@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use reqwest::Client;
 use serde::Serialize;
@@ -13,6 +16,7 @@ pub const HEROES_ENDPOINT: &str = "https://api.deadlock-api.com/v1/assets/heroes
 
 const SOURCE: &str = "deadlock_assets_api";
 const STATE_KIND: &str = "assets_api";
+const BATCH_ROWS: usize = 500;
 
 #[derive(Debug, Error)]
 pub enum ApiIngestError {
@@ -152,15 +156,25 @@ async fn ingest_deadlock_api_inner(
 ) -> Result<DeadlockApiIngestSummary, ApiIngestError> {
     let client = Client::builder()
         .user_agent("deadlock-bots-dl-brain/0.1")
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(ApiIngestError::Client)?;
     let (items_payload, heroes_payload) = tokio::try_join!(
         fetch_json(&client, ITEMS_ENDPOINT),
         fetch_json(&client, HEROES_ENDPOINT),
     )?;
-    let items = normalize_items(&items_payload)?;
-    let heroes = normalize_heroes(&heroes_payload)?;
+    ingest_payloads(pool, &items_payload, &heroes_payload).await
+}
+
+pub async fn ingest_payloads(
+    pool: &PgPool,
+    items_payload: &Value,
+    heroes_payload: &Value,
+) -> Result<DeadlockApiIngestSummary, ApiIngestError> {
+    let items = normalize_items(items_payload)?;
+    let heroes = normalize_heroes(heroes_payload)?;
 
     let mut transaction = pool.begin().await?;
     let existing = existing_hashes(&mut transaction).await?;
@@ -396,122 +410,249 @@ async fn existing_hashes(
         .collect()
 }
 
+fn column<'a, R, T>(rows: &'a [R], value: impl Fn(&'a R) -> T) -> Vec<T> {
+    rows.iter().map(value).collect()
+}
+
+fn distinct_batches(records: Vec<AssetRecord>) -> Vec<Vec<AssetRecord>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut keys = HashSet::new();
+    for record in records {
+        let key = EntityKey::from(&record);
+        if batch.len() == BATCH_ROWS || keys.contains(&key) {
+            batches.push(std::mem::take(&mut batch));
+            keys.clear();
+        }
+        keys.insert(key);
+        batch.push(record);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
 async fn persist_records(
     transaction: &mut Transaction<'_, Postgres>,
     records: Vec<AssetRecord>,
     counts: &mut IngestCounts,
 ) -> Result<(), ApiIngestError> {
-    for record in records {
-        let payload = serde_json::to_string(&record.payload)?;
-        let snapshot_id: i64 = sqlx::query_scalar(
-            "WITH inserted AS (
-               INSERT INTO brain.entity_snapshots(
-                 source, entity_type, external_id, canonical_name, payload_hash, payload, fetched_at
-               ) VALUES($1, $2, $3, $4, $5, $6::jsonb, now())
-               ON CONFLICT(source, entity_type, external_id, payload_hash) DO NOTHING
-               RETURNING id
-             )
-             SELECT id FROM inserted
-             UNION ALL
-             SELECT id FROM brain.entity_snapshots
-              WHERE source=$1 AND entity_type=$2 AND external_id=$3 AND payload_hash=$5
-             LIMIT 1",
-        )
-        .bind(SOURCE)
-        .bind(record.entity_type)
-        .bind(&record.external_id)
-        .bind(&record.canonical_name)
-        .bind(&record.content_hash)
-        .bind(&payload)
-        .fetch_one(&mut **transaction)
-        .await?;
+    for batch in distinct_batches(records) {
+        let payloads = batch
+            .iter()
+            .map(|record| serde_json::to_string(&record.payload))
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshots = persist_snapshots(transaction, &batch, &payloads).await?;
+        let changed = persist_states(transaction, &batch, &payloads, &snapshots).await?;
 
-        let changed = sqlx::query(
-            "INSERT INTO brain.current_entity_state(
-               entity_type, entity_name, state_kind, winning_snapshot_id, source,
-               source_priority, observed_at, content_hash, payload, updated_at
-             ) VALUES($1, $2, $3, $4, $5, 0, now(), $6, $7::jsonb, now())
-             ON CONFLICT(entity_type, entity_name, state_kind) DO UPDATE SET
-               winning_snapshot_id=excluded.winning_snapshot_id,
-               source=excluded.source,
-               source_priority=excluded.source_priority,
-               observed_at=excluded.observed_at,
-               content_hash=excluded.content_hash,
-               payload=excluded.payload,
-               updated_at=excluded.updated_at
-             WHERE brain.current_entity_state.content_hash IS DISTINCT FROM excluded.content_hash",
-        )
-        .bind(record.entity_type)
-        .bind(&record.external_id)
-        .bind(STATE_KIND)
-        .bind(snapshot_id)
-        .bind(SOURCE)
-        .bind(&record.content_hash)
-        .bind(&payload)
-        .execute(&mut **transaction)
-        .await?
-        .rows_affected();
-
-        if changed == 0 {
-            counts.unchanged += 1;
-            continue;
+        let mut items = Vec::new();
+        let mut heroes = Vec::new();
+        for record in &batch {
+            if !changed.contains(&EntityKey::from(record)) {
+                counts.unchanged += 1;
+                continue;
+            }
+            match &record.catalog {
+                CatalogRecord::Item(item) => items.push(item),
+                CatalogRecord::Hero(hero) => heroes.push(hero),
+            }
+            counts.updated += 1;
         }
-        persist_catalog(transaction, &record.catalog).await?;
-        counts.updated += 1;
+        persist_items(transaction, &items).await?;
+        persist_heroes(transaction, &heroes).await?;
     }
     Ok(())
 }
 
-async fn persist_catalog(
+async fn persist_snapshots(
     transaction: &mut Transaction<'_, Postgres>,
-    catalog: &CatalogRecord,
+    batch: &[AssetRecord],
+    payloads: &[String],
+) -> Result<Vec<i64>, sqlx::Error> {
+    let rows = sqlx::query(
+        "WITH input AS (
+           SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+             WITH ORDINALITY
+             AS input(entity_type, external_id, canonical_name, payload_hash, payload, position)
+         ), inserted AS (
+           INSERT INTO brain.entity_snapshots(
+             source, entity_type, external_id, canonical_name, payload_hash, payload, fetched_at
+           )
+           SELECT $1::text, entity_type, external_id, canonical_name, payload_hash,
+                  payload::jsonb, now()
+             FROM input ORDER BY position
+           ON CONFLICT(source, entity_type, external_id, payload_hash) DO NOTHING
+           RETURNING id, entity_type, external_id
+         )
+         SELECT id, entity_type, external_id FROM inserted
+         UNION ALL
+         SELECT snapshot.id, snapshot.entity_type, snapshot.external_id
+           FROM input
+           JOIN brain.entity_snapshots AS snapshot
+             ON snapshot.source=$1
+            AND snapshot.entity_type=input.entity_type
+            AND snapshot.external_id=input.external_id
+            AND snapshot.payload_hash=input.payload_hash",
+    )
+    .bind(SOURCE)
+    .bind(column(batch, |record| record.entity_type))
+    .bind(column(batch, |record| record.external_id.as_str()))
+    .bind(column(batch, |record| record.canonical_name.as_str()))
+    .bind(column(batch, |record| record.content_hash.as_str()))
+    .bind(payloads)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let ids = rows
+        .into_iter()
+        .map(|row| {
+            Ok((
+                EntityKey {
+                    entity_type: row.try_get("entity_type")?,
+                    external_id: row.try_get("external_id")?,
+                },
+                row.try_get("id")?,
+            ))
+        })
+        .collect::<Result<HashMap<EntityKey, i64>, sqlx::Error>>()?;
+    batch
+        .iter()
+        .map(|record| {
+            ids.get(&EntityKey::from(record))
+                .copied()
+                .ok_or(sqlx::Error::RowNotFound)
+        })
+        .collect()
+}
+
+async fn persist_states(
+    transaction: &mut Transaction<'_, Postgres>,
+    batch: &[AssetRecord],
+    payloads: &[String],
+    snapshots: &[i64],
+) -> Result<HashSet<EntityKey>, sqlx::Error> {
+    let rows = sqlx::query(
+        "INSERT INTO brain.current_entity_state(
+           entity_type, entity_name, state_kind, winning_snapshot_id, source,
+           source_priority, observed_at, content_hash, payload, updated_at
+         )
+         SELECT entity_type, entity_name, $1::text, snapshot_id, $2::text,
+                0, now(), content_hash, payload::jsonb, now()
+           FROM UNNEST($3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[])
+             WITH ORDINALITY
+             AS input(entity_type, entity_name, snapshot_id, content_hash, payload, position)
+          ORDER BY position
+         ON CONFLICT(entity_type, entity_name, state_kind) DO UPDATE SET
+           winning_snapshot_id=excluded.winning_snapshot_id,
+           source=excluded.source,
+           source_priority=excluded.source_priority,
+           observed_at=excluded.observed_at,
+           content_hash=excluded.content_hash,
+           payload=excluded.payload,
+           updated_at=excluded.updated_at
+         WHERE brain.current_entity_state.content_hash IS DISTINCT FROM excluded.content_hash
+         RETURNING entity_type, entity_name",
+    )
+    .bind(STATE_KIND)
+    .bind(SOURCE)
+    .bind(column(batch, |record| record.entity_type))
+    .bind(column(batch, |record| record.external_id.as_str()))
+    .bind(snapshots)
+    .bind(column(batch, |record| record.content_hash.as_str()))
+    .bind(payloads)
+    .fetch_all(&mut **transaction)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(EntityKey {
+                entity_type: row.try_get("entity_type")?,
+                external_id: row.try_get("entity_name")?,
+            })
+        })
+        .collect()
+}
+
+async fn persist_items(
+    transaction: &mut Transaction<'_, Postgres>,
+    items: &[&ItemCatalog],
 ) -> Result<(), ApiIngestError> {
-    match catalog {
-        CatalogRecord::Item(item) => {
-            sqlx::query(
-                "INSERT INTO brain.item_catalog(
-                   item_id, name, slot_type, tier, defense_kind, damage_axis, properties, updated_at
-                 ) VALUES($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, now())
-                 ON CONFLICT(item_id) DO UPDATE SET
-                   name=excluded.name,
-                   slot_type=excluded.slot_type,
-                   tier=excluded.tier,
-                   defense_kind=excluded.defense_kind,
-                   damage_axis=excluded.damage_axis,
-                   properties=excluded.properties,
-                   updated_at=excluded.updated_at",
-            )
-            .bind(item.item_id)
-            .bind(&item.name)
-            .bind(&item.slot_type)
-            .bind(item.tier)
-            .bind(serde_json::to_string(&item.defense_kind)?)
-            .bind(&item.damage_axis)
-            .bind(serde_json::to_string(&item.properties)?)
-            .execute(&mut **transaction)
-            .await?;
-        }
-        CatalogRecord::Hero(hero) => {
-            sqlx::query(
-                "INSERT INTO brain.hero_catalog(
-                   hero_id, name, base_health, archetype, stats, updated_at
-                 ) VALUES($1, $2, $3, $4, $5::jsonb, now())
-                 ON CONFLICT(hero_id) DO UPDATE SET
-                   name=excluded.name,
-                   base_health=excluded.base_health,
-                   archetype=excluded.archetype,
-                   stats=excluded.stats,
-                   updated_at=excluded.updated_at",
-            )
-            .bind(hero.hero_id)
-            .bind(&hero.name)
-            .bind(hero.base_health)
-            .bind(&hero.archetype)
-            .bind(serde_json::to_string(&hero.stats)?)
-            .execute(&mut **transaction)
-            .await?;
-        }
+    if items.is_empty() {
+        return Ok(());
     }
+    let defense_kinds = items
+        .iter()
+        .map(|item| serde_json::to_string(&item.defense_kind))
+        .collect::<Result<Vec<_>, _>>()?;
+    let properties = items
+        .iter()
+        .map(|item| serde_json::to_string(&item.properties))
+        .collect::<Result<Vec<_>, _>>()?;
+    sqlx::query(
+        "INSERT INTO brain.item_catalog(
+           item_id, name, slot_type, tier, defense_kind, damage_axis, properties, updated_at
+         )
+         SELECT item_id, name, slot_type, tier, defense_kind::jsonb, damage_axis,
+                properties::jsonb, now()
+           FROM UNNEST(
+             $1::bigint[], $2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[]
+           ) WITH ORDINALITY
+             AS input(item_id, name, slot_type, tier, defense_kind, damage_axis, properties, position)
+          ORDER BY position
+         ON CONFLICT(item_id) DO UPDATE SET
+           name=excluded.name,
+           slot_type=excluded.slot_type,
+           tier=excluded.tier,
+           defense_kind=excluded.defense_kind,
+           damage_axis=excluded.damage_axis,
+           properties=excluded.properties,
+           updated_at=excluded.updated_at",
+    )
+    .bind(column(items, |item| item.item_id))
+    .bind(column(items, |item| item.name.as_str()))
+    .bind(column(items, |item| item.slot_type.as_str()))
+    .bind(column(items, |item| item.tier))
+    .bind(defense_kinds)
+    .bind(column(items, |item| item.damage_axis.as_str()))
+    .bind(properties)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn persist_heroes(
+    transaction: &mut Transaction<'_, Postgres>,
+    heroes: &[&HeroCatalog],
+) -> Result<(), ApiIngestError> {
+    if heroes.is_empty() {
+        return Ok(());
+    }
+    let stats = heroes
+        .iter()
+        .map(|hero| serde_json::to_string(&hero.stats))
+        .collect::<Result<Vec<_>, _>>()?;
+    sqlx::query(
+        "INSERT INTO brain.hero_catalog(
+           hero_id, name, base_health, archetype, stats, updated_at
+         )
+         SELECT hero_id, name, base_health, archetype, stats::jsonb, now()
+           FROM UNNEST($1::bigint[], $2::text[], $3::bigint[], $4::text[], $5::text[])
+             WITH ORDINALITY
+             AS input(hero_id, name, base_health, archetype, stats, position)
+          ORDER BY position
+         ON CONFLICT(hero_id) DO UPDATE SET
+           name=excluded.name,
+           base_health=excluded.base_health,
+           archetype=excluded.archetype,
+           stats=excluded.stats,
+           updated_at=excluded.updated_at",
+    )
+    .bind(column(heroes, |hero| hero.hero_id))
+    .bind(column(heroes, |hero| hero.name.as_str()))
+    .bind(column(heroes, |hero| hero.base_health))
+    .bind(column(heroes, |hero| hero.archetype.as_str()))
+    .bind(stats)
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 
@@ -642,7 +783,10 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{normalize_heroes, normalize_items, partition_updates, EntityKey};
+    use super::{
+        distinct_batches, normalize_heroes, normalize_items, partition_updates, EntityKey,
+        BATCH_ROWS,
+    };
 
     fn fixture(path: &str) -> Value {
         serde_json::from_str(match path {
@@ -709,5 +853,30 @@ mod tests {
         let second = partition_updates(records, &existing);
         assert_eq!(second.changed.len(), 0);
         assert_eq!(second.unchanged, 1);
+    }
+
+    #[test]
+    fn batches_keep_order_and_never_repeat_an_entity() {
+        let template = normalize_items(&fixture("items"))
+            .expect("items normalize")
+            .records
+            .remove(0);
+        let record = |id: usize, hash: &str| {
+            let mut record = template.clone();
+            record.external_id = id.to_string();
+            record.content_hash = hash.to_string();
+            record
+        };
+        let mut records: Vec<_> = (0..=BATCH_ROWS).map(|id| record(id, "first")).collect();
+        records.push(record(BATCH_ROWS, "second"));
+
+        let batches = distinct_batches(records);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [BATCH_ROWS, 1, 1]
+        );
+        assert_eq!(batches[2][0].external_id, batches[1][0].external_id);
+        assert_eq!(batches[2][0].content_hash, "second");
+        assert!(distinct_batches(Vec::new()).is_empty());
     }
 }
