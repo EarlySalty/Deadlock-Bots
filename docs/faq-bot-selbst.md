@@ -32,6 +32,6 @@ Beim Start lädt der Bot alle Markdown-Dateien aus dem flachen `docs/`-Ordner un
 
 ## Für Devs (knapp)
 - Rust live: `dl-community/src/faq.rs` — Panel (`/faqpanel`, idempotentes Panel-Healing), `/faq`, Button `faq_chat:start`, Close-Button `faq_chat:close:{session}`, Ticket-Shadow (Knowledge-Urteil + interner Kandidat), Twitch-Diagnose-Tool
-- Grounding: flacher Loader für `docs/*.md` (`load_docs`), Verlauf = die letzten 11 früheren Nachrichten aus Fragen und Antworten (`faq.rs:24`, `faq.rs:1205-1218`), Opt-out-Hinweis `faq.rs:861-862`
+- Grounding: flacher Loader für `docs/*.md` (`load_docs`), Verlauf = die letzten 11 früheren Nachrichten aus Fragen und Antworten (`faq.rs:24`, `faq.rs:1198-1211`), Opt-out-Hinweis `faq.rs:854-855`
 - Wichtige DB-Tabellen: `bot.faq_chat_sessions`, `bot.faq_chat_messages`, Panel-ID im KV (`faq_chat:panel`)
 - Python `cogs/faq_chat.py`/`server_faq.py` sind Legacy (dort lebte `/faqclose` + `server_faq_logs`)
