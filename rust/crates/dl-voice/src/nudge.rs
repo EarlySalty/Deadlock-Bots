@@ -95,23 +95,35 @@ impl VoiceNudge {
             .flatten()
     }
 
+    async fn remember(&self, ns: &'static str, user_id: u64, value: &str) {
+        let result = async {
+            let id = u64_to_i64("bot.kv_store.k", user_id)
+                .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
+            let mut tx = self.pool.begin().await?;
+            if !dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, id).await? {
+                sqlx::query(
+                    "INSERT INTO bot.kv_store (ns, k, v) VALUES ($1, $2, $3) \
+                     ON CONFLICT (ns, k) DO UPDATE SET v = EXCLUDED.v",
+                )
+                .bind(ns)
+                .bind(user_id.to_string())
+                .bind(value)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(%err, user_id, ns, "Nudge: Merker speichern fehlgeschlagen");
+        }
+    }
+
     async fn is_opted_out(&self, user_id: u64) -> bool {
         let Ok(user_id) = u64_to_i64("core.user_privacy.user_id", user_id) else {
-            return false;
+            return true;
         };
-        sqlx::query_scalar!(
-            r#"
-            SELECT opted_out
-              FROM core.user_privacy
-             WHERE user_id = $1
-            "#,
-            user_id,
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+        dl_community::privacy::is_opted_out(&self.pool, user_id).await
     }
 
     async fn has_steam_link(&self, user_id: u64) -> bool {
@@ -223,7 +235,7 @@ impl VoiceNudge {
         let today = Self::today();
         match self.kv(FIRST_SEEN_NS, user_id).await {
             None => {
-                let _ = kv::set(&self.pool, FIRST_SEEN_NS, &user_id.to_string(), &today).await;
+                self.remember(FIRST_SEEN_NS, user_id, &today).await;
                 return;
             }
             Some(first_seen) if first_seen == today => return,
@@ -266,6 +278,9 @@ impl VoiceNudge {
     }
 
     async fn send_nudge_inner(&self, user_id: u64, force: bool) -> bool {
+        if self.is_opted_out(user_id).await {
+            return false;
+        }
         if !force {
             if self.has_steam_link(user_id).await {
                 return false;
@@ -285,7 +300,7 @@ impl VoiceNudge {
         match self.port.send_dm(user_id, &[embed], &components).await {
             Ok((channel_id, message_id)) => {
                 self.mark_notified(user_id, channel_id, message_id).await;
-                let _ = kv::set(&self.pool, DONE_NS, &user_id.to_string(), "sent").await;
+                self.remember(DONE_NS, user_id, "sent").await;
                 self.port
                     .send_log(format!("📨 Steam-Nudge gesendet an <@{user_id}>"))
                     .await;
@@ -418,6 +433,10 @@ impl VoiceNudge {
                 .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
             let message_id = u64_to_i64("steam_nudge_state.message_id", message_id)
                 .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
+            let mut tx = self.pool.begin().await?;
+            if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user_id).await? {
+                return tx.commit().await;
+            }
             sqlx::query!(
                 r#"
                 INSERT INTO steam.steam_nudge_state (
@@ -435,9 +454,9 @@ impl VoiceNudge {
                 channel_id,
                 NUDGE_VIEW_VERSION,
             )
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
         }
         .await;
         if let Err(err) = result {
@@ -453,6 +472,9 @@ impl VoiceNudge {
             return state.notified;
         };
         if !force && state.view_version >= NUDGE_VIEW_VERSION {
+            return true;
+        }
+        if self.is_opted_out(state.user_id).await {
             return true;
         }
         let (embed, components) = self.build_dm_payload(state.user_id).await;
@@ -840,6 +862,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geloeschtes_mitglied_bekommt_keine_neuen_zeilen() {
+        let (_dir, nudge, _port) = setup(None).await;
+        sqlx::query(
+            "INSERT INTO core.user_privacy (user_id, opted_out, deleted_at) \
+             VALUES (100, TRUE, clock_timestamp())",
+        )
+        .execute(&nudge.pool)
+        .await
+        .expect("erased");
+        nudge.mark_notified(100, 900, 901).await;
+        nudge.remember(DONE_NS, 100, "sent").await;
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM steam.steam_nudge_state WHERE user_id = 100) \
+             + (SELECT COUNT(*) FROM bot.kv_store WHERE k = '100')",
+        )
+        .fetch_one(&nudge.pool)
+        .await
+        .expect("count");
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
     async fn opt_out_verhindert_voice_return_trigger() {
         let (_db, nudge, port) = setup(None).await;
         sqlx::query!(
@@ -1199,6 +1243,60 @@ mod tests {
             .expect("reply");
         assert!(reply.contains("Opt-out"), "reply: {reply}");
         assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlesbarer_privacy_status_loest_nichts_aus() {
+        let (_db, nudge, port) = setup(Some("https://s.test/login")).await;
+        for statement in [
+            "INSERT INTO core.users (discord_id) VALUES (300)",
+            "INSERT INTO core.steam_links (discord_id, steam_id, is_steam_friend, unlink_reason) \
+             VALUES (300, 'returner-unreadable', FALSE, 'inactive_purge')",
+            "ALTER TABLE core.user_privacy RENAME TO user_privacy_hidden",
+        ] {
+            sqlx::query(statement)
+                .execute(&nudge.pool)
+                .await
+                .expect("setup");
+        }
+
+        nudge
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 300,
+                channel_id: 5,
+            })
+            .await;
+        assert!(port.voice_returns.lock().expect("lock").is_empty());
+
+        assert!(!nudge.send_nudge(100).await);
+        let reply = nudge
+            .nudgesend_reply("!nudgesend <@200>", 1, 9)
+            .await
+            .expect("reply");
+
+        assert!(reply.contains("Opt-out"), "reply: {reply}");
+        assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn opt_out_laesst_alte_dm_unveraendert() {
+        let (_db, nudge, port) = setup(Some("https://s.test/login")).await;
+        for statement in [
+            "INSERT INTO steam.steam_nudge_state (user_id, notified_at, message_id, channel_id, view_version) \
+             VALUES (100, NOW(), 901, 900, 1)",
+            "INSERT INTO core.user_privacy (user_id, opted_out) VALUES (100, TRUE)",
+        ] {
+            sqlx::query(statement)
+                .execute(&nudge.pool)
+                .await
+                .expect("setup");
+        }
+
+        nudge.refresh_persistent_messages().await;
+
+        assert!(port.refreshes.lock().expect("lock").is_empty());
+        assert!(nudge.has_active_nudge(100).await);
     }
 
     #[tokio::test]
