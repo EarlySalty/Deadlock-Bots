@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -33,6 +33,7 @@ const DEFAULT_AKTE_PFAD: &str =
 const DEFAULT_GUILD_ID: i64 = 1289721245281292288;
 const DEFAULT_ROUTER_VC_ID: i64 = 1513468587195633674;
 const LLM_TIMEOUT: Duration = Duration::from_secs(45);
+static STAFF_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 /// Discord nimmt hart 2000 Zeichen pro Nachricht; 100 Zeichen Puffer, damit
 /// ein angehängter Hinweis den Bericht nicht doch noch über die Kante kippt.
 const DISCORD_CONTENT_LIMIT: usize = 1900;
@@ -163,7 +164,7 @@ async fn run(taeglich: bool) -> Result<()> {
     let router_vc = env_i64("DL_VERBINDER_ROUTER_VC_ID", DEFAULT_ROUTER_VC_ID);
 
     let dsn = dl_central_db::dsn_from_env().context("zentrale DB-Konfiguration")?;
-    let pool = dl_central_db::connect_pool(&dsn)
+    let pool = dl_central_db::connect_pool_profile(&dsn, &dl_central_db::PoolProfile::VERBINDER)
         .await
         .context("zentrale DB verbinden")?;
     dl_ai::usage::initialize(pool.clone(), "dl-verbinder").map_err(anyhow::Error::msg)?;
@@ -781,7 +782,7 @@ async fn insert_mit_privacy_recheck(
 async fn auswertung() -> Result<()> {
     let akte = lade_akte()?;
     let dsn = dl_central_db::dsn_from_env().context("zentrale DB-Konfiguration")?;
-    let pool = dl_central_db::connect_pool(&dsn)
+    let pool = dl_central_db::connect_pool_profile(&dsn, &dl_central_db::PoolProfile::VERBINDER)
         .await
         .context("zentrale DB verbinden")?;
 
@@ -893,6 +894,18 @@ async fn auswertung() -> Result<()> {
     Ok(())
 }
 
+fn staff_client() -> reqwest::Result<&'static reqwest::Client> {
+    if let Some(client) = STAFF_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()?;
+    Ok(STAFF_CLIENT.get_or_init(|| client))
+}
+
 /// Staff-Post nach Discord; ohne Kanal-Konfiguration auf stdout (dann sieht
 /// journalctl den Bericht). Fehler beim Senden fallen auf stdout zurück —
 /// ein Bericht darf nie stillschweigend verloren gehen.
@@ -916,10 +929,7 @@ async fn poste_staff(text: &str) {
             return;
         }
     };
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-    {
+    let client = match staff_client() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "HTTP-Client, Bericht auf stdout");

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use dl_central_db::connect_pool;
+use dl_central_db::{connect_pool_profile, PoolProfile};
 mod peer_config;
 
 const STEAM_CREDENTIAL_VERSIONS: [i64; 2] = [20260930220100, 20260930220400];
@@ -83,17 +83,17 @@ async fn main() -> ExitCode {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let steam_only = peer_config::steam_only_from_args(&args)?;
         let dsn = peer_config::central_dsn_from_process()?;
-        let pool = if steam_only {
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect(dsn)
-                .await
-                .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?
+        let profile = if steam_only {
+            PoolProfile {
+                max_connections: 1,
+                ..PoolProfile::CENTRAL_MIGRATE
+            }
         } else {
-            connect_pool(dsn)
-                .await
-                .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?
+            PoolProfile::CENTRAL_MIGRATE
         };
+        let pool = connect_pool_profile(dsn, &profile)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
         if steam_only {
             // Dieser Modus gilt für die bestehende zentrale Datenbank. Auch die
             // bekannte alte Scrim-Historie wird hier ausdrücklich nicht repariert.

@@ -152,13 +152,15 @@ impl Runtime {
             .await
             .context("Lokalen Suchmodell-Worker verbinden")??;
         let pool = if let Some(address) = &settings.database_url {
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(4)
-                .connect(address)
+            dl_central_db::connect_pool_profile(address, &dl_central_db::PoolProfile::KNOWLEDGE)
                 .await
                 .context("Lokalen Suchindex verbinden")?
         } else {
-            dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?
+            dl_central_db::connect_pool_profile(
+                &dl_central_db::dsn_from_env()?,
+                &dl_central_db::PoolProfile::KNOWLEDGE,
+            )
+            .await?
         };
         Ok(Arc::new(Self {
             worker: worker::Worker::new(settings.options.timeout_ms),
@@ -182,7 +184,11 @@ impl Runtime {
         };
         let load_config = config.clone();
         let models = tokio::task::spawn_blocking(move || Models::load(&load_config)).await??;
-        let pool = dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?;
+        let pool = dl_central_db::connect_pool_profile(
+            &dl_central_db::dsn_from_env()?,
+            &dl_central_db::PoolProfile::KNOWLEDGE,
+        )
+        .await?;
         Ok(Some(Arc::new(Self {
             worker: worker::Worker::new(config.timeout_ms),
             config,

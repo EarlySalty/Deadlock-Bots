@@ -734,9 +734,10 @@ async fn main() -> Result<()> {
         }
         let dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
             .context("Verbrauchsdatenbank fehlt im privaten Infisical-Snapshot")?;
-        let pool = dl_central_db::connect_pool(dsn)
-            .await
-            .map_err(|_| anyhow::anyhow!("Verbrauchsdatenbank nicht erreichbar"))?;
+        let pool =
+            dl_central_db::connect_pool_profile(dsn, &dl_central_db::PoolProfile::KNOWLEDGE_USAGE)
+                .await
+                .map_err(|_| anyhow::anyhow!("Verbrauchsdatenbank nicht erreichbar"))?;
         dl_ai::usage::initialize(pool, "dl-knowledge").map_err(anyhow::Error::msg)?;
     }
     let generator: Option<Arc<dyn TextGenerator>> = if retrieval_only {

@@ -103,7 +103,7 @@ impl PoolProfile {
         max_lifetime: Duration::from_secs(1800),
         statement_timeout: Duration::from_secs(900),
         lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(300),
+        idle_in_transaction_timeout: Duration::ZERO,
     };
 
     pub const INSIGHTS_SYNC: Self = Self {
@@ -139,7 +139,7 @@ impl PoolProfile {
         max_lifetime: Duration::from_secs(1800),
         statement_timeout: Duration::from_secs(900),
         lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(300),
+        idle_in_transaction_timeout: Duration::ZERO,
     };
 
     pub const RECONCILIATION: Self = Self {
@@ -151,19 +151,7 @@ impl PoolProfile {
         max_lifetime: Duration::from_secs(1800),
         statement_timeout: Duration::from_secs(900),
         lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(300),
-    };
-
-    pub const BRAIN_API_INGEST: Self = Self {
-        application_name: "deadlock-brain-api-ingest",
-        max_connections: 2,
-        min_connections: 0,
-        acquire_timeout: Duration::from_secs(30),
-        idle_timeout: Duration::from_secs(30),
-        max_lifetime: Duration::from_secs(1800),
-        statement_timeout: Duration::from_secs(900),
-        lock_timeout: Duration::ZERO,
-        idle_in_transaction_timeout: Duration::from_secs(300),
+        idle_in_transaction_timeout: Duration::ZERO,
     };
 
     pub const CENTRAL_MIGRATE: Self = Self {

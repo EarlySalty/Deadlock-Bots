@@ -82,16 +82,15 @@ async fn public_bench(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path).context("Messkonfiguration lesen")?;
     let input: PublicBench = serde_json::from_slice(&bytes)?;
     input.settings.validate()?;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(
-            input
-                .settings
-                .database_url
-                .as_deref()
-                .context("Offline-Messung benötigt explizite lokale Testdatenbank")?,
-        )
-        .await?;
+    let pool = dl_central_db::connect_pool_profile(
+        input
+            .settings
+            .database_url
+            .as_deref()
+            .context("Offline-Messung benötigt explizite lokale Testdatenbank")?,
+        &dl_central_db::PoolProfile::KNOWLEDGE_CLI,
+    )
+    .await?;
     let name = pool
         .connect_options()
         .get_database()
@@ -219,7 +218,11 @@ pub async fn run() -> Result<bool> {
     let started = Instant::now();
     let mut models = Models::load(&config)?;
     let model_load_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let pool = dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?;
+    let pool = dl_central_db::connect_pool_profile(
+        &dl_central_db::dsn_from_env()?,
+        &dl_central_db::PoolProfile::KNOWLEDGE_CLI,
+    )
+    .await?;
     bench::run(
         &pool,
         &mut models,

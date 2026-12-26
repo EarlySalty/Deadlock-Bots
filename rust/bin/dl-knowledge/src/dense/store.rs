@@ -53,6 +53,9 @@ pub async fn build_generation(
     }
     let fingerprint = embedder.fingerprint().to_string();
     let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = 0")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(INDEX_BUILD_LOCK)
         .execute(&mut *tx)

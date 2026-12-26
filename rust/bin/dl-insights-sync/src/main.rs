@@ -35,7 +35,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let dsn = dl_central_db::dsn_from_env()?;
-    let pool = dl_central_db::connect_pool(&dsn).await?;
+    let pool =
+        dl_central_db::connect_pool_profile(&dsn, &dl_central_db::PoolProfile::INSIGHTS_SYNC)
+            .await?;
     let guild_id = std::env::var("DISCORD_INSIGHTS_GUILD_ID")
         .ok()
         .and_then(|s| s.parse().ok())

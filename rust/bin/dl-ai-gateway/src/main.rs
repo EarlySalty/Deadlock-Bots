@@ -50,7 +50,12 @@ async fn run() -> Result<()> {
     dl_core::token_snapshot::load(&cli.config).map_err(anyhow::Error::msg)?;
     let dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("central database access missing from the private snapshot")?;
-    let pool = dl_central_db::connect_pool(dsn)
+    let profile = if cli.check_providers {
+        &dl_central_db::PoolProfile::AI_PROVIDER_CHECK
+    } else {
+        &dl_central_db::PoolProfile::AI_GATEWAY
+    };
+    let pool = dl_central_db::connect_pool_profile(dsn, profile)
         .await
         .context("connecting central database")?;
     if cli.check_providers {

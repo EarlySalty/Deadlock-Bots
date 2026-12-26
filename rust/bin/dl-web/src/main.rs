@@ -29,9 +29,10 @@ async fn main() -> anyhow::Result<()> {
     let web_cfg = WebConfig::from_env();
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool = dl_central_db::connect_pool(central_dsn)
-        .await
-        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    let central_pool =
+        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::WEB)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     dl_ai::usage::initialize(central_pool.clone(), "dl-web").map_err(anyhow::Error::msg)?;
 
     let dashboard = DashboardClient::new(

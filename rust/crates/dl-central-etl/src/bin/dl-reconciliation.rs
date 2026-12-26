@@ -55,7 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::DryRun(args) => {
             let dsn = dl_central_db::dsn_from_env()?;
-            let pool = dl_central_db::connect_pool(&dsn).await?;
+            let pool = dl_central_db::connect_pool_profile(
+                &dsn,
+                &dl_central_db::PoolProfile::RECONCILIATION,
+            )
+            .await?;
             drop(dsn);
             let report = run_reconciliation(
                 &ReconciliationOptions {
@@ -71,7 +75,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Apply(args) => {
             let dsn = dl_central_db::dsn_from_env()?;
             refuse_central_prod_apply(&dsn, args.allow_central_prod_port)?;
-            let pool = dl_central_db::connect_pool(&dsn).await?;
+            let pool = dl_central_db::connect_pool_profile(
+                &dsn,
+                &dl_central_db::PoolProfile::RECONCILIATION,
+            )
+            .await?;
             drop(dsn);
             let report = run_reconciliation(
                 &ReconciliationOptions {

@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
 
     let ledger_set = LedgerSet::from_dir(&args.ledger_dir).context("ETL-Ledger laden")?;
     let dsn = dl_central_db::dsn_from_env().context("DEADLOCK_CENTRAL_DSN laden")?;
-    let pool = dl_central_db::connect_pool(&dsn)
+    let pool = dl_central_db::connect_pool_profile(&dsn, &dl_central_db::PoolProfile::CENTRAL_SYNC)
         .await
         .context("zentrale DB verbinden")?;
 
