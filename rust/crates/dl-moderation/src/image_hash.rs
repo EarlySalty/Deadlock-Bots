@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use image::imageops::FilterType;
@@ -67,11 +69,16 @@ pub fn hamming_distance(left: u64, right: u64) -> u32 {
     (left ^ right).count_ones()
 }
 
-pub async fn compute_image_fingerprint_async(bytes: Vec<u8>) -> Option<ImageFingerprint> {
-    tokio::task::spawn_blocking(move || compute_image_fingerprint(&bytes))
+pub async fn compute_image_fingerprint_async(
+    bytes: Vec<u8>,
+) -> (Vec<u8>, Option<ImageFingerprint>) {
+    let shared = Arc::new(bytes);
+    let input = Arc::clone(&shared);
+    let fingerprint = tokio::task::spawn_blocking(move || compute_image_fingerprint(&input))
         .await
         .ok()
-        .flatten()
+        .flatten();
+    (Arc::unwrap_or_clone(shared), fingerprint)
 }
 
 pub async fn compute_fingerprint_and_data_uri(
@@ -123,13 +130,42 @@ pub fn compute_image_fingerprint(bytes: &[u8]) -> Option<ImageFingerprint> {
     })
 }
 
-pub fn find_best_match(
-    fingerprint: &ImageFingerprint,
-    known: &[ScamImageHashRecord],
-) -> Option<HashMatch> {
-    if let Some(exact) = known.iter().find(|record| {
-        record.hash_version == fingerprint.hash_version && record.sha256 == fingerprint.sha256
-    }) {
+#[derive(Debug, Default)]
+pub struct ScamHashIndex {
+    records: Vec<ScamImageHashRecord>,
+    first_by_sha256: HashMap<(i16, String), usize>,
+}
+
+impl ScamHashIndex {
+    pub fn new(records: Vec<ScamImageHashRecord>) -> Self {
+        let mut first_by_sha256 = HashMap::with_capacity(records.len());
+        for (position, record) in records.iter().enumerate() {
+            first_by_sha256
+                .entry((record.hash_version, record.sha256.clone()))
+                .or_insert(position);
+        }
+        Self {
+            records,
+            first_by_sha256,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn exact_match(&self, fingerprint: &ImageFingerprint) -> Option<&ScamImageHashRecord> {
+        let key = (fingerprint.hash_version, fingerprint.sha256.clone());
+        self.records.get(*self.first_by_sha256.get(&key)?)
+    }
+}
+
+pub fn find_best_match(fingerprint: &ImageFingerprint, known: &ScamHashIndex) -> Option<HashMatch> {
+    if let Some(exact) = known.exact_match(fingerprint) {
         return Some(HashMatch {
             record: exact.clone(),
             kind: HashMatchKind::ExactSha256,
@@ -141,7 +177,7 @@ pub fn find_best_match(
     }
 
     let mut best: Option<(u32, u32, &ScamImageHashRecord)> = None;
-    for record in known {
+    for record in &known.records {
         if record.hash_version != fingerprint.hash_version {
             continue;
         }
@@ -200,6 +236,23 @@ fn compute_dhash(gray: &image::GrayImage) -> u64 {
     bits
 }
 
+type CosTable = [[f64; PHASH_SAMPLE_SIZE]; PHASH_SIZE];
+
+fn cos_table() -> &'static CosTable {
+    static TABLE: OnceLock<CosTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [[0.0_f64; PHASH_SAMPLE_SIZE]; PHASH_SIZE];
+        for (u, row) in table.iter_mut().enumerate() {
+            for (x, cell) in row.iter_mut().enumerate() {
+                *cell = (std::f64::consts::PI * (2.0 * x as f64 + 1.0) * u as f64
+                    / (2.0 * PHASH_SAMPLE_SIZE as f64))
+                    .cos();
+            }
+        }
+        table
+    })
+}
+
 fn compute_phash(gray: &image::GrayImage) -> (u64, bool) {
     let resized = image::imageops::resize(
         gray,
@@ -212,14 +265,7 @@ fn compute_phash(gray: &image::GrayImage) -> (u64, bool) {
     let max_luma = raw.iter().copied().max().unwrap_or(0);
     let perceptual_usable = max_luma.saturating_sub(min_luma) >= MIN_PERCEPTUAL_LUMA_SPAN;
 
-    let mut cos_table = [[0.0_f64; PHASH_SAMPLE_SIZE]; PHASH_SIZE];
-    for (u, row) in cos_table.iter_mut().enumerate() {
-        for (x, cell) in row.iter_mut().enumerate() {
-            *cell = (std::f64::consts::PI * (2.0 * x as f64 + 1.0) * u as f64
-                / (2.0 * PHASH_SAMPLE_SIZE as f64))
-                .cos();
-        }
-    }
+    let cos_table = cos_table();
 
     let mut row_dct = [[0.0_f64; PHASH_SIZE]; PHASH_SAMPLE_SIZE];
     for (y, out_row) in row_dct.iter_mut().enumerate() {
@@ -316,21 +362,20 @@ mod tests {
             case_id: "case-orig".to_string(),
             category: "scam".to_string(),
         };
+        let index = ScamHashIndex::new(vec![record]);
 
-        let exact =
-            find_best_match(&original_fp, std::slice::from_ref(&record)).expect("exact match");
+        let exact = find_best_match(&original_fp, &index).expect("exact match");
         assert_eq!(exact.kind, HashMatchKind::ExactSha256);
 
         let variant_bytes = encode_image(&synthetic_scam_template(140), ImageFormat::Jpeg);
         let variant_fp = compute_image_fingerprint(&variant_bytes).expect("variant fp");
         assert_ne!(variant_fp.sha256, original_fp.sha256);
-        let perceptual =
-            find_best_match(&variant_fp, std::slice::from_ref(&record)).expect("perceptual match");
+        let perceptual = find_best_match(&variant_fp, &index).expect("perceptual match");
         assert!(matches!(perceptual.kind, HashMatchKind::Perceptual { .. }));
 
         let other_bytes = encode_image(&unrelated_image(), ImageFormat::Png);
         let other_fp = compute_image_fingerprint(&other_bytes).expect("other fp");
-        assert!(find_best_match(&other_fp, std::slice::from_ref(&record)).is_none());
+        assert!(find_best_match(&other_fp, &index).is_none());
     }
 
     #[test]
@@ -346,7 +391,7 @@ mod tests {
             case_id: "case-v2".to_string(),
             category: "scam".to_string(),
         };
-        assert!(find_best_match(&fp, &[old_version]).is_none());
+        assert!(find_best_match(&fp, &ScamHashIndex::new(vec![old_version])).is_none());
     }
 
     #[test]
@@ -373,6 +418,47 @@ mod tests {
             case_id: "case-blank".to_string(),
             category: "scam".to_string(),
         };
-        assert!(find_best_match(&fp_b, &[record]).is_none());
+        assert!(find_best_match(&fp_b, &ScamHashIndex::new(vec![record])).is_none());
+    }
+
+    #[test]
+    fn exact_match_returns_the_first_record_of_the_matching_version() {
+        let record = |id: i64, hash_version: i16| ScamImageHashRecord {
+            id,
+            hash_version,
+            sha256: "aa".to_string(),
+            phash: 0,
+            dhash: 0,
+            case_id: format!("case-{id}"),
+            category: "scam".to_string(),
+        };
+        let index = ScamHashIndex::new(vec![
+            record(1, CURRENT_HASH_VERSION + 1),
+            record(2, CURRENT_HASH_VERSION),
+            record(3, CURRENT_HASH_VERSION),
+        ]);
+        let fingerprint = ImageFingerprint {
+            hash_version: CURRENT_HASH_VERSION,
+            sha256: "aa".to_string(),
+            phash: u64::MAX,
+            dhash: u64::MAX,
+            perceptual_usable: false,
+        };
+        let matched = find_best_match(&fingerprint, &index).expect("exact match");
+        assert_eq!(matched.record.id, 2);
+        assert_eq!(matched.kind, HashMatchKind::ExactSha256);
+    }
+
+    #[tokio::test]
+    async fn async_fingerprint_returns_the_input_bytes() {
+        let png = encode_image(&unrelated_image(), ImageFormat::Png);
+        let (bytes, fingerprint) = compute_image_fingerprint_async(png.clone()).await;
+        assert_eq!(bytes, png);
+        assert_eq!(fingerprint, compute_image_fingerprint(&png));
+
+        let broken = vec![1, 2, 3];
+        let (bytes, fingerprint) = compute_image_fingerprint_async(broken.clone()).await;
+        assert_eq!(bytes, broken);
+        assert!(fingerprint.is_none());
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use regex::Regex;
 
@@ -21,6 +21,7 @@ pub const PROPOSAL_TIMEOUT_MINUTES: i64 = 60;
 pub const CASE_COOLDOWN_SECONDS: i64 = 600;
 pub const HISTORY_MAX: usize = 20;
 pub const HISTORY_USER_MAX: usize = 128;
+const HISTORY_PRUNE_INTERVAL_SECONDS: i64 = 60;
 pub const SUPPRESSED_USER_MAX: usize = 512;
 pub const EVIDENCE_IMAGE_LIMIT: usize = 10;
 
@@ -208,89 +209,45 @@ impl Default for BehaviorDetectorConfig {
     }
 }
 
-pub struct BehaviorDetector {
-    port: Arc<dyn BehaviorDetectorPort>,
-    config: BehaviorDetectorConfig,
-    history: tokio::sync::Mutex<HashMap<u64, VecDeque<RecentMessage>>>,
-    active: tokio::sync::Mutex<HashSet<u64>>,
-    suppressed_until: tokio::sync::Mutex<HashMap<u64, (i64, SuppressionLevel)>>,
-    cleanup_until: tokio::sync::Mutex<HashMap<u64, i64>>,
-    cleanup_deleted: tokio::sync::Mutex<HashMap<u64, u32>>,
+#[derive(Default)]
+struct DetectorState {
+    history: HashMap<u64, VecDeque<RecentMessage>>,
+    history_clock: i64,
+    history_pruned_at: i64,
+    active: HashSet<u64>,
+    suppressed_until: HashMap<u64, (i64, SuppressionLevel)>,
+    cleanup_until: HashMap<u64, i64>,
+    cleanup_deleted: HashMap<u64, u32>,
 }
 
-impl BehaviorDetector {
-    pub fn new(port: Arc<dyn BehaviorDetectorPort>) -> Arc<Self> {
-        Self::new_with_config(port, BehaviorDetectorConfig::default())
-    }
-
-    pub fn new_with_config(
-        port: Arc<dyn BehaviorDetectorPort>,
-        config: BehaviorDetectorConfig,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            port,
-            config,
-            history: tokio::sync::Mutex::new(HashMap::new()),
-            active: tokio::sync::Mutex::new(HashSet::new()),
-            suppressed_until: tokio::sync::Mutex::new(HashMap::new()),
-            cleanup_until: tokio::sync::Mutex::new(HashMap::new()),
-            cleanup_deleted: tokio::sync::Mutex::new(HashMap::new()),
-        })
-    }
-
-    pub async fn detect(
-        self: &Arc<Self>,
-        guild_id: u64,
-        event: &dl_discord::MessageEvent,
-        is_edit: bool,
-    ) -> DetectOutcome {
-        self.detect_at(guild_id, event, is_edit, chrono::Utc::now().timestamp())
-            .await
-    }
-
-    async fn detect_at(
-        self: &Arc<Self>,
-        guild_id: u64,
-        event: &dl_discord::MessageEvent,
-        is_edit: bool,
-        wall: i64,
-    ) -> DetectOutcome {
-        if !event.author_staff_status_known || event.author_is_staff {
-            return DetectOutcome::Ignore;
-        }
-        if self.in_cleanup(event.author_id, wall).await {
-            return DetectOutcome::Cleanup;
-        }
-        let recent = self.record_recent(event, wall, is_edit).await;
-        let clock = event_clock(&recent);
-        let suppressed = self.suppressed_level(event.author_id, wall).await;
-        if !self.try_claim(event.author_id).await {
-            return DetectOutcome::Ignore;
-        }
-        let signal = match suppressed {
-            None => self.run_detection(guild_id, event, &recent, clock).await,
-            Some(level) => takeover_signal(event, &recent, clock)
-                .filter(|signal| signal.suppression_level() > level),
-        };
-        self.release(event.author_id).await;
-        match signal {
-            Some(signal) => {
-                self.suppress_user(event.author_id, wall, signal.suppression_level())
-                    .await;
-                DetectOutcome::Signal(Box::new(signal))
+impl DetectorState {
+    fn expire_history(&mut self, user_id: u64, now: i64) {
+        let cutoff = now - WINDOW_SECONDS;
+        if let Some(messages) = self.history.get_mut(&user_id) {
+            messages.retain(|message| message.created_at >= cutoff);
+            if messages.is_empty() {
+                self.history.remove(&user_id);
             }
-            None => DetectOutcome::Ignore,
         }
+        let needs_slot =
+            self.history.len() >= HISTORY_USER_MAX && !self.history.contains_key(&user_id);
+        let prune_due = now < self.history_clock
+            || now - self.history_pruned_at >= HISTORY_PRUNE_INTERVAL_SECONDS;
+        if needs_slot || prune_due {
+            prune_history(&mut self.history, now.max(self.history_clock), user_id);
+            self.history_pruned_at = now;
+        }
+        self.history_clock = now;
     }
 
-    async fn record_recent(
-        &self,
+    fn record_recent(
+        &mut self,
         event: &dl_discord::MessageEvent,
         now: i64,
         is_edit: bool,
     ) -> Vec<RecentMessage> {
-        let mut history = self.history.lock().await;
-        prune_history(&mut history, now, event.author_id);
+        self.expire_history(event.author_id, now);
+        let history = &mut self.history;
         let recent = {
             let entry = history.entry(event.author_id).or_default();
             match entry
@@ -314,29 +271,130 @@ impl BehaviorDetector {
             entry.iter().cloned().collect()
         };
         while history.len() > HISTORY_USER_MAX {
-            if !evict_oldest_history(&mut history, event.author_id) {
+            if !evict_oldest_history(history, event.author_id) {
                 break;
             }
         }
         recent
     }
 
-    async fn try_claim(&self, user_id: u64) -> bool {
-        self.active.lock().await.insert(user_id)
+    fn suppressed_level(&mut self, user_id: u64, now: i64) -> Option<SuppressionLevel> {
+        let (until, level) = *self.suppressed_until.get(&user_id)?;
+        if until > now {
+            return Some(level);
+        }
+        self.suppressed_until.remove(&user_id);
+        None
     }
 
-    async fn release(&self, user_id: u64) {
-        self.active.lock().await.remove(&user_id);
+    fn in_cleanup(&mut self, user_id: u64, now: i64) -> bool {
+        let Some(until) = self.cleanup_until.get(&user_id) else {
+            return false;
+        };
+        if *until > now {
+            return true;
+        }
+        self.cleanup_until.remove(&user_id);
+        false
+    }
+}
+
+struct ActiveClaim<'a> {
+    detector: &'a BehaviorDetector,
+    user_id: u64,
+}
+
+impl Drop for ActiveClaim<'_> {
+    fn drop(&mut self) {
+        self.detector.state().active.remove(&self.user_id);
+    }
+}
+
+pub struct BehaviorDetector {
+    port: Arc<dyn BehaviorDetectorPort>,
+    config: BehaviorDetectorConfig,
+    state: Mutex<DetectorState>,
+}
+
+impl BehaviorDetector {
+    pub fn new(port: Arc<dyn BehaviorDetectorPort>) -> Arc<Self> {
+        Self::new_with_config(port, BehaviorDetectorConfig::default())
     }
 
-    async fn suppressed_level(&self, user_id: u64, now: i64) -> Option<SuppressionLevel> {
-        let mut suppressed = self.suppressed_until.lock().await;
-        suppressed.retain(|_, (until, _)| *until > now);
-        suppressed.get(&user_id).map(|(_, level)| *level)
+    pub fn new_with_config(
+        port: Arc<dyn BehaviorDetectorPort>,
+        config: BehaviorDetectorConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            port,
+            config,
+            state: Mutex::new(DetectorState::default()),
+        })
     }
 
-    async fn suppress_user(&self, user_id: u64, now: i64, level: SuppressionLevel) {
-        let mut suppressed = self.suppressed_until.lock().await;
+    fn state(&self) -> MutexGuard<'_, DetectorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub async fn detect(
+        self: &Arc<Self>,
+        guild_id: u64,
+        event: &dl_discord::MessageEvent,
+        is_edit: bool,
+    ) -> DetectOutcome {
+        self.detect_at(guild_id, event, is_edit, chrono::Utc::now().timestamp())
+            .await
+    }
+
+    async fn detect_at(
+        self: &Arc<Self>,
+        guild_id: u64,
+        event: &dl_discord::MessageEvent,
+        is_edit: bool,
+        wall: i64,
+    ) -> DetectOutcome {
+        if !event.author_staff_status_known || event.author_is_staff {
+            return DetectOutcome::Ignore;
+        }
+        let (recent, suppressed) = {
+            let mut state = self.state();
+            if state.in_cleanup(event.author_id, wall) {
+                return DetectOutcome::Cleanup;
+            }
+            let recent = state.record_recent(event, wall, is_edit);
+            (recent, state.suppressed_level(event.author_id, wall))
+        };
+        let clock = event_clock(&recent);
+        let Some(claim) = self.try_claim(event.author_id) else {
+            return DetectOutcome::Ignore;
+        };
+        let signal = match suppressed {
+            None => self.run_detection(guild_id, event, &recent, clock).await,
+            Some(level) => takeover_signal(event, &recent, clock)
+                .filter(|signal| signal.suppression_level() > level),
+        };
+        drop(claim);
+        match signal {
+            Some(signal) => {
+                self.suppress_user(event.author_id, wall, signal.suppression_level());
+                DetectOutcome::Signal(Box::new(signal))
+            }
+            None => DetectOutcome::Ignore,
+        }
+    }
+
+    fn try_claim(&self, user_id: u64) -> Option<ActiveClaim<'_>> {
+        self.state().active.insert(user_id).then(|| ActiveClaim {
+            detector: self,
+            user_id,
+        })
+    }
+
+    fn suppress_user(&self, user_id: u64, now: i64, level: SuppressionLevel) {
+        let mut state = self.state();
+        let suppressed = &mut state.suppressed_until;
         suppressed.retain(|_, (until, _)| *until > now);
         suppressed.insert(user_id, (now + self.config.case_cooldown_seconds, level));
         while suppressed.len() > SUPPRESSED_USER_MAX {
@@ -351,15 +409,14 @@ impl BehaviorDetector {
         }
     }
 
-    async fn in_cleanup(&self, user_id: u64, now: i64) -> bool {
-        let mut cleanup = self.cleanup_until.lock().await;
-        cleanup.retain(|_, until| *until > now);
-        cleanup.get(&user_id).is_some_and(|until| *until > now)
-    }
-
     pub async fn arm_takeover_cleanup(&self, user_id: u64) {
         let now = chrono::Utc::now().timestamp();
-        let mut cleanup = self.cleanup_until.lock().await;
+        let mut state = self.state();
+        let DetectorState {
+            cleanup_until: cleanup,
+            cleanup_deleted: deleted,
+            ..
+        } = &mut *state;
         cleanup.retain(|_, until| *until > now);
         cleanup.insert(user_id, now + TAKEOVER_CLEANUP_SECONDS);
         while cleanup.len() > SUPPRESSED_USER_MAX {
@@ -372,14 +429,13 @@ impl BehaviorDetector {
             };
             cleanup.remove(&victim);
         }
-        let mut deleted = self.cleanup_deleted.lock().await;
         deleted.retain(|user, _| cleanup.contains_key(user));
         deleted.insert(user_id, 0);
     }
 
     pub async fn note_cleanup_delete(&self, user_id: u64, deleted_ok: bool) -> u32 {
-        let mut deleted = self.cleanup_deleted.lock().await;
-        let entry = deleted.entry(user_id).or_insert(0);
+        let mut state = self.state();
+        let entry = state.cleanup_deleted.entry(user_id).or_insert(0);
         if deleted_ok {
             *entry = entry.saturating_add(1);
         }
@@ -387,36 +443,40 @@ impl BehaviorDetector {
     }
 
     pub async fn recent_message_count(&self, user_id: u64, window_seconds: i64) -> u64 {
-        let history = self.history.lock().await;
-        let Some(messages) = history.get(&user_id) else {
+        let state = self.state();
+        let Some(messages) = state.history.get(&user_id) else {
             return 0;
         };
-        let now = messages
-            .iter()
+        let expired_before = state.history_clock - WINDOW_SECONDS;
+        let live = || {
+            messages
+                .iter()
+                .filter(move |message| message.created_at >= expired_before)
+        };
+        let now = live()
             .map(|message| message.created_at)
             .max()
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
         let cutoff = now - window_seconds;
-        messages
-            .iter()
+        live()
             .filter(|message| message.created_at >= cutoff)
             .count() as u64
     }
 
     pub async fn clear_user_after_moderator_reversal(&self, user_id: u64) {
-        self.history.lock().await.remove(&user_id);
-        self.active.lock().await.remove(&user_id);
-        self.suppressed_until.lock().await.remove(&user_id);
-        self.cleanup_until.lock().await.remove(&user_id);
-        self.cleanup_deleted.lock().await.remove(&user_id);
+        let mut state = self.state();
+        state.history.remove(&user_id);
+        state.active.remove(&user_id);
+        state.suppressed_until.remove(&user_id);
+        state.cleanup_until.remove(&user_id);
+        state.cleanup_deleted.remove(&user_id);
     }
 
     #[cfg(test)]
     pub async fn cleanup_armed(&self, user_id: u64) -> bool {
         let now = chrono::Utc::now().timestamp();
-        self.cleanup_until
-            .lock()
-            .await
+        self.state()
+            .cleanup_until
             .get(&user_id)
             .is_some_and(|until| *until > now)
     }
@@ -1224,12 +1284,12 @@ mod tests {
         let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
         let now = chrono::Utc::now().timestamp();
         let posted = discord_image_event(3000, now - 600, now - 600);
-        detector.record_recent(&posted, now, false).await;
+        detector.state().record_recent(&posted, now, false);
 
         let mut typo_fix = posted.clone();
         typo_fix.content = "Slot frei".to_string();
         typo_fix.image_attachment_urls = vec![discord_image_url(3000, now - 600, 1, "hm=b")];
-        let recent = detector.record_recent(&typo_fix, now, true).await;
+        let recent = detector.state().record_recent(&typo_fix, now, true);
         assert_eq!(recent[0].created_at, now - 600);
         assert_eq!(recent[0].content, "Slot frei");
 
@@ -1238,13 +1298,13 @@ mod tests {
             .image_attachment_urls
             .push(discord_image_url(3000, now - 150, 2, "hm=c"));
         more_images.image_attachment_count = 2;
-        let recent = detector.record_recent(&more_images, now, true).await;
+        let recent = detector.state().record_recent(&more_images, now, true);
         assert_eq!(recent[0].created_at, now - 150);
 
         let mut swapped = more_images.clone();
         swapped.image_attachment_urls = vec![discord_image_url(3000, now - 140, 3, "hm=d")];
         swapped.image_attachment_count = 1;
-        let recent = detector.record_recent(&swapped, now, true).await;
+        let recent = detector.state().record_recent(&swapped, now, true);
         assert_eq!(recent[0].created_at, now - 140);
 
         let mut unparsed_added = swapped.clone();
@@ -1252,31 +1312,33 @@ mod tests {
             .image_attachment_urls
             .push("https://img/added.png".to_string());
         unparsed_added.image_attachment_count = 2;
-        let recent = detector.record_recent(&unparsed_added, now, true).await;
+        let recent = detector.state().record_recent(&unparsed_added, now, true);
         assert_eq!(recent[0].created_at, now);
 
         let old_unknown = discord_image_event(3100, now - 1800, now - 1800);
         let mut old_unknown_text = old_unknown.clone();
         old_unknown_text.image_attachment_count = 0;
         old_unknown_text.image_attachment_urls.clear();
-        let recent = detector.record_recent(&old_unknown_text, now, true).await;
+        let recent = detector.state().record_recent(&old_unknown_text, now, true);
         assert_eq!(recent[0].created_at, now - 1800);
-        let recent = detector.record_recent(&old_unknown, now, true).await;
+        let recent = detector.state().record_recent(&old_unknown, now, true);
         assert_eq!(recent[0].created_at, now - 1800);
 
         let pruned_dot_images = discord_image_event(3400, now - 2 * 3600, now - 90);
-        let recent = detector.record_recent(&pruned_dot_images, now, true).await;
+        let recent = detector
+            .state()
+            .record_recent(&pruned_dot_images, now, true);
         let stored = recent.iter().find(|message| message.message_id == 3400);
         assert_eq!(stored.map(|message| message.created_at), Some(now - 90));
 
         let mut unparsed_unknown = image_event(3500, 35, 3500, 0, None);
         unparsed_unknown.message_created_at =
             chrono::DateTime::from_timestamp(now - 50, 0).expect("timestamp");
-        let recent = detector.record_recent(&unparsed_unknown, now, true).await;
+        let recent = detector.state().record_recent(&unparsed_unknown, now, true);
         assert_eq!(recent[0].created_at, now - 50);
 
         let delayed_create = discord_image_event(3300, now - 200, now - 200);
-        let recent = detector.record_recent(&delayed_create, now, false).await;
+        let recent = detector.state().record_recent(&delayed_create, now, false);
         assert_eq!(recent[0].created_at, now - 200);
     }
 
@@ -1433,7 +1495,47 @@ mod tests {
                 .await;
         }
 
-        assert!(detector.history.lock().await.len() <= 128);
+        assert!(detector.state().history.len() <= 128);
+    }
+
+    #[tokio::test]
+    async fn expired_history_is_not_counted_between_full_prunes() {
+        let detector = BehaviorDetector::new(Arc::new(FakePort::default()));
+        let start = 1_800_000_000;
+        for (user_id, posted_at) in [
+            (1_u64, start),
+            (2, start + WINDOW_SECONDS - 10),
+            (3, start + WINDOW_SECONDS + 1),
+        ] {
+            let mut post = event(user_id, 20, 40_000 + user_id, "hallo", 0, None);
+            post.message_created_at =
+                chrono::DateTime::from_timestamp(posted_at, 0).expect("timestamp");
+            detector.detect_at(1, &post, false, posted_at).await;
+        }
+        assert!(detector.state().history.contains_key(&1));
+        assert_eq!(detector.recent_message_count(1, 120).await, 0);
+        assert_eq!(detector.recent_message_count(2, 120).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_detection_releases_the_user_claim() {
+        let port = Arc::new(FakePort::default());
+        let detector = BehaviorDetector::new(port.clone());
+        let post = event(1, 20, 50_000, "telegram https://discord.gg/abc", 0, None);
+        let blocked = port.resolves.lock().await;
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            detector.detect(1, &post, false),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        drop(blocked);
+        let signal = detector
+            .detect(1, &post, false)
+            .await
+            .into_signal()
+            .expect("signal after cancelled detection");
+        assert_eq!(signal.trigger_type, BehaviorTriggerType::Keyword);
     }
 
     #[tokio::test]
