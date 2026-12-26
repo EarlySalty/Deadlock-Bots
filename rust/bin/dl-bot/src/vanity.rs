@@ -2,10 +2,14 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+const DISCORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCORD_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCORD_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MEMBER_DIRECTORY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const VANITY_ATTRIBUTION_GRACE: Duration = Duration::from_secs(90);
@@ -37,13 +41,27 @@ struct DirectoryUser {
     bot: Option<bool>,
 }
 
+fn discord_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(DISCORD_CONNECT_TIMEOUT)
+                .timeout(DISCORD_REQUEST_TIMEOUT)
+                .pool_idle_timeout(DISCORD_POOL_IDLE_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 pub fn spawn_vanity_snapshots(
     pool: PgPool,
     token: String,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
     let mut gateway = dispatcher.subscribe_gateway();
-    let client = reqwest::Client::new();
+    let client = discord_client();
     tokio::spawn(async move {
         let mut guilds = BTreeSet::new();
         let mut interval = tokio::time::interval(POLL_INTERVAL);
@@ -80,7 +98,7 @@ pub fn spawn_member_directory_sweep(
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
     let mut gateway = dispatcher.subscribe_gateway();
-    let client = reqwest::Client::new();
+    let client = discord_client();
     tokio::spawn(async move {
         let mut guilds = BTreeSet::new();
         let start = tokio::time::Instant::now() + MEMBER_DIRECTORY_INTERVAL;

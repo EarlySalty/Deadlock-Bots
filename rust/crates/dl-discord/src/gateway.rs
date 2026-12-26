@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serenity::all::{
-    Attachment, ChannelId, CommandDataOption, CommandDataOptionValue, Context, EventHandler,
+    Attachment, Cache, ChannelId, CommandDataOption, CommandDataOptionValue, Context, EventHandler,
     GatewayIntents, GuildChannel, GuildId, GuildMemberFlags, GuildMemberUpdateEvent, Interaction,
     InviteCreateEvent, InviteDeleteEvent, Member, Message, MessageId, MessageType,
     MessageUpdateEvent, OnlineStatus, Permissions, Reaction, ReactionType, Ready, Timestamp, User,
@@ -10,6 +10,7 @@ use serenity::all::{
 };
 use serenity::async_trait;
 use serenity::gateway::ActivityData;
+use serenity::http::Http;
 use songbird::{SerenityInit, Songbird};
 
 use crate::adapter::DiscordAdapter;
@@ -35,6 +36,22 @@ pub fn is_user_message(message: &Message) -> bool {
             message.kind,
             MessageType::Regular | MessageType::InlineReply
         )
+}
+
+fn local_author_nick(cache: &Cache, message: &Message) -> Option<Option<String>> {
+    let cached = message.guild_id.and_then(|guild_id| {
+        let guild = cache.guild(guild_id)?;
+        let member = guild.members.get(&message.author.id)?;
+        Some(member.nick.clone())
+    });
+    cached.or_else(|| message.member.as_ref().map(|member| member.nick.clone()))
+}
+
+async fn author_nick(ctx: &Context, message: &Message) -> Option<String> {
+    match local_author_nick(&ctx.cache, message) {
+        Some(nick) => nick,
+        None => message.author_nick(ctx).await,
+    }
 }
 
 async fn message_event(ctx: &Context, message: &Message) -> Option<MessageEvent> {
@@ -102,8 +119,7 @@ async fn message_event(ctx: &Context, message: &Message) -> Option<MessageEvent>
         channel_id: message.channel_id.get(),
         message_id: message.id.get(),
         author_id: message.author.id.get(),
-        author_display_name: message
-            .author_nick(ctx)
+        author_display_name: author_nick(ctx, message)
             .await
             .unwrap_or_else(|| message.author.name.to_string()),
         author_is_admin,
@@ -959,7 +975,7 @@ pub struct GatewayClientOptions {
 }
 
 pub async fn build_client(
-    token: &str,
+    http: Http,
     adapter: Arc<DiscordAdapter>,
     dispatcher: Arc<Dispatcher>,
     router: Arc<InteractionRouter>,
@@ -982,7 +998,7 @@ pub async fn build_client(
         adapter.invite_snapshot_health(),
     ));
     adapter.link_invite_tracker(invite_tracker.clone());
-    serenity::Client::builder(token, intents)
+    serenity::client::ClientBuilder::new_with_http(http, intents)
         .register_songbird_with(songbird_manager)
         .event_handler(Handler {
             adapter,
@@ -1039,12 +1055,12 @@ pub async fn build_loopback_gateway(
 }
 
 pub async fn build_voice_worker_client(
-    token: &str,
+    http: Http,
     manager: Arc<Songbird>,
     readiness: Arc<AtomicBool>,
     guild_id: u64,
 ) -> Result<serenity::Client, Box<serenity::Error>> {
-    serenity::Client::builder(token, voice_worker_intents())
+    serenity::client::ClientBuilder::new_with_http(http, voice_worker_intents())
         .register_songbird_with(manager)
         .event_handler(VoiceWorkerHandler {
             readiness,

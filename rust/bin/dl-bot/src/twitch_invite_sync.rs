@@ -26,7 +26,11 @@
 //! ihre Alt-Joins werden beim nächsten Lauf nachgezogen.
 //!
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use dl_activity::join_source::classify;
@@ -418,17 +422,28 @@ fn ensure_loopback_base(base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sync_client() -> reqwest::Result<reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 async fn run_once(pool: &PgPool, base: &str, token: &str, dry_run: bool) -> anyhow::Result<()> {
     ensure_loopback_base(base)?;
     let url = format!(
         "{}/internal/twitch/v1/streamer-invites",
         base.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = sync_client()?;
     let entries: Vec<InviteEntry> = client
         .get(&url)
         .header("X-Internal-Token", token)

@@ -13,6 +13,7 @@ mod clip_studio;
 mod coaching_launch;
 mod coaching_seam;
 mod dev_access;
+mod discord_http;
 mod discord_pages;
 mod gateway_watchdog;
 mod journeyglue;
@@ -732,9 +733,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let _web_cfg = WebConfig::from_env();
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool = dl_central_db::connect_pool(central_dsn)
-        .await
-        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    let central_pool =
+        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::BOT)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     dl_ai::usage::initialize(central_pool.clone(), "dl-bot").map_err(anyhow::Error::msg)?;
     tracing::info!("Zentrale DB verbunden");
 
@@ -742,7 +744,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let Some(discord_token) = env("DISCORD_TOKEN") else {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
     };
-    let adapter = dl_discord::DiscordAdapter::new(&discord_token);
+    let adapter = discord_http::adapter(&discord_token);
     match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
         Some(value) => {
             if let Err(error) =
@@ -2267,7 +2269,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             tokio::spawn(async move { missing_sync.register_missing(scope).await });
         }
         let mut client = dl_discord::gateway::build_client(
-            &discord_token,
+            discord_http::timed(&discord_token),
             adapter.clone(),
             dispatcher.clone(),
             router.clone(),
@@ -2292,7 +2294,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         // Voice-/Channel-/Member-Lookups None → TempVoice baut keine Lanes usw.).
         adapter.link_cache(client.cache.clone());
         let mut voice_worker_client = dl_discord::gateway::build_voice_worker_client(
-            &voice_worker_token,
+            discord_http::timed(&voice_worker_token),
             recording_worker_manager.clone(),
             recording_worker_readiness.clone(),
             dl_server_as_code::DEFAULT_GUILD_ID,

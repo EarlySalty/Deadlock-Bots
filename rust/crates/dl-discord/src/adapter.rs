@@ -31,6 +31,7 @@ const UNKNOWN_REPLY_TARGET_CODES: [&str; 2] = [
 
 pub struct DiscordAdapter {
     pub http: Arc<Http>,
+    upload_http: Option<Http>,
     /// Gateway-Cache. WICHTIG: serenity erlaubt keine Cache-Injektion und legt
     /// beim Client-Build einen EIGENEN Cache an. Dieser hier wird nach dem Build
     /// via [`Self::link_cache`] an genau diesen serenity-Cache gekoppelt — sonst
@@ -62,7 +63,7 @@ pub struct ReactedUser {
 
 impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
-        Self::with_http(Http::new(token))
+        Self::with_clients(Http::new(token), None)
     }
     #[cfg(feature = "testing")]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
@@ -77,9 +78,14 @@ impl DiscordAdapter {
                 .build(),
         )
     }
+    #[cfg(any(test, feature = "testing"))]
     fn with_http(http: Http) -> Arc<Self> {
+        Self::with_clients(http, None)
+    }
+    pub fn with_clients(http: Http, upload_http: Option<Http>) -> Arc<Self> {
         Arc::new(Self {
             http: Arc::new(http),
+            upload_http,
             cache: OnceLock::new(),
             bot_user_id: Arc::new(OnceLock::new()),
             gateway_ready: Arc::new(AtomicBool::new(false)),
@@ -492,7 +498,9 @@ impl DiscordAdapter {
             body.insert("content".into(), json!(content));
         }
         let message = self
-            .http
+            .upload_http
+            .as_ref()
+            .unwrap_or(&self.http)
             .send_message(ChannelId::new(channel_id), vec![attachment], &body)
             .await?;
         Ok(message.id.get())

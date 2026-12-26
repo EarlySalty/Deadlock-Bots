@@ -189,6 +189,12 @@ pub async fn claim_requested_reply(
         .ok_or(DmError::OptedOut)
 }
 
+async fn release_claim(claim: sqlx::Transaction<'static, sqlx::Postgres>) {
+    if let Err(err) = claim.rollback().await {
+        tracing::warn!(%err, "DM-Freigabe konnte nicht sauber beendet werden");
+    }
+}
+
 impl DiscordAdapter {
     pub fn link_dm_gate(&self, pool: PgPool) {
         let _ = self.dm_gate.set(pool);
@@ -235,8 +241,9 @@ impl DiscordAdapter {
     ) -> Result<DmDelivery, DmError> {
         let channel_id = self.open_dm_channel(user_id, DmIntent::Reply).await?;
         let claim = claim_requested_reply(self.dm_gate.get(), user_id).await?;
-        let message = self.http.send_message(channel_id, Vec::new(), body).await?;
-        drop(claim);
+        let sent = self.http.send_message(channel_id, Vec::new(), body).await;
+        release_claim(claim).await;
+        let message = sent?;
         Ok(DmDelivery {
             channel_id: channel_id.get(),
             message_id: message.id.get(),
@@ -255,11 +262,11 @@ impl DiscordAdapter {
             attach_optout_button(&mut body);
         }
         let claim = self.claim_dm_dispatch(user_id, intent).await?;
-        let message = self
-            .http
-            .send_message(channel_id, Vec::new(), &body)
-            .await?;
-        drop(claim);
+        let sent = self.http.send_message(channel_id, Vec::new(), &body).await;
+        if let Some(claim) = claim {
+            release_claim(claim).await;
+        }
+        let message = sent?;
         Ok(DmDelivery {
             channel_id: channel_id.get(),
             message_id: message.id.get(),

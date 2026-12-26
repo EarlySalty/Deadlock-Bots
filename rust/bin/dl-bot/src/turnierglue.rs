@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,6 +20,9 @@ const COMMUNITY_MOD_ROLE_ID: u64 = 1_401_891_955_931_222_110;
 const GOLD: u64 = 0xC8A86B;
 const COMPONENTS_V2: u64 = 32_768;
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
+const INTERNAL_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const INTERNAL_API_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const PROPOSAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const PREFIX: &str = "turnier-proposal:";
@@ -132,7 +135,10 @@ struct TurnierClient {
 impl TurnierClient {
     fn new(base_url: String, token: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: internal_api_client_builder()
+                .timeout(PROPOSAL_REQUEST_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
         }
@@ -290,6 +296,12 @@ impl TurnierClient {
             INTERNAL_API_ERROR.to_string()
         })
     }
+}
+
+pub fn internal_api_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(INTERNAL_API_CONNECT_TIMEOUT)
+        .pool_idle_timeout(INTERNAL_API_POOL_IDLE_TIMEOUT)
 }
 
 pub fn internal_api_target(lookup: impl Fn(&str) -> Option<String>) -> (String, String) {
