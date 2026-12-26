@@ -10,7 +10,9 @@ Branch `earlysalty/concierge-voice`, compiled, tested and pushed. Code commits `
 
 ## Contract pin
 
-`brain-contracts` and `brain-client` are pinned to `4d69cf8314822e5dfdcc0ccab4362a3ffd45fcd8` (tip of Deadlock-Brain `earlysalty/concierge-voice`). If the Brain gate changes that revision, redo commit `22e968d58` with the new one. The only breakage was the missing `uncited` field in five test literals in `dl-brain/src/brain_api.rs`.
+`brain-contracts` and `brain-client` are pinned to `0671dd8e0838d41fbc0143674b31a85779c0cd80`, the merged state on Deadlock-Brain `main`. The only breakage against the old pin was the missing `uncited` field in five test literals in `dl-brain/src/brain_api.rs`.
+
+The help-line reply for people in distress is now an ordinary cited answer (label `TelefonSeelsorge`), German or English by question language; `uncited` only ever says `banter`. The deployed bot can read it too.
 
 ## Checks (remote through `cargo-slot`, baseline `origin/main` `e59fe95b3`)
 
@@ -24,6 +26,8 @@ Tests: `test-db-run dlcentral_test_concierge -- cargo-slot test -p dl-brain -p d
 | dl-core lib | 64 | 2 |
 | dl-core integration | 20 | 0 |
 
+Rerun on pin `0671dd8e0` (2026-12-26, same command): 17 suites, 1513 passed, 2 failed, 0 ignored; the two failures are the ones named below.
+
 TESTNACHWEIS[TW-1]: 1510 passed, 0 ignored | Baseline: 2 rot
 
 Both failures also occur on `origin/main` (dl-core lib there: 64 passed, 2 failed, same tests):
@@ -33,7 +37,7 @@ Both failures also occur on `origin/main` (dl-core lib there: 64 passed, 2 faile
 
 The panic message is the same on both sides for both tests: the private test fixture reports `Private Infisical-Momentaufnahme konnte nicht geladen werden.` Why the fixture fails on the build host was not investigated.
 
-Lock file: only `brain-client` and `brain-contracts` moved. The new `brain-client` no longer depends on `uplink-infisical-transport 0.1.1`, so that entry is gone. The branch is not rebased and is 2 commits behind `origin/main` `e59fe95b3`.
+Lock file: only `brain-client` and `brain-contracts` moved. The new `brain-client` no longer depends on `uplink-infisical-transport 0.1.1`, so that entry is gone. `origin/main` `e59fe95b3` is merged in.
 
 Clippy, same four packages with `--all-targets --no-deps`: with `-D warnings` it is red on `double_must_use`, `unwrap_used` and `result_large_err`. With these three lints as warnings, branch and `origin/main` both exit 0 with 70 warning locations each, identical by file and message. The branch adds none.
 
