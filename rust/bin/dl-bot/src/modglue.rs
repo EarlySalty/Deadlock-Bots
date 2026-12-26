@@ -628,11 +628,54 @@ fn question_prefix(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelPlace {
+    thread_parent: Option<u64>,
+    category: Option<u64>,
+}
+
+fn is_thread_kind(kind: serenity::all::ChannelType) -> bool {
+    matches!(
+        kind,
+        serenity::all::ChannelType::PublicThread
+            | serenity::all::ChannelType::PrivateThread
+            | serenity::all::ChannelType::NewsThread
+    )
+}
+
+fn cached_channel_place(
+    adapter: &DiscordAdapter,
+    guild_id: u64,
+    channel_id: u64,
+) -> Option<ChannelPlace> {
+    if guild_id == 0 {
+        return None;
+    }
+    let guild = adapter.cache().guild(GuildId::new(guild_id))?;
+    let id = ChannelId::new(channel_id);
+    let channel = guild
+        .channels
+        .get(&id)
+        .or_else(|| guild.threads.iter().find(|thread| thread.id == id))?;
+    if !is_thread_kind(channel.kind) {
+        return Some(ChannelPlace {
+            thread_parent: None,
+            category: channel.parent_id.map(|parent| parent.get()),
+        });
+    }
+    let parent = guild.channels.get(&channel.parent_id?)?;
+    Some(ChannelPlace {
+        thread_parent: Some(parent.id.get()),
+        category: parent.parent_id.map(|category| category.get()),
+    })
+}
+
 #[async_trait::async_trait]
 trait BrainDirectReplyPort: Send + Sync {
     async fn is_human(&self, event: &dl_discord::MessageEvent) -> bool;
     async fn can_reply(&self, event: &dl_discord::MessageEvent) -> bool;
     fn is_public(&self, event: &dl_discord::MessageEvent) -> bool;
+    fn channel_place(&self, guild_id: u64, channel_id: u64) -> Option<ChannelPlace>;
     fn is_direct_message_from_member(&self, _event: &dl_discord::MessageEvent) -> bool {
         false
     }
@@ -812,6 +855,10 @@ impl BrainDirectReplyPort for DiscordAdapter {
         .await
     }
 
+    fn channel_place(&self, guild_id: u64, channel_id: u64) -> Option<ChannelPlace> {
+        cached_channel_place(self, guild_id, channel_id)
+    }
+
     fn is_direct_message_from_member(&self, event: &dl_discord::MessageEvent) -> bool {
         event.guild_id.is_none()
             && event.author_id != 0
@@ -879,12 +926,7 @@ fn brain_answer_context(
     let Some(channel) = guild.channels.get(&ChannelId::new(channel_id)) else {
         return context;
     };
-    let thread = matches!(
-        channel.kind,
-        serenity::all::ChannelType::PublicThread
-            | serenity::all::ChannelType::PrivateThread
-            | serenity::all::ChannelType::NewsThread
-    );
+    let thread = is_thread_kind(channel.kind);
     context.is_thread = Some(thread);
     let Some(member) = guild.members.get(&UserId::new(user_id)) else {
         return context;
@@ -1139,11 +1181,11 @@ fn unprompted_candidate(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
         || direct_brain_question(event, bot_id).is_some()
 }
 
-fn brain_failure_text(outcome: &dl_brain::BrainOutcome) -> &'static str {
+fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
     if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
-        dl_brain::BRAIN_UNAVAILABLE_TEXT
+        dl_brain::BrainNotice::Unavailable
     } else {
-        dl_brain::BRAIN_NO_ANSWER_TEXT
+        dl_brain::BrainNotice::NoAnswer
     }
 }
 
@@ -1280,8 +1322,28 @@ impl BrainHandler {
         .ok()
     }
 
+    fn direct_voice(
+        &self,
+        replies: &dyn BrainDirectReplyPort,
+        guild_id: Option<u64>,
+        channel_id: u64,
+    ) -> bool {
+        let Some(guild_id) = guild_id else {
+            return self.answerer.voice_active(channel_id);
+        };
+        replies
+            .channel_place(guild_id, channel_id)
+            .is_some_and(|place| {
+                place.category != Some(dl_community::faq::TICKET_AUTO_HELP_CATEGORY_ID)
+                    && std::iter::once(channel_id)
+                        .chain(place.thread_parent)
+                        .all(|id| self.answerer.voice_active(id))
+            })
+    }
+
     fn public_bodies_for_outcome(
         &self,
+        voiced: bool,
         question: &str,
         outcome: dl_brain::BrainOutcome,
     ) -> Vec<Map<String, Value>> {
@@ -1291,7 +1353,9 @@ impl BrainHandler {
                 &BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string()),
             )],
             dl_brain::BrainOutcome::DailyLimit => {
-                vec![brain_public_message_body(BRAIN_DAILY_LIMIT)]
+                vec![brain_public_message_body(
+                    dl_brain::BrainNotice::DailyLimit.text(voiced),
+                )]
             }
             dl_brain::BrainOutcome::OptedOut => Vec::new(),
             dl_brain::BrainOutcome::Answer(answer) => {
@@ -1307,14 +1371,17 @@ impl BrainHandler {
 
     fn visible_public_bodies(
         &self,
+        voiced: bool,
         question: &str,
         outcome: Option<dl_brain::BrainOutcome>,
     ) -> Vec<Map<String, Value>> {
         let Some(outcome) = outcome else {
-            return vec![brain_public_message_body(dl_brain::BRAIN_TIMEOUT_TEXT)];
+            return vec![brain_public_message_body(
+                dl_brain::BrainNotice::Timeout.text(voiced),
+            )];
         };
-        let fallback = brain_failure_text(&outcome);
-        let bodies = self.public_bodies_for_outcome(question, outcome);
+        let fallback = brain_failure_notice(&outcome).text(voiced);
+        let bodies = self.public_bodies_for_outcome(voiced, question, outcome);
         if bodies.is_empty() {
             vec![brain_public_message_body(fallback)]
         } else {
@@ -1375,7 +1442,7 @@ impl BrainHandler {
                 self.send_privacy_notice(event, replies, false).await;
                 return;
             }
-            let bodies = self.public_bodies_for_outcome(question, refused);
+            let bodies = self.public_bodies_for_outcome(context.voiced, question, refused);
             self.send_public_bodies(event, replies, &bodies).await;
             return;
         }
@@ -1399,7 +1466,7 @@ impl BrainHandler {
             None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
             Some(_) => {}
         }
-        let bodies = self.visible_public_bodies(question, outcome);
+        let bodies = self.visible_public_bodies(context.voiced, question, outcome);
         self.send_public_bodies(event, replies, &bodies).await;
     }
 
@@ -1524,6 +1591,7 @@ impl BrainHandler {
             images: event_images(event),
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
+            voiced: self.direct_voice(replies, event.guild_id, event.channel_id),
         };
         self.handle_brain_question(event, context, &question, replies, deadline)
             .await;
@@ -1652,6 +1720,9 @@ impl BrainHandler {
             images,
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
+            voiced: !proactive
+                && !publication
+                && self.direct_voice(replies, event.guild_id, event.channel_id),
         };
         let refused = self.refused_outcome(context.user_id, deadline).await;
         if refused.is_some() && !ask.addressed() {
@@ -1742,7 +1813,12 @@ impl BrainHandler {
                 outcome,
                 Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
             );
+        let voiced = context.voiced;
+        let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
         let text = match outcome {
+            Some(dl_brain::BrainOutcome::DailyLimit) if !publication => {
+                notice(dl_brain::BrainNotice::DailyLimit)
+            }
             Some(dl_brain::BrainOutcome::DailyLimit) => {
                 publish_end_text(PublishEnd::DailyLimit, english).to_owned()
             }
@@ -1780,7 +1856,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_zeitlimit"
                 );
-                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::Timeout)
             }
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(
@@ -1788,7 +1864,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_backend_fehler"
                 );
-                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::Unavailable)
             }
             Some(
                 dl_brain::BrainOutcome::NoAnswer
@@ -1800,7 +1876,7 @@ impl BrainHandler {
                     channel_id = event.channel_id,
                     "brain_direct_ohne_antwort"
                 );
-                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned()
+                notice(dl_brain::BrainNotice::NoAnswer)
             }
         };
         if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
@@ -1984,7 +2060,13 @@ impl InteractionHandler for BrainHandler {
             .map(ToOwned::to_owned)
             .or_else(|| parse_brain_question(&interaction.content))
             .unwrap_or_default();
+        let voiced = self.direct_voice(
+            self.adapter.as_ref(),
+            Some(interaction.guild_id),
+            interaction.channel_id,
+        );
         let context = dl_brain::DiscordQueryContext {
+            voiced,
             user_id: interaction.user_id,
             allow_discord_reads: true,
             answer_context: Some(brain_answer_context(
@@ -2011,13 +2093,16 @@ impl InteractionHandler for BrainHandler {
             .outcome_for_question(&question, context, interaction.guild_id, deadline)
             .await
         else {
-            return brain_ephemeral_reply(dl_brain::BRAIN_TIMEOUT_TEXT);
+            return brain_ephemeral_reply(dl_brain::BrainNotice::Timeout.text(voiced));
         };
         if outcome == dl_brain::BrainOutcome::OptedOut {
             return brain_ephemeral_reply(BRAIN_OPTED_OUT);
         }
-        let fallback = brain_failure_text(&outcome);
-        match self.public_bodies_for_outcome(&question, outcome).pop() {
+        let fallback = brain_failure_notice(&outcome).text(voiced);
+        match self
+            .public_bodies_for_outcome(voiced, &question, outcome)
+            .pop()
+        {
             Some(body) => brain_bridge_reply_from_body(body, false),
             None => brain_ephemeral_reply(fallback),
         }
@@ -3607,15 +3692,9 @@ impl dl_community::faq::FaqPort for FaqGlue {
     }
 
     async fn channel_category(&self, guild_id: u64, channel_id: u64) -> Option<u64> {
-        if guild_id == 0 {
-            return None;
-        }
-        self.adapter
-            .cache()
-            .guild(GuildId::new(guild_id))?
-            .channels
-            .get(&ChannelId::new(channel_id))
-            .and_then(|c| c.parent_id.map(|p| p.get()))
+        cached_channel_place(&self.adapter, guild_id, channel_id)
+            .filter(|place| place.thread_parent.is_none())
+            .and_then(|place| place.category)
     }
 
     async fn private_faq_channel_owned_by_user(
@@ -6132,6 +6211,9 @@ mod tests {
         askers_set: Option<std::collections::BTreeSet<u64>>,
         scope_lookups: AtomicUsize,
         dm_member: bool,
+        category: Option<u64>,
+        thread_parent: Option<u64>,
+        uncached: bool,
         notice_dms: Mutex<Vec<(u64, Map<String, Value>)>>,
         fail_notice_dms: bool,
         guide_hold: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
@@ -6153,6 +6235,16 @@ mod tests {
                 || event.guild_id.is_some() && !self.private,
                 |adapter| adapter.is_public(event),
             )
+        }
+
+        fn channel_place(&self, guild_id: u64, channel_id: u64) -> Option<super::ChannelPlace> {
+            match &self.classification {
+                Some(adapter) => super::cached_channel_place(adapter, guild_id, channel_id),
+                None => (!self.uncached).then_some(super::ChannelPlace {
+                    thread_parent: self.thread_parent,
+                    category: self.category,
+                }),
+            }
         }
 
         fn is_direct_message_from_member(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -6642,7 +6734,9 @@ mod tests {
     async fn unsent_build_publication_is_not_reported_as_unclear() {
         let (mut handler, _) = direct_test_handler();
         handler.build_publish_enabled = true;
-        handler.answerer = Arc::new(crate::UnavailableCommunityBrain);
+        handler.answerer = Arc::new(crate::UnavailableCommunityBrain {
+            voice: dl_brain::VoiceSwitch::default(),
+        });
         for (command, expected) in [
             (
                 "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
@@ -7128,6 +7222,181 @@ mod tests {
                 }
             );
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn direkte_antworten_und_hinweise_folgen_dem_kanal() {
+        use axum::{extract::Json, http::HeaderMap, routing::post, Router};
+        let voice_headers = Arc::new(Mutex::new(Vec::new()));
+        let captured = voice_headers.clone();
+        let app = Router::new().route(
+            "/v1/answer",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.push(
+                        headers
+                            .get("x-discord-voice")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned),
+                    );
+                    let q = body.get("query").unwrap_or(&body);
+                    let mut response = json!({"contract_version": "brain.public.v1",
+                        "request_id": q["request_id"], "knowledge_release": "test-release",
+                        "status": "answered", "text": "Na sicher doch.", "citations": [],
+                        "uncited": "banter"});
+                    if q["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("Unbekannt"))
+                    {
+                        response["status"] = json!("insufficient_evidence");
+                        response
+                            .as_object_mut()
+                            .map(|fields| fields.remove("uncited"));
+                    }
+                    Json(response)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("Testserver") });
+        let ticket = Some(dl_community::faq::TICKET_AUTO_HELP_CATEGORY_ID);
+        type Case = (
+            &'static str,
+            RecordingBrainReplies,
+            Option<u64>,
+            &'static [u64],
+            bool,
+        );
+        let cases: [Case; 8] = [
+            ("Erwähnung", Default::default(), Some(1), &[], true),
+            (
+                "Ticket-Kanal",
+                RecordingBrainReplies {
+                    category: ticket,
+                    ..Default::default()
+                },
+                Some(1),
+                &[],
+                false,
+            ),
+            (
+                "Thread im Ticket",
+                RecordingBrainReplies {
+                    category: ticket,
+                    thread_parent: Some(77),
+                    ..Default::default()
+                },
+                Some(1),
+                &[],
+                false,
+            ),
+            (
+                "Thread unter Ernst-Kanal",
+                RecordingBrainReplies {
+                    thread_parent: Some(77),
+                    ..Default::default()
+                },
+                Some(1),
+                &[77],
+                false,
+            ),
+            (
+                "Kanal unbekannt",
+                RecordingBrainReplies {
+                    uncached: true,
+                    ..Default::default()
+                },
+                Some(1),
+                &[],
+                false,
+            ),
+            ("Ernst-Kanal", Default::default(), Some(1), &[1], false),
+            (
+                "Direktnachricht",
+                RecordingBrainReplies {
+                    dm_member: true,
+                    ..Default::default()
+                },
+                None,
+                &[],
+                true,
+            ),
+            (
+                "Direktnachricht im Ernst-Modus",
+                RecordingBrainReplies {
+                    dm_member: true,
+                    ..Default::default()
+                },
+                None,
+                &[1],
+                false,
+            ),
+        ];
+        let handler_for = |serious: &[u64]| {
+            let (mut handler, _) = direct_test_handler();
+            handler.all_guild_channels = true;
+            handler.answerer = Arc::new(
+                dl_brain::brain_api::BrainApiAnswerer::new(
+                    &endpoint,
+                    "fixture-brain-bearer",
+                    Duration::from_secs(3),
+                    "discord-voice-test".into(),
+                    std::collections::BTreeSet::from(["bot.public".into()]),
+                )
+                .expect("Testconsumer")
+                .with_voice(dl_brain::VoiceSwitch::new(
+                    true,
+                    [],
+                    serious.iter().copied(),
+                )),
+            );
+            handler
+        };
+        for (label, replies, guild_id, serious, voiced) in cases {
+            let handler = handler_for(serious);
+            let mut questions = vec!["<@42> Na, alles klar?", "<@42> Unbekannt?"];
+            if guild_id.is_some() {
+                questions.push("!brain Unbekannt?");
+            }
+            for (index, content) in questions.iter().enumerate() {
+                let mut event = test_message_event(guild_id, content);
+                event.message_id = 10 + index as u64;
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+            }
+            let expected = voiced.then(|| "enabled".to_owned());
+            let headers = std::mem::take(&mut *voice_headers.lock().await);
+            assert_eq!(headers, vec![expected; questions.len()], "{label}");
+            let sent = replies.sent.lock().await;
+            assert_eq!(sent.len(), questions.len(), "{label}");
+            assert_eq!(brain_v2_text(&sent[0].2), "Na sicher doch.", "{label}");
+            let notice = dl_brain::BrainNotice::NoAnswer.text(voiced);
+            for (_, _, body) in &sent[1..] {
+                assert!(brain_v2_text(body).contains(notice), "{label}");
+            }
+        }
+        let handler = handler_for(&[]);
+        let replies = RecordingBrainReplies::default();
+        let event = test_message_event(Some(1), "Na, alles klar?");
+        *handler.guide_pending.lock().await = Some((event.author_id, event.message_id));
+        handler
+            .answer_discord_event(
+                &event,
+                &replies,
+                &event.content,
+                Default::default(),
+                BrainAsk::Proactive,
+                handler.answer_deadline(),
+            )
+            .await;
+        assert_eq!(*voice_headers.lock().await, vec![None]);
         server.abort();
     }
 
@@ -10259,6 +10528,7 @@ mod tests {
                     images: dl_brain::AttachedImages::default(),
                     readable_channel_ids: std::collections::BTreeSet::new(),
                     asked_in_channel_id: Some(42),
+                    voiced: false,
                 };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 let _ = brain

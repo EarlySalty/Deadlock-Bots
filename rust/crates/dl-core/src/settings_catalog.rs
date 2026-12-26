@@ -110,6 +110,8 @@ const DISCORD_ID_PATHS: &[&str] = &[
     "runtime.moderation.scan_channel_ids",
     "runtime.ai.transparency_channel_id",
     "runtime.ai.brain_channels",
+    "runtime.ai.brain_voice_channels",
+    "runtime.ai.brain_serious_channels",
 ];
 
 const LOADER_BOUNDS: &[(&[&str], Bounds)] = &[

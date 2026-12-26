@@ -841,6 +841,7 @@ impl FaqChat {
                 .await
                 .ok()
         };
+        let notice = |kind| self.brain.notice(kind, channel_id).to_owned();
         let (text, decision) = match reply {
             Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
                 if !text.trim().is_empty() =>
@@ -850,12 +851,12 @@ impl FaqChat {
                     "answered",
                 )
             }
-            Some(Ok(_)) => (dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(), "no_answer"),
+            Some(Ok(_)) => (notice(dl_brain::BrainNotice::NoAnswer), "no_answer"),
             Some(Err(dl_brain::BrainError::Withheld)) => {
                 (dl_brain::BRAIN_OPTED_OUT_TEXT.to_owned(), "opted_out")
             }
-            Some(Err(_)) => (dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(), "unavailable"),
-            None => (dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(), "timeout"),
+            Some(Err(_)) => (notice(dl_brain::BrainNotice::Unavailable), "unavailable"),
+            None => (notice(dl_brain::BrainNotice::Timeout), "timeout"),
         };
         tracing::info!(decision, "FAQ: Brain-Antwortentscheidung");
         text

@@ -7,6 +7,7 @@ pub mod brain_api;
 pub mod dialog;
 pub mod images;
 pub mod links;
+pub mod voice;
 
 const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
 const HTTP_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
@@ -36,6 +37,7 @@ pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
+pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
 pub struct DiscordQueryContext {
@@ -45,6 +47,7 @@ pub struct DiscordQueryContext {
     pub images: AttachedImages,
     pub readable_channel_ids: BTreeSet<u64>,
     pub asked_in_channel_id: Option<u64>,
+    pub voiced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +190,14 @@ pub enum BrainError {
 
 #[async_trait::async_trait]
 pub trait AiAnswerer: Send + Sync {
+    fn voice_active(&self, _channel_id: u64) -> bool {
+        false
+    }
+
+    fn notice(&self, notice: BrainNotice, channel_id: u64) -> &'static str {
+        notice.text(self.voice_active(channel_id))
+    }
+
     async fn converse(
         &self,
         _request: &DiscordConversationRequest,
@@ -326,6 +337,7 @@ pub async fn answer_discord_query_with_read_access(
             images: AttachedImages::default(),
             readable_channel_ids: BTreeSet::new(),
             asked_in_channel_id: None,
+            voiced: false,
         },
     )
     .await
