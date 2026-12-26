@@ -31,6 +31,10 @@ Both failures also occur on `origin/main` (dl-core lib there: 64 passed, 2 faile
 - `runtime_config::discord_brain_secret_tests::privater_discord_snapshot_im_kindprozess`
 - `token_snapshot::tests::child_fifo_contract`
 
+The panic message is the same on both sides for both tests: the private test fixture reports `Private Infisical-Momentaufnahme konnte nicht geladen werden.` Why the fixture fails on the build host was not investigated.
+
+Lock file: only `brain-client` and `brain-contracts` moved. The new `brain-client` no longer depends on `uplink-infisical-transport 0.1.1`, so that entry is gone. The branch is not rebased and is 2 commits behind `origin/main` `e59fe95b3`.
+
 Clippy, same four packages with `--all-targets --no-deps`: with `-D warnings` it is red on `double_must_use`, `unwrap_used` and `result_large_err`. With these three lints as warnings, branch and `origin/main` both exit 0 with 70 warning locations each, identical by file and message. The branch adds none.
 
 Other: `git diff --check` clean, `gitleaks git --redact` over `origin/main..HEAD` without findings, `rustfmt --check` per touched file adds no hunk (`concierge.rs` has 3 on both sides).
