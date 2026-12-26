@@ -112,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     dl_dashboard::agent_access::flush(&dashboard).await;
+    dl_dashboard::session::flush().await;
     server_result
 }
 

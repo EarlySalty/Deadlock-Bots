@@ -45,15 +45,19 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
     let now = Utc::now();
     let start = now - Duration::days(7);
 
-    let report = match sqlx::query_as::<_, ReportRow>(
+    let report = sqlx::query_as::<_, ReportRow>(
         "SELECT period_start, period_end, report_text, kpis
            FROM bot.brain_reports
           ORDER BY created_at DESC
           LIMIT 1",
     )
-    .fetch_optional(pool)
-    .await
-    {
+    .fetch_optional(pool);
+    let (report, ledger, top_reasons) = tokio::join!(
+        report,
+        load_ledger(pool, start, now),
+        load_reasons(pool, start, now),
+    );
+    let report = match report {
         Ok(row) => row,
         Err(err) => {
             tracing::error!(%err, "bot.brain_reports konnte nicht gelesen werden");
@@ -64,7 +68,7 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
         }
     };
 
-    let ledger = match load_ledger(pool, start, now).await {
+    let ledger = match ledger {
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger konnte nicht aggregiert werden");
@@ -74,7 +78,7 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
             ));
         }
     };
-    let top_reasons = match load_reasons(pool, start, now).await {
+    let top_reasons = match top_reasons {
         Ok(rows) => rows,
         Err(err) => {
             tracing::error!(%err, "bot.ai_decision_ledger Gründe unlesbar");

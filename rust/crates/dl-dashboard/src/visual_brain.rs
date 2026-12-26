@@ -370,6 +370,7 @@ fn graph_failure<E: std::fmt::Display>(message: &'static str) -> impl FnOnce(E) 
     }
 }
 
+static RETRIEVAL_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static GRAPH_CACHE: OnceLock<Arc<Mutex<Option<Cached>>>> = OnceLock::new();
 
 async fn site_root(app: &DashboardApp) -> Result<PathBuf, Response> {
@@ -466,6 +467,31 @@ fn retrieval_response_valid(value: &RetrievalResponse) -> bool {
         })
 }
 
+fn retrieval_http() -> reqwest::Result<&'static reqwest::Client> {
+    if let Some(client) = RETRIEVAL_HTTP.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(500))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    Ok(RETRIEVAL_HTTP.get_or_init(|| client))
+}
+
+async fn read_capped(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = upstream.chunk().await? {
+        if bytes.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
 pub(crate) async fn retrieve(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
@@ -488,11 +514,7 @@ pub(crate) async fn retrieve(
     if question.is_empty() || question.chars().count() > 4000 {
         return private_response(err_text(400, "Die Suche benötigt 1 bis 4000 Zeichen."));
     }
-    let client = match reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(500))
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
+    let client = match retrieval_http() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "Client der Wissenssuche nicht baubar");
@@ -526,10 +548,13 @@ pub(crate) async fn retrieve(
             ));
         }
     };
-    let bytes = match upstream.bytes().await {
-        Ok(bytes) if bytes.len() <= MAX_RETRIEVAL_BYTES => bytes,
-        Ok(bytes) => {
-            tracing::error!(bytes = bytes.len(), "Antwort der Wissenssuche ist zu groß");
+    let bytes = match read_capped(upstream, MAX_RETRIEVAL_BYTES).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            tracing::error!(
+                limit = MAX_RETRIEVAL_BYTES,
+                "Antwort der Wissenssuche ist zu groß"
+            );
             return invalid_retrieval_response();
         }
         Err(error) => {
@@ -868,6 +893,14 @@ mod tests {
         let encoded = serde_json::to_string(&graph).unwrap();
         assert!(!encoded.contains("file://"));
         assert!(!encoded.contains("unrelated"));
+    }
+
+    #[tokio::test]
+    async fn read_capped_liefert_bis_zur_grenze_und_nicht_darueber() {
+        let response = || reqwest::Response::from(axum::http::Response::new("abcd"));
+        let exact = read_capped(response(), 4).await.expect("lesbar");
+        assert_eq!(exact.as_deref(), Some(b"abcd".as_slice()));
+        assert!(read_capped(response(), 3).await.expect("lesbar").is_none());
     }
 
     #[test]

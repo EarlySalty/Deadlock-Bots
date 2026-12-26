@@ -1768,16 +1768,31 @@ pub(crate) async fn load_overview(
     pool: &PgPool,
     lagebild_enabled: bool,
 ) -> DashboardDbResult<Value> {
-    let participants = load_participants(pool).await?;
-    let teams = load_teams(pool).await?;
-    let matches = load_matches(pool).await?;
-    let match_request_summaries = load_recent_match_request_summaries(pool).await?;
-    let suggested_block = load_suggested_block(pool, &teams).await?;
-    let lagebilder = if lagebild_enabled {
-        load_lagebilder(pool).await?
-    } else {
-        Vec::new()
-    };
+    load_overview_at(pool, lagebild_enabled, Utc::now()).await
+}
+
+async fn load_overview_at(
+    pool: &PgPool,
+    lagebild_enabled: bool,
+    now: DateTime<Utc>,
+) -> DashboardDbResult<Value> {
+    let (participants, teams, matches) = tokio::try_join!(
+        load_participants(pool),
+        load_teams(pool),
+        load_matches(pool),
+    )?;
+    let (match_request_summaries, batch_count, lagebilder) = tokio::try_join!(
+        load_recent_match_request_summaries(pool, now),
+        load_match_request_batch_count(pool),
+        async {
+            if lagebild_enabled {
+                load_lagebilder(pool).await
+            } else {
+                Ok(Vec::new())
+            }
+        },
+    )?;
+    let suggested_block = suggested_block_json(&teams, batch_count, now);
     Ok(json!({
         "teams": teams,
         "participants": participants,
@@ -2181,15 +2196,11 @@ fn lagebild_correction_json(row: sqlx::postgres::PgRow) -> DashboardDbResult<Val
     }))
 }
 
-async fn load_suggested_block(pool: &PgPool, teams: &[Value]) -> DashboardDbResult<Value> {
+async fn load_match_request_batch_count(pool: &PgPool) -> DashboardDbResult<usize> {
     let batch_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrim.match_request_batches")
         .fetch_one(pool)
         .await?;
-    Ok(suggested_block_json(
-        teams,
-        batch_count.max(0) as usize,
-        Utc::now(),
-    ))
+    Ok(batch_count.max(0) as usize)
 }
 
 fn suggested_block_json(teams: &[Value], rotation_seed: usize, now: DateTime<Utc>) -> Value {
@@ -2241,7 +2252,10 @@ fn suggested_pairings(teams: &[Value], rotation_seed: usize) -> Vec<Value> {
         .collect()
 }
 
-async fn load_recent_match_request_summaries(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {
+async fn load_recent_match_request_summaries(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> DashboardDbResult<Vec<Value>> {
     let batch_ids = sqlx::query_scalar::<_, i32>(
         r#"
         SELECT id
@@ -2254,13 +2268,7 @@ async fn load_recent_match_request_summaries(pool: &PgPool) -> DashboardDbResult
     .bind(MATCH_REQUEST_SUMMARY_LIMIT)
     .fetch_all(pool)
     .await?;
-    let mut summaries = Vec::with_capacity(batch_ids.len());
-    for batch_id in batch_ids {
-        if let Some(summary) = load_match_request_summary(pool, batch_id).await? {
-            summaries.push(summary);
-        }
-    }
-    Ok(summaries)
+    load_match_request_summaries(pool, &batch_ids, now).await
 }
 
 async fn load_participants(pool: &PgPool) -> DashboardDbResult<Vec<Value>> {
@@ -3263,24 +3271,85 @@ async fn load_match_request_summary(
     pool: &PgPool,
     batch_id: i32,
 ) -> DashboardDbResult<Option<Value>> {
-    let Some(batch) = sqlx::query(
+    Ok(load_match_request_summaries(pool, &[batch_id], Utc::now())
+        .await?
+        .pop())
+}
+
+async fn load_match_request_summaries(
+    pool: &PgPool,
+    batch_ids: &[i32],
+    now: DateTime<Utc>,
+) -> DashboardDbResult<Vec<Value>> {
+    let batch_rows = sqlx::query(
         r#"
-        SELECT id::bigint AS id, template, deadline_at, status
+        SELECT id, template, deadline_at, status
           FROM scrim.match_request_batches
-         WHERE id = $1
+         WHERE id = ANY($1)
         "#,
     )
-    .bind(batch_id)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
-    };
+    .bind(batch_ids)
+    .fetch_all(pool)
+    .await?;
+    if batch_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let requests = load_match_request_seeds(pool, batch_ids).await?;
 
-    let deadline_at = batch.try_get::<DateTime<Utc>, _>("deadline_at")?;
-    let request_rows = sqlx::query(
+    let team_ids = requests
+        .iter()
+        .flat_map(|(_, request)| [Some(request.team_a_id), request.team_b_id])
+        .flatten()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let request_ids = requests
+        .iter()
+        .map(|(_, request)| request.request_id)
+        .collect::<Vec<_>>();
+    let members = load_match_request_members(pool, &team_ids).await?;
+    let responses = load_match_request_responses(pool, &request_ids).await?;
+
+    let mut summaries = HashMap::with_capacity(batch_rows.len());
+    for batch in batch_rows {
+        let batch_id = batch.try_get::<i32, _>("id")?;
+        let deadline_at = batch.try_get::<DateTime<Utc>, _>("deadline_at")?;
+        let deadline_passed = deadline_at <= now;
+        let matches = requests
+            .iter()
+            .filter(|(request_batch_id, _)| *request_batch_id == batch_id)
+            .map(|(_, request)| {
+                match_request_summary_json(request, &members, &responses, deadline_passed)
+            })
+            .collect::<Vec<_>>();
+        summaries.insert(
+            batch_id,
+            json!({
+                "batch": {
+                    "id": batch_id,
+                    "template": batch.try_get::<String, _>("template")?,
+                    "status": batch.try_get::<String, _>("status")?,
+                    "deadline_at": utc_to_json_unix(Some(deadline_at)),
+                },
+                "deadline_passed": deadline_passed,
+                "matches": matches,
+            }),
+        );
+    }
+    Ok(batch_ids
+        .iter()
+        .filter_map(|batch_id| summaries.remove(batch_id))
+        .collect())
+}
+
+async fn load_match_request_seeds(
+    pool: &PgPool,
+    batch_ids: &[i32],
+) -> DashboardDbResult<Vec<(i32, MatchRequestSummarySeed)>> {
+    let rows = sqlx::query(
         r#"
         SELECT mr.id,
+               mr.batch_id,
                mr.team_a_id,
                ta.name AS team_a_name,
                mr.team_b_id,
@@ -3296,70 +3365,35 @@ async fn load_match_request_summary(
           FROM scrim.match_requests mr
           JOIN scrim.teams ta ON ta.id = mr.team_a_id
           LEFT JOIN scrim.teams tb ON tb.id = mr.team_b_id
-         WHERE mr.batch_id = $1
+         WHERE mr.batch_id = ANY($1)
          ORDER BY mr.id ASC
         "#,
     )
-    .bind(batch_id)
+    .bind(batch_ids)
     .fetch_all(pool)
     .await?;
-
-    let requests = request_rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
-            Ok(MatchRequestSummarySeed {
-                request_id: row.try_get("id")?,
-                team_a_id: row.try_get("team_a_id")?,
-                team_a_name: row.try_get("team_a_name")?,
-                team_b_id: row.try_get("team_b_id")?,
-                team_b_name: row.try_get("team_b_name")?,
-                status: row.try_get("status")?,
-                slot_options: row.try_get("slot_options")?,
-                released_slot_index: row.try_get("released_slot_index")?,
-                released_slot: row.try_get("released_slot")?,
-                released_at: row.try_get("released_at")?,
-                released_by_user_id: row.try_get("released_by_user_id")?,
-                released_by_display_name: row.try_get("released_by_display_name")?,
-                override_reason: row.try_get("override_reason")?,
-            })
+            Ok((
+                row.try_get("batch_id")?,
+                MatchRequestSummarySeed {
+                    request_id: row.try_get("id")?,
+                    team_a_id: row.try_get("team_a_id")?,
+                    team_a_name: row.try_get("team_a_name")?,
+                    team_b_id: row.try_get("team_b_id")?,
+                    team_b_name: row.try_get("team_b_name")?,
+                    status: row.try_get("status")?,
+                    slot_options: row.try_get("slot_options")?,
+                    released_slot_index: row.try_get("released_slot_index")?,
+                    released_slot: row.try_get("released_slot")?,
+                    released_at: row.try_get("released_at")?,
+                    released_by_user_id: row.try_get("released_by_user_id")?,
+                    released_by_display_name: row.try_get("released_by_display_name")?,
+                    override_reason: row.try_get("override_reason")?,
+                },
+            ))
         })
-        .collect::<DashboardDbResult<Vec<_>>>()?;
-
-    let team_ids = requests
-        .iter()
-        .flat_map(|request| [Some(request.team_a_id), request.team_b_id])
-        .flatten()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let request_ids = requests
-        .iter()
-        .map(|request| request.request_id)
-        .collect::<Vec<_>>();
-    let members = load_match_request_members(pool, &team_ids).await?;
-    let responses = load_match_request_responses(pool, &request_ids).await?;
-    let deadline_passed = deadline_at <= Utc::now();
-    let mut matches = Vec::with_capacity(requests.len());
-
-    for request in requests {
-        matches.push(match_request_summary_json(
-            &request,
-            &members,
-            &responses,
-            deadline_passed,
-        ));
-    }
-
-    Ok(Some(json!({
-        "batch": {
-            "id": batch.try_get::<i64, _>("id")?,
-            "template": batch.try_get::<String, _>("template")?,
-            "status": batch.try_get::<String, _>("status")?,
-            "deadline_at": utc_to_json_unix(Some(deadline_at)),
-        },
-        "deadline_passed": deadline_passed,
-        "matches": matches,
-    })))
+        .collect()
 }
 
 fn match_request_from_summary(summary: &Value, request_id: i32) -> Option<Value> {
@@ -4413,6 +4447,321 @@ mod tests {
             .bind(id)
             .fetch_one(pool)
             .await
+    }
+
+    async fn load_overview_sequential(
+        pool: &PgPool,
+        lagebild_enabled: bool,
+        now: DateTime<Utc>,
+    ) -> DashboardDbResult<Value> {
+        let participants = load_participants(pool).await?;
+        let teams = load_teams(pool).await?;
+        let matches = load_matches(pool).await?;
+        let match_request_summaries = load_recent_summaries_sequential(pool, now).await?;
+        let suggested_block = load_suggested_block_sequential(pool, &teams, now).await?;
+        let lagebilder = if lagebild_enabled {
+            load_lagebilder(pool).await?
+        } else {
+            Vec::new()
+        };
+        Ok(json!({
+            "teams": teams,
+            "participants": participants,
+            "matches": matches,
+            "match_request_summaries": match_request_summaries,
+            "suggested_block": suggested_block,
+            "lagebilder": lagebilder,
+            "lagebild_enabled": lagebild_enabled,
+        }))
+    }
+
+    async fn load_suggested_block_sequential(
+        pool: &PgPool,
+        teams: &[Value],
+        now: DateTime<Utc>,
+    ) -> DashboardDbResult<Value> {
+        let batch_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM scrim.match_request_batches")
+                .fetch_one(pool)
+                .await?;
+        Ok(suggested_block_json(
+            teams,
+            batch_count.max(0) as usize,
+            now,
+        ))
+    }
+
+    async fn load_recent_summaries_sequential(
+        pool: &PgPool,
+        now: DateTime<Utc>,
+    ) -> DashboardDbResult<Vec<Value>> {
+        let batch_ids = sqlx::query_scalar::<_, i32>(
+            r#"
+            SELECT id
+              FROM scrim.match_request_batches
+             WHERE status IN ('draft', 'posting', 'open', 'post_failed', 'closed')
+             ORDER BY deadline_at DESC, id DESC
+             LIMIT $1
+            "#,
+        )
+        .bind(MATCH_REQUEST_SUMMARY_LIMIT)
+        .fetch_all(pool)
+        .await?;
+        let mut summaries = Vec::with_capacity(batch_ids.len());
+        for batch_id in batch_ids {
+            if let Some(summary) =
+                load_match_request_summary_sequential(pool, batch_id, now).await?
+            {
+                summaries.push(summary);
+            }
+        }
+        Ok(summaries)
+    }
+
+    async fn load_match_request_summary_sequential(
+        pool: &PgPool,
+        batch_id: i32,
+        now: DateTime<Utc>,
+    ) -> DashboardDbResult<Option<Value>> {
+        let Some(batch) = sqlx::query(
+            r#"
+            SELECT id::bigint AS id, template, deadline_at, status
+              FROM scrim.match_request_batches
+             WHERE id = $1
+            "#,
+        )
+        .bind(batch_id)
+        .fetch_optional(pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let deadline_at = batch.try_get::<DateTime<Utc>, _>("deadline_at")?;
+        let request_rows = sqlx::query(
+            r#"
+            SELECT mr.id,
+                   mr.team_a_id,
+                   ta.name AS team_a_name,
+                   mr.team_b_id,
+                   tb.name AS team_b_name,
+                   mr.status,
+                   mr.slot_options,
+                   mr.released_slot_index,
+                   mr.released_slot,
+                   mr.released_at,
+                   mr.released_by_user_id,
+                   mr.released_by_display_name,
+                   mr.override_reason
+              FROM scrim.match_requests mr
+              JOIN scrim.teams ta ON ta.id = mr.team_a_id
+              LEFT JOIN scrim.teams tb ON tb.id = mr.team_b_id
+             WHERE mr.batch_id = $1
+             ORDER BY mr.id ASC
+            "#,
+        )
+        .bind(batch_id)
+        .fetch_all(pool)
+        .await?;
+
+        let requests = request_rows
+            .into_iter()
+            .map(|row| {
+                Ok(MatchRequestSummarySeed {
+                    request_id: row.try_get("id")?,
+                    team_a_id: row.try_get("team_a_id")?,
+                    team_a_name: row.try_get("team_a_name")?,
+                    team_b_id: row.try_get("team_b_id")?,
+                    team_b_name: row.try_get("team_b_name")?,
+                    status: row.try_get("status")?,
+                    slot_options: row.try_get("slot_options")?,
+                    released_slot_index: row.try_get("released_slot_index")?,
+                    released_slot: row.try_get("released_slot")?,
+                    released_at: row.try_get("released_at")?,
+                    released_by_user_id: row.try_get("released_by_user_id")?,
+                    released_by_display_name: row.try_get("released_by_display_name")?,
+                    override_reason: row.try_get("override_reason")?,
+                })
+            })
+            .collect::<DashboardDbResult<Vec<_>>>()?;
+
+        let team_ids = requests
+            .iter()
+            .flat_map(|request| [Some(request.team_a_id), request.team_b_id])
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let request_ids = requests
+            .iter()
+            .map(|request| request.request_id)
+            .collect::<Vec<_>>();
+        let members = load_match_request_members(pool, &team_ids).await?;
+        let responses = load_match_request_responses(pool, &request_ids).await?;
+        let deadline_passed = deadline_at <= now;
+        let mut matches = Vec::with_capacity(requests.len());
+
+        for request in requests {
+            matches.push(match_request_summary_json(
+                &request,
+                &members,
+                &responses,
+                deadline_passed,
+            ));
+        }
+
+        Ok(Some(json!({
+            "batch": {
+                "id": batch.try_get::<i64, _>("id")?,
+                "template": batch.try_get::<String, _>("template")?,
+                "status": batch.try_get::<String, _>("status")?,
+                "deadline_at": utc_to_json_unix(Some(deadline_at)),
+            },
+            "deadline_passed": deadline_passed,
+            "matches": matches,
+        })))
+    }
+
+    #[tokio::test]
+    async fn overview_liefert_dieselben_bytes_wie_der_sequentielle_weg(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let now = DateTime::from_timestamp(1_780_000_000, 0).ok_or("invalid fixture time")?;
+        assert_overviews_match(pool, now).await?;
+
+        for (id, name) in [
+            (1, "Alpha"),
+            (2, "Beta"),
+            (3, "Gamma"),
+            (4, "Delta"),
+            (5, "Beta"),
+        ] {
+            insert_team(pool, id, name).await?;
+        }
+        for (team_id, participant_id, name) in [
+            (1, 11, "Anna"),
+            (1, 12, "Ben"),
+            (2, 21, "Cem"),
+            (2, 22, "Dora"),
+            (3, 31, "Emil"),
+        ] {
+            insert_team_member(pool, team_id, participant_id, name).await?;
+        }
+        sqlx::query(
+            "UPDATE scrim.team_members
+                SET is_bench = participant_id = 12,
+                    role = CASE WHEN participant_id = 22 THEN NULL ELSE role END",
+        )
+        .execute(pool)
+        .await?;
+        insert_match(pool, 71, "open").await?;
+        insert_match(pool, 72, "open").await?;
+        insert_lagebild_seed(
+            pool,
+            "https://discord.com/channels/1289721245281292288/100/9001",
+        )
+        .await?;
+
+        let batches = [
+            (0, "open"),
+            (0, "closed"),
+            (1, "draft"),
+            (-1, "open"),
+            (3600, "cancelled"),
+            (3600, "open"),
+            (7200, "open"),
+            (-7200, "closed"),
+            (60, "open"),
+            (60, "draft"),
+            (120, "open"),
+            (-90_000, "open"),
+            (-90_001, "open"),
+        ];
+        for (batch_id, (offset, status)) in (100_i32..).zip(batches) {
+            sqlx::query(
+                "INSERT INTO scrim.match_request_batches(
+                     id, template, deadline_at, status, created_by_user_id, created_by_display_name
+                 )
+                 VALUES($1, 'regular_scrim', $2, $3, '42', 'Coach')",
+            )
+            .bind(batch_id)
+            .bind(now + ChronoDuration::seconds(offset))
+            .bind(status)
+            .execute(pool)
+            .await?;
+        }
+        for (request_id, batch_id, team_a_id, team_b_id) in [
+            (209, 100, 1, Some(2)),
+            (201, 100, 3, None),
+            (205, 101, 2, Some(1)),
+            (202, 102, 1, Some(3)),
+            (207, 103, 4, Some(5)),
+            (203, 105, 1, Some(999)),
+            (204, 106, 999, Some(1)),
+            (208, 107, 2, Some(3)),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO scrim.match_requests(
+                    id, batch_id, team_a_id, team_b_id, status, slot_options
+                )
+                VALUES(
+                    $1, $2, $3, $4, 'open',
+                    '[{"day":"sat","from":1200,"to":1320},{"day":"sun","from":1200,"to":1320}]'::jsonb
+                )
+                "#,
+            )
+            .bind(request_id)
+            .bind(batch_id)
+            .bind(team_a_id)
+            .bind(team_b_id)
+            .execute(pool)
+            .await?;
+        }
+        for (request_id, team_id, participant_id, slot_index) in [
+            (209, 1, 11, 0),
+            (209, 1, 12, 1),
+            (209, 2, 21, 0),
+            (209, 2, 22, -1),
+            (205, 2, 21, 1),
+            (205, 1, 11, -1),
+            (202, 3, 31, 0),
+            (208, 3, 31, 1),
+        ] {
+            insert_match_request_response(pool, request_id, team_id, participant_id, slot_index)
+                .await?;
+        }
+
+        let summaries = assert_overviews_match(pool, now).await?;
+        let batch_ids = summaries
+            .iter()
+            .filter_map(|summary| summary["batch"]["id"].as_i64())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch_ids,
+            [106, 105, 110, 109, 108, 102, 101, 100, 103, 107]
+        );
+        assert_eq!(summaries[6]["deadline_passed"], true);
+        assert_eq!(summaries[5]["deadline_passed"], false);
+        Ok(())
+    }
+
+    async fn assert_overviews_match(
+        pool: &PgPool,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        let mut summaries = Vec::new();
+        for lagebild_enabled in [false, true] {
+            let expected = load_overview_sequential(pool, lagebild_enabled, now).await?;
+            let actual = load_overview_at(pool, lagebild_enabled, now).await?;
+            assert_eq!(serde_json::to_vec(&actual)?, serde_json::to_vec(&expected)?);
+            summaries = actual["match_request_summaries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(summaries)
     }
 
     #[tokio::test]

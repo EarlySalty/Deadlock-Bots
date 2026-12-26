@@ -118,7 +118,6 @@ pub(crate) async fn load_server_stats(
 ) -> Result<Value, Response> {
     // ── Top-Level-Aggregate ────────────────────────────────────────────────
     let aggregates: DashboardDbResult<Value> = async {
-        let mut member_events = Map::new();
         let event_rows = sqlx::query!(
             r#"
             SELECT event_type, COUNT(*) AS "count!"
@@ -128,12 +127,7 @@ pub(crate) async fn load_server_stats(
             "#,
             guild,
         )
-        .fetch_all(app.pool())
-        .await?;
-        for row in event_rows {
-            member_events.insert(row.event_type, json!(row.count));
-        }
-
+        .fetch_all(app.pool());
         let total_messages = sqlx::query_scalar!(
             r#"
             SELECT COALESCE(SUM(message_count), 0)::BIGINT AS "total!"
@@ -142,8 +136,7 @@ pub(crate) async fn load_server_stats(
             "#,
             guild,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let total_seconds = sqlx::query_scalar!(
             r#"
             SELECT COALESCE(SUM(duration_seconds), 0)::BIGINT AS "total!"
@@ -152,8 +145,13 @@ pub(crate) async fn load_server_stats(
             "#,
             guild,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
+        let (event_rows, total_messages, total_seconds) =
+            tokio::try_join!(event_rows, total_messages, total_seconds)?;
+        let mut member_events = Map::new();
+        for row in event_rows {
+            member_events.insert(row.event_type, json!(row.count));
+        }
         let active_cutoff = Utc::now() - chrono::Duration::days(7);
         let active_users_7d = sqlx::query_scalar!(
             r#"
@@ -165,8 +163,7 @@ pub(crate) async fn load_server_stats(
             guild,
             active_cutoff,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let growth_cutoff = Utc::now() - chrono::Duration::days(30);
         let growth = sqlx::query!(
             r#"
@@ -179,8 +176,8 @@ pub(crate) async fn load_server_stats(
             guild,
             growth_cutoff,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
+        let (active_users_7d, growth) = tokio::try_join!(active_users_7d, growth)?;
         Ok(json!({
                 "member_events": member_events,
                 "total_messages": total_messages,
@@ -234,8 +231,28 @@ async fn load_source_data(pool: &PgPool, guild: Option<i64>) -> DashboardDbResul
         "#,
         guild,
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
+    let kv_rows = sqlx::query!(
+        r#"
+        SELECT k, v
+          FROM bot.kv_store
+         WHERE ns = 'website_invites'
+        "#
+    )
+    .fetch_all(pool);
+    let twitch_rows = sqlx::query!(
+        r#"
+        SELECT streamer_login, invite_code, invite_url,
+               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "created_at?",
+               to_char(last_sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "last_sent_at?"
+          FROM bot.twitch_streamer_invites
+         WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+         ORDER BY streamer_login
+        "#,
+        guild,
+    )
+    .fetch_all(pool);
+    let (join_rows, kv_rows, twitch_rows) = tokio::try_join!(join_rows, kv_rows, twitch_rows)?;
     let joins = join_rows
         .into_iter()
         .map(|r| {
@@ -255,15 +272,6 @@ async fn load_source_data(pool: &PgPool, guild: Option<i64>) -> DashboardDbResul
 
     // website_invites-KV → code → slug.
     let mut website_lookup = HashMap::new();
-    let kv_rows = sqlx::query!(
-        r#"
-        SELECT k, v
-          FROM bot.kv_store
-         WHERE ns = 'website_invites'
-        "#
-    )
-    .fetch_all(pool)
-    .await?;
     for r in kv_rows {
         let slug = if r.k == "main" {
             "landing".to_string()
@@ -289,19 +297,6 @@ async fn load_source_data(pool: &PgPool, guild: Option<i64>) -> DashboardDbResul
     // twitch_streamer_invites ist Teil der zentralen Migration.
     let mut twitch_lookup = HashMap::new();
     let mut twitch_assigned_links = Vec::new();
-    let twitch_rows = sqlx::query!(
-        r#"
-        SELECT streamer_login, invite_code, invite_url,
-               to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "created_at?",
-               to_char(last_sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "last_sent_at?"
-          FROM bot.twitch_streamer_invites
-         WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-         ORDER BY streamer_login
-        "#,
-        guild,
-    )
-    .fetch_all(pool)
-    .await?;
     for r in twitch_rows {
         let login = r.streamer_login.trim().to_lowercase();
         let code = r.invite_code.unwrap_or_default().trim().to_string();

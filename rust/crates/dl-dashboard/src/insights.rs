@@ -859,6 +859,141 @@ pub async fn retention(
     }
 }
 
+fn grouped_sql(period: &str, value: &str, table: &str, column: &str) -> String {
+    format!(
+        "SELECT {period} AS period_start, {value}::BIGINT AS value FROM activity.{table} WHERE ($1::BIGINT IS NULL OR guild_id = $1) AND {column} >= $2 AND {column} < $3 GROUP BY 1"
+    )
+}
+
+fn contributors_by_period_sql(period: &str) -> String {
+    format!(
+        r#"
+        WITH msg AS (
+            SELECT {period} AS period_start, user_id
+              FROM activity.message_metadata_events
+             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+               AND occurred_at >= $2
+               AND occurred_at < $3
+             GROUP BY 1, 2
+            HAVING COUNT(*) >= 3
+        ),
+        voice AS (
+            SELECT DISTINCT {period} AS period_start, user_id
+              FROM activity.voice_metadata_events
+             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+               AND occurred_at >= $2
+               AND occurred_at < $3
+        )
+        SELECT period_start, COUNT(DISTINCT user_id)::BIGINT AS value
+          FROM (
+              SELECT period_start, user_id FROM msg
+              UNION ALL
+              SELECT period_start, user_id FROM voice
+          ) users
+         GROUP BY period_start
+        "#
+    )
+}
+
+async fn period_values(
+    pool: &PgPool,
+    sql: &str,
+    range: Period,
+    guild: Option<i64>,
+) -> DashboardDbResult<HashMap<NaiveDate, i64>> {
+    let rows = sqlx::query(sql)
+        .bind(guild)
+        .bind(range.start)
+        .bind(range.end)
+        .fetch_all(pool)
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("period_start")?, row.try_get("value")?)))
+        .collect()
+}
+
+async fn engagement_periods(pool: &PgPool, query: &InsightQuery) -> DashboardDbResult<Vec<Value>> {
+    let periods = periods(query);
+    let (Some(first), Some(last)) = (periods.first(), periods.last()) else {
+        return Ok(Vec::new());
+    };
+    let range = Period {
+        start: first.start,
+        end: last.end,
+    };
+    let guild = query.guild_id;
+    let at = period_expr("occurred_at", query.interval);
+    let day = day_period_expr("day", query.interval);
+
+    let messages_raw = grouped_sql(&at, "COUNT(*)", "message_metadata_events", "occurred_at");
+    let messages_agg = grouped_sql(
+        &day,
+        "COALESCE(SUM(message_count), 0)",
+        "message_daily_aggregates",
+        "day",
+    );
+    let contributors = contributors_by_period_sql(&at);
+    let (messages_raw, messages_agg, contributors) = tokio::try_join!(
+        period_values(pool, &messages_raw, range, guild),
+        period_values(pool, &messages_agg, range, guild),
+        period_values(pool, &contributors, range, guild),
+    )?;
+
+    let voice_raw = grouped_sql(
+        &at,
+        "COALESCE(SUM(duration_seconds), 0)",
+        "voice_metadata_events",
+        "occurred_at",
+    );
+    let voice_agg = grouped_sql(
+        &day,
+        "COALESCE(SUM(total_duration_seconds), 0)",
+        "voice_daily_aggregates",
+        "day",
+    );
+    let visitors_raw = grouped_sql(
+        &day,
+        "COUNT(DISTINCT user_id)",
+        "presence_daily_seen",
+        "day",
+    );
+    let (voice_raw, voice_agg, visitors_raw) = tokio::try_join!(
+        period_values(pool, &voice_raw, range, guild),
+        period_values(pool, &voice_agg, range, guild),
+        period_values(pool, &visitors_raw, range, guild),
+    )?;
+    let visitors_agg = grouped_sql(
+        &day,
+        "COALESCE(SUM(distinct_user_count), 0)",
+        "presence_daily_aggregates",
+        "day",
+    );
+    let visitors_agg = period_values(pool, &visitors_agg, range, guild).await?;
+
+    Ok(periods
+        .iter()
+        .map(|period| {
+            let value = |values: &HashMap<NaiveDate, i64>| {
+                values.get(&period.start).copied().unwrap_or(0)
+            };
+            let messages = value(&messages_raw) + value(&messages_agg);
+            let contributors = value(&contributors);
+            let seen = value(&visitors_raw);
+            let aggregated = value(&visitors_agg);
+            let visitors = (seen != 0 || aggregated != 0).then_some(seen + aggregated);
+            json!({
+                "period_start": period.start.to_string(),
+                "visitors": visitors,
+                "contributors": contributors,
+                "basis": "contributors_from_message_metadata_events_and_voice_metadata_events_within_180d",
+                "messages_total": messages,
+                "avg_messages_per_contributor": if contributors > 0 { json!(messages as f64 / contributors as f64) } else { Value::Null },
+                "voice_minutes_total": (value(&voice_raw) + value(&voice_agg)) as f64 / 60.0,
+            })
+        })
+        .collect())
+}
+
 pub async fn engagement(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
@@ -871,25 +1006,7 @@ pub async fn engagement(
         Ok(query) => query,
         Err(resp) => return resp,
     };
-    let read: DashboardDbResult<Vec<Value>> = async {
-        let mut out = Vec::new();
-        for period in periods(&query) {
-            let messages = message_total(app.pool(), period, query.guild_id, query.interval).await?;
-            let contributors = contributor_count(app.pool(), period, query.guild_id).await?;
-            let voice = voice_minutes(app.pool(), period, query.guild_id, query.interval).await?;
-            out.push(json!({
-                "period_start": period.start.to_string(),
-                "visitors": visitors(app.pool(), period, query.guild_id).await?,
-                "contributors": contributors,
-                "basis": "contributors_from_message_metadata_events_and_voice_metadata_events_within_180d",
-                "messages_total": messages,
-                "avg_messages_per_contributor": if contributors > 0 { json!(messages as f64 / contributors as f64) } else { Value::Null },
-                "voice_minutes_total": voice,
-            }));
-        }
-        Ok(out)
-    }
-    .await;
+    let read = engagement_periods(app.pool(), &query).await;
     match read {
         Ok(live) => with_imported(app.pool(), &query, json!({ "periods": live })).await,
         Err(err) => {
@@ -1566,6 +1683,118 @@ mod tests {
                 "Fehlende Rohdaten sind keine Inaktivität"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    async fn engagement_per_period(
+        pool: &PgPool,
+        query: &InsightQuery,
+    ) -> DashboardDbResult<Vec<Value>> {
+        let mut out = Vec::new();
+        for period in periods(query) {
+            let messages = message_total(pool, period, query.guild_id, query.interval).await?;
+            let contributors = contributor_count(pool, period, query.guild_id).await?;
+            let voice = voice_minutes(pool, period, query.guild_id, query.interval).await?;
+            out.push(json!({
+                "period_start": period.start.to_string(),
+                "visitors": visitors(pool, period, query.guild_id).await?,
+                "contributors": contributors,
+                "basis": "contributors_from_message_metadata_events_and_voice_metadata_events_within_180d",
+                "messages_total": messages,
+                "avg_messages_per_contributor": if contributors > 0 { json!(messages as f64 / contributors as f64) } else { Value::Null },
+                "voice_minutes_total": voice,
+            }));
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn engagement_liefert_dieselben_bytes_wie_die_abfrage_je_zeitraum(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = crate::db::test_pool().await?;
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO activity.message_metadata_events
+                (user_id,guild_id,channel_id,message_id,occurred_at,message_length,has_attachment,attachment_count,is_reply) VALUES
+            (1,7001,11,1,'2026-05-31 23:59:59.999999Z',5,false,0,false),
+            (1,7001,11,2,'2026-06-01 00:00Z',5,false,0,false),
+            (1,7001,11,3,'2026-06-01 12:00Z',5,false,0,false),
+            (1,7001,11,4,'2026-06-01 23:59:59.999999Z',5,false,0,false),
+            (2,7001,11,5,'2026-06-01 10:00Z',5,false,0,false),
+            (2,7001,11,6,'2026-06-01 10:00Z',5,false,0,false),
+            (2,7001,11,7,'2026-06-02 00:00Z',5,false,0,false),
+            (3,7001,11,8,'2026-06-07 23:59:59.999999Z',5,false,0,false),
+            (3,7001,11,9,'2026-06-08 00:00Z',5,false,0,false),
+            (3,7001,11,10,'2026-06-08 01:00Z',5,false,0,false),
+            (4,7002,21,11,'2026-06-02 01:00Z',5,false,0,false),
+            (4,7002,21,12,'2026-06-02 02:00Z',5,false,0,false),
+            (4,7001,11,13,'2026-06-02 03:00Z',5,false,0,false),
+            (5,7001,11,14,'2026-06-21 23:59:59.999999Z',5,false,0,false),
+            (5,7001,11,15,'2026-06-22 00:00Z',5,false,0,false);
+            INSERT INTO activity.voice_metadata_events
+                (user_id,guild_id,channel_id,event_type,occurred_at,duration_seconds) VALUES
+            (1,7001,12,'join','2026-06-01 00:00Z',NULL),
+            (1,7001,12,'leave','2026-06-01 01:00Z',3601),
+            (6,7001,12,'join','2026-06-07 23:59:59.999999Z',NULL),
+            (6,7001,12,'leave','2026-06-08 00:00Z',59),
+            (6,7001,12,'leave','2026-06-08 02:00Z',1),
+            (7,7002,22,'leave','2026-06-10 10:00Z',100),
+            (7,7001,12,'leave','2026-06-22 00:00Z',999);
+            INSERT INTO activity.message_daily_aggregates(day,guild_id,channel_id,message_count) VALUES
+            ('2026-05-31',7001,11,1000),('2026-06-01',7001,11,7),('2026-06-01',7001,13,8),
+            ('2026-06-07',7002,21,9),('2026-06-21',7001,11,10),('2026-06-22',7001,11,2000);
+            INSERT INTO activity.voice_daily_aggregates(day,guild_id,channel_id,total_duration_seconds) VALUES
+            ('2026-05-31',7001,12,1000),('2026-06-01',7001,12,61),('2026-06-08',7001,12,30),
+            ('2026-06-08',7002,22,31),('2026-06-22',7001,12,2000);
+            INSERT INTO activity.presence_daily_seen(user_id,guild_id,day) VALUES
+            (1,7001,'2026-05-31'),(1,7001,'2026-06-01'),(1,7001,'2026-06-02'),(2,7001,'2026-06-02'),
+            (1,7002,'2026-06-02'),(3,7002,'2026-06-14'),(9,7001,'2026-06-22');
+            INSERT INTO activity.presence_daily_aggregates(day,guild_id,distinct_user_count) VALUES
+            ('2026-05-31',7001,500),('2026-06-02',7001,3),('2026-06-02',7002,4),
+            ('2026-06-09',7001,0),('2026-06-21',7001,6),('2026-06-22',7001,700);
+            "#,
+        )
+        .execute(db.pool())
+        .await?;
+
+        let date = |month, day| NaiveDate::from_ymd_opt(2026, month, day).expect("valid date");
+        for interval in [Interval::Daily, Interval::Weekly] {
+            for guild_id in [None, Some(7001), Some(7002), Some(7003)] {
+                for (from, to) in [
+                    (date(6, 1), date(6, 22)),
+                    (date(6, 3), date(6, 19)),
+                    (date(6, 2), date(6, 3)),
+                    (date(3, 1), date(3, 20)),
+                ] {
+                    let query = InsightQuery {
+                        interval,
+                        from,
+                        to,
+                        guild_id,
+                    };
+                    let expected = engagement_per_period(db.pool(), &query).await?;
+                    let actual = engagement_periods(db.pool(), &query).await?;
+                    assert_eq!(
+                        serde_json::to_vec(&json!({ "periods": actual }))?,
+                        serde_json::to_vec(&json!({ "periods": expected }))?,
+                        "{query:?}"
+                    );
+                }
+            }
+        }
+
+        let june = InsightQuery {
+            interval: Interval::Daily,
+            from: date(6, 1),
+            to: date(6, 3),
+            guild_id: Some(7001),
+        };
+        let periods = engagement_periods(db.pool(), &june).await?;
+        assert_eq!(periods[0]["messages_total"], 20);
+        assert_eq!(periods[0]["contributors"], 1);
+        assert_eq!(periods[1]["visitors"], 5);
         Ok(())
     }
 
