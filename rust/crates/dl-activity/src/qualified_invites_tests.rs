@@ -1059,3 +1059,109 @@ async fn regular_departure_does_not_relabel_the_first_membership_as_prior() {
     .expect("first join timestamp");
     assert_eq!(first_joined_at, joined_at);
 }
+
+#[tokio::test]
+async fn permanently_ineligible_messages_skip_the_locks_and_eligible_ones_still_wait() {
+    let db = database().await;
+    let pool = db.pool();
+    let joined = at("2026-01-01T12:00:00Z");
+    let in_window = joined + Duration::days(1);
+    let deadline = joined + Duration::hours(720);
+    let (prior, expired, opted_out, eligible) = (992_001, 992_002, 992_003, 992_004);
+    for user in [expired, opted_out, eligible] {
+        join(pool, user, user, joined, "ViewerCode").await;
+    }
+    sqlx::query(
+        "INSERT INTO activity.twitch_invite_members
+             (guild_id, user_id, first_joined_at, current_joined_at, prior_member)
+         VALUES (1, $1, $2, $2, TRUE)",
+    )
+    .bind(prior)
+    .bind(joined)
+    .execute(pool)
+    .await
+    .expect("prior member");
+    sqlx::query("INSERT INTO core.user_privacy (user_id, opted_out) VALUES ($1, TRUE)")
+        .bind(opted_out)
+        .execute(pool)
+        .await
+        .expect("opt-out");
+    let members: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT user_id, prior_member FROM activity.twitch_invite_members
+         WHERE guild_id = 1 AND user_id BETWEEN 992001 AND 992004 ORDER BY user_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("member rows");
+    assert_eq!(
+        members,
+        vec![
+            (prior, true),
+            (expired, false),
+            (opted_out, false),
+            (eligible, false)
+        ]
+    );
+
+    let mut held = pool.begin().await.expect("competing transaction");
+    dl_central_db::platform_connections::lock_twitch_identity(&mut held)
+        .await
+        .expect("identity lock");
+    for user in [prior, expired, opted_out, eligible] {
+        dl_central_db::lock_user_privacy(&mut held, user)
+            .await
+            .expect("privacy lock");
+    }
+    for (message_id, user, occurred_at) in [
+        (9_920_010, prior, in_window),
+        (9_920_020, expired, deadline + Duration::microseconds(1)),
+        (9_920_030, opted_out, in_window),
+    ] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            record_message(pool, message_id, 1, user as u64, occurred_at),
+        )
+        .await
+        .expect("ineligible message must not wait for a lock")
+        .expect("ineligible message");
+    }
+
+    let writer_pool = pool.clone();
+    let writer = tokio::spawn(async move {
+        record_message(&writer_pool, 9_920_040, 1, eligible as u64, deadline).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_locks
+                 WHERE locktype = 'advisory' AND NOT granted
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND classid = hashtext('core.discord_platform_connections')::OID
+                   AND objid = hashtext('twitch_reassignment')::OID",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("lock probe");
+            if waiting == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("eligible message waits for the identity lock");
+    held.commit().await.expect("release locks");
+    writer
+        .await
+        .expect("writer task")
+        .expect("eligible message");
+
+    let stored: Vec<(i64, i64, i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT message_id, guild_id, user_id, occurred_at
+         FROM activity.twitch_invite_messages",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("stored messages");
+    assert_eq!(stored, vec![(9_920_040, 1, eligible, deadline)]);
+}

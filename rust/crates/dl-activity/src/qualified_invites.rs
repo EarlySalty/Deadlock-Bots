@@ -174,6 +174,32 @@ pub async fn remember_member_event(
     Ok(())
 }
 
+const MESSAGE_MEMBER_CLOSED_PREDICATE: &str =
+    "(m.prior_member OR $3 > m.first_joined_at + INTERVAL '720 hours')";
+const MESSAGE_AUTHOR_OPTED_OUT_PREDICATE: &str =
+    "EXISTS (SELECT 1 FROM core.user_privacy WHERE user_id = $2 AND opted_out = TRUE)";
+
+async fn message_is_permanently_ineligible(
+    pool: &PgPool,
+    guild_id: i64,
+    user_id: i64,
+    occurred_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!(
+        "SELECT EXISTS (
+             SELECT 1 FROM activity.twitch_invite_members m
+             WHERE m.guild_id = $1 AND m.user_id = $2
+             AND ({MESSAGE_MEMBER_CLOSED_PREDICATE} OR {MESSAGE_AUTHOR_OPTED_OUT_PREDICATE})
+         )"
+    );
+    sqlx::query_scalar(&sql)
+        .bind(guild_id)
+        .bind(user_id)
+        .bind(occurred_at)
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn record_message(
     pool: &PgPool,
     message_id: u64,
@@ -185,30 +211,36 @@ pub async fn record_message(
         i64::try_from(id)
             .map_err(|_| sqlx::Error::Protocol("Discord-ID außerhalb von BIGINT".into()))
     };
+    let message_id = convert(message_id)?;
+    let guild_id = convert(guild_id)?;
+    let user_id = convert(user_id)?;
+    if message_is_permanently_ineligible(pool, guild_id, user_id, occurred_at).await? {
+        return Ok(());
+    }
     let mut tx = pool.begin().await?;
     dl_central_db::platform_connections::lock_twitch_identity(&mut tx).await?;
-    dl_central_db::lock_user_privacy(&mut tx, convert(user_id)?).await?;
-    sqlx::query(
-        "INSERT INTO activity.twitch_invite_messages (message_id, guild_id, user_id, occurred_at)
+    dl_central_db::lock_user_privacy(&mut tx, user_id).await?;
+    let sql = format!(
+        "INSERT INTO activity.twitch_invite_messages (guild_id, user_id, occurred_at, message_id)
          SELECT $1, $2, $3, $4
-         WHERE $4 >= (SELECT started_at FROM activity.twitch_invite_tracking)
+         WHERE $3 >= (SELECT started_at FROM activity.twitch_invite_tracking)
          AND NOT EXISTS (
              SELECT 1 FROM activity.twitch_invite_members m
-             WHERE m.guild_id = $2 AND m.user_id = $3 AND (
-                 m.prior_member OR (m.left_at IS NOT NULL AND $4 >= m.left_at)
-                 OR $4 < m.first_joined_at OR $4 > m.first_joined_at + INTERVAL '720 hours'
+             WHERE m.guild_id = $1 AND m.user_id = $2 AND (
+                 {MESSAGE_MEMBER_CLOSED_PREDICATE}
+                 OR (m.left_at IS NOT NULL AND $3 >= m.left_at)
+                 OR $3 < m.first_joined_at
              )
-         ) AND NOT EXISTS (
-             SELECT 1 FROM core.user_privacy WHERE user_id = $3 AND opted_out = TRUE
-         )
-         ON CONFLICT (message_id) DO NOTHING",
-    )
-    .bind(convert(message_id)?)
-    .bind(convert(guild_id)?)
-    .bind(convert(user_id)?)
-    .bind(occurred_at)
-    .execute(&mut *tx)
-    .await?;
+         ) AND NOT {MESSAGE_AUTHOR_OPTED_OUT_PREDICATE}
+         ON CONFLICT (message_id) DO NOTHING"
+    );
+    sqlx::query(&sql)
+        .bind(guild_id)
+        .bind(user_id)
+        .bind(occurred_at)
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
