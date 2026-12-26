@@ -9,6 +9,8 @@ use crate::settings::{read_settings, BUCKETS, SNAPSHOT_RETENTION_PER_BUCKET};
 use crate::util::{coerce_float, coerce_int, now_ts, parse_unix_or_iso, py_round4, unix_to_utc};
 use crate::SharedApp;
 
+const HERO_INSERT_CHUNK: usize = 500;
+
 #[derive(Debug, thiserror::Error)]
 pub enum RefreshError {
     /// Upstream-Probleme (Timeout, 5xx, Netzfehler) — nächster Tick darf es
@@ -245,7 +247,71 @@ async fn prune_snapshots(tx: &mut Transaction<'_, Postgres>, bucket: &str) -> Ti
     Ok(())
 }
 
+async fn insert_snapshot_heroes(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot_id: i64,
+    stats: &[HeroStats],
+) -> TierlistResult<()> {
+    for chunk in stats.chunks(HERO_INSERT_CHUNK) {
+        sqlx::query(
+            r#"
+            INSERT INTO tierlist.tierlist_snapshot_heroes
+                (snapshot_id, hero_id, matches, wins, losses, winrate)
+            SELECT $1::BIGINT, hero.hero_id, hero.matches, hero.wins, hero.losses, hero.winrate
+              FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[], $6::FLOAT8[])
+                AS hero(hero_id, matches, wins, losses, winrate)
+            "#,
+        )
+        .bind(snapshot_id)
+        .bind(chunk.iter().map(|s| s.hero_id).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|s| s.matches).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|s| s.wins).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|s| s.losses).collect::<Vec<_>>())
+        .bind(chunk.iter().map(|s| s.winrate).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn insert_snapshot_bundle(
+    tx: &mut Transaction<'_, Postgres>,
+    bucket: &str,
+    patch_id: &str,
+    patch_unix: i64,
+    fetched_at: i64,
+    stats: &[HeroStats],
+) -> TierlistResult<Value> {
+    let snapshot_ts = allocate_fetched_at(tx, bucket, fetched_at).await?;
+    let patch_at = unix_to_utc(patch_unix)?;
+    let snapshot_at = unix_to_utc(snapshot_ts)?;
+    let row = sqlx::query!(
+        r#"
+        INSERT INTO tierlist.tierlist_snapshots
+            (bucket, patch_id, patch_at, fetched_at)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id
+        "#,
+        bucket,
+        patch_id,
+        patch_at,
+        snapshot_at,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let snapshot_id = row.id;
+    insert_snapshot_heroes(tx, snapshot_id, stats).await?;
+    prune_snapshots(tx, bucket).await?;
+    Ok(json!({
+        "snapshot_id": snapshot_id,
+        "bucket": bucket,
+        "fetched_at": snapshot_ts,
+        "heroes": stats.len(),
+    }))
+}
+
+#[cfg(all(test, feature = "testing"))]
+async fn insert_snapshot_bundle_per_row(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
     patch_id: &str,
@@ -432,5 +498,81 @@ mod tests {
         assert_eq!(stats[0].winrate, 60.0);
         // winrate <= 1.0 wird als Anteil interpretiert und ×100 genommen
         assert_eq!(stats[1].winrate, 55.0);
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod pg_tests {
+    use super::*;
+
+    type StoredHero = (i64, i64, i64, i64, i64, f64);
+
+    fn hero_stats(count: i64) -> Vec<HeroStats> {
+        (0..count)
+            .rev()
+            .map(|hero_id| HeroStats {
+                hero_id,
+                matches: hero_id * 3,
+                wins: hero_id,
+                losses: hero_id * 2,
+                winrate: py_round4(hero_id as f64 / 7.0),
+            })
+            .collect()
+    }
+
+    async fn stored_heroes(pool: &PgPool) -> Result<Vec<StoredHero>, sqlx::Error> {
+        sqlx::query_as(
+            r#"
+            SELECT snapshot_id, hero_id, matches, wins, losses, winrate
+              FROM tierlist.tierlist_snapshot_heroes
+             ORDER BY snapshot_id, hero_id
+            "#,
+        )
+        .fetch_all(pool)
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn chunked_snapshot_insert_matches_per_row_oracle(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let batched_db = dl_central_db::testing::test_pool().await?;
+        let per_row_db = dl_central_db::testing::test_pool().await?;
+        let patch_unix = 1_767_225_600;
+        let fetched_at = patch_unix + 60;
+
+        for count in [501, 500, 0, 501] {
+            let stats = hero_stats(count);
+            let mut batched_tx = batched_db.pool().begin().await?;
+            let batched = insert_snapshot_bundle(
+                &mut batched_tx,
+                "all",
+                "patch",
+                patch_unix,
+                fetched_at,
+                &stats,
+            )
+            .await?;
+            batched_tx.commit().await?;
+
+            let mut per_row_tx = per_row_db.pool().begin().await?;
+            let per_row = insert_snapshot_bundle_per_row(
+                &mut per_row_tx,
+                "all",
+                "patch",
+                patch_unix,
+                fetched_at,
+                &stats,
+            )
+            .await?;
+            per_row_tx.commit().await?;
+
+            assert_eq!(serde_json::to_vec(&batched)?, serde_json::to_vec(&per_row)?);
+        }
+
+        let stored = stored_heroes(batched_db.pool()).await?;
+        assert_eq!(stored.len(), 1502);
+        assert_eq!(stored, stored_heroes(per_row_db.pool()).await?);
+        Ok(())
     }
 }
