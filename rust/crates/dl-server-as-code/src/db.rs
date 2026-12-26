@@ -1,7 +1,11 @@
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::diff::{diff_json, DiffAction, DiffChange, ServerDiff};
 use crate::format;
@@ -12,6 +16,8 @@ use crate::model::{
     PermissionOverwriteSpec, RoleSpec, TargetKind,
 };
 use crate::{bitmask_to_i64, i64_to_bitmask, i64_to_id, id_to_i64, Result, ServerAsCodeError};
+
+pub(crate) const BULK_ROWS: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffPreview {
@@ -40,88 +46,14 @@ pub async fn persist_snapshot_model(
     .fetch_one(&mut *tx)
     .await?;
 
-    for category in model.categories.values() {
-        sqlx::query(
-            "INSERT INTO server_config.live_snapshot_categories
-             (snapshot_id, captured_at, guild_id, category_id, name, position)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(snapshot_id)
-        .bind(captured_at)
-        .bind(id_to_i64(category.guild_id)?)
-        .bind(id_to_i64(category.category_id)?)
-        .bind(&category.name)
-        .bind(category.position)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for channel in model.channels.values() {
-        sqlx::query(
-            "INSERT INTO server_config.live_snapshot_channels
-             (snapshot_id, captured_at, guild_id, channel_id, name, channel_type, topic,
-              position, parent_category_id, nsfw, bitrate, user_limit, rate_limit_per_user,
-              default_auto_archive_duration, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
-        )
-        .bind(snapshot_id)
-        .bind(captured_at)
-        .bind(id_to_i64(channel.guild_id)?)
-        .bind(id_to_i64(channel.channel_id)?)
-        .bind(&channel.name)
-        .bind(channel.kind.as_db())
-        .bind(&channel.topic)
-        .bind(channel.position)
-        .bind(optional_id(channel.parent_category_id)?)
-        .bind(channel.nsfw)
-        .bind(channel.bitrate)
-        .bind(channel.user_limit)
-        .bind(channel.rate_limit_per_user)
-        .bind(channel.default_auto_archive_duration)
-        .bind(&channel.status)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for role in model.roles.values() {
-        sqlx::query(
-            "INSERT INTO server_config.live_snapshot_roles
-             (snapshot_id, captured_at, guild_id, role_id, name, color, hoist, mentionable,
-              managed, permissions_bitmask, position)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-        )
-        .bind(snapshot_id)
-        .bind(captured_at)
-        .bind(id_to_i64(role.guild_id)?)
-        .bind(id_to_i64(role.role_id)?)
-        .bind(&role.name)
-        .bind(role.color)
-        .bind(role.hoist)
-        .bind(role.mentionable)
-        .bind(role.managed)
-        .bind(bitmask_to_i64(role.permissions_bitmask)?)
-        .bind(role.position)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for overwrite in model.overwrites.values() {
-        sqlx::query(
-            "INSERT INTO server_config.live_snapshot_permission_overwrites
-             (snapshot_id, captured_at, guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(snapshot_id)
-        .bind(captured_at)
-        .bind(id_to_i64(overwrite.guild_id)?)
-        .bind(id_to_i64(overwrite.key.channel_id)?)
-        .bind(overwrite.key.target_kind.as_db())
-        .bind(id_to_i64(overwrite.key.target_id)?)
-        .bind(bitmask_to_i64(overwrite.allow_bits)?)
-        .bind(bitmask_to_i64(overwrite.deny_bits)?)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let categories = collect_rows(model.categories.values(), CategoryRow::new)?;
+    insert_snapshot_categories(&mut tx, snapshot_id, captured_at, &categories).await?;
+    let channels = collect_rows(model.channels.values(), ChannelRow::new)?;
+    insert_snapshot_channels(&mut tx, snapshot_id, captured_at, &channels).await?;
+    let roles = collect_rows(model.roles.values(), RoleRow::new)?;
+    insert_snapshot_roles(&mut tx, snapshot_id, captured_at, &roles).await?;
+    let overwrites = collect_rows(model.overwrites.values(), OverwriteRow::new)?;
+    insert_snapshot_overwrites(&mut tx, snapshot_id, captured_at, &overwrites).await?;
 
     tx.commit().await?;
 
@@ -145,21 +77,16 @@ pub async fn persist_desired_model(
     let mut tx = pool.begin().await?;
     let guild_i64 = id_to_i64(model.guild_id)?;
 
-    for category in model.categories.values() {
-        upsert_desired_category(&mut tx, category).await?;
-    }
-    for channel in model.channels.values() {
-        upsert_desired_channel(&mut tx, channel).await?;
-    }
-    for role in model.roles.values() {
-        upsert_desired_role(&mut tx, role).await?;
-    }
-    for overwrite in model.overwrites.values() {
-        upsert_desired_overwrite(&mut tx, overwrite).await?;
-    }
-    for message in model.bot_messages.values() {
-        upsert_desired_bot_message(&mut tx, message).await?;
-    }
+    let categories = collect_rows(model.categories.values(), CategoryRow::new)?;
+    upsert_desired_categories(&mut tx, categories).await?;
+    let channels = collect_rows(model.channels.values(), ChannelRow::new)?;
+    upsert_desired_channels(&mut tx, channels).await?;
+    let roles = collect_rows(model.roles.values(), RoleRow::new)?;
+    upsert_desired_roles(&mut tx, roles).await?;
+    let overwrites = collect_rows(model.overwrites.values(), OverwriteRow::new)?;
+    upsert_desired_overwrites(&mut tx, overwrites).await?;
+    let messages = collect_rows(model.bot_messages.values(), BotMessageRow::new)?;
+    upsert_desired_bot_messages(&mut tx, messages).await?;
 
     delete_absent_desired_rows(&mut tx, model, guild_i64).await?;
     persist_dynamic_namespaces(&mut tx, model.guild_id, dynamic_namespaces).await?;
@@ -173,16 +100,36 @@ pub async fn load_desired_model(pool: &PgPool, guild_id: DiscordId) -> Result<Gu
     let mut model = GuildModel::new(guild_id);
     let guild_i64 = id_to_i64(guild_id)?;
 
-    for row in sqlx::query(
-        "SELECT guild_id, category_id, name, position
-           FROM server_config.desired_categories
-          WHERE guild_id = $1
-          ORDER BY category_id",
-    )
-    .bind(guild_i64)
-    .fetch_all(pool)
-    .await?
-    {
+    let (categories, channels, roles) = tokio::join!(
+        sqlx::query(
+            "SELECT guild_id, category_id, name, position
+               FROM server_config.desired_categories
+              WHERE guild_id = $1
+              ORDER BY category_id",
+        )
+        .bind(guild_i64)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, channel_id, name, channel_type, topic, position, parent_category_id,
+                    nsfw, bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration,
+                    status
+               FROM server_config.desired_channels
+              WHERE guild_id = $1
+              ORDER BY channel_id",
+        )
+        .bind(guild_i64)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, role_id, name, color, hoist, mentionable, managed,
+                    permissions_bitmask, position
+               FROM server_config.desired_roles
+              WHERE guild_id = $1
+              ORDER BY role_id",
+        )
+        .bind(guild_i64)
+        .fetch_all(pool),
+    );
+    for row in categories? {
         let category = CategorySpec {
             guild_id: i64_to_id(row.try_get::<i64, _>("guild_id")?),
             category_id: i64_to_id(row.try_get::<i64, _>("category_id")?),
@@ -192,60 +139,40 @@ pub async fn load_desired_model(pool: &PgPool, guild_id: DiscordId) -> Result<Gu
         model.categories.insert(category.category_id, category);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, name, channel_type, topic, position, parent_category_id,
-                nsfw, bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration, status
-           FROM server_config.desired_channels
-          WHERE guild_id = $1
-          ORDER BY channel_id",
-    )
-    .bind(guild_i64)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in channels? {
         let channel = channel_from_row(&row)?;
         model.channels.insert(channel.channel_id, channel);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, role_id, name, color, hoist, mentionable, managed,
-                permissions_bitmask, position
-           FROM server_config.desired_roles
-          WHERE guild_id = $1
-          ORDER BY role_id",
-    )
-    .bind(guild_i64)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in roles? {
         let role = role_from_row(&row)?;
         model.roles.insert(role.role_id, role);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, target_type, target_id, allow_bits, deny_bits
-           FROM server_config.desired_permission_overwrites
-          WHERE guild_id = $1
-          ORDER BY channel_id, target_type, target_id",
-    )
-    .bind(guild_i64)
-    .fetch_all(pool)
-    .await?
-    {
+    let (overwrites, messages) = tokio::join!(
+        sqlx::query(
+            "SELECT guild_id, channel_id, target_type, target_id, allow_bits, deny_bits
+               FROM server_config.desired_permission_overwrites
+              WHERE guild_id = $1
+              ORDER BY channel_id, target_type, target_id",
+        )
+        .bind(guild_i64)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, channel_id, message_key, message_kind, message_id, expected_hash
+               FROM server_config.desired_bot_messages
+              WHERE guild_id = $1
+              ORDER BY channel_id, message_key",
+        )
+        .bind(guild_i64)
+        .fetch_all(pool),
+    );
+    for row in overwrites? {
         let overwrite = overwrite_from_row(&row)?;
         model.overwrites.insert(overwrite.key.clone(), overwrite);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, message_key, message_kind, message_id, expected_hash
-           FROM server_config.desired_bot_messages
-          WHERE guild_id = $1
-          ORDER BY channel_id, message_key",
-    )
-    .bind(guild_i64)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in messages? {
         let message = BotMessageSpec {
             guild_id: i64_to_id(row.try_get::<i64, _>("guild_id")?),
             channel_id: i64_to_id(row.try_get::<i64, _>("channel_id")?),
@@ -273,16 +200,36 @@ pub async fn load_snapshot_model(pool: &PgPool, snapshot_id: i64) -> Result<Guil
 
     let mut model = GuildModel::new(i64_to_id(guild_id));
 
-    for row in sqlx::query(
-        "SELECT guild_id, category_id, name, position
-           FROM server_config.live_snapshot_categories
-          WHERE snapshot_id = $1
-          ORDER BY category_id",
-    )
-    .bind(snapshot_id)
-    .fetch_all(pool)
-    .await?
-    {
+    let (categories, channels, roles) = tokio::join!(
+        sqlx::query(
+            "SELECT guild_id, category_id, name, position
+               FROM server_config.live_snapshot_categories
+              WHERE snapshot_id = $1
+              ORDER BY category_id",
+        )
+        .bind(snapshot_id)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, channel_id, name, channel_type, topic, position, parent_category_id,
+                    nsfw, bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration,
+                    status
+               FROM server_config.live_snapshot_channels
+              WHERE snapshot_id = $1
+              ORDER BY channel_id",
+        )
+        .bind(snapshot_id)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, role_id, name, color, hoist, mentionable, managed,
+                    permissions_bitmask, position
+               FROM server_config.live_snapshot_roles
+              WHERE snapshot_id = $1
+              ORDER BY role_id",
+        )
+        .bind(snapshot_id)
+        .fetch_all(pool),
+    );
+    for row in categories? {
         let category = CategorySpec {
             guild_id: i64_to_id(row.try_get::<i64, _>("guild_id")?),
             category_id: i64_to_id(row.try_get::<i64, _>("category_id")?),
@@ -292,60 +239,40 @@ pub async fn load_snapshot_model(pool: &PgPool, snapshot_id: i64) -> Result<Guil
         model.categories.insert(category.category_id, category);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, name, channel_type, topic, position, parent_category_id,
-                nsfw, bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration, status
-           FROM server_config.live_snapshot_channels
-          WHERE snapshot_id = $1
-          ORDER BY channel_id",
-    )
-    .bind(snapshot_id)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in channels? {
         let channel = channel_from_row(&row)?;
         model.channels.insert(channel.channel_id, channel);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, role_id, name, color, hoist, mentionable, managed,
-                permissions_bitmask, position
-           FROM server_config.live_snapshot_roles
-          WHERE snapshot_id = $1
-          ORDER BY role_id",
-    )
-    .bind(snapshot_id)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in roles? {
         let role = role_from_row(&row)?;
         model.roles.insert(role.role_id, role);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, target_type, target_id, allow_bits, deny_bits
-           FROM server_config.live_snapshot_permission_overwrites
-          WHERE snapshot_id = $1
-          ORDER BY channel_id, target_type, target_id",
-    )
-    .bind(snapshot_id)
-    .fetch_all(pool)
-    .await?
-    {
+    let (overwrites, messages) = tokio::join!(
+        sqlx::query(
+            "SELECT guild_id, channel_id, target_type, target_id, allow_bits, deny_bits
+               FROM server_config.live_snapshot_permission_overwrites
+              WHERE snapshot_id = $1
+              ORDER BY channel_id, target_type, target_id",
+        )
+        .bind(snapshot_id)
+        .fetch_all(pool),
+        sqlx::query(
+            "SELECT guild_id, channel_id, message_key, message_kind, message_id, observed_hash
+               FROM server_config.live_snapshot_bot_messages
+              WHERE snapshot_id = $1
+              ORDER BY channel_id, message_key",
+        )
+        .bind(snapshot_id)
+        .fetch_all(pool),
+    );
+    for row in overwrites? {
         let overwrite = overwrite_from_row(&row)?;
         model.overwrites.insert(overwrite.key.clone(), overwrite);
     }
 
-    for row in sqlx::query(
-        "SELECT guild_id, channel_id, message_key, message_kind, message_id, observed_hash
-           FROM server_config.live_snapshot_bot_messages
-          WHERE snapshot_id = $1
-          ORDER BY channel_id, message_key",
-    )
-    .bind(snapshot_id)
-    .fetch_all(pool)
-    .await?
-    {
+    for row in messages? {
         let message = BotMessageSpec {
             guild_id: i64_to_id(row.try_get::<i64, _>("guild_id")?),
             channel_id: i64_to_id(row.try_get::<i64, _>("channel_id")?),
@@ -704,7 +631,7 @@ async fn upsert_actual_as_desired(
         }
         ObjectKind::Channel => {
             let spec: ChannelSpec = serde_json::from_value(actual.clone())?;
-            upsert_desired_channel(tx, &spec).await?;
+            upsert_desired_channels(tx, vec![ChannelRow::new(&spec)?]).await?;
         }
         ObjectKind::Role => {
             let spec: RoleSpec = serde_json::from_value(actual.clone())?;
@@ -903,147 +830,466 @@ async fn delete_desired_object(
     Ok(())
 }
 
-async fn upsert_desired_category(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    spec: &CategorySpec,
+fn collect_rows<S, R>(
+    specs: impl IntoIterator<Item = S>,
+    row: impl Fn(S) -> Result<R>,
+) -> Result<Vec<R>> {
+    specs.into_iter().map(row).collect()
+}
+
+pub(crate) fn column<'a, R, V>(rows: &'a [R], value: impl Fn(&'a R) -> V) -> Vec<V> {
+    rows.iter().map(value).collect()
+}
+
+pub(crate) fn last_wins<R, K: Eq + Hash>(rows: Vec<R>, key: impl Fn(&R) -> K) -> Vec<R> {
+    let mut positions = HashMap::with_capacity(rows.len());
+    let mut unique = Vec::with_capacity(rows.len());
+    for row in rows {
+        match positions.entry(key(&row)) {
+            Entry::Occupied(position) => unique[*position.get()] = row,
+            Entry::Vacant(position) => {
+                position.insert(unique.len());
+                unique.push(row);
+            }
+        }
+    }
+    unique
+}
+
+struct CategoryRow<'a> {
+    guild_id: i64,
+    category_id: i64,
+    name: &'a str,
+    position: i32,
+}
+
+impl<'a> CategoryRow<'a> {
+    fn new(spec: &'a CategorySpec) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(spec.guild_id)?,
+            category_id: id_to_i64(spec.category_id)?,
+            name: &spec.name,
+            position: spec.position,
+        })
+    }
+}
+
+struct ChannelRow<'a> {
+    guild_id: i64,
+    channel_id: i64,
+    name: &'a str,
+    channel_type: &'a str,
+    topic: Option<&'a str>,
+    position: i32,
+    parent_category_id: Option<i64>,
+    nsfw: bool,
+    bitrate: Option<i32>,
+    user_limit: Option<i32>,
+    rate_limit_per_user: Option<i32>,
+    default_auto_archive_duration: Option<i32>,
+    status: Option<&'a str>,
+}
+
+impl<'a> ChannelRow<'a> {
+    fn new(spec: &'a ChannelSpec) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(spec.guild_id)?,
+            channel_id: id_to_i64(spec.channel_id)?,
+            name: &spec.name,
+            channel_type: spec.kind.as_db(),
+            topic: spec.topic.as_deref(),
+            position: spec.position,
+            parent_category_id: optional_id(spec.parent_category_id)?,
+            nsfw: spec.nsfw,
+            bitrate: spec.bitrate,
+            user_limit: spec.user_limit,
+            rate_limit_per_user: spec.rate_limit_per_user,
+            default_auto_archive_duration: spec.default_auto_archive_duration,
+            status: spec.status.as_deref(),
+        })
+    }
+}
+
+struct RoleRow<'a> {
+    guild_id: i64,
+    role_id: i64,
+    name: &'a str,
+    color: i32,
+    hoist: bool,
+    mentionable: bool,
+    managed: bool,
+    permissions_bitmask: i64,
+    position: i32,
+}
+
+impl<'a> RoleRow<'a> {
+    fn new(spec: &'a RoleSpec) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(spec.guild_id)?,
+            role_id: id_to_i64(spec.role_id)?,
+            name: &spec.name,
+            color: spec.color,
+            hoist: spec.hoist,
+            mentionable: spec.mentionable,
+            managed: spec.managed,
+            permissions_bitmask: bitmask_to_i64(spec.permissions_bitmask)?,
+            position: spec.position,
+        })
+    }
+}
+
+struct OverwriteRow<'a> {
+    guild_id: i64,
+    channel_id: i64,
+    target_type: &'a str,
+    target_id: i64,
+    allow_bits: i64,
+    deny_bits: i64,
+}
+
+impl<'a> OverwriteRow<'a> {
+    fn new(spec: &'a PermissionOverwriteSpec) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(spec.guild_id)?,
+            channel_id: id_to_i64(spec.key.channel_id)?,
+            target_type: spec.key.target_kind.as_db(),
+            target_id: id_to_i64(spec.key.target_id)?,
+            allow_bits: bitmask_to_i64(spec.allow_bits)?,
+            deny_bits: bitmask_to_i64(spec.deny_bits)?,
+        })
+    }
+}
+
+struct BotMessageRow<'a> {
+    guild_id: i64,
+    channel_id: i64,
+    message_key: &'a str,
+    message_kind: &'a str,
+    message_id: Option<i64>,
+    expected_hash: Option<&'a str>,
+}
+
+impl<'a> BotMessageRow<'a> {
+    fn new(spec: &'a BotMessageSpec) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(spec.guild_id)?,
+            channel_id: id_to_i64(spec.channel_id)?,
+            message_key: &spec.message_key,
+            message_kind: &spec.message_kind,
+            message_id: optional_id(spec.message_id)?,
+            expected_hash: spec.content_hash.as_deref(),
+        })
+    }
+}
+
+async fn insert_snapshot_categories(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot_id: i64,
+    captured_at: DateTime<Utc>,
+    rows: &[CategoryRow<'_>],
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO server_config.desired_categories
-         (guild_id, category_id, name, position)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (guild_id, category_id)
-         DO UPDATE SET name = EXCLUDED.name,
-                       position = EXCLUDED.position,
-                       updated_at = now()",
-    )
-    .bind(id_to_i64(spec.guild_id)?)
-    .bind(id_to_i64(spec.category_id)?)
-    .bind(&spec.name)
-    .bind(spec.position)
-    .execute(&mut **tx)
-    .await?;
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.live_snapshot_categories
+             (snapshot_id, captured_at, guild_id, category_id, name, position)
+             SELECT $1::bigint, $2::timestamptz, input.*
+               FROM UNNEST($3::bigint[], $4::bigint[], $5::text[], $6::integer[])
+                 AS input(guild_id, category_id, name, position)",
+        )
+        .bind(snapshot_id)
+        .bind(captured_at)
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.category_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.position))
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
-async fn upsert_desired_channel(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    spec: &ChannelSpec,
+async fn insert_snapshot_channels(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot_id: i64,
+    captured_at: DateTime<Utc>,
+    rows: &[ChannelRow<'_>],
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO server_config.desired_channels
-         (guild_id, channel_id, name, channel_type, topic, position, parent_category_id,
-          nsfw, bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-         ON CONFLICT (guild_id, channel_id)
-         DO UPDATE SET name = EXCLUDED.name,
-                       channel_type = EXCLUDED.channel_type,
-                       topic = EXCLUDED.topic,
-                       position = EXCLUDED.position,
-                       parent_category_id = EXCLUDED.parent_category_id,
-                       nsfw = EXCLUDED.nsfw,
-                       bitrate = EXCLUDED.bitrate,
-                       user_limit = EXCLUDED.user_limit,
-                       rate_limit_per_user = EXCLUDED.rate_limit_per_user,
-                       default_auto_archive_duration = EXCLUDED.default_auto_archive_duration,
-                       status = EXCLUDED.status,
-                       updated_at = now()",
-    )
-    .bind(id_to_i64(spec.guild_id)?)
-    .bind(id_to_i64(spec.channel_id)?)
-    .bind(&spec.name)
-    .bind(spec.kind.as_db())
-    .bind(&spec.topic)
-    .bind(spec.position)
-    .bind(optional_id(spec.parent_category_id)?)
-    .bind(spec.nsfw)
-    .bind(spec.bitrate)
-    .bind(spec.user_limit)
-    .bind(spec.rate_limit_per_user)
-    .bind(spec.default_auto_archive_duration)
-    .bind(&spec.status)
-    .execute(&mut **tx)
-    .await?;
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.live_snapshot_channels
+             (snapshot_id, captured_at, guild_id, channel_id, name, channel_type, topic, position,
+               parent_category_id, nsfw, bitrate, user_limit, rate_limit_per_user,
+               default_auto_archive_duration, status)
+             SELECT $1::bigint, $2::timestamptz, input.*
+               FROM UNNEST($3::bigint[], $4::bigint[], $5::text[], $6::text[], $7::text[],
+                 $8::integer[], $9::bigint[], $10::boolean[], $11::integer[], $12::integer[],
+                 $13::integer[], $14::integer[], $15::text[])
+                 AS input(guild_id, channel_id, name, channel_type, topic, position,
+                   parent_category_id, nsfw, bitrate, user_limit, rate_limit_per_user,
+                   default_auto_archive_duration, status)",
+        )
+        .bind(snapshot_id)
+        .bind(captured_at)
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.channel_type))
+        .bind(column(rows, |row| row.topic))
+        .bind(column(rows, |row| row.position))
+        .bind(column(rows, |row| row.parent_category_id))
+        .bind(column(rows, |row| row.nsfw))
+        .bind(column(rows, |row| row.bitrate))
+        .bind(column(rows, |row| row.user_limit))
+        .bind(column(rows, |row| row.rate_limit_per_user))
+        .bind(column(rows, |row| row.default_auto_archive_duration))
+        .bind(column(rows, |row| row.status))
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
-async fn upsert_desired_role(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    spec: &RoleSpec,
+async fn insert_snapshot_roles(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot_id: i64,
+    captured_at: DateTime<Utc>,
+    rows: &[RoleRow<'_>],
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO server_config.desired_roles
-         (guild_id, role_id, name, color, hoist, mentionable, managed, permissions_bitmask, position)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (guild_id, role_id)
-         DO UPDATE SET name = EXCLUDED.name,
-                       color = EXCLUDED.color,
-                       hoist = EXCLUDED.hoist,
-                       mentionable = EXCLUDED.mentionable,
-                       managed = EXCLUDED.managed,
-                       permissions_bitmask = EXCLUDED.permissions_bitmask,
-                       position = EXCLUDED.position,
-                       updated_at = now()",
-    )
-    .bind(id_to_i64(spec.guild_id)?)
-    .bind(id_to_i64(spec.role_id)?)
-    .bind(&spec.name)
-    .bind(spec.color)
-    .bind(spec.hoist)
-    .bind(spec.mentionable)
-    .bind(spec.managed)
-    .bind(bitmask_to_i64(spec.permissions_bitmask)?)
-    .bind(spec.position)
-    .execute(&mut **tx)
-    .await?;
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.live_snapshot_roles
+             (snapshot_id, captured_at, guild_id, role_id, name, color, hoist, mentionable,
+               managed, permissions_bitmask, position)
+             SELECT $1::bigint, $2::timestamptz, input.*
+               FROM UNNEST($3::bigint[], $4::bigint[], $5::text[], $6::integer[], $7::boolean[],
+                 $8::boolean[], $9::boolean[], $10::bigint[], $11::integer[])
+                 AS input(guild_id, role_id, name, color, hoist, mentionable, managed,
+                   permissions_bitmask, position)",
+        )
+        .bind(snapshot_id)
+        .bind(captured_at)
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.role_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.color))
+        .bind(column(rows, |row| row.hoist))
+        .bind(column(rows, |row| row.mentionable))
+        .bind(column(rows, |row| row.managed))
+        .bind(column(rows, |row| row.permissions_bitmask))
+        .bind(column(rows, |row| row.position))
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
-async fn upsert_desired_overwrite(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    spec: &PermissionOverwriteSpec,
+async fn insert_snapshot_overwrites(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot_id: i64,
+    captured_at: DateTime<Utc>,
+    rows: &[OverwriteRow<'_>],
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO server_config.desired_permission_overwrites
-         (guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (guild_id, channel_id, target_type, target_id)
-         DO UPDATE SET allow_bits = EXCLUDED.allow_bits,
-                       deny_bits = EXCLUDED.deny_bits,
-                       updated_at = now()",
-    )
-    .bind(id_to_i64(spec.guild_id)?)
-    .bind(id_to_i64(spec.key.channel_id)?)
-    .bind(spec.key.target_kind.as_db())
-    .bind(id_to_i64(spec.key.target_id)?)
-    .bind(bitmask_to_i64(spec.allow_bits)?)
-    .bind(bitmask_to_i64(spec.deny_bits)?)
-    .execute(&mut **tx)
-    .await?;
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.live_snapshot_permission_overwrites
+             (snapshot_id, captured_at, guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)
+             SELECT $1::bigint, $2::timestamptz, input.*
+               FROM UNNEST($3::bigint[], $4::bigint[], $5::text[], $6::bigint[], $7::bigint[],
+                 $8::bigint[])
+                 AS input(guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)",
+        )
+        .bind(snapshot_id)
+        .bind(captured_at)
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.target_type))
+        .bind(column(rows, |row| row.target_id))
+        .bind(column(rows, |row| row.allow_bits))
+        .bind(column(rows, |row| row.deny_bits))
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
-async fn upsert_desired_bot_message(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    spec: &BotMessageSpec,
+async fn upsert_desired_categories(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<CategoryRow<'_>>,
 ) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO server_config.desired_bot_messages
-         (guild_id, channel_id, message_key, message_kind, message_id, expected_hash)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (guild_id, channel_id, message_key)
-         DO UPDATE SET message_kind = EXCLUDED.message_kind,
-                       message_id = EXCLUDED.message_id,
-                       expected_hash = EXCLUDED.expected_hash,
-                       updated_at = now()",
-    )
-    .bind(id_to_i64(spec.guild_id)?)
-    .bind(id_to_i64(spec.channel_id)?)
-    .bind(&spec.message_key)
-    .bind(&spec.message_kind)
-    .bind(optional_id(spec.message_id)?)
-    .bind(&spec.content_hash)
-    .execute(&mut **tx)
-    .await?;
+    let rows = last_wins(rows, |row| (row.guild_id, row.category_id));
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.desired_categories
+             (guild_id, category_id, name, position)
+             SELECT input.*
+               FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::integer[])
+                 AS input(guild_id, category_id, name, position)
+             ON CONFLICT (guild_id, category_id)
+             DO UPDATE SET name = EXCLUDED.name,
+                           position = EXCLUDED.position,
+                           updated_at = now()",
+        )
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.category_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.position))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn upsert_desired_channels(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<ChannelRow<'_>>,
+) -> Result<()> {
+    let rows = last_wins(rows, |row| (row.guild_id, row.channel_id));
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.desired_channels
+             (guild_id, channel_id, name, channel_type, topic, position, parent_category_id, nsfw,
+               bitrate, user_limit, rate_limit_per_user, default_auto_archive_duration, status)
+             SELECT input.*
+               FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[],
+                 $6::integer[], $7::bigint[], $8::boolean[], $9::integer[], $10::integer[],
+                 $11::integer[], $12::integer[], $13::text[])
+                 AS input(guild_id, channel_id, name, channel_type, topic, position,
+                   parent_category_id, nsfw, bitrate, user_limit, rate_limit_per_user,
+                   default_auto_archive_duration, status)
+             ON CONFLICT (guild_id, channel_id)
+             DO UPDATE SET name = EXCLUDED.name,
+                           channel_type = EXCLUDED.channel_type,
+                           topic = EXCLUDED.topic,
+                           position = EXCLUDED.position,
+                           parent_category_id = EXCLUDED.parent_category_id,
+                           nsfw = EXCLUDED.nsfw,
+                           bitrate = EXCLUDED.bitrate,
+                           user_limit = EXCLUDED.user_limit,
+                           rate_limit_per_user = EXCLUDED.rate_limit_per_user,
+                           default_auto_archive_duration = EXCLUDED.default_auto_archive_duration,
+                           status = EXCLUDED.status,
+                           updated_at = now()",
+        )
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.channel_type))
+        .bind(column(rows, |row| row.topic))
+        .bind(column(rows, |row| row.position))
+        .bind(column(rows, |row| row.parent_category_id))
+        .bind(column(rows, |row| row.nsfw))
+        .bind(column(rows, |row| row.bitrate))
+        .bind(column(rows, |row| row.user_limit))
+        .bind(column(rows, |row| row.rate_limit_per_user))
+        .bind(column(rows, |row| row.default_auto_archive_duration))
+        .bind(column(rows, |row| row.status))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn upsert_desired_roles(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<RoleRow<'_>>,
+) -> Result<()> {
+    let rows = last_wins(rows, |row| (row.guild_id, row.role_id));
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.desired_roles
+             (guild_id, role_id, name, color, hoist, mentionable, managed, permissions_bitmask,
+               position)
+             SELECT input.*
+               FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::integer[], $5::boolean[],
+                 $6::boolean[], $7::boolean[], $8::bigint[], $9::integer[])
+                 AS input(guild_id, role_id, name, color, hoist, mentionable, managed,
+                   permissions_bitmask, position)
+             ON CONFLICT (guild_id, role_id)
+             DO UPDATE SET name = EXCLUDED.name,
+                           color = EXCLUDED.color,
+                           hoist = EXCLUDED.hoist,
+                           mentionable = EXCLUDED.mentionable,
+                           managed = EXCLUDED.managed,
+                           permissions_bitmask = EXCLUDED.permissions_bitmask,
+                           position = EXCLUDED.position,
+                           updated_at = now()",
+        )
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.role_id))
+        .bind(column(rows, |row| row.name))
+        .bind(column(rows, |row| row.color))
+        .bind(column(rows, |row| row.hoist))
+        .bind(column(rows, |row| row.mentionable))
+        .bind(column(rows, |row| row.managed))
+        .bind(column(rows, |row| row.permissions_bitmask))
+        .bind(column(rows, |row| row.position))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn upsert_desired_overwrites(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<OverwriteRow<'_>>,
+) -> Result<()> {
+    let rows = last_wins(rows, |row| {
+        (row.guild_id, row.channel_id, row.target_type, row.target_id)
+    });
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.desired_permission_overwrites
+             (guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)
+             SELECT input.*
+               FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::bigint[], $5::bigint[],
+                 $6::bigint[])
+                 AS input(guild_id, channel_id, target_type, target_id, allow_bits, deny_bits)
+             ON CONFLICT (guild_id, channel_id, target_type, target_id)
+             DO UPDATE SET allow_bits = EXCLUDED.allow_bits,
+                           deny_bits = EXCLUDED.deny_bits,
+                           updated_at = now()",
+        )
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.target_type))
+        .bind(column(rows, |row| row.target_id))
+        .bind(column(rows, |row| row.allow_bits))
+        .bind(column(rows, |row| row.deny_bits))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn upsert_desired_bot_messages(
+    tx: &mut Transaction<'_, Postgres>,
+    rows: Vec<BotMessageRow<'_>>,
+) -> Result<()> {
+    let rows = last_wins(rows, |row| (row.guild_id, row.channel_id, row.message_key));
+    for rows in rows.chunks(BULK_ROWS) {
+        sqlx::query(
+            "INSERT INTO server_config.desired_bot_messages
+             (guild_id, channel_id, message_key, message_kind, message_id, expected_hash)
+             SELECT input.*
+               FROM UNNEST($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::bigint[],
+                 $6::text[])
+                 AS input(guild_id, channel_id, message_key, message_kind, message_id,
+                   expected_hash)
+             ON CONFLICT (guild_id, channel_id, message_key)
+             DO UPDATE SET message_kind = EXCLUDED.message_kind,
+                           message_id = EXCLUDED.message_id,
+                           expected_hash = EXCLUDED.expected_hash,
+                           updated_at = now()",
+        )
+        .bind(column(rows, |row| row.guild_id))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.message_key))
+        .bind(column(rows, |row| row.message_kind))
+        .bind(column(rows, |row| row.message_id))
+        .bind(column(rows, |row| row.expected_hash))
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -1159,12 +1405,26 @@ async fn persist_dynamic_namespaces(
     .execute(&mut **tx)
     .await?;
 
-    for namespace in namespaces {
+    let rows = collect_rows(namespaces, |namespace| {
         let (rule_type, rule_json) = namespace_match_to_db(&namespace.match_rule)?;
+        Ok(NamespaceRow {
+            namespace_key: &namespace.namespace_key,
+            system_name: &namespace.system_name,
+            rule_type,
+            rule_json: rule_json.to_string(),
+        })
+    })?;
+    let rows = last_wins(rows, |row| row.namespace_key);
+    for rows in rows.chunks(BULK_ROWS) {
         sqlx::query(
             "INSERT INTO server_config.dynamic_namespaces
              (guild_id, namespace_key, system_name, object_kind, match_rule_type, match_rule, foreign_writer, active)
-             VALUES ($1, $2, $3, 'channel', $4, $5::text::jsonb, $6, true)
+             SELECT $1::bigint, namespace_key, system_name, 'channel', rule_type,
+               rule_json::jsonb, system_name, true
+               FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
+                 WITH ORDINALITY
+                 AS input(namespace_key, system_name, rule_type, rule_json, row_order)
+              ORDER BY row_order
              ON CONFLICT (guild_id, namespace_key)
              DO UPDATE SET system_name = EXCLUDED.system_name,
                            object_kind = EXCLUDED.object_kind,
@@ -1175,15 +1435,49 @@ async fn persist_dynamic_namespaces(
                            updated_at = now()",
         )
         .bind(guild_i64)
-        .bind(&namespace.namespace_key)
-        .bind(&namespace.system_name)
-        .bind(rule_type)
-        .bind(rule_json.to_string())
-        .bind(&namespace.system_name)
+        .bind(column(rows, |row| row.namespace_key))
+        .bind(column(rows, |row| row.system_name))
+        .bind(column(rows, |row| row.rule_type))
+        .bind(column(rows, |row| row.rule_json.as_str()))
         .execute(&mut **tx)
         .await?;
     }
     Ok(())
+}
+
+struct NamespaceRow<'a> {
+    namespace_key: &'a str,
+    system_name: &'a str,
+    rule_type: &'static str,
+    rule_json: String,
+}
+
+struct ExceptionRow<'a> {
+    exception_key: &'a str,
+    exception_type: &'static str,
+    object_kind: &'static str,
+    channel_id: Option<i64>,
+    target_type: Option<&'static str>,
+    target_id: Option<i64>,
+    allow_bits: Option<i64>,
+    deny_bits: Option<i64>,
+    reason: &'a str,
+}
+
+impl<'a> ExceptionRow<'a> {
+    fn new(exception: &'a DocumentedException) -> Result<Self> {
+        Ok(Self {
+            exception_key: &exception.exception_key,
+            exception_type: exception_type(exception),
+            object_kind: exception.object_kind.as_db(),
+            channel_id: optional_id(exception.channel_id)?,
+            target_type: exception.target_kind.map(TargetKind::as_db),
+            target_id: optional_id(exception.target_id)?,
+            allow_bits: optional_bitmask_i64(exception.allow_bits)?,
+            deny_bits: optional_bitmask_i64(exception.deny_bits)?,
+            reason: &exception.reason,
+        })
+    }
 }
 
 async fn persist_documented_exceptions(
@@ -1208,12 +1502,22 @@ async fn persist_documented_exceptions(
     .execute(&mut **tx)
     .await?;
 
-    for exception in exceptions {
+    let rows = last_wins(collect_rows(exceptions, ExceptionRow::new)?, |row| {
+        row.exception_key
+    });
+    for rows in rows.chunks(BULK_ROWS) {
         sqlx::query(
             "INSERT INTO server_config.documented_exceptions
              (guild_id, exception_key, exception_type, object_kind, object_id, channel_id, target_type,
               target_id, allow_bits, deny_bits, reason, active)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true)
+             SELECT $1::bigint, exception_key, exception_type, object_kind, channel_id,
+                    channel_id, target_type, target_id, allow_bits, deny_bits, reason, true
+               FROM UNNEST($2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[],
+                           $7::bigint[], $8::bigint[], $9::bigint[], $10::text[])
+                 WITH ORDINALITY
+                 AS input(exception_key, exception_type, object_kind, channel_id, target_type,
+                          target_id, allow_bits, deny_bits, reason, row_order)
+              ORDER BY row_order
              ON CONFLICT (guild_id, exception_key)
              DO UPDATE SET exception_type = EXCLUDED.exception_type,
                            object_kind = EXCLUDED.object_kind,
@@ -1228,16 +1532,15 @@ async fn persist_documented_exceptions(
                            updated_at = now()",
         )
         .bind(guild_i64)
-        .bind(&exception.exception_key)
-        .bind(exception_type(exception))
-        .bind(exception.object_kind.as_db())
-        .bind(optional_id(exception.channel_id)?)
-        .bind(optional_id(exception.channel_id)?)
-        .bind(exception.target_kind.map(TargetKind::as_db))
-        .bind(optional_id(exception.target_id)?)
-        .bind(optional_bitmask_i64(exception.allow_bits)?)
-        .bind(optional_bitmask_i64(exception.deny_bits)?)
-        .bind(&exception.reason)
+        .bind(column(rows, |row| row.exception_key))
+        .bind(column(rows, |row| row.exception_type))
+        .bind(column(rows, |row| row.object_kind))
+        .bind(column(rows, |row| row.channel_id))
+        .bind(column(rows, |row| row.target_type))
+        .bind(column(rows, |row| row.target_id))
+        .bind(column(rows, |row| row.allow_bits))
+        .bind(column(rows, |row| row.deny_bits))
+        .bind(column(rows, |row| row.reason))
         .execute(&mut **tx)
         .await?;
     }

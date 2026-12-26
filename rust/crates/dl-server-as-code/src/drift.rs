@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 
 use crate::db::{
-    load_desired_model, load_documented_exceptions, load_dynamic_namespaces, load_snapshot_model,
-    persist_diff_preview, DiffPreview,
+    column, last_wins, load_desired_model, load_documented_exceptions, load_dynamic_namespaces,
+    load_snapshot_model, persist_diff_preview, DiffPreview, BULK_ROWS,
 };
 use crate::diff::{diff_json, diff_models, DiffChange, FieldDiff, FilterReason, FilteredDiff};
 use crate::model::{DiscordId, ObjectKind, TargetKind};
@@ -36,8 +36,12 @@ pub async fn detect_and_record_drift(
 ) -> Result<DriftRecord> {
     let actual = load_snapshot_model(pool, snapshot_id).await?;
     let desired = load_desired_model(pool, actual.guild_id).await?;
-    let dynamic_namespaces = load_dynamic_namespaces(pool, actual.guild_id).await?;
-    let documented_exceptions = load_documented_exceptions(pool, actual.guild_id).await?;
+    let (dynamic_namespaces, documented_exceptions) = tokio::join!(
+        load_dynamic_namespaces(pool, actual.guild_id),
+        load_documented_exceptions(pool, actual.guild_id),
+    );
+    let dynamic_namespaces = dynamic_namespaces?;
+    let documented_exceptions = documented_exceptions?;
     let diff = diff_models(
         &desired,
         &actual,
@@ -46,40 +50,18 @@ pub async fn detect_and_record_drift(
     )?;
     let preview = persist_diff_preview(pool, Some(snapshot_id), &diff, detected_by_user_id).await?;
     let whitelist = load_auto_revert_whitelist(pool, actual.guild_id).await?;
-    let mut drift_event_ids = Vec::new();
-    let mut current_fingerprints = BTreeSet::new();
-
+    let mut events = Vec::new();
     for change in &diff.changes {
-        for fingerprint in change_fingerprints(change) {
-            current_fingerprints.insert(fingerprint.clone());
-            drift_event_ids.push(
-                upsert_change_event(
-                    pool,
-                    snapshot_id,
-                    preview.preview_id,
-                    change,
-                    &fingerprint,
-                    &whitelist,
-                )
-                .await?,
-            );
-        }
+        push_change_events(&mut events, change, &whitelist)?;
     }
     for filtered in &diff.filtered {
-        for fingerprint in change_fingerprints(&filtered.change) {
-            current_fingerprints.insert(fingerprint.clone());
-            drift_event_ids.push(
-                upsert_filtered_event(
-                    pool,
-                    snapshot_id,
-                    preview.preview_id,
-                    filtered,
-                    &fingerprint,
-                )
-                .await?,
-            );
-        }
+        push_filtered_events(&mut events, filtered)?;
     }
+    let current_fingerprints = events
+        .iter()
+        .map(|event| event.fingerprint.clone())
+        .collect();
+    let drift_event_ids = upsert_events(pool, snapshot_id, preview.preview_id, events).await?;
     resolve_missing_events(pool, actual.guild_id, &current_fingerprints).await?;
 
     Ok(DriftRecord {
@@ -125,14 +107,43 @@ pub async fn load_auto_revert_whitelist(
         .collect()
 }
 
-async fn upsert_change_event(
-    pool: &PgPool,
-    snapshot_id: i64,
-    preview_id: i64,
+struct DriftEvent {
+    guild_id: i64,
+    fingerprint: String,
+    event_kind: &'static str,
+    severity: &'static str,
+    object_kind: &'static str,
+    object_id: i64,
+    action: String,
+    diff_json: String,
+    filtered_dynamic: bool,
+    documented_exception_id: Option<i64>,
+    auto_revert_eligible: bool,
+}
+
+impl DriftEvent {
+    fn new(change: &DiffChange, fingerprint: String) -> Result<Self> {
+        Ok(Self {
+            guild_id: id_to_i64(change.object.guild_id)?,
+            fingerprint,
+            event_kind: "drift",
+            severity: "warning",
+            object_kind: change.object.kind.as_db(),
+            object_id: id_to_i64(change.object.object_id)?,
+            action: format!("{:?}", change.action).to_lowercase(),
+            diff_json: serde_json::to_string(&diff_json(change))?,
+            filtered_dynamic: false,
+            documented_exception_id: None,
+            auto_revert_eligible: false,
+        })
+    }
+}
+
+fn push_change_events(
+    events: &mut Vec<DriftEvent>,
     change: &DiffChange,
-    fingerprint: &str,
     whitelist: &[AutoRevertRule],
-) -> Result<i64> {
+) -> Result<()> {
     let auto_revert_eligible = whitelist
         .iter()
         .any(|rule| rule_matches_change(rule, change));
@@ -141,135 +152,162 @@ async fn upsert_change_event(
     } else {
         "warning"
     };
-    if let Some(id) = sqlx::query_scalar(
-        "UPDATE server_config.drift_events
-            SET snapshot_id = $2,
-                preview_id = $3,
-                event_kind = 'drift',
-                severity = $4,
-                object_kind = $5,
-                object_id = $6,
-                action = $7,
-                diff_json = $8::text::jsonb,
-                filtered_dynamic = false,
-                documented_exception_id = NULL,
-                auto_revert_eligible = $9,
-                status = 'open',
-                last_seen_at = now()
-          WHERE guild_id = $1
-            AND fingerprint = $10
-            AND resolved_at IS NULL
-          RETURNING drift_event_id",
-    )
-    .bind(id_to_i64(change.object.guild_id)?)
-    .bind(snapshot_id)
-    .bind(preview_id)
-    .bind(severity)
-    .bind(change.object.kind.as_db())
-    .bind(id_to_i64(change.object.object_id)?)
-    .bind(format!("{:?}", change.action).to_lowercase())
-    .bind(serde_json::to_string(&diff_json(change))?)
-    .bind(auto_revert_eligible)
-    .bind(fingerprint)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(id);
+    for fingerprint in change_fingerprints(change) {
+        events.push(DriftEvent {
+            severity,
+            auto_revert_eligible,
+            ..DriftEvent::new(change, fingerprint)?
+        });
     }
-
-    let id = sqlx::query_scalar(
-        "INSERT INTO server_config.drift_events
-         (guild_id, snapshot_id, preview_id, fingerprint, event_kind, severity, object_kind, object_id,
-          action, diff_json, auto_revert_eligible)
-         VALUES ($1, $2, $3, $4, 'drift', $5, $6, $7, $8, $9::text::jsonb, $10)
-         RETURNING drift_event_id",
-    )
-    .bind(id_to_i64(change.object.guild_id)?)
-    .bind(snapshot_id)
-    .bind(preview_id)
-    .bind(fingerprint)
-    .bind(severity)
-    .bind(change.object.kind.as_db())
-    .bind(id_to_i64(change.object.object_id)?)
-    .bind(format!("{:?}", change.action).to_lowercase())
-    .bind(serde_json::to_string(&diff_json(change))?)
-    .bind(auto_revert_eligible)
-    .fetch_one(pool)
-    .await?;
-    Ok(id)
+    Ok(())
 }
 
-async fn upsert_filtered_event(
-    pool: &PgPool,
-    snapshot_id: i64,
-    preview_id: i64,
-    filtered: &FilteredDiff,
-    fingerprint: &str,
-) -> Result<i64> {
+fn push_filtered_events(events: &mut Vec<DriftEvent>, filtered: &FilteredDiff) -> Result<()> {
     let (event_kind, documented_exception_id, filtered_dynamic) = match &filtered.reason {
         FilterReason::DynamicNamespace { .. } => ("filtered_dynamic", None, true),
         FilterReason::DocumentedException { exception_id, .. } => {
             ("documented_exception", *exception_id, false)
         }
     };
-    if let Some(id) = sqlx::query_scalar(
-        "UPDATE server_config.drift_events
-            SET snapshot_id = $2,
-                preview_id = $3,
-                event_kind = $4,
-                severity = 'info',
-                object_kind = $5,
-                object_id = $6,
-                action = $7,
-                diff_json = $8::text::jsonb,
-                filtered_dynamic = $9,
-                documented_exception_id = $10,
-                auto_revert_eligible = false,
+    for fingerprint in change_fingerprints(&filtered.change) {
+        events.push(DriftEvent {
+            event_kind,
+            severity: "info",
+            filtered_dynamic,
+            documented_exception_id,
+            ..DriftEvent::new(&filtered.change, fingerprint)?
+        });
+    }
+    Ok(())
+}
+
+type EventKey = (i64, String);
+
+async fn upsert_events(
+    pool: &PgPool,
+    snapshot_id: i64,
+    preview_id: i64,
+    events: Vec<DriftEvent>,
+) -> Result<Vec<i64>> {
+    let keys: Vec<EventKey> = events
+        .iter()
+        .map(|event| (event.guild_id, event.fingerprint.clone()))
+        .collect();
+    let events = last_wins(events, |event| (event.guild_id, event.fingerprint.clone()));
+    let mut ids: HashMap<EventKey, i64> = HashMap::with_capacity(events.len());
+    for events in events.chunks(BULK_ROWS) {
+        ids.extend(update_open_events(pool, snapshot_id, preview_id, events).await?);
+        let missing: Vec<&DriftEvent> = events
+            .iter()
+            .filter(|event| !ids.contains_key(&(event.guild_id, event.fingerprint.clone())))
+            .collect();
+        if !missing.is_empty() {
+            ids.extend(insert_events(pool, snapshot_id, preview_id, &missing).await?);
+        }
+    }
+    keys.iter()
+        .map(|key| {
+            ids.get(key)
+                .copied()
+                .ok_or_else(|| sqlx::Error::RowNotFound.into())
+        })
+        .collect()
+}
+
+async fn update_open_events(
+    pool: &PgPool,
+    snapshot_id: i64,
+    preview_id: i64,
+    events: &[DriftEvent],
+) -> Result<Vec<(EventKey, i64)>> {
+    let rows = sqlx::query(
+        "UPDATE server_config.drift_events drift
+            SET snapshot_id = $1,
+                preview_id = $2,
+                event_kind = input.event_kind,
+                severity = input.severity,
+                object_kind = input.object_kind,
+                object_id = input.object_id,
+                action = input.action,
+                diff_json = input.diff_json::jsonb,
+                filtered_dynamic = input.filtered_dynamic,
+                documented_exception_id = input.documented_exception_id,
+                auto_revert_eligible = input.auto_revert_eligible,
                 status = 'open',
                 last_seen_at = now()
-          WHERE guild_id = $1
-            AND fingerprint = $11
-            AND resolved_at IS NULL
-          RETURNING drift_event_id",
+           FROM UNNEST($3::bigint[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[],
+                       $9::text[], $10::text[], $11::boolean[], $12::bigint[], $13::boolean[])
+             AS input(guild_id, fingerprint, event_kind, severity, object_kind, object_id,
+                      action, diff_json, filtered_dynamic, documented_exception_id,
+                      auto_revert_eligible)
+          WHERE drift.guild_id = input.guild_id
+            AND drift.fingerprint = input.fingerprint
+            AND drift.resolved_at IS NULL
+          RETURNING drift.guild_id, drift.fingerprint, drift.drift_event_id",
     )
-    .bind(id_to_i64(filtered.change.object.guild_id)?)
     .bind(snapshot_id)
     .bind(preview_id)
-    .bind(event_kind)
-    .bind(filtered.change.object.kind.as_db())
-    .bind(id_to_i64(filtered.change.object.object_id)?)
-    .bind(format!("{:?}", filtered.change.action).to_lowercase())
-    .bind(serde_json::to_string(&diff_json(&filtered.change))?)
-    .bind(filtered_dynamic)
-    .bind(documented_exception_id)
-    .bind(fingerprint)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok(id);
-    }
+    .bind(column(events, |event| event.guild_id))
+    .bind(column(events, |event| event.fingerprint.as_str()))
+    .bind(column(events, |event| event.event_kind))
+    .bind(column(events, |event| event.severity))
+    .bind(column(events, |event| event.object_kind))
+    .bind(column(events, |event| event.object_id))
+    .bind(column(events, |event| event.action.as_str()))
+    .bind(column(events, |event| event.diff_json.as_str()))
+    .bind(column(events, |event| event.filtered_dynamic))
+    .bind(column(events, |event| event.documented_exception_id))
+    .bind(column(events, |event| event.auto_revert_eligible))
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(event_id_from_row).collect()
+}
 
-    let id = sqlx::query_scalar(
+async fn insert_events(
+    pool: &PgPool,
+    snapshot_id: i64,
+    preview_id: i64,
+    events: &[&DriftEvent],
+) -> Result<Vec<(EventKey, i64)>> {
+    let rows = sqlx::query(
         "INSERT INTO server_config.drift_events
          (guild_id, snapshot_id, preview_id, fingerprint, event_kind, severity, object_kind, object_id,
           action, diff_json, filtered_dynamic, documented_exception_id, auto_revert_eligible)
-         VALUES ($1, $2, $3, $4, $5, 'info', $6, $7, $8, $9::text::jsonb, $10, $11, false)
-         RETURNING drift_event_id",
+         SELECT guild_id, $1::bigint, $2::bigint, fingerprint, event_kind, severity, object_kind,
+                object_id, action, diff_json::jsonb, filtered_dynamic, documented_exception_id,
+                auto_revert_eligible
+           FROM UNNEST($3::bigint[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[],
+                       $9::text[], $10::text[], $11::boolean[], $12::bigint[], $13::boolean[])
+             WITH ORDINALITY
+             AS input(guild_id, fingerprint, event_kind, severity, object_kind, object_id,
+                      action, diff_json, filtered_dynamic, documented_exception_id,
+                      auto_revert_eligible, row_order)
+          ORDER BY row_order
+         RETURNING guild_id, fingerprint, drift_event_id",
     )
-    .bind(id_to_i64(filtered.change.object.guild_id)?)
     .bind(snapshot_id)
     .bind(preview_id)
-    .bind(fingerprint)
-    .bind(event_kind)
-    .bind(filtered.change.object.kind.as_db())
-    .bind(id_to_i64(filtered.change.object.object_id)?)
-    .bind(format!("{:?}", filtered.change.action).to_lowercase())
-    .bind(serde_json::to_string(&diff_json(&filtered.change))?)
-    .bind(filtered_dynamic)
-    .bind(documented_exception_id)
-    .fetch_one(pool)
+    .bind(column(events, |event| event.guild_id))
+    .bind(column(events, |event| event.fingerprint.as_str()))
+    .bind(column(events, |event| event.event_kind))
+    .bind(column(events, |event| event.severity))
+    .bind(column(events, |event| event.object_kind))
+    .bind(column(events, |event| event.object_id))
+    .bind(column(events, |event| event.action.as_str()))
+    .bind(column(events, |event| event.diff_json.as_str()))
+    .bind(column(events, |event| event.filtered_dynamic))
+    .bind(column(events, |event| event.documented_exception_id))
+    .bind(column(events, |event| event.auto_revert_eligible))
+    .fetch_all(pool)
     .await?;
-    Ok(id)
+    rows.iter().map(event_id_from_row).collect()
+}
+
+fn event_id_from_row(row: &sqlx::postgres::PgRow) -> Result<(EventKey, i64)> {
+    Ok((
+        (row.try_get("guild_id")?, row.try_get("fingerprint")?),
+        row.try_get("drift_event_id")?,
+    ))
 }
 
 async fn resolve_missing_events(

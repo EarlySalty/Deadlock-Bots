@@ -4,7 +4,8 @@ use serenity::all::Permissions;
 
 use crate::model::{
     BotMessageSpec, CategorySpec, ChannelSpec, DiscordId, DocumentedException, DynamicNamespace,
-    GuildModel, ObjectKind, ObjectRef, OverwriteKey, PermissionOverwriteSpec, RoleSpec, TargetKind,
+    GuildModel, NamespaceMatcher, ObjectKind, ObjectRef, OverwriteKey, PermissionOverwriteSpec,
+    RoleSpec, TargetKind,
 };
 use crate::Result;
 
@@ -117,12 +118,16 @@ pub fn diff_models_with_options(
     let mut changes = Vec::new();
     let mut filtered = Vec::new();
     let mut blocked = Vec::new();
+    let namespace_matchers: Vec<_> = dynamic_namespaces
+        .iter()
+        .map(NamespaceMatcher::new)
+        .collect();
     for change in raw {
         if let Some(reason) = filter_reason(
             &change,
             desired,
             actual,
-            dynamic_namespaces,
+            &namespace_matchers,
             documented_exceptions,
         )? {
             filtered.push(FilteredDiff { change, reason });
@@ -627,13 +632,13 @@ fn filter_reason(
     change: &DiffChange,
     desired: &GuildModel,
     actual: &GuildModel,
-    dynamic_namespaces: &[DynamicNamespace],
+    namespace_matchers: &[NamespaceMatcher<'_>],
     documented_exceptions: &[DocumentedException],
 ) -> Result<Option<FilterReason>> {
     if let Some(reason) = documented_exception_filter(change, documented_exceptions)? {
         return Ok(Some(reason));
     }
-    dynamic_namespace_filter(change, desired, actual, dynamic_namespaces)
+    dynamic_namespace_filter(change, desired, actual, namespace_matchers)
 }
 
 fn effective_rights_block_reason(
@@ -831,7 +836,7 @@ fn dynamic_namespace_filter(
     change: &DiffChange,
     desired: &GuildModel,
     actual: &GuildModel,
-    dynamic_namespaces: &[DynamicNamespace],
+    namespace_matchers: &[NamespaceMatcher<'_>],
 ) -> Result<Option<FilterReason>> {
     let Some(channel_id) = change.object.channel_id else {
         return Ok(None);
@@ -841,10 +846,11 @@ fn dynamic_namespace_filter(
         return Ok(None);
     }
 
-    for namespace in dynamic_namespaces {
-        if namespace.matches_channel(actual, channel_id)?
-            || namespace.matches_channel(desired, channel_id)?
+    for matcher in namespace_matchers {
+        if matcher.matches_channel(actual, channel_id)?
+            || matcher.matches_channel(desired, channel_id)?
         {
+            let namespace = matcher.namespace;
             match change.object.kind {
                 ObjectKind::Channel
                     if matches!(change.action, DiffAction::Create | DiffAction::Delete) => {}

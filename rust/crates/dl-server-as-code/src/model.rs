@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use regex::Regex;
@@ -323,7 +324,29 @@ pub struct DynamicNamespace {
 
 impl DynamicNamespace {
     pub fn matches_channel(&self, model: &GuildModel, channel_id: DiscordId) -> Result<bool> {
-        match &self.match_rule {
+        NamespaceMatcher::new(self).matches_channel(model, channel_id)
+    }
+}
+
+pub(crate) struct NamespaceMatcher<'a> {
+    pub(crate) namespace: &'a DynamicNamespace,
+    regex: OnceCell<Regex>,
+}
+
+impl<'a> NamespaceMatcher<'a> {
+    pub(crate) fn new(namespace: &'a DynamicNamespace) -> Self {
+        Self {
+            namespace,
+            regex: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn matches_channel(
+        &self,
+        model: &GuildModel,
+        channel_id: DiscordId,
+    ) -> Result<bool> {
+        match &self.namespace.match_rule {
             NamespaceMatch::ParentCategory(category_id) => {
                 Ok(model.channel_parent(channel_id) == Some(*category_id))
             }
@@ -331,16 +354,24 @@ impl DynamicNamespace {
                 .channel_name(channel_id)
                 .is_some_and(|name| name.starts_with(prefix))),
             NamespaceMatch::NamePattern(pattern) => {
-                let regex = Regex::new(pattern).map_err(|source| ServerAsCodeError::Regex {
-                    pattern: pattern.clone(),
-                    source,
-                })?;
+                let regex = self.regex(pattern)?;
                 Ok(model
                     .channel_name(channel_id)
                     .is_some_and(|name| regex.is_match(name)))
             }
             NamespaceMatch::ChannelId(matched_id) => Ok(channel_id == *matched_id),
         }
+    }
+
+    fn regex(&self, pattern: &str) -> Result<&Regex> {
+        if let Some(regex) = self.regex.get() {
+            return Ok(regex);
+        }
+        let regex = Regex::new(pattern).map_err(|source| ServerAsCodeError::Regex {
+            pattern: pattern.to_string(),
+            source,
+        })?;
+        Ok(self.regex.get_or_init(|| regex))
     }
 }
 

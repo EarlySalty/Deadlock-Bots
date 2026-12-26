@@ -9,6 +9,7 @@ mod test_database;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -617,13 +618,32 @@ struct Candidate {
 
 #[derive(Debug, Clone, Default)]
 struct KnowledgeBase {
-    chunks: Vec<Chunk>,
-    index: Bm25Index,
+    content: Arc<KnowledgeContent>,
     generation: u64,
     /// Digest of the exact public HTML bytes parsed into this snapshot.
     corpus_digest: String,
-    faq: Vec<faq::Entry>,
     faq_generation: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KnowledgeContent {
+    chunks: Vec<Chunk>,
+    index: Bm25Index,
+    faq: Vec<faq::Entry>,
+}
+
+impl Deref for KnowledgeBase {
+    type Target = KnowledgeContent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.content
+    }
+}
+
+impl DerefMut for KnowledgeBase {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.content)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1932,11 +1952,13 @@ impl KnowledgeBase {
         let index = Bm25Index::new(&chunks);
         let generation = NEXT_KNOWLEDGE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
         Self {
-            chunks,
-            index,
+            content: Arc::new(KnowledgeContent {
+                chunks,
+                index,
+                faq: Vec::new(),
+            }),
             generation,
             corpus_digest: String::new(),
-            faq: Vec::new(),
             faq_generation: None,
         }
     }
