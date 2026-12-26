@@ -42,3 +42,10 @@
 - Own choices: the modal submit no longer forwards to the owner or acknowledges when the answer was not stored; it replies with the existing "Anfrage nicht mehr offen" text.
 - Twin search: every `INSERT` into the two feedback tables goes through these two functions.
 - Proof: 2 new tests red before the fix; `dl-voice` 480 passed, 0 failed; clippy `-p dl-voice -p dl-activity --all-targets --no-deps -D warnings -A clippy::double_must_use -A clippy::result_large_err` exit 0 (both lints hit untouched code with this toolchain).
+
+## Gate round 2: BLOCK (2 medium), fixed
+
+- Modal submit answered every storage error with "Anfrage nicht mehr offen". Now a failed insert asks to retry, a failed status update only logs and the answer is still forwarded (also in the DM reply path), and an unreadable request on the start button asks to retry.
+- `mark_notified` and the `voice_nudge_first_seen` / `voice_nudge_done` writes in `nudge.rs` now lock and check privacy in their own transaction. The remaining nudge-state statements are `UPDATE`s that create no row.
+- Own choice: one new user-facing text, `FEEDBACK_SAVE_FAILED_TEXT`.
+- Proof: `dl-voice` 482 passed, 0 failed; clippy as above exit 0. The 2 new tests for this round were not run red first.

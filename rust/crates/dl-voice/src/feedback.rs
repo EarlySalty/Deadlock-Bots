@@ -27,6 +27,8 @@ pub const MODAL_CUSTOM_ID: &str = "voice_feedback:modal";
 pub const RESPONSE_WINDOW_SECONDS: i64 = 72 * 3600;
 pub const FEEDBACK_CLOSED_TEXT: &str =
     "Diese Feedback-Anfrage ist nicht mehr offen — trotzdem danke!";
+pub const FEEDBACK_SAVE_FAILED_TEXT: &str =
+    "Das hat gerade nicht geklappt. Bitte klick den Button gleich noch einmal.";
 pub const FEEDBACK_BUTTON_LABEL: &str = "Feedback ausfüllen";
 pub const FEEDBACK_ALREADY_RESPONDED_TEXT: &str =
     "Du hast mir dazu schon geantwortet, alles gut. Danke dir!";
@@ -487,7 +489,11 @@ impl VoiceFeedback {
             {
                 return Ok(false);
             }
-            update_feedback_request_status(&self.pool, request_id, "responded").await?;
+            if let Err(err) =
+                update_feedback_request_status(&self.pool, request_id, "responded").await
+            {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Status setzen fehlgeschlagen");
+            }
             Ok::<bool, VoiceDbError>(true)
         }
         .await;
@@ -750,12 +756,13 @@ impl InteractionHandler for FeedbackHandler {
         if interaction.custom_id == START_CUSTOM_ID {
             // Neuester gesendeter Request des klickenden Users
             let user_id = interaction.user_id;
-            let request: Option<(i64, i64, String)> = self
-                .feedback
-                .latest_request_for_button(user_id)
-                .await
-                .ok()
-                .flatten();
+            let request = match self.feedback.latest_request_for_button(user_id).await {
+                Ok(request) => request,
+                Err(err) => {
+                    tracing::warn!(%err, user_id, "VoiceFeedback: Anfrage nicht lesbar");
+                    return BridgeReply::ephemeral_text(FEEDBACK_SAVE_FAILED_TEXT);
+                }
+            };
             let Some((request_id, sent_at_ts, status)) = request else {
                 return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT);
             };
@@ -815,7 +822,11 @@ impl InteractionHandler for FeedbackHandler {
             {
                 return Ok(false);
             }
-            update_feedback_request_status(&self.feedback.pool, request_id, "responded").await?;
+            if let Err(err) =
+                update_feedback_request_status(&self.feedback.pool, request_id, "responded").await
+            {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Status setzen fehlgeschlagen");
+            }
             Ok::<bool, VoiceDbError>(true)
         }
         .await;
@@ -824,7 +835,7 @@ impl InteractionHandler for FeedbackHandler {
             Ok(false) => return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT),
             Err(err) => {
                 tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Modal-Antwort speichern fehlgeschlagen");
-                return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT);
+                return BridgeReply::ephemeral_text(FEEDBACK_SAVE_FAILED_TEXT);
             }
         }
 
@@ -1069,6 +1080,27 @@ mod tests {
             .expect("count");
         assert_eq!(rows, 0);
         assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn speicherfehler_im_modal_meldet_nicht_geschlossen() {
+        let (_dir, feedback, port) = setup().await;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_weg")
+            .execute(&feedback.pool)
+            .await
+            .expect("rename");
+        let handler = FeedbackHandler {
+            feedback: feedback.clone(),
+        };
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("{MODAL_CUSTOM_ID}:1"),
+                user_id: 100,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(reply.content.as_deref(), Some(FEEDBACK_SAVE_FAILED_TEXT));
+        assert!(port.forwards.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]
