@@ -23,7 +23,7 @@ fn hero(id: i64, name: &str, health: i64) -> Value {
 #[tokio::test]
 #[ignore = "requires private migrated CENTRAL_TEST_DSN"]
 async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
-    let db = test_pool().await.unwrap();
+    let db = test_pool().await.expect("test pool");
     let pool = db.pool();
     let heroes = json!([hero(900_001, "Infernus", 830), hero(900_002, "Seven", 700)]);
     let first = json!([
@@ -31,7 +31,9 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
         item(900_101, QUOTED_NAME, 800),
         item(900_100, "Mystic Shot", 1700)
     ]);
-    let summary = ingest_payloads(pool, &first, &heroes).await.unwrap();
+    let summary = ingest_payloads(pool, &first, &heroes)
+        .await
+        .expect("ingest payloads");
     assert_eq!((summary.items.updated, summary.items.unchanged), (3, 0));
     assert_eq!((summary.heroes.updated, summary.heroes.unchanged), (2, 0));
 
@@ -39,12 +41,16 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
         item(900_100, "Mystic Shot", 1700),
         item(900_101, QUOTED_NAME, 900)
     ]);
-    let summary = ingest_payloads(pool, &second, &heroes).await.unwrap();
+    let summary = ingest_payloads(pool, &second, &heroes)
+        .await
+        .expect("ingest payloads");
     assert_eq!((summary.items.updated, summary.items.unchanged), (1, 1));
     assert_eq!((summary.heroes.updated, summary.heroes.unchanged), (0, 2));
 
     let back = json!([item(900_101, QUOTED_NAME, 800)]);
-    let summary = ingest_payloads(pool, &back, &json!([])).await.unwrap();
+    let summary = ingest_payloads(pool, &back, &json!([]))
+        .await
+        .expect("ingest payloads");
     assert_eq!(summary.items.updated, 1);
 
     let states: Vec<(String, String, i64, bool)> = sqlx::query_as(
@@ -59,7 +65,7 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
     )
     .fetch_all(pool)
     .await
-    .unwrap();
+    .expect("read back");
     assert_eq!(
         states,
         [
@@ -72,7 +78,7 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
     )
     .fetch_one(pool)
     .await
-    .unwrap();
+    .expect("read back");
     assert_eq!(snapshots, 4);
 
     let items: Vec<(i64, String, String, i64, bool)> = sqlx::query_as(
@@ -81,7 +87,7 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
     )
     .fetch_all(pool)
     .await
-    .unwrap();
+    .expect("read back");
     assert_eq!(
         items,
         [
@@ -95,7 +101,7 @@ async fn batched_ingest_updates_only_changed_entities_and_links_snapshots() {
     )
     .fetch_all(pool)
     .await
-    .unwrap();
+    .expect("read back");
     assert_eq!(
         heroes,
         [
