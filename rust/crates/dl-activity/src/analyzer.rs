@@ -1051,15 +1051,20 @@ mod tests {
         .await?;
         assert!(!changed);
 
-        let membership: (bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
-            "SELECT prior_member, left_at, current_joined_at
-             FROM activity.twitch_invite_members WHERE guild_id = $1 AND user_id = $2",
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM activity.twitch_invite_members
+                  WHERE guild_id = $1 AND user_id = $2),
+                (SELECT COUNT(*) FROM activity.twitch_invite_member_privacy
+                  WHERE guild_id = $1
+                    AND subject_hash = sha256(convert_to(
+                        'twitch-invites:discord-member-privacy:v1:' || $2::TEXT, 'UTF8')))",
         )
         .bind(guild_id as i64)
         .bind(user_id)
         .fetch_one(pool)
         .await?;
-        assert_eq!(membership, (true, Some(left_at), None));
+        assert_eq!(stored, (0, 1));
         assert_eq!(member_event_count(pool, user_id, "leave").await?, 0);
         Ok(())
     }
