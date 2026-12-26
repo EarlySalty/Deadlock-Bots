@@ -214,7 +214,18 @@ impl TextSessions {
         session: &Session,
     ) -> ActivityDbResult<()> {
         let final_points = session.final_points();
-        let mut co: Vec<u64> = session.co_participants.iter().copied().collect();
+        let co_db_ids: Vec<i64> = session
+            .co_participants
+            .iter()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .collect();
+        let hidden = dl_central_db::hidden_privacy_users(&self.pool, &co_db_ids).await?;
+        let mut co: Vec<u64> = session
+            .co_participants
+            .iter()
+            .copied()
+            .filter(|id| !i64::try_from(*id).is_ok_and(|id| hidden.contains(&id)))
+            .collect();
         co.sort_unstable();
         let co_ids_json = if co.is_empty() {
             None
@@ -232,6 +243,10 @@ impl TextSessions {
         let had_interaction = session.had_interaction;
 
         let mut tx = self.pool.begin().await?;
+        if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user_id).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
         let id = next_text_conversation_id(&mut tx).await?;
         sqlx::query!(
             r#"
@@ -513,6 +528,29 @@ mod tests {
             .await;
         store.flush_all().await;
         assert_eq!(log_count(&store).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn opt_out_vor_dem_schreiben_wird_nicht_persistiert(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_db, store) = mk().await?;
+        store.on_message(1, 10, 100, false, 1000).await;
+        store.on_message(2, 10, 100, false, 1001).await;
+        sqlx::query("INSERT INTO core.user_privacy (user_id, opted_out) VALUES (2, TRUE)")
+            .execute(&store.pool)
+            .await?;
+        store.flush_all().await;
+
+        assert_eq!(log_count(&store).await?, 1);
+        assert_eq!(stats(&store, 2).await?, (0, 0));
+        let co: Option<String> = sqlx::query_scalar(
+            "SELECT co_participant_ids::text FROM activity.text_conversation_log WHERE user_id = 1",
+        )
+        .fetch_one(&store.pool)
+        .await?;
+        assert_eq!(co, None);
         Ok(())
     }
 }
