@@ -33,3 +33,12 @@
 - Deadlock-Steam-Bot `is_user_opted_out` returns a `Result`; the callers checked propagate or match the error. No change needed there for this finding.
 - `deleted_at` with `opted_out = FALSE`: no writer found that produces it (erase sets both, opt-in clears both). Not a bug.
 - `nudge.rs` `has_steam_link` and the kv reads still treat a read error as "none"; not privacy related.
+
+## Gate round 1: BLOCK (1 high), fixed
+
+`finalize` ran `feedback.on_session_end` even when the session write was skipped for an opted-out owner, and the feedback writers had no privacy check, so a new `activity.voice_feedback_requests` row was stored.
+
+- Fix: the request and response inserts in `dl-voice/src/feedback.rs` take `lock_user_privacy_and_is_opted_out` in their own transaction (skip when hidden, error when unreadable). Co-player names are filtered by `hidden_privacy_users`.
+- Own choices: the modal submit no longer forwards to the owner or acknowledges when the answer was not stored; it replies with the existing "Anfrage nicht mehr offen" text.
+- Twin search: every `INSERT` into the two feedback tables goes through these two functions.
+- Proof: 2 new tests red before the fix; `dl-voice` 480 passed, 0 failed; clippy `-p dl-voice -p dl-activity --all-targets --no-deps -D warnings -A clippy::double_must_use -A clippy::result_large_err` exit 0 (both lints hit untouched code with this toolchain).
