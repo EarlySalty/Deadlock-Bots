@@ -16,6 +16,7 @@ use super::auth::{self, Bucket};
 use super::{ApiResult, Fail, Shared, Studio};
 
 pub const CHUNK_MAX: usize = 8 * 1024 * 1024;
+const INLINE_HASH_MAX: usize = 64 * 1024;
 const CHUNK_HASH_HEADER: &str = "x-chunk-sha256";
 const CLIP_EXTENSIONS: [&str; 4] = ["mp4", "mov", "webm", "mkv"];
 const THUMBNAIL_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
@@ -248,12 +249,25 @@ pub async fn status(
     })))
 }
 
-fn chunk_hash_ok(headers: &HeaderMap, body: &[u8]) -> bool {
+async fn chunk_hash(body: &Bytes) -> ApiResult<String> {
+    if body.len() <= INLINE_HASH_MAX {
+        return Ok(hex::encode(Sha256::digest(body)));
+    }
+    let body = body.clone();
+    tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&body)))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Clip Studio: Prüfsumme nicht berechenbar");
+            Fail::internal()
+        })
+}
+
+fn chunk_hash_ok(headers: &HeaderMap, actual: &str) -> bool {
     let expected = headers
         .get(CHUNK_HASH_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    hex::encode(Sha256::digest(body)) == expected.to_ascii_lowercase()
+    actual == expected.to_ascii_lowercase()
 }
 
 pub async fn chunk(
@@ -275,7 +289,7 @@ pub async fn chunk(
     if body.is_empty() || body.len() > CHUNK_MAX {
         return Err(Fail::bad_request("Ungültiger Upload-Abschnitt."));
     }
-    if !chunk_hash_ok(&headers, &body) {
+    if !chunk_hash_ok(&headers, &chunk_hash(&body).await?) {
         return Err(Fail::bad_request(
             "Prüfsumme passt nicht. Der Abschnitt wird erneut gesendet.",
         ));
