@@ -38,7 +38,7 @@ const DM_DESCRIPTION: &str = "Schön, dass du so oft in unseren Voice-Lanes bist
 pub trait NudgePort: Send + Sync {
     /// Ist der User aktuell in irgendeinem Voice-Kanal?
     async fn is_in_voice(&self, guild_id: u64, user_id: u64) -> bool;
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64>;
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
     /// DM senden → (dm_channel_id, message_id).
     async fn send_dm(
         &self,
@@ -220,7 +220,13 @@ impl VoiceNudge {
         // aber vor den Nudge-Frühausstiegen: Rückkehrer HABEN einen Steam-Link.
         self.trigger_voice_return(user_id).await;
 
-        let roles = self.port.member_role_ids(guild_id, user_id).await;
+        let roles = match self.port.member_role_ids(guild_id, user_id).await {
+            Ok(roles) => roles,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Voice-Nudge übersprungen: Rollen nicht abrufbar");
+                return;
+            }
+        };
         if roles.iter().any(|r| EXEMPT_ROLE_IDS.contains(r)) {
             return;
         }
@@ -588,7 +594,15 @@ impl VoiceNudge {
                 "⚠️ Nutzer hat ein Opt-out aktiviert; keine Nudge-DM gesendet.".to_string(),
             );
         }
-        let roles = self.port.member_role_ids(guild_id, target).await;
+        let roles = match self.port.member_role_ids(guild_id, target).await {
+            Ok(roles) => roles,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, target, "Voice-Nudge-Test abgebrochen: Rollen nicht abrufbar");
+                return Some(
+                    "⚠️ Test abgebrochen: Rollen konnten nicht geprüft werden.".to_string(),
+                );
+            }
+        };
         if roles.iter().any(|r| EXEMPT_ROLE_IDS.contains(r)) {
             return Some("ℹ️ Test abgebrochen: Ziel hat eine ausgenommene Rolle.".to_string());
         }
@@ -683,6 +697,7 @@ mod tests {
         logs: StdMutex<Vec<String>>,
         url: Option<String>,
         roles: StdMutex<Vec<u64>>,
+        fail_roles: StdMutex<bool>,
         fail_dm: StdMutex<bool>,
         voice_returns: StdMutex<Vec<u64>>,
     }
@@ -692,8 +707,11 @@ mod tests {
         async fn is_in_voice(&self, _g: u64, _u: u64) -> bool {
             *self.in_voice.lock().expect("lock")
         }
-        async fn member_role_ids(&self, _g: u64, _u: u64) -> Vec<u64> {
-            self.roles.lock().expect("lock").clone()
+        async fn member_role_ids(&self, _g: u64, _u: u64) -> Result<Vec<u64>, String> {
+            if *self.fail_roles.lock().expect("lock") {
+                return Err("role lookup timed out".to_string());
+            }
+            Ok(self.roles.lock().expect("lock").clone())
         }
         async fn send_dm(
             &self,
@@ -753,6 +771,7 @@ mod tests {
             logs: StdMutex::new(Vec::new()),
             url: url.map(str::to_string),
             roles: StdMutex::new(Vec::new()),
+            fail_roles: StdMutex::new(false),
             fail_dm: StdMutex::new(false),
             voice_returns: StdMutex::new(Vec::new()),
         });
@@ -777,6 +796,7 @@ mod tests {
             logs: StdMutex::new(Vec::new()),
             url: url.map(str::to_string),
             roles: StdMutex::new(Vec::new()),
+            fail_roles: StdMutex::new(false),
             fail_dm: StdMutex::new(false),
             voice_returns: StdMutex::new(Vec::new()),
         })
@@ -1303,5 +1323,28 @@ mod tests {
     async fn kein_nudgesend_befehl_ist_none() {
         let (_dir, nudge, _port) = setup(None).await;
         assert!(nudge.nudgesend_reply("hallo welt", 1, 9).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn role_lookup_error_skips_nudge_and_aborts_test() {
+        let (_db, nudge, port) = setup(Some("https://s.test/login")).await;
+        *port.fail_roles.lock().expect("lock") = true;
+
+        nudge
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 400,
+                channel_id: 5,
+            })
+            .await;
+        assert!(nudge.kv(FIRST_SEEN_NS, 400).await.is_none());
+        assert!(port.dms.lock().expect("lock").is_empty());
+
+        let reply = nudge
+            .nudgesend_reply("!nudgesend <@400>", 1, 9)
+            .await
+            .expect("reply");
+        assert!(reply.contains("Rollen"), "reply: {reply}");
+        assert!(port.dms.lock().expect("lock").is_empty());
     }
 }

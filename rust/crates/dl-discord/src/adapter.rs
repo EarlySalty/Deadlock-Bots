@@ -258,7 +258,11 @@ impl DiscordAdapter {
         self.voice_cache_health.snapshot(self.cache(), guild_id)
     }
 
-    pub async fn member_role_ids_or_fetch(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    pub async fn try_member_role_ids_or_fetch(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Result<Vec<u64>, String> {
         let gid = GuildId::new(guild_id);
         let uid = UserId::new(user_id);
         let cached_roles: Vec<u64> = self
@@ -272,11 +276,11 @@ impl DiscordAdapter {
             })
             .unwrap_or_default();
         if !cached_roles.is_empty() {
-            return cached_roles;
+            return Ok(cached_roles);
         }
 
         match self.rest(|http| http.get_member(gid, uid)).await {
-            Ok(member) => member.roles.iter().map(|role_id| role_id.get()).collect(),
+            Ok(member) => Ok(member.roles.iter().map(|role_id| role_id.get()).collect()),
             Err(err) => {
                 tracing::debug!(
                     %err,
@@ -284,9 +288,15 @@ impl DiscordAdapter {
                     user_id,
                     "Discord-Memberrollen per REST-Fallback nicht abrufbar"
                 );
-                Vec::new()
+                Err(err.to_string())
             }
         }
+    }
+
+    pub async fn member_role_ids_or_fetch(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+        self.try_member_role_ids_or_fetch(guild_id, user_id)
+            .await
+            .unwrap_or_default()
     }
 
     fn cache_ready(&self) -> bool {
@@ -1709,6 +1719,8 @@ mod tests {
         let create_ch_res =
             tokio::time::timeout(limit, adapter.create_text_channel(42, "test", None)).await?;
         let resolve_res = tokio::time::timeout(limit, adapter.resolve_user(7)).await?;
+        let roles_res =
+            tokio::time::timeout(limit, adapter.try_member_role_ids_or_fetch(1, 7)).await?;
         let held = adapter.streamer_voice_lock.lock().await;
         let streamer = tokio::time::timeout(limit, adapter.streamer_voice_invite(1, 7, 42)).await?;
         let community = tokio::time::timeout(limit, adapter.community_voice_invite(1, 42)).await?;
@@ -1753,6 +1765,9 @@ mod tests {
             resolve_res.err(),
             Some(PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))
         );
+        assert!(roles_res
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
         for error in [
             edit.err(),
             streamer.err(),

@@ -559,15 +559,15 @@ async fn respond(
         }
     };
 
-    // Followup nach Defer
     if let Some(channel_message) = &reply.channel_message {
-        if let Some(message_id) = send_channel_panel(adapter, channel_id, channel_message).await {
+        let sent = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let Some(message_id) = sent {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
         }
         let confirmation = json!({
-            "content": channel_message.confirmation,
+            "content": channel_message_confirmation_text(sent, &channel_message.confirmation),
             "flags": EPHEMERAL_FLAG,
         });
         if let Err(err) = adapter
@@ -589,9 +589,11 @@ async fn respond(
         }
         Err(err) => {
             tracing::warn!(%err, "Followup fehlgeschlagen");
-            if let Some(fallback) = &reply.fallback {
-                if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
-                    tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
+            if !is_call_timeout(&err) {
+                if let Some(fallback) = &reply.fallback {
+                    if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                        tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
+                    }
                 }
             }
         }
@@ -648,13 +650,32 @@ async fn send_followups(adapter: &DiscordAdapter, token: &str, followups: &[Brid
             continue;
         };
         tracing::warn!(%err, "Folgenachricht fehlgeschlagen");
-        if let Some(fallback) = &followup.fallback {
-            if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
-                tracing::warn!(%fallback_err, "Fallback der Folgenachricht fehlgeschlagen");
+        if !is_call_timeout(&err) {
+            if let Some(fallback) = &followup.fallback {
+                if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                    tracing::warn!(%fallback_err, "Fallback der Folgenachricht fehlgeschlagen");
+                }
             }
         }
         return;
     }
+}
+
+const CHANNEL_PANEL_FAILURE_TEXT: &str = "⚠️ Nachricht konnte nicht im Zielkanal gesendet werden.";
+
+fn channel_message_confirmation_text<'a>(sent: Option<u64>, confirmation: &'a str) -> &'a str {
+    if sent.is_some() {
+        confirmation
+    } else {
+        CHANNEL_PANEL_FAILURE_TEXT
+    }
+}
+
+fn is_call_timeout(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Other(msg) if *msg == crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE
+    )
 }
 
 async fn run_response_hook(reply: &BridgeReply, message_id: u64) {
@@ -689,14 +710,18 @@ async fn send_initial(
         return;
     }
     if let Some(channel_message) = &reply.channel_message {
-        if let Some(message_id) = send_channel_panel(adapter, channel_id, channel_message).await {
+        let sent = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let Some(message_id) = sent {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
         }
         let response = json!({
             "type": CB_MESSAGE,
-            "data": { "content": channel_message.confirmation, "flags": EPHEMERAL_FLAG },
+            "data": {
+                "content": channel_message_confirmation_text(sent, &channel_message.confirmation),
+                "flags": EPHEMERAL_FLAG,
+            },
         });
         if let Err(err) = adapter
             .rest(|http| {
@@ -735,11 +760,13 @@ async fn send_initial(
         }
         Err(err) => {
             tracing::warn!(%err, "Interaction-Response fehlgeschlagen");
-            if let Some(fallback) = &reply.fallback {
-                if let Err(fallback_err) =
-                    create_response(adapter, interaction_id, token, cb, fallback).await
-                {
-                    tracing::warn!(%fallback_err, "Fallback-Interaction-Response fehlgeschlagen");
+            if !is_call_timeout(&err) {
+                if let Some(fallback) = &reply.fallback {
+                    if let Err(fallback_err) =
+                        create_response(adapter, interaction_id, token, cb, fallback).await
+                    {
+                        tracing::warn!(%fallback_err, "Fallback-Interaction-Response fehlgeschlagen");
+                    }
                 }
             }
         }
@@ -1198,5 +1225,21 @@ mod tests {
         assert_eq!(completed.0, 7);
         assert!(completed.1.is_err(), "Defer muss als Timeout enden");
         assert!(handler_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn channel_panel_failure_does_not_confirm_success() {
+        assert_eq!(
+            channel_message_confirmation_text(Some(99), "Gesendet"),
+            "Gesendet"
+        );
+        assert_eq!(
+            channel_message_confirmation_text(None, "Gesendet"),
+            CHANNEL_PANEL_FAILURE_TEXT
+        );
+        assert!(is_call_timeout(&serenity::Error::Other(
+            crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE
+        )));
+        assert!(!is_call_timeout(&serenity::Error::Other("other")));
     }
 }

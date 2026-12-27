@@ -4076,7 +4076,7 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         dl_voice::nudge::NudgePort::is_in_voice(&self.inner, guild_id, user_id).await
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         dl_voice::nudge::NudgePort::member_role_ids(&self.inner, guild_id, user_id).await
     }
 
@@ -4401,7 +4401,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_bounded(channel_id, &body).await
+        self.adapter.send_raw_public(channel_id, &body).await
     }
 
     async fn set_channel_read_only(
@@ -11619,9 +11619,9 @@ mod tests {
         let roles = tokio::time::timeout(guard, glue.role_member_ids(7, 9))
             .await
             .expect("role_member_ids finished within guard");
-        let send = tokio::time::timeout(guard, glue.send_channel_v2(42, body.clone()))
+        let send = tokio::time::timeout(guard, glue.send_channel_text(42, "ping"))
             .await
-            .expect("send_channel_v2 finished within guard");
+            .expect("send_channel_text finished within guard");
         let edit = tokio::time::timeout(guard, glue.edit_channel_v2(42, 55, body))
             .await
             .expect("edit_channel_v2 finished within guard");
