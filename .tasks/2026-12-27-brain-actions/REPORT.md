@@ -64,6 +64,15 @@ New text, **still to be approved by the user**:
 
 > Ich habe gerade keine Antwort bekommen. Frag bitte gleich noch einmal. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.
 
+Changed text, **also still to be approved by the user**. The Concierge sends it when an answer
+was delivered but saving it failed. Only the last sentence is new, taken over from the text above:
+
+> Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.
+
+The same constant is also sent when a control reply (such as the opt-out confirmation) could
+not be delivered, and when a direct question fails on the database before Brain is asked. The
+new sentence is not needed there, but does no harm.
+
 - `dl-brain` decides. `BrainError::OutcomeUnknown` and `BrainOutcome::OutcomeUnknown` are the
   one variant; the publish flow uses the same one with its own texts.
 - `request_sent.rs` holds a marker that is set directly before the client call, only with an
@@ -79,6 +88,22 @@ New text, **still to be approved by the user**:
 | 400, 401, 403, 413, 429, connection refused, request invalid before sending | as before |
 | Complete reply that names a failure (provider, budget, task failed) | as before |
 | Any of these without identity | as before |
+
+Every text that claims an abort, invites a repeat or can follow such a request:
+
+| Text | State | Reason |
+|---|---|---|
+| `BRAIN_OUTCOME_UNKNOWN_TEXT` (dl-brain) | fixed | asks to look first |
+| `ANSWER_UNCERTAIN_TEXT` (Concierge) | fixed | follows a delivered answer whose commit failed; asks to look first |
+| `BRAIN_UNAVAILABLE_TEXT`, `BRAIN_TIMEOUT_TEXT` and their Concierge versions | exempt | only when nothing was sent, Brain refused, a complete reply names the failure, or there was no identity |
+| `BRAIN_NO_ANSWER_TEXT` and its Concierge version | exempt | complete reply without a receipt; asks for a more precise question |
+| `BRAIN_DAILY_LIMIT_TEXT` and its Concierge version, `BRAIN_OPTED_OUT_TEXT` | exempt | decided before sending |
+| `FAQ_MESSAGE_ERROR_TEXT` | exempt | both uses are database errors before Brain is asked; errors after the answer no longer reach it |
+| `FAQ_MESSAGE_UNCERTAIN_TEXT` | exempt, see open points | can follow an answer, but claims no abort and invites no repeat; it sends the member to a ticket |
+| `FAQ_SESSION_*`, `FAQ_CLOSE_ERROR_TEXT`, `FAQ_TIMEOUT_PENDING_TEXT` | exempt | opening and closing the chat, no question to Brain |
+| `OPTOUT_PERSIST_ERROR_TEXT`, `FORGET_PERSIST_ERROR_TEXT`, `STECKBRIEF_*`, `PATE_*` | exempt | control words and buttons, no request with identity |
+| `BRAIN_PUBLISH_NOT_SENT` and the other publish texts (modglue) | exempt | typed publish flow without message identity; own text for an unconfirmed result |
+| Failed delivery on the direct routes (modglue) | exempt | sends no text, only the reaction |
 
 Other round 1 fixes:
 
@@ -129,7 +154,7 @@ Edge values of the new fields:
 Read of the diff against the defect classes: F5 one decision for all routes; F8 no retry added;
 F14 tests show the guard both blocking and letting through; F18 Brain reads the field unchanged,
 the coaching check uses the raw Discord right as before; H15 see the failed fetch under "Own
-decisions"; H16 the length limit cuts turns but keeps the mark; H17 one new user text since round 1, see
+decisions"; H16 the length limit cuts turns but keeps the mark; H17 one new and one changed user text since round 1, see
 "Lost answers".
 
 ## Receipt
@@ -176,10 +201,10 @@ unchanged. Without that citation the code path is the previous one.
   action, but that is an instruction to the model, not a technical barrier.
 - An administrator who copies a member's text by hand sends it as an own message. The bot
   cannot tell the difference.
-- The new text for a lost answer waits for the user's approval.
-- If saving fails after a Concierge or FAQ answer was already delivered, the existing second
-  message still follows ("Frag später einfach nochmal nach" in the Concierge). It is untouched,
-  because the answer with its receipt stands right above it.
+- Two texts wait for the user's approval: the new one for a lost answer and the changed one for
+  an answer that was delivered but not saved (both under "Lost answers").
+- `FAQ_MESSAGE_UNCERTAIN_TEXT` tells the member not to rely on an answer that may already show a
+  valid receipt. It invites no repeat, so it was left unchanged.
 - `!brain` and `/brain` do not add emoji to a receipt, by design.
 - Nothing goes out from this change alone: Brain offers actions only with
   `engine.core.discord_actions`, which is not set live.
@@ -190,6 +215,8 @@ unchanged. Without that citation the code path is the previous one.
 - Round 1, on `35fabda00`: tests of `dl-brain`, `dl-community` (feature `testing`) and
   `dl-bot`, the last two with a throwaway database: 58, 726 and 625 passed, 0 failed, 52
   ignored (40 of them need their own database variable).
+- After the changed Concierge text, on `e64f629ba`: `dl-brain` 58 and `dl-community` 727 passed,
+  0 failed, 40 ignored. `dl-bot` was not rerun; no code in it uses that text.
 - The class tests were seen failing. Each defect was put back into the working tree, the suite
   was run on the build machine, and the fix was restored. These failed, and nothing else did:
 
@@ -198,11 +225,10 @@ unchanged. Without that citation the code path is the previous one.
 | Unknown outcome | `a_lost_answer_is_unknown_only_for_a_request_with_identity`, `an_outer_deadline_knows_whether_the_request_left_with_identity`, `every_route_reports_a_lost_answer_as_unknown` (stops at the first route), `a_lost_faq_answer_never_invites_a_blind_repeat`, `a_lost_concierge_answer_never_invites_a_blind_repeat` |
 | Answer lost by a later step | `faq_antwort_bleibt_bei_speicherfehler_erhalten` (before, this test demanded the error text) |
 | Graphic links lost | `graphic_links_stay_above_a_receipt_with_and_without_an_answer`, `a_long_question_heading_never_cuts_the_graphic_link` |
+| Reply Brain held back | `a_reply_brain_held_back_is_unknown_and_a_refused_task_is_not` |
+| FAQ chat closed while Brain answers | `faq_answer_survives_a_chat_closed_while_brain_answers`; the defect dropped every unstored answer, so `faq_antwort_bleibt_bei_speicherfehler_erhalten` and the opt-out and erasure tests (`optout_waehrend_…`, `erasure_waehrend_faq_retrieval_wartet_nicht_und_speichert_den_turn_nicht`) failed with it |
 | Stored origin | `a_turn_keeps_the_origin_that_was_sent_when_its_history_expires` |
 
-- Green, but not checked against the old code: the reply Brain held back
-  (`a_reply_brain_held_back_is_unknown_and_a_refused_task_is_not`) and the FAQ chat closed
-  while Brain answers (`faq_answer_survives_a_chat_closed_while_brain_answers`).
 - `cargo fmt --check` for the three crates, `git diff --check` and gitleaks: clean.
 - `cargo clippy --all-targets` with `testing`, without `-D warnings`: exit 0. The only warning
   in files of this branch is about code generated by the `async_trait` macro (`double_must_use`),
