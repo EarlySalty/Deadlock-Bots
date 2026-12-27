@@ -816,7 +816,7 @@ pub fn spawn_restore(
 // ── Klick-Handler ──────────────────────────────────────────────────────────
 
 pub struct TrackingClickHandler {
-    pub client: Arc<TwitchApiClient>,
+    pub client: Option<Arc<TwitchApiClient>>,
     pub registry: Arc<TrackingRegistry>,
 }
 
@@ -827,7 +827,15 @@ impl InteractionHandler for TrackingClickHandler {
         // (robuster als Python, das nur registrierte Views kennt).
         let mut announcement = self.registry.get(&interaction.custom_id).await;
         if announcement.is_none() {
-            match self.client.active_announcements().await {
+            let Some(client) = &self.client else {
+                tracing::error!(
+                    custom_id = %interaction.custom_id,
+                    result = "not_configured",
+                    "Twitch-Live-Klick ohne Twitch-API-Client"
+                );
+                return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
+            };
+            match client.active_announcements().await {
                 Ok(fresh) => {
                     self.registry.replace_all(fresh).await;
                     announcement = self.registry.get(&interaction.custom_id).await;
@@ -862,10 +870,13 @@ impl InteractionHandler for TrackingClickHandler {
             announcement.channel_id
         };
         let message_id = interaction.message_id.unwrap_or(announcement.message_id);
-        if channel_id > 0 && message_id > 0 {
+        if let Some(client) = self
+            .client
+            .as_ref()
+            .filter(|_| channel_id > 0 && message_id > 0)
+        {
             let idempotency_key = format!("twitch-live-click-{}", interaction.interaction_id);
-            if let Err(err) = self
-                .client
+            if let Err(err) = client
                 .record_link_click(
                     &announcement,
                     interaction.user_id,
@@ -1355,7 +1366,7 @@ impl InteractionHandler for CrewBanHandler {
 
 pub fn register(
     router: &mut InteractionRouter,
-    client: Arc<TwitchApiClient>,
+    client: Option<Arc<TwitchApiClient>>,
     registry: Arc<TrackingRegistry>,
 ) {
     router.on_prefix(
@@ -1893,7 +1904,10 @@ mod tests {
             .replace_all(client.active_announcements().await.expect("announcements"))
             .await;
 
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:dragskope:tok123".to_string(),
@@ -2722,11 +2736,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routers_resolve_spam_learning_and_crew_ban_without_twitch_client() {
+    async fn every_card_button_answers_without_twitch_client() {
         let mut router = InteractionRouter::new();
         let adapter = DiscordAdapter::new("synthetic-unused-token");
         register_spam_learning(&mut router, None, adapter.clone());
         register_crew_ban(&mut router, None, adapter, Some(42));
+        register(&mut router, None, TrackingRegistry::new());
+        crate::matcher::register(&mut router, None);
 
         let spam = router
             .resolve_component("spam-learning:correct:spam:1")
@@ -2743,13 +2759,37 @@ mod tests {
             .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
             .await;
         assert_eq!(ban_reply.content.as_deref(), Some(MSG_NOT_CONFIGURED));
+
+        for custom_id in [
+            "twitch-live:dragskope:tok123",
+            "slm:link:token",
+            "slm:reject:token",
+            "slm:manual:dragskope",
+            "slm:manual_submit:dragskope",
+        ] {
+            let reply = router
+                .resolve_component(custom_id)
+                .expect(custom_id)
+                .handle(BridgeInteraction {
+                    author_can_manage_roles: true,
+                    ..spam_mod_click(custom_id)
+                })
+                .await;
+            assert!(reply.ephemeral, "{custom_id}");
+            assert!(reply.modal.is_none(), "{custom_id}");
+            assert_eq!(
+                reply.content.as_deref(),
+                Some(MSG_NOT_CONFIGURED),
+                "{custom_id}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn tracking_click_reports_load_error_instead_of_inactive_when_refresh_fails() {
         let client = TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
         let handler = TrackingClickHandler {
-            client,
+            client: Some(client),
             registry: TrackingRegistry::new(),
         };
         let reply = handler
@@ -2792,7 +2832,10 @@ mod tests {
             mock_twitch_bot(announcement_json(), json!({"ok": true})).await;
         let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
         let registry = TrackingRegistry::new(); // leer!
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:dragskope:tok123".to_string(),
@@ -2813,7 +2856,7 @@ mod tests {
         let (url, _received, server) = mock_twitch_bot(json!([]), json!({"ok": true})).await;
         let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
         let handler = TrackingClickHandler {
-            client,
+            client: Some(client),
             registry: TrackingRegistry::new(),
         };
         let reply = handler
@@ -2851,7 +2894,10 @@ mod tests {
                 message_id: 2,
             })
             .await;
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:bad:tok".to_string(),

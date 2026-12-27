@@ -924,15 +924,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         adapter.clone(),
         owner_id,
     );
+    dl_bridges::twitch::register(&mut router, twitch_client.clone(), twitch_registry.clone());
     let matcher = match &twitch_client {
         Some(twitch_client) => {
-            dl_bridges::twitch::register(
-                &mut router,
-                twitch_client.clone(),
-                twitch_registry.clone(),
-            );
-            // Streamer-Link-Matcher (Review-Buttons immer registrieren —
-            // offene Vorschläge überleben Neustarts über den State-File)
             let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
             let glue = Arc::new(dl_bridges::glue::AdapterGlue {
                 adapter: adapter.clone(),
@@ -974,7 +968,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 glue,
                 scorer,
             );
-            dl_bridges::matcher::register(&mut router, matcher.clone());
             Some(matcher)
         }
         None => {
@@ -982,6 +975,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             None
         }
     };
+    dl_bridges::matcher::register(&mut router, matcher.clone());
 
     // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
     // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
