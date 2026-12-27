@@ -2819,6 +2819,7 @@ mod tests {
             (Lost::Status(400), false),
             (Lost::Status(401), false),
             (Lost::Status(403), false),
+            (Lost::Status(413), false),
             (Lost::Status(429), false),
         ] {
             let timeout = match lost {

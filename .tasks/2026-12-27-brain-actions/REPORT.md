@@ -74,9 +74,9 @@ New text, **still to be approved by the user**:
 
 | What happened to a request with identity | Text |
 |---|---|
-| Deadline after sending, connection lost, any 5xx, unreadable or foreign response | new text |
+| Deadline after sending, connection lost, any 5xx or other unexpected status, unreadable or foreign response | new text |
 | Brain held its finished reply back (`output_rejected`) | new text |
-| 400, 401, 403, 413, 415, 429, connection refused, request invalid before sending | as before |
+| 400, 401, 403, 413, 429, connection refused, request invalid before sending | as before |
 | Complete reply that names a failure (provider, budget, task failed) | as before |
 | Any of these without identity | as before |
 
@@ -129,7 +129,8 @@ Edge values of the new fields:
 Read of the diff against the defect classes: F5 one decision for all routes; F8 no retry added;
 F14 tests show the guard both blocking and letting through; F18 Brain reads the field unchanged,
 the coaching check uses the raw Discord right as before; H15 see the failed fetch under "Own
-decisions"; H16 the length limit cuts turns but keeps the mark; H17 no new user text.
+decisions"; H16 the length limit cuts turns but keeps the mark; H17 one new user text since round 1, see
+"Lost answers".
 
 ## Receipt
 
@@ -161,6 +162,8 @@ unchanged. Without that citation the code path is the previous one.
 - The slash command uses the interaction id. Brain uses the id only as key and origin.
 - Implicit follow-ups count as own messages to the bot.
 - A request that hangs while connecting counts as sent, because the bot cannot prove otherwise.
+- After an unknown outcome the dialog goes on as after any other failure notice: the notice is
+  stored as the bot's turn, now also for an implicit follow-up because it gets a visible reply.
 - A complete but empty answer without a receipt stays the normal "no answer" notice.
 - A FAQ answer is still delivered when the member closed the chat while Brain was working.
 - Without the marker citation nothing is treated as a receipt, even if the text looks like one.
@@ -210,4 +213,4 @@ unchanged. Without that citation the code path is the previous one.
 - `rustfmt` also reformatted three older places in `concierge.rs`; without them the format
   check of that crate is red.
 
-WIRKUNGSPRUEFUNG[WP-1]: 1 Befund (proaktive Guide-Antwort, siehe oben) | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft (Antwort, Konversation, Veröffentlichung) | Außenwirkung: 0 neue Sendestellen, 0 im Inventar, Admin-Prüfung fail-closed, 0/0 Jobs mit Launch-Anker
+WIRKUNGSPRUEFUNG[WP-1]: 1 Befund (proaktive Guide-Antwort, siehe oben) | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft (Antwort, Konversation, Veröffentlichung) | Außenwirkung: 0 neue Sendestellen, aber implizite Anschlussfragen melden jetzt einen unbekannten Ausgang statt zu schweigen, 0 im Inventar, Admin-Prüfung fail-closed, 0/0 Jobs mit Launch-Anker
