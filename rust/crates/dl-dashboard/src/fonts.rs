@@ -16,6 +16,7 @@ pub async fn serve(Path(name): Path<String>) -> Response {
         "barlow-condensed-bold.ttf" => font!("font/ttf", "barlow-condensed-bold.ttf"),
         "manrope-latin.woff2" => font!("font/woff2", "manrope-latin.woff2"),
         "manrope-latin-ext.woff2" => font!("font/woff2", "manrope-latin-ext.woff2"),
+        "skranji-bold.ttf" => font!("font/ttf", "skranji-bold.ttf"),
         "sora-latin.woff2" => font!("font/woff2", "sora-latin.woff2"),
         "sora-latin-ext.woff2" => font!("font/woff2", "sora-latin-ext.woff2"),
         _ => return StatusCode::NOT_FOUND.into_response(),

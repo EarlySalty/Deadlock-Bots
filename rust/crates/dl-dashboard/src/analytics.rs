@@ -43,7 +43,110 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
     }
 }
 
+const OVERVIEW_VOICE_DAYS: i64 = 14;
+
 // ── /api/member-events ──────────────────────────────────────────────────────
+
+pub(crate) async fn load_member_events(
+    pool: &PgPool,
+    guild: Option<i64>,
+    event_filter: Option<&str>,
+    limit: i64,
+) -> DashboardDbResult<Value> {
+    let rows = sqlx::query!(
+            r#"
+            SELECT id, user_id, guild_id, event_type,
+                   to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "timestamp?",
+                   display_name,
+                   to_char(account_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "account_created_at?",
+                   join_position,
+                   metadata::text AS "metadata?"
+              FROM activity.member_events
+             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+               AND ($2::TEXT IS NULL OR event_type = $2)
+             ORDER BY occurred_at DESC NULLS LAST
+             LIMIT $3
+            "#,
+            guild,
+            event_filter,
+            limit,
+        )
+        .fetch_all(pool)
+        .await?;
+    let events: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "user_id": discord_id_json(row.user_id),
+                "guild_id": discord_id_json(row.guild_id),
+                "event_type": row.event_type,
+                "timestamp": row.timestamp,
+                "display_name": row.display_name,
+                "account_created_at": row.account_created_at,
+                "join_position": row.join_position,
+                "metadata": row.metadata,
+            })
+        })
+        .collect();
+
+    let count_rows = sqlx::query!(
+        r#"
+            SELECT event_type, COUNT(*) AS "count!"
+              FROM activity.member_events
+             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+               AND ($2::TEXT IS NULL OR event_type = $2)
+             GROUP BY event_type
+             ORDER BY COUNT(*) DESC
+            "#,
+        guild,
+        event_filter,
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut counts = Map::new();
+    for row in count_rows {
+        counts.insert(row.event_type, json!(row.count));
+    }
+
+    let cutoff = Utc::now() - Duration::days(7);
+    let recent_joins = sqlx::query_scalar!(
+        r#"
+            SELECT COUNT(*) AS "count!"
+              FROM activity.member_events
+             WHERE event_type = 'join'
+               AND occurred_at >= $2
+               AND ($1::BIGINT IS NULL OR guild_id = $1)
+            "#,
+        guild,
+        cutoff,
+    )
+    .fetch_one(pool)
+    .await?;
+    let recent_leaves = sqlx::query_scalar!(
+        r#"
+            SELECT COUNT(*) AS "count!"
+              FROM activity.member_events
+             WHERE event_type = 'leave'
+               AND occurred_at >= $2
+               AND ($1::BIGINT IS NULL OR guild_id = $1)
+            "#,
+        guild,
+        cutoff,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok(json!({
+        "events": events,
+        "summary": {
+            "total_events": events.len(),
+            "event_counts": counts,
+            "recent_joins_7d": recent_joins,
+            "recent_leaves_7d": recent_leaves,
+        },
+    }))
+}
 
 pub async fn member_events(
     State(app): State<DashboardApp>,
@@ -66,102 +169,7 @@ pub async fn member_events(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let result: DashboardDbResult<Value> = async {
-        let rows = sqlx::query!(
-            r#"
-            SELECT id, user_id, guild_id, event_type,
-                   to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "timestamp?",
-                   display_name,
-                   to_char(account_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "account_created_at?",
-                   join_position,
-                   metadata::text AS "metadata?"
-              FROM activity.member_events
-             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-               AND ($2::TEXT IS NULL OR event_type = $2)
-             ORDER BY occurred_at DESC NULLS LAST
-             LIMIT $3
-            "#,
-            guild,
-            event_filter.as_deref(),
-            limit,
-        )
-        .fetch_all(app.pool())
-        .await?;
-        let events: Vec<Value> = rows
-            .into_iter()
-            .map(|row| {
-                json!({
-                    "id": row.id,
-                    "user_id": discord_id_json(row.user_id),
-                    "guild_id": discord_id_json(row.guild_id),
-                    "event_type": row.event_type,
-                    "timestamp": row.timestamp,
-                    "display_name": row.display_name,
-                    "account_created_at": row.account_created_at,
-                    "join_position": row.join_position,
-                    "metadata": row.metadata,
-                })
-            })
-            .collect();
-
-        let count_rows = sqlx::query!(
-            r#"
-            SELECT event_type, COUNT(*) AS "count!"
-              FROM activity.member_events
-             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-               AND ($2::TEXT IS NULL OR event_type = $2)
-             GROUP BY event_type
-             ORDER BY COUNT(*) DESC
-            "#,
-            guild,
-            event_filter.as_deref(),
-        )
-        .fetch_all(app.pool())
-        .await?;
-        let mut counts = Map::new();
-        for row in count_rows {
-            counts.insert(row.event_type, json!(row.count));
-        }
-
-        let cutoff = Utc::now() - Duration::days(7);
-        let recent_joins = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*) AS "count!"
-              FROM activity.member_events
-             WHERE event_type = 'join'
-               AND occurred_at >= $2
-               AND ($1::BIGINT IS NULL OR guild_id = $1)
-            "#,
-            guild,
-            cutoff,
-        )
-        .fetch_one(app.pool())
-        .await?;
-        let recent_leaves = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*) AS "count!"
-              FROM activity.member_events
-             WHERE event_type = 'leave'
-               AND occurred_at >= $2
-               AND ($1::BIGINT IS NULL OR guild_id = $1)
-            "#,
-            guild,
-            cutoff,
-        )
-        .fetch_one(app.pool())
-        .await?;
-
-        Ok(json!({
-            "events": events,
-            "summary": {
-                "total_events": events.len(),
-                "event_counts": counts,
-                "recent_joins_7d": recent_joins,
-                "recent_leaves_7d": recent_leaves,
-            },
-        }))
-    }
-    .await;
+    let result = load_member_events(app.pool(), guild, event_filter.as_deref(), limit).await;
 
     match result {
         Ok(payload) => ok_json(payload),
@@ -741,6 +749,52 @@ struct VoiceStatsData {
     top_points: Vec<Value>,
 }
 
+async fn load_daily_voice(pool: &PgPool, cutoff: DateTime<Utc>) -> DashboardDbResult<Vec<VhDaily>> {
+    let daily = sqlx::query!(
+        r#"
+            SELECT (started_at AT TIME ZONE 'UTC')::date::text AS "day!",
+                   COALESCE(SUM(duration_seconds), 0)::BIGINT AS "total_seconds!",
+                   COUNT(*) AS "sessions!",
+                   COUNT(DISTINCT user_id) AS "users!"
+              FROM activity.voice_session_log
+             WHERE started_at >= $1
+             GROUP BY (started_at AT TIME ZONE 'UTC')::date
+             ORDER BY (started_at AT TIME ZONE 'UTC')::date DESC
+            "#,
+        cutoff,
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|row| VhDaily {
+        day: Some(row.day),
+        total_seconds: row.total_seconds,
+        sessions: row.sessions,
+        users: row.users,
+    })
+    .collect();
+    Ok(daily)
+}
+
+fn daily_voice_json(daily: &[VhDaily]) -> Vec<Value> {
+    daily
+        .iter()
+        .map(|d| {
+            json!({
+                "day": d.day,
+                "total_seconds": d.total_seconds,
+                "sessions": d.sessions,
+                "users": d.users,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn load_overview_voice(pool: &PgPool) -> DashboardDbResult<Value> {
+    let daily = load_daily_voice(pool, Utc::now() - Duration::days(OVERVIEW_VOICE_DAYS)).await?;
+    Ok(json!({ "daily": daily_voice_json(&daily) }))
+}
+
 pub async fn voice_history(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
@@ -761,7 +815,13 @@ pub async fn voice_history(
             }
         };
     }
-    let days = match parse_capped(&params, "range", 14, 90, "Zeitraum: 1 bis 90 Tage.") {
+    let days = match parse_capped(
+        &params,
+        "range",
+        OVERVIEW_VOICE_DAYS,
+        90,
+        "Zeitraum: 1 bis 90 Tage.",
+    ) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -795,29 +855,7 @@ pub async fn voice_history(
     let mode_sql = mode.clone();
 
     let read: DashboardDbResult<VhData> = async {
-        let daily = sqlx::query!(
-            r#"
-            SELECT (started_at AT TIME ZONE 'UTC')::date::text AS "day!",
-                   COALESCE(SUM(duration_seconds), 0)::BIGINT AS "total_seconds!",
-                   COUNT(*) AS "sessions!",
-                   COUNT(DISTINCT user_id) AS "users!"
-              FROM activity.voice_session_log
-             WHERE started_at >= $1
-             GROUP BY (started_at AT TIME ZONE 'UTC')::date
-             ORDER BY (started_at AT TIME ZONE 'UTC')::date DESC
-            "#,
-            cutoff,
-        )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| VhDaily {
-            day: Some(row.day),
-            total_seconds: row.total_seconds,
-            sessions: row.sessions,
-            users: row.users,
-        })
-        .collect();
+        let daily = load_daily_voice(app.pool(), cutoff).await?;
 
         let top = sqlx::query!(
             r#"
@@ -1084,18 +1122,7 @@ pub async fn voice_history(
             .collect(),
     };
 
-    let daily: Vec<Value> = data
-        .daily
-        .iter()
-        .map(|d| {
-            json!({
-                "day": d.day,
-                "total_seconds": d.total_seconds,
-                "sessions": d.sessions,
-                "users": d.users,
-            })
-        })
-        .collect();
+    let daily = daily_voice_json(&data.daily);
 
     let top_users: Vec<Value> = data
         .top

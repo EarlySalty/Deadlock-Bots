@@ -413,6 +413,7 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
         .route("/fonts/{name}", get(crate::fonts::serve))
+        .route("/brand/{name}", get(crate::brand::serve))
         .route(
             "/assets/chart-4.4.6.umd.min.js",
             get(crate::vendor::chart_library),
@@ -2756,6 +2757,8 @@ mod tests {
         assert!(html.contains("class=\"auth-user\">Agenten-Sitzung: "));
         for path in [
             "/api/server-stats",
+            "/api/member-events",
+            "/api/voice-history",
             "/api/clips/overview",
             "/api/scrims",
             "/api/scrims/match-requests/defaults",
@@ -3616,13 +3619,15 @@ mod tests {
         names
     }
 
-    const ALL_PARTS: [&str; 6] = [
+    const ALL_PARTS: [&str; 8] = [
         "brain",
         "clips",
+        "member_events",
         "scrim_defaults",
         "scrim_runtime",
         "scrims",
         "server_stats",
+        "voice_history",
     ];
 
     async fn dashboard_session(app: &DashboardApp, name: &str, level: AccessLevel) -> String {
@@ -3879,21 +3884,34 @@ mod tests {
         let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
         let router = router(app);
 
-        for (part, schema, table) in [
-            ("server_stats", "activity", "member_events"),
-            ("clips", "clip_studio", "outbox"),
-            ("scrims", "scrim", "participants"),
-            ("scrim_defaults", "scrim", "slot_presets"),
-            ("scrim_runtime", "scrim", "runtime_control"),
-            ("brain", "bot", "brain_reports"),
+        for (gone, schema, table) in [
+            (&["server_stats"][..], "activity", "message_activity"),
+            (
+                &["member_events", "server_stats"][..],
+                "activity",
+                "member_events",
+            ),
+            (
+                &["server_stats", "voice_history"][..],
+                "activity",
+                "voice_session_log",
+            ),
+            (&["clips"][..], "clip_studio", "outbox"),
+            (&["scrims"][..], "scrim", "participants"),
+            (&["scrim_defaults"][..], "scrim", "slot_presets"),
+            (&["scrim_runtime"][..], "scrim", "runtime_control"),
+            (&["brain"][..], "bot", "brain_reports"),
         ] {
             sqlx::query(&format!("ALTER TABLE {schema}.{table} RENAME TO gone"))
                 .execute(db.pool())
                 .await
                 .expect("rename");
             let (_, html) = dashboard_page(&router, &session_id).await;
-            let expected: Vec<&str> = ALL_PARTS.into_iter().filter(|name| *name != part).collect();
-            assert_eq!(part_names(&page_data_of(&html)), expected, "{part}");
+            let expected: Vec<&str> = ALL_PARTS
+                .into_iter()
+                .filter(|name| !gone.contains(name))
+                .collect();
+            assert_eq!(part_names(&page_data_of(&html)), expected, "{table}");
             sqlx::query(&format!("ALTER TABLE {schema}.gone RENAME TO {table}"))
                 .execute(db.pool())
                 .await

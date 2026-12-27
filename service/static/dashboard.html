@@ -44,30 +44,41 @@
             src: url("/fonts/barlow-condensed-bold.ttf") format("truetype");
         }
 
+        @font-face {
+            font-family: "Skranji";
+            font-weight: 700;
+            font-display: swap;
+            src: url("/fonts/skranji-bold.ttf") format("truetype");
+        }
+
         :root {
             color-scheme: dark;
-            --bg-0: #0e0d0b;
-            --bg-1: #141210;
-            --surface: #1a1815;
-            --surface-hover: #211e1a;
-            --line: rgba(205, 168, 92, 0.18);
-            --line-hover: rgba(205, 168, 92, 0.34);
-            --brass: #cfa85c;
-            --brass-bright: #e0bc73;
-            --brass-ink: #0e0d0b;
-            --brass-bg: rgba(207, 168, 92, 0.1);
+            --bg-0: #0d0c0b;
+            --bg-1: #131110;
+            --surface: #1b1815;
+            --surface-hover: #28231d;
+            --line: #342d25;
+            --line-hover: #5a4c39;
+            --brass: #e5bc73;
+            --brass-bright: #f3d496;
+            --brass-ink: #14110d;
+            --brass-bg: #2d2519;
             --patina: #3e7b6f;
             --patina-bg: rgba(62, 123, 111, 0.16);
             --patina-text: #8cc7b8;
             --crimson: #b84a4a;
             --crimson-bg: rgba(184, 74, 74, 0.12);
             --crimson-text: #e79a92;
-            --parchment: #f2ece1;
-            --muted: #9e9689;
+            --parchment: #f7e9d5;
+            --muted: #b9ab96;
+            --paper: #f0dfc4;
+            --paper-ink: #17130f;
+            --tape: #d95d2f;
             --font-head: "Barlow Condensed", "Sora", sans-serif;
             --font-body: "Manrope", "Segoe UI", Arial, sans-serif;
-            --head-tracking: 0.06em;
-            --radius: 6px;
+            --font-poster: "Skranji", "Barlow Condensed", sans-serif;
+            --head-tracking: 0.01em;
+            --radius: 2px;
             --focus: 0 0 0 2px var(--bg-0), 0 0 0 4px var(--brass);
             --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
             --dur: 160ms;
@@ -89,7 +100,7 @@
             line-height: 1.6;
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
-            background: radial-gradient(ellipse 90% 60% at 50% -10%, #1f1b15, transparent 70%), linear-gradient(180deg, var(--bg-1), var(--bg-0)) fixed;
+            background: var(--bg-0);
             color: var(--parchment);
             position: relative;
             overflow-x: clip;
@@ -124,17 +135,16 @@
         }
         h1 {
             margin: 0;
-            font-size: 1.75rem;
             font-weight: 700;
         }
         h2 {
             margin: 0 0 1rem;
-            font-size: 1.25rem;
+            font-size: 1.625rem;
             font-weight: 700;
         }
         h3 {
             margin: 0 0 0.625rem;
-            font-size: 1.0625rem;
+            font-size: 1.25rem;
             font-weight: 700;
         }
         h4 {
@@ -177,7 +187,7 @@
             background: transparent;
             color: var(--parchment);
             font-size: 0.9375rem;
-            font-weight: 700;
+            font-weight: 800;
             text-decoration: none;
             cursor: pointer;
         }
@@ -297,27 +307,26 @@
         .dashboard-shell {
             position: relative;
             display: grid;
-            grid-template-columns: 220px minmax(0, 1fr);
-            gap: 2.5rem;
-            padding: 1.5rem 1.5rem 3rem;
-            max-width: 86rem;
-            margin: 0 auto;
+            grid-template-columns: 232px minmax(0, 1fr);
+            min-height: 100vh;
         }
         .dashboard-sidebar {
             min-width: 0;
             align-self: start;
             position: sticky;
-            top: 1.5rem;
+            top: 0;
             z-index: 20;
+            height: 100vh;
+            background: var(--bg-1);
+            border-right: 1px solid var(--line);
         }
         .tab-nav {
             display: flex;
             flex-direction: column;
             gap: 0.75rem;
-            max-height: calc(100vh - 3rem);
+            max-height: 100vh;
             overflow-y: auto;
-            margin: -4px;
-            padding: 4px;
+            padding: 20px 0;
         }
         .sidebar-top {
             display: flex;
@@ -327,10 +336,18 @@
         .nav-brand {
             display: flex;
             align-items: center;
+            gap: 12px;
             min-height: 44px;
-            padding: 0 0.75rem;
+            padding: 0 20px;
             color: var(--parchment);
             text-decoration: none;
+        }
+        .nav-brand::before {
+            content: "";
+            flex: none;
+            width: 48px;
+            height: 48px;
+            background: url("/brand/logo-192.png") center / contain no-repeat;
         }
         .nav-brand-text {
             min-width: 0;
@@ -340,8 +357,8 @@
             gap: 0.25rem;
         }
         .nav-brand-title {
-            font-family: var(--font-head);
-            font-size: 1.25rem;
+            font-family: var(--font-poster);
+            font-size: 1.375rem;
             font-weight: 700;
             letter-spacing: var(--head-tracking);
             text-transform: uppercase;
@@ -368,24 +385,24 @@
             flex-direction: column;
             gap: 0.125rem;
         }
-        .nav-divider {
-            height: 1px;
-            background: var(--line);
-            margin: 0.75rem 0;
-        }
         .nav-group {
-            font-size: 0.8125rem;
-            font-weight: 600;
-            color: var(--muted);
-            padding: 0 0.75rem 0.25rem;
+            padding: 20px 20px 6px;
+            font-family: var(--font-head);
+            font-size: 1rem;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            text-transform: uppercase;
+            color: var(--brass);
         }
         .tab-btn {
             justify-content: flex-start;
             width: 100%;
+            min-height: 42px;
             text-align: left;
-            padding: 0.5rem 0.75rem;
+            padding: 0.5rem 20px;
             color: var(--muted);
-            border-color: transparent;
+            border: 0;
+            border-radius: 0;
             font-weight: 600;
         }
         .tab-btn:hover {
@@ -393,50 +410,102 @@
             border-color: transparent;
             color: var(--parchment);
         }
-        .tab-btn.active {
-            background: var(--brass-bg);
-            color: var(--parchment);
-            border-color: transparent;
+        .tab-btn.active, .tab-btn.active:hover {
+            width: calc(100% - 12px);
+            background: var(--brass);
+            color: var(--brass-ink);
+            font-weight: 800;
+            clip-path: polygon(0 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
+        }
+        .tab-btn:focus-visible {
+            border-radius: 0;
+            box-shadow: inset 0 0 0 2px var(--brass);
+        }
+        .tab-btn.active:focus-visible {
+            clip-path: none;
+            box-shadow: inset 0 0 0 2px var(--brass), inset 0 0 0 4px var(--brass-ink);
         }
         .dashboard-content {
             min-width: 0;
             display: flex;
             flex-direction: column;
-            gap: 1.5rem;
         }
         .top-nav {
+            position: relative;
+            isolation: isolate;
             display: flex;
+            flex-direction: column;
             align-items: flex-start;
             justify-content: space-between;
             gap: 1rem;
-            flex-wrap: wrap;
+            min-height: 212px;
+            padding: 20px 32px 34px;
+            background: #17110c url("/brand/alley-1920.webp") right 30% / cover no-repeat;
+        }
+        .top-nav::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            z-index: -1;
+            background: linear-gradient(90deg, #0d0c0bf2 0%, #0d0c0b99 38%, #0d0c0b00 66%);
+        }
+        .top-nav::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: -1px;
+            height: 16px;
+            background: var(--bg-0);
+            clip-path: polygon(0 60%, 6% 30%, 14% 72%, 23% 38%, 33% 66%, 45% 26%, 57% 64%, 68% 34%, 80% 68%, 91% 32%, 100% 62%, 100% 100%, 0 100%);
         }
         .page-heading {
             min-width: 0;
+            max-width: 100%;
+        }
+        .page-heading h1 {
+            font-family: var(--font-poster);
+            font-size: clamp(2.5rem, 4.6vw, 4rem);
+            line-height: 1;
+            transform: rotate(-2deg);
+            transform-origin: left bottom;
+            text-shadow: 3px 4px 0 var(--bg-0);
         }
         .page-heading p {
-            margin: 0.25rem 0 0;
-            color: var(--muted);
-            font-size: 0.9375rem;
+            margin: 12px 0 0;
+            color: var(--parchment);
+            font-size: 1rem;
             max-width: 65ch;
         }
-        .top-nav-left, .top-nav-right {
+        .top-nav-left {
             display: flex;
             align-items: center;
             flex-wrap: wrap;
             gap: 10px;
+            order: -1;
+            align-self: flex-end;
+            justify-content: flex-end;
+            max-width: 100%;
+        }
+        .top-nav-left a {
+            min-height: 40px;
+            background: #0d0c0be0;
         }
         .auth-user {
             display: inline-flex;
             align-items: center;
             max-width: 100%;
             overflow-wrap: anywhere;
+            padding: 6px 12px;
+            background: #0d0c0be0;
             font-size: 0.875rem;
-            color: var(--muted);
+            color: var(--parchment);
         }
         #dashboard-main {
             outline: none;
             min-width: 0;
+            max-width: 1480px;
+            padding: 20px 32px 48px;
         }
         .tab-panel {
             display: none;
@@ -447,7 +516,7 @@
         }
         section {
             min-width: 0;
-            margin: 0 0 2.5rem;
+            margin: 0 0 28px;
         }
         .card {
             min-width: 0;
@@ -465,7 +534,7 @@
             justify-content: space-between;
             gap: 0.75rem 1rem;
             flex-wrap: wrap;
-            margin-bottom: 1rem;
+            margin-bottom: 12px;
         }
         .section-header h2, summary h2, summary h3 {
             margin: 0;
@@ -507,6 +576,7 @@
             overflow-y: auto;
         }
         .session-messages {
+            margin-top: 28px;
             border-top: 1px solid var(--line);
             padding-top: 0.5rem;
         }
@@ -647,7 +717,31 @@
             background: var(--surface-hover);
         }
         #server-stats-summary {
-            grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 1px;
+            background: var(--line);
+            border: 1px solid var(--line);
+        }
+        #server-stats-summary:empty {
+            border: 0;
+        }
+        #server-stats-summary > p {
+            grid-column: 1 / -1;
+            margin: 0;
+            padding: 12px 18px;
+            background: var(--surface);
+        }
+        #server-stats-summary .stat-card {
+            padding: 16px 18px 14px;
+            background: var(--surface);
+        }
+        #server-stats-summary .stat-value {
+            font-size: 3rem;
+            line-height: 1.05;
+        }
+        #server-stats-summary .stat-label {
+            color: var(--parchment);
+            font-weight: 700;
         }
         .member-source-layout {
             display: grid;
@@ -1122,43 +1216,69 @@
         .attention-list {
             display: grid;
             margin: 0;
-            padding: 0;
+            padding: 6px 22px;
             list-style: none;
+            color: var(--paper-ink);
+            background: url("/brand/grain.svg"), var(--paper);
+            clip-path: polygon(0 5px, 12% 0, 31% 4px, 52% 1px, 74% 5px, 100% 0, calc(100% - 4px) 48%, 100% calc(100% - 4px), 83% 100%, 61% calc(100% - 5px), 38% 100%, 17% calc(100% - 4px), 0 100%, 4px 52%);
+        }
+        .attention-list:empty {
+            padding: 0;
         }
         .attention-list li + li {
-            border-top: 1px solid var(--line);
+            border-top: 1px solid #17130f33;
         }
         .attention-list a {
             display: flex;
             align-items: center;
             gap: 1rem;
-            min-height: 52px;
+            min-height: 60px;
             padding: 0.5rem 0.25rem;
-            color: var(--parchment);
+            color: var(--paper-ink);
+            font-size: 1.0625rem;
+            font-weight: 700;
             text-decoration: none;
         }
         .attention-list a:hover {
-            background: var(--surface-hover);
+            background: #17130f14;
+        }
+        .attention-list a:focus-visible {
+            box-shadow: inset 0 0 0 2px var(--paper-ink);
         }
         .attention-list strong {
             flex: none;
-            min-width: 2ch;
-            color: var(--brass-bright);
-            font-size: 1.25rem;
+            min-width: 42px;
+            padding: 2px 8px;
+            background: var(--tape);
+            color: var(--paper-ink);
+            font-family: var(--font-head);
+            font-size: 1.625rem;
+            line-height: 1.2;
             font-variant-numeric: tabular-nums;
-            text-align: right;
+            text-align: center;
+            transform: rotate(-3deg);
         }
         .attention-list a > span:last-child {
             margin-left: auto;
             flex: none;
-            color: var(--muted);
+            color: var(--paper-ink);
             font-size: 0.875rem;
+            font-weight: 800;
+            text-decoration: underline;
+            text-underline-offset: 4px;
         }
         .attention-note {
+            display: flex;
+            align-items: center;
+            min-height: 56px;
             padding: 0.75rem 0.25rem;
-            color: var(--muted);
+            color: #4b4034;
+            font-weight: 600;
         }
-        .attention-note.error, .clips-counts .error {
+        .attention-note.error {
+            color: #8c2413;
+        }
+        .clips-counts .error {
             color: var(--crimson-text);
         }
         .clips-counts dl {
@@ -1186,6 +1306,100 @@
         }
         .clips-counts .failed {
             color: var(--crimson-text);
+        }
+        .overview-columns {
+            display: grid;
+            grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+            gap: 28px;
+            align-items: start;
+        }
+        .overview-columns section {
+            margin-bottom: 0;
+        }
+        .voice-days {
+            display: grid;
+            grid-auto-flow: column;
+            grid-auto-columns: minmax(0, 1fr);
+            gap: 6px;
+            height: 256px;
+            margin: 0;
+            padding: 16px 16px 12px;
+            list-style: none;
+            background: var(--surface);
+            border: 1px solid var(--line);
+        }
+        .voice-days li {
+            display: grid;
+            grid-template-rows: 20px minmax(0, 1fr) 20px;
+            text-align: center;
+            font-size: 0.8125rem;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+        .voice-days b {
+            font-weight: 700;
+            color: var(--parchment);
+            white-space: nowrap;
+        }
+        .voice-days i {
+            align-self: end;
+            background: #a97f3f;
+        }
+        .voice-days .peak i {
+            background: var(--brass);
+        }
+        .voice-days .peak b {
+            color: var(--brass-bright);
+        }
+        .voice-days .partial i {
+            background: repeating-linear-gradient(45deg, #a97f3f 0 4px, #5f4a29 4px 8px);
+        }
+        .voice-days .partial.peak i {
+            background: repeating-linear-gradient(45deg, var(--brass) 0 4px, #8a7145 4px 8px);
+        }
+        .voice-note {
+            margin: 8px 0 0;
+        }
+        .move-list {
+            margin: 0;
+            padding: 0 16px;
+            list-style: none;
+            background: var(--surface);
+            border: 1px solid var(--line);
+        }
+        .move-list li {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-height: 42px;
+        }
+        .move-list li + li {
+            border-top: 1px solid var(--line);
+        }
+        .move-list .move {
+            flex: none;
+            width: 64px;
+            font-family: var(--font-head);
+            font-size: 1.0625rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            color: var(--patina-text);
+        }
+        .move-list .move.gone {
+            color: #ef9a7c;
+        }
+        .move-list .who {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-weight: 600;
+        }
+        .move-list time {
+            margin-left: auto;
+            flex: none;
+            color: var(--muted);
+            font-size: 0.8125rem;
         }
         details.group {
             border-top: 1px solid var(--line);
@@ -2329,22 +2543,42 @@
         }
         @media (max-width: 1023px) {
             .dashboard-shell {
-                grid-template-columns: minmax(0, 1fr);
-                gap: 16px;
-                padding: 14px 14px 28px;
+                display: block;
             }
             .dashboard-sidebar {
                 position: static;
+                height: auto;
+                border-right: 0;
+                border-bottom: 1px solid var(--line);
             }
             .tab-nav {
                 max-height: none;
                 overflow: visible;
-                margin: 0;
-                padding: 0;
+                padding: 10px 16px;
                 gap: 8px;
             }
             .nav-brand {
                 padding: 0;
+            }
+            .nav-brand::before {
+                width: 38px;
+                height: 38px;
+            }
+            .top-nav {
+                min-height: 190px;
+                padding: 16px 16px 30px;
+                background-position: 82% 25%;
+            }
+            .top-nav-left {
+                align-self: flex-start;
+                justify-content: flex-start;
+            }
+            #dashboard-main {
+                padding: 16px 16px 40px;
+            }
+            .overview-columns {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 24px;
             }
             .nav-mobile-toggle {
                 display: flex;
@@ -2462,23 +2696,49 @@
             }
         }
         @media (max-width: 720px) {
-            .dashboard-shell {
-                padding: 12px 12px 24px;
-                gap: 14px;
-            }
-            h1 {
-                font-size: 22px;
-            }
             .page-heading p {
-                font-size: 0.8125rem;
+                max-width: 24ch;
+                font-size: 0.9375rem;
+            }
+            .top-nav {
+                min-height: 208px;
             }
             .top-nav-left {
-                width: 100%;
-                justify-content: flex-start;
                 gap: 8px;
             }
-            .auth-user {
-                max-width: 100%;
+            #server-stats-summary {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+            #server-stats-summary .stat-card {
+                padding: 12px 12px 10px;
+            }
+            #server-stats-summary .stat-value {
+                font-size: 2.375rem;
+            }
+            .attention-list {
+                padding: 6px 14px;
+            }
+            .attention-list a {
+                flex-wrap: wrap;
+                gap: 4px 12px;
+                padding: 10px 0;
+            }
+            .attention-list a > span:nth-child(2) {
+                flex: 1 1 60%;
+            }
+            .attention-list a > span:last-child {
+                margin-left: 54px;
+            }
+            .voice-days {
+                gap: 3px;
+                padding: 12px 8px 10px;
+                height: 210px;
+            }
+            .voice-days li:nth-child(even) span {
+                visibility: hidden;
+            }
+            .voice-days b {
+                font-size: 0.6875rem;
             }
             .card {
                 padding: 14px;
@@ -2497,6 +2757,17 @@
             .section-actions .voice-meta {
                 flex-basis: 100%;
                 font-size: 0.8125rem;
+            }
+            .tab-panel[data-tab="overview"] .section-actions {
+                width: 100%;
+                justify-content: space-between;
+            }
+            .tab-panel[data-tab="overview"] .section-actions .reload {
+                margin-left: auto;
+                padding-right: 0;
+            }
+            .tab-panel[data-tab="overview"] .section-actions .voice-meta {
+                flex: 0 1 auto;
             }
             .member-source-chart-wrap {
                 min-height: 220px;
@@ -2646,7 +2917,6 @@
                 </button>
             </div>
             <div class="nav-menu" id="nav-mobile-menu">
-                <div class="nav-divider"></div>
                 <span class="nav-group">Community</span>
                 <button class="tab-btn active" data-tab="overview">Übersicht</button>
                 <button class="tab-btn" data-tab="clips">Clips</button>
@@ -2654,7 +2924,6 @@
                 <button class="tab-btn" data-tab="activity">Voice &amp; Mitspieler</button>
                 <button class="tab-btn" data-tab="scrims">Scrims</button>
                 <button class="tab-btn" data-tab="brain">Zweitgehirn</button>
-                <div class="nav-divider"></div>
                 <span class="nav-group">Verwaltung</span>
                 <button class="tab-btn" data-tab="deadlock">Helden &amp; Rollen</button>
                 <button class="tab-btn" data-tab="audit">Protokoll</button>
@@ -2699,6 +2968,16 @@
             </div>
             <div id="server-stats-summary" class="grid"></div>
         </section>
+        <div class="overview-columns">
+            <section>
+                <div class="section-header"><h2>Stunden im Voice, 14 Tage</h2></div>
+                <div id="overview-voice"></div>
+            </section>
+            <section>
+                <div class="section-header"><h2>Gekommen und gegangen</h2></div>
+                <div id="overview-moves"></div>
+            </section>
+        </div>
     </div>
 
     <div class="tab-panel" data-tab="clips">
@@ -3878,6 +4157,8 @@
     const memberSourcePersonal = document.getElementById('member-source-personal');
     const memberSourceBotInvite = document.getElementById('member-source-bot-invite');
     const memberEventsContainer = document.getElementById('member-events-container');
+    const overviewMovesContainer = document.getElementById('overview-moves');
+    const overviewVoiceContainer = document.getElementById('overview-voice');
     const messageActivityContainer = document.getElementById('message-activity-container');
     const serverStatsRefreshButton = document.getElementById('server-stats-refresh');
     const serverStatsUpdated = document.getElementById('server-stats-updated');
@@ -7376,27 +7657,31 @@ function formatSeconds(seconds) {
     return parts.join(' ');
 }
 
+function parseTimestamp(value) {
+    let normalized = value;
+    if (typeof normalized === 'string') {
+        const trimmed = normalized.trim();
+        if (/^[0-9]+$/.test(trimmed)) {
+            const numeric = Number(trimmed);
+            if (!Number.isNaN(numeric)) {
+                normalized = numeric;
+            }
+        } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+            normalized = trimmed.replace(' ', 'T') + 'Z';
+        }
+    }
+    if (typeof normalized === 'number' && normalized < 1e12) {
+        normalized = normalized * 1000;
+    }
+    return new Date(normalized);
+}
+
 function formatTimestamp(value) {
     if (value === null || value === undefined || value === '') {
         return 'unbekannt';
     }
     try {
-        let normalized = value;
-        if (typeof normalized === 'string') {
-            const trimmed = normalized.trim();
-            if (/^[0-9]+$/.test(trimmed)) {
-                const numeric = Number(trimmed);
-                if (!Number.isNaN(numeric)) {
-                    normalized = numeric;
-                }
-            } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
-                normalized = trimmed.replace(' ', 'T') + 'Z';
-            }
-        }
-        if (typeof normalized === 'number' && normalized < 1e12) {
-            normalized = normalized * 1000;
-        }
-        const date = new Date(normalized);
+        const date = parseTimestamp(value);
         if (Number.isNaN(date.getTime())) {
             return value;
         }
@@ -7908,6 +8193,8 @@ async function loadPart(key, containers, fallback, task, reset = () => {}, isCur
 
 let memberEventTotals = null;
 let seededServerStats = null;
+let seededMemberEvents = null;
+let seededOverviewVoice = null;
 let seededScrims = null;
 let seededScrimRuntime = null;
 let seededBrain = null;
@@ -7936,10 +8223,14 @@ async function loadServerStatsRun(isCurrent) {
         }, resetServerStats, isCurrent);
     const results = await Promise.all([
         statsLoad,
-        loadPart('member-events', [memberEventsContainer],
+        loadPart('member-events', [memberEventsContainer, overviewMovesContainer],
             'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
-                const [data] = await Promise.all([fetchJSON('/api/member-events?limit=50'), statsLoad]);
-                if (isCurrent()) renderMemberEvents(data, memberEventTotals);
+                const seeded = seededMemberEvents;
+                seededMemberEvents = null;
+                const [data] = await Promise.all([seeded || fetchJSON('/api/member-events?limit=50'), statsLoad]);
+                if (!isCurrent()) return;
+                renderMemberEvents(data, memberEventTotals);
+                renderOverviewMoves(data);
             }, undefined, isCurrent),
         loadPart('message-activity', [messageActivityContainer],
             'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
@@ -8189,6 +8480,112 @@ function renderServerStats(data) {
 }
 
 const MEMBER_EVENT_LABELS = { join: 'Beigetreten', leave: 'Ausgetreten', ban: 'Gebannt', unban: 'Entbannt' };
+
+const MOVE_LABELS = { join: 'Kam', leave: 'Ging' };
+const OVERVIEW_MOVES = 6;
+const OVERVIEW_DAYS = 14;
+
+function overviewNote(text) {
+    const note = document.createElement('p');
+    note.className = 'voice-meta voice-note';
+    note.textContent = text;
+    return note;
+}
+
+function moveTime(value) {
+    const time = document.createElement('time');
+    const date = value ? parseTimestamp(value) : null;
+    if (!date || Number.isNaN(date.getTime())) return time;
+    time.dateTime = date.toISOString();
+    time.textContent = date.toDateString() === new Date().toDateString()
+        ? date.toLocaleTimeString('de-DE', { timeStyle: 'short' })
+        : date.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
+    return time;
+}
+
+function moveRow(event) {
+    const item = document.createElement('li');
+    const move = document.createElement('span');
+    const who = document.createElement('span');
+    move.className = event.event_type === 'leave' ? 'move gone' : 'move';
+    move.textContent = MOVE_LABELS[event.event_type];
+    who.className = 'who';
+    who.textContent = event.display_name || (event.user_id ? `Mitglied ${event.user_id}` : 'Ohne Namen');
+    who.title = who.textContent;
+    item.append(move, who, moveTime(event.timestamp));
+    return item;
+}
+
+function renderOverviewMoves(data) {
+    const moves = (data.events || []).filter(event => Object.hasOwn(MOVE_LABELS, event.event_type)).slice(0, OVERVIEW_MOVES);
+    if (!moves.length) {
+        overviewMovesContainer.replaceChildren(overviewNote('Noch keine Beitritte oder Austritte erfasst.'));
+        return;
+    }
+    const list = document.createElement('ul');
+    list.className = 'move-list';
+    list.append(...moves.map(moveRow));
+    overviewMovesContainer.replaceChildren(list);
+}
+
+function overviewDays(daily) {
+    const seconds = new Map((daily || []).map(entry => [entry.day, Number(entry.total_seconds) || 0]));
+    const now = new Date();
+    return Array.from({ length: OVERVIEW_DAYS }, (_, index) => {
+        const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (OVERVIEW_DAYS - 1 - index)));
+        return { date, seconds: seconds.get(date.toISOString().slice(0, 10)) || 0, partial: index === OVERVIEW_DAYS - 1 };
+    });
+}
+
+function voiceHours(seconds) {
+    if (seconds > 0 && seconds < 1800) return '<1';
+    return Math.round(seconds / 3600).toLocaleString('de-DE');
+}
+
+function voiceDayBar(entry, max) {
+    const item = document.createElement('li');
+    const value = document.createElement('b');
+    const bar = document.createElement('i');
+    const label = document.createElement('span');
+    if (entry.seconds === max) item.classList.add('peak');
+    if (entry.partial) item.classList.add('partial');
+    value.textContent = voiceHours(entry.seconds);
+    bar.style.height = `${(entry.seconds / max) * 100}%`;
+    label.textContent = `${entry.date.getUTCDate()}.`;
+    const day = entry.date.toLocaleDateString('de-DE', { day: 'numeric', month: 'long', timeZone: 'UTC' });
+    item.title = `${day}: ${value.textContent} Stunden${entry.partial ? ' (heute, noch nicht vorbei)' : ''}`;
+    item.setAttribute('aria-label', item.title);
+    item.append(value, bar, label);
+    return item;
+}
+
+function renderOverviewVoice(data) {
+    const days = overviewDays(data.daily);
+    const max = Math.max(...days.map(entry => entry.seconds));
+    if (max <= 0) {
+        overviewVoiceContainer.replaceChildren(overviewNote('In den letzten 14 Tagen war niemand im Voice.'));
+        return;
+    }
+    const list = document.createElement('ol');
+    list.className = 'voice-days';
+    list.append(...days.map(entry => voiceDayBar(entry, max)));
+    overviewVoiceContainer.replaceChildren(list, overviewNote('Schraffiert: heute, noch nicht vorbei.'));
+}
+
+let overviewVoiceSequence = 0;
+async function loadOverviewVoice() {
+    const sequence = ++overviewVoiceSequence;
+    const isCurrent = () => sequence === overviewVoiceSequence;
+    const failure = await loadPart('overview-voice', [overviewVoiceContainer],
+        'Die Stunden im Voice konnten nicht geladen werden. Bitte neu laden.', async () => {
+            const seeded = seededOverviewVoice;
+            seededOverviewVoice = null;
+            const data = seeded || await fetchJSON('/api/voice-history?mode=hour', { trackAgentFailure: false });
+            if (isCurrent()) renderOverviewVoice(data);
+        }, undefined, isCurrent);
+    if (!isCurrent()) return null;
+    return trackPageLoad('/api/overview-voice:page', failure, loadOverviewVoice);
+}
 
 function renderMemberEvents(data, totals) {
     if (!memberEventsContainer) return;
@@ -10384,7 +10781,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             const part = (name, again) => firstParts[name]?.() || again();
             const serverStats = () => signal ? part('serverStats', () => serverStatsPoller.runNow()) : serverStatsFirst;
             const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
-            if (target === 'overview') return [attentionPoller.runNow(), serverStats()];
+            if (target === 'overview') return [attentionPoller.runNow(), serverStats(), part('overviewVoice', () => overviewVoicePoller.runNow())];
             if (target === 'clips') return [clipsPoller.runNow()];
             if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStats()];
             if (target === 'insights') return [window.loadInsights?.(), serverLink(), part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
@@ -10400,6 +10797,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             if (target === 'overview') {
                 attentionPoller.runNow();
                 serverStatsPoller.runNow();
+                overviewVoicePoller.runNow();
                 return;
             }
             if (target === 'activity') {
@@ -10517,6 +10915,8 @@ insightsRefreshButton.addEventListener("click", loadAll);
     const activeTab = () => document.querySelector('.tab-panel.active')?.dataset.tab;
     const attentionPoller = createPoller(loadAttention, 60000, () => activeTab() === 'overview' || hasAgentFailure('/api/attention:page'));
     attentionPoller.schedule();
+    const overviewVoicePoller = createPoller(loadOverviewVoice, 60000, () => activeTab() === 'overview' || hasAgentFailure('/api/overview-voice:page'));
+    overviewVoicePoller.schedule();
     const clipsPoller = createPoller(loadClips, 60000, () => activeTab() === 'clips' || hasAgentFailure('/api/clips:page'));
     clipsPoller.schedule();
     const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
@@ -10579,13 +10979,15 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         if (data.brain) seededBrain = data.brain;
         seededServerStats = data.server_stats || null;
+        seededMemberEvents = data.member_events || null;
+        seededOverviewVoice = data.voice_history || null;
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
         const items = known.flatMap(source => keepAttention(source, source.items(data[source.seed])));
         if (!missing.length) renderAttention(items, []);
         if (data.server_stats) serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         panel('overview').classList.add('ready');
-        if (data.server_stats && !missing.length) complete.add('overview');
+        if (data.server_stats && data.member_events && data.voice_history && !missing.length) complete.add('overview');
         return { complete, preload };
     }
 
@@ -10593,12 +10995,13 @@ insightsRefreshButton.addEventListener("click", loadAll);
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     bootParts.serverStats = bootPart(() => serverStatsPoller.runNow());
     const serverStatsFirst = bootParts.serverStats();
+    bootParts.overviewVoice = bootPart(() => overviewVoicePoller.runNow());
     if (seededBrain) bootParts.brain = bootPart(() => window.loadBrain());
     delivered.parts = bootParts;
 
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {
-            whileBusy(serverStatsRefreshButton, () => Promise.allSettled([serverStatsPoller.runNow(), attentionPoller.runNow()]));
+            whileBusy(serverStatsRefreshButton, () => Promise.allSettled([serverStatsPoller.runNow(), attentionPoller.runNow(), overviewVoicePoller.runNow()]));
         });
     }
     for (const id of ['insights-refreshInsights', 'voice-history-refresh']) {

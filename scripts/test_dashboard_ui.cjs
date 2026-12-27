@@ -219,7 +219,7 @@ function deliver(viewer = 'member', data = {}, without = []) {
     };
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
-const PART_PATHS = {server_stats:'/api/server-stats', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
+const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', voice_history:'/api/voice-history', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
 const PLACEHOLDER = /sobald|erscheint zusammen|Noch nicht geprüft|liegen noch nicht vor/;
 function assertNoPlaceholders() {
@@ -344,7 +344,7 @@ async function checkDeliveredPage() {
             page.dom.window.close();
         }
     }
-    const empty = openDelivered({data:{server_stats:richPayload(PART_PATHS.server_stats), clips:{waiting:0,ready:0,open_projects:0,failed_tasks:0}, scrims:{match_request_summaries:[]}, brain:{report_stale:false}}});
+    const empty = openDelivered({data:{server_stats:richPayload(PART_PATHS.server_stats), member_events:{events:[]}, voice_history:{daily:[]}, clips:{waiting:0,ready:0,open_projects:0,failed_tasks:0}, scrims:{match_request_summaries:[]}, brain:{report_stale:false}}});
     await paintReady();
     assertStartView(empty, 'nothing open');
     assert.equal(empty.dom.window.document.getElementById('attention-list').textContent, 'Nichts offen.');
