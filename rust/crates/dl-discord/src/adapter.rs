@@ -28,6 +28,7 @@ const UNKNOWN_REPLY_TARGET_CODES: [&str; 2] = [
     "MESSAGE_REFERENCE_UNKNOWN_MESSAGE",
     "REPLIES_UNKNOWN_MESSAGE",
 ];
+pub const DISCORD_CALL_TIMEOUT_MESSAGE: &str = "Discord-Anfrage hat das Zeitlimit überschritten";
 
 pub struct DiscordAdapter {
     pub http: Arc<Http>,
@@ -50,6 +51,7 @@ pub struct DiscordAdapter {
     pub(crate) dm_gate: OnceLock<sqlx::PgPool>,
     pub(crate) member_chunks: crate::member_chunks::MemberChunks,
     call_timeout: std::time::Duration,
+    upload_timeout: std::time::Duration,
 }
 
 const GATED_DM_SLOTS: usize = 4;
@@ -60,24 +62,53 @@ pub struct ReactedUser {
     pub is_bot: bool,
 }
 
+pub(crate) fn build_bounded_http(token: &str) -> Http {
+    match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::DISCORD_REQUEST_TIMEOUT_MS,
+        ))
+        .build()
+    {
+        Ok(client) => serenity::http::HttpBuilder::new(token)
+            .client(client)
+            .build(),
+        Err(error) => {
+            tracing::warn!(%error, "Begrenzter Discord-HTTP-Client konnte nicht gebaut werden");
+            Http::new(token)
+        }
+    }
+}
+
 impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
-        Self::with_http(Http::new(token))
+        Self::from_http(build_bounded_http(token))
     }
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
         assert!(
             addr.ip().is_loopback(),
             "fixture HTTP must stay on loopback"
         );
-        Self::with_http(
+        Self::from_http(
             serenity::http::HttpBuilder::new("fixture-only-not-a-token")
                 .proxy(format!("http://{addr}"))
                 .ratelimiter_disabled(true)
                 .build(),
         )
     }
-    fn with_http(http: Http) -> Arc<Self> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn local_simulator_with_timeout(
+        addr: std::net::SocketAddr,
+        call_timeout: std::time::Duration,
+    ) -> Arc<Self> {
+        let mut adapter = Self::local_simulator(addr);
+        if let Some(inner) = Arc::get_mut(&mut adapter) {
+            inner.call_timeout = call_timeout;
+            inner.upload_timeout = call_timeout;
+        }
+        adapter
+    }
+    fn from_http(http: Http) -> Arc<Self> {
         Arc::new(Self {
             http: Arc::new(http),
             cache: OnceLock::new(),
@@ -94,6 +125,9 @@ impl DiscordAdapter {
             call_timeout: std::time::Duration::from_millis(
                 dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS,
             ),
+            upload_timeout: std::time::Duration::from_millis(
+                dl_core::runtime_config::DISCORD_UPLOAD_TIMEOUT_MS,
+            ),
         })
     }
 
@@ -109,6 +143,43 @@ impl DiscordAdapter {
 
     pub fn link_invite_tracker(&self, tracker: Arc<InviteTracker>) {
         let _ = self.invite_tracker.set(tracker);
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub async fn rest<'a, F, Fut, T>(&'a self, call: F) -> Result<T, serenity::Error>
+    where
+        F: FnOnce(&'a Http) -> Fut,
+        Fut: std::future::Future<Output = Result<T, serenity::Error>> + Send + 'a,
+    {
+        tokio::time::timeout(self.call_timeout, call(self.http.as_ref()))
+            .await
+            .map_err(|_| serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))?
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub async fn rest_upload<'a, F, Fut, T>(&'a self, call: F) -> Result<T, serenity::Error>
+    where
+        F: FnOnce(&'a Http) -> Fut,
+        Fut: std::future::Future<Output = Result<T, serenity::Error>> + Send + 'a,
+    {
+        tokio::time::timeout(self.upload_timeout, call(self.http.as_ref()))
+            .await
+            .map_err(|_| serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))?
+    }
+
+    pub(crate) async fn with_http<'a, F, Fut, T>(&'a self, call: F) -> Result<T, PortError>
+    where
+        F: FnOnce(&'a Http) -> Fut,
+        Fut: std::future::Future<Output = T> + Send + 'a,
+    {
+        tokio::time::timeout(self.call_timeout, call(self.http.as_ref()))
+            .await
+            .map_err(|_| {
+                PortError::Discord(format!(
+                    "Discord call timed out after {} ms",
+                    self.call_timeout.as_millis()
+                ))
+            })
     }
 
     pub async fn ensure_invite_snapshot_current(&self, guild_id: u64) -> Result<bool, sqlx::Error> {
@@ -151,7 +222,9 @@ impl DiscordAdapter {
         if self.http.application_id().is_some() {
             return Ok(());
         }
-        let info = self.http.get_current_application_info().await?;
+        let info = self
+            .rest(|http| http.get_current_application_info())
+            .await?;
         self.http.set_application_id(info.id);
         Ok(())
     }
@@ -172,8 +245,7 @@ impl DiscordAdapter {
     ) -> Result<Vec<serenity::all::Message>, String> {
         let pagination =
             before_id.map(|id| serenity::http::MessagePagination::Before(MessageId::new(id)));
-        self.http
-            .get_messages(ChannelId::new(channel_id), pagination, Some(100))
+        self.rest(|http| http.get_messages(ChannelId::new(channel_id), pagination, Some(100)))
             .await
             .map_err(|err| err.to_string())
     }
@@ -186,7 +258,11 @@ impl DiscordAdapter {
         self.voice_cache_health.snapshot(self.cache(), guild_id)
     }
 
-    pub async fn member_role_ids_or_fetch(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    pub async fn try_member_role_ids_or_fetch(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> Result<Vec<u64>, String> {
         let gid = GuildId::new(guild_id);
         let uid = UserId::new(user_id);
         let cached_roles: Vec<u64> = self
@@ -200,11 +276,11 @@ impl DiscordAdapter {
             })
             .unwrap_or_default();
         if !cached_roles.is_empty() {
-            return cached_roles;
+            return Ok(cached_roles);
         }
 
-        match self.http.get_member(gid, uid).await {
-            Ok(member) => member.roles.iter().map(|role_id| role_id.get()).collect(),
+        match self.rest(|http| http.get_member(gid, uid)).await {
+            Ok(member) => Ok(member.roles.iter().map(|role_id| role_id.get()).collect()),
             Err(err) => {
                 tracing::debug!(
                     %err,
@@ -212,9 +288,15 @@ impl DiscordAdapter {
                     user_id,
                     "Discord-Memberrollen per REST-Fallback nicht abrufbar"
                 );
-                Vec::new()
+                Err(err.to_string())
             }
         }
+    }
+
+    pub async fn member_role_ids_or_fetch(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+        self.try_member_role_ids_or_fetch(guild_id, user_id)
+            .await
+            .unwrap_or_default()
     }
 
     fn cache_ready(&self) -> bool {
@@ -371,8 +453,11 @@ impl DiscordAdapter {
     }
 
     async fn open_dm(&self, user_id: u64, intent: DmIntent) -> Result<ChannelId, PortError> {
-        if self.http.get_user(UserId::new(user_id)).await.is_err() {
-            return Err(PortError::UserNotFound);
+        if let Err(err) = self.rest(|http| http.get_user(UserId::new(user_id))).await {
+            if Self::is_http_404(&err) {
+                return Err(PortError::UserNotFound);
+            }
+            return Err(PortError::Discord(err.to_string()));
         }
         self.open_dm_channel(user_id, intent)
             .await
@@ -383,6 +468,14 @@ impl DiscordAdapter {
         match err {
             DmError::OptedOut => PortError::DmOptedOut,
             DmError::GateUnavailable(reason) => PortError::Discord(reason),
+            DmError::Discord(inner)
+                if matches!(
+                    inner.as_ref(),
+                    serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE)
+                ) =>
+            {
+                PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string())
+            }
             DmError::Discord(_) => PortError::DmOpenFailed,
         }
     }
@@ -441,6 +534,27 @@ impl DiscordAdapter {
         Ok(message.id.get())
     }
 
+    pub async fn send_raw_bounded(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<u64, String> {
+        self.send_raw_bounded_typed(channel_id, body)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub async fn send_raw_bounded_typed(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<u64, Box<serenity::Error>> {
+        let message = self
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), body))
+            .await?;
+        Ok(message.id.get())
+    }
+
     /// Öffentliche Variante für den Interaction-Dispatch (Panel-Posts).
     pub async fn send_raw_public(
         &self,
@@ -492,8 +606,9 @@ impl DiscordAdapter {
             body.insert("content".into(), json!(content));
         }
         let message = self
-            .http
-            .send_message(ChannelId::new(channel_id), vec![attachment], &body)
+            .rest_upload(|http| {
+                http.send_message(ChannelId::new(channel_id), vec![attachment], &body)
+            })
             .await?;
         Ok(message.id.get())
     }
@@ -518,23 +633,23 @@ impl DiscordAdapter {
         .map_err(|err| err.to_string())
     }
 
-    /// Öffentliche Variante für Panel-Restore/-Edit aus dem Interaction-Dispatch.
     pub async fn edit_raw_public(
         &self,
         channel_id: u64,
         message_id: u64,
         body: &Map<String, Value>,
     ) -> Result<(), Box<serenity::Error>> {
-        self.http
-            .edit_message(
+        self.rest(|http| {
+            http.edit_message(
                 ChannelId::new(channel_id),
                 MessageId::new(message_id),
                 body,
                 Vec::new(),
             )
-            .await
-            .map(|_| ())
-            .map_err(Box::new)
+        })
+        .await
+        .map(|_| ())
+        .map_err(Box::new)
     }
 
     pub async fn reaction_users(
@@ -545,14 +660,15 @@ impl DiscordAdapter {
         after: Option<u64>,
     ) -> Result<Vec<ReactedUser>, Box<serenity::Error>> {
         let users = self
-            .http
-            .get_reaction_users(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                emoji,
-                100,
-                after,
-            )
+            .rest(|http| {
+                http.get_reaction_users(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    emoji,
+                    100,
+                    after,
+                )
+            })
             .await?;
         Ok(users
             .into_iter()
@@ -698,10 +814,15 @@ impl DiscordPort for DiscordAdapter {
         topic: Option<&str>,
     ) -> Result<u64, PortError> {
         let category = self
-            .http
-            .get_channel(ChannelId::new(category_id))
+            .rest(|http| http.get_channel(ChannelId::new(category_id)))
             .await
-            .map_err(|_| PortError::CategoryNotFound)?;
+            .map_err(|err| {
+                if Self::is_unknown_channel(&err) || Self::is_http_404(&err) {
+                    PortError::CategoryNotFound
+                } else {
+                    PortError::Discord(err.to_string())
+                }
+            })?;
         let guild_channel = category.guild().ok_or(PortError::CategoryNotFound)?;
         if guild_channel.kind != ChannelType::Category {
             return Err(PortError::CategoryNotFound);
@@ -724,20 +845,21 @@ impl DiscordPort for DiscordAdapter {
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), PortError> {
-        self.http
-            .delete_channel(
+        self.rest(|http| {
+            http.delete_channel(
                 ChannelId::new(channel_id),
                 Some("master-broker:delete-channel"),
             )
-            .await
-            .map(|_| ())
-            .map_err(|err| {
-                if Self::is_unknown_channel(&err) {
-                    PortError::ChannelNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        })
+        .await
+        .map(|_| ())
+        .map_err(|err| {
+            if Self::is_unknown_channel(&err) {
+                PortError::ChannelNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn delete_message(
@@ -746,20 +868,21 @@ impl DiscordPort for DiscordAdapter {
         message_id: u64,
         reason: &str,
     ) -> Result<(), PortError> {
-        self.http
-            .delete_message(
+        self.rest(|http| {
+            http.delete_message(
                 ChannelId::new(channel_id),
                 MessageId::new(message_id),
                 Some(reason),
             )
-            .await
-            .map_err(|err| {
-                if Self::is_http_404(&err) {
-                    PortError::MessageNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        })
+        .await
+        .map_err(|err| {
+            if Self::is_http_404(&err) {
+                PortError::MessageNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn fetch_message_reactions(
@@ -768,8 +891,7 @@ impl DiscordPort for DiscordAdapter {
         message_id: u64,
     ) -> Result<Vec<MessageReaction>, PortError> {
         let message = self
-            .http
-            .get_message(ChannelId::new(channel_id), MessageId::new(message_id))
+            .rest(|http| http.get_message(ChannelId::new(channel_id), MessageId::new(message_id)))
             .await
             .map_err(|err| {
                 if Self::is_http_404(&err) {
@@ -794,20 +916,22 @@ impl DiscordPort for DiscordAdapter {
         message_id: u64,
         emoji: &str,
     ) -> Result<(), PortError> {
-        self.http
-            .create_reaction(
+        let reaction = Self::reaction_type_for_rest(emoji);
+        self.rest(|http| {
+            http.create_reaction(
                 ChannelId::new(channel_id),
                 MessageId::new(message_id),
-                &Self::reaction_type_for_rest(emoji),
+                &reaction,
             )
-            .await
-            .map_err(|err| {
-                if Self::is_http_404(&err) {
-                    PortError::MessageNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        })
+        .await
+        .map_err(|err| {
+            if Self::is_http_404(&err) {
+                PortError::MessageNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn send_rich_message(&self, message: &RichMessage) -> Result<u64, PortError> {
@@ -829,12 +953,14 @@ impl DiscordPort for DiscordAdapter {
         message: &RichMessage,
     ) -> Result<(), PortError> {
         let body = Self::rich_body(message);
-        self.within_call_limit(self.http.edit_message(
-            ChannelId::new(message.channel_id),
-            MessageId::new(message_id),
-            &body,
-            Vec::new(),
-        ))
+        self.with_http(|http| {
+            http.edit_message(
+                ChannelId::new(message.channel_id),
+                MessageId::new(message_id),
+                &body,
+                Vec::new(),
+            )
+        })
         .await?
         .map(|_| ())
         .map_err(|err| {
@@ -853,15 +979,16 @@ impl DiscordPort for DiscordAdapter {
         role_id: u64,
         reason: &str,
     ) -> Result<(), PortError> {
-        self.http
-            .add_member_role(
+        self.rest(|http| {
+            http.add_member_role(
                 GuildId::new(guild_id),
                 UserId::new(user_id),
                 RoleId::new(role_id),
                 Some(reason),
             )
-            .await
-            .map_err(|err| PortError::Discord(err.to_string()))
+        })
+        .await
+        .map_err(|err| PortError::Discord(err.to_string()))
     }
 
     async fn create_role(
@@ -871,10 +998,6 @@ impl DiscordPort for DiscordAdapter {
         mentionable: bool,
         reason: &str,
     ) -> Result<u64, PortError> {
-        // Idempotenz: existiert die Rolle bereits (case-sensitiv nach Name,
-        // analog Python `discord.utils.get(name=...)`), deren ID zurückgeben.
-        // Best-effort — wenn der Cache nicht ready ist (GuildNotFound o. ä.),
-        // wird die Suche übersprungen und einfach neu angelegt.
         if let Ok(existing) = self.list_roles(Some(guild_id)).await {
             if let Some(role) = existing.roles.iter().find(|r| r.name == name) {
                 return Ok(role.id);
@@ -899,21 +1022,22 @@ impl DiscordPort for DiscordAdapter {
         role_id: u64,
         reason: &str,
     ) -> Result<(), PortError> {
-        self.http
-            .remove_member_role(
+        self.rest(|http| {
+            http.remove_member_role(
                 GuildId::new(guild_id),
                 UserId::new(user_id),
                 RoleId::new(role_id),
                 Some(reason),
             )
-            .await
-            .map_err(|err| {
-                if Self::is_unknown_member(&err) {
-                    PortError::MemberNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })
+        })
+        .await
+        .map_err(|err| {
+            if Self::is_unknown_member(&err) {
+                PortError::MemberNotFound
+            } else {
+                PortError::Discord(err.to_string())
+            }
+        })
     }
 
     async fn move_voice(
@@ -926,7 +1050,7 @@ impl DiscordPort for DiscordAdapter {
         let uid = UserId::new(user_id);
         let guild_cached = self.cache().guild(gid).is_some();
         if !guild_cached {
-            self.http.get_guild(gid).await.map_err(|err| {
+            self.rest(|http| http.get_guild(gid)).await.map_err(|err| {
                 if Self::is_http_404(&err) {
                     PortError::GuildNotFound
                 } else {
@@ -941,13 +1065,15 @@ impl DiscordPort for DiscordAdapter {
             .map(|guild| guild.members.contains_key(&uid))
             .unwrap_or(false);
         if !member_cached {
-            self.http.get_member(gid, uid).await.map_err(|err| {
-                if Self::is_http_404(&err) {
-                    PortError::MemberNotFound
-                } else {
-                    PortError::Discord(err.to_string())
-                }
-            })?;
+            self.rest(|http| http.get_member(gid, uid))
+                .await
+                .map_err(|err| {
+                    if Self::is_http_404(&err) {
+                        PortError::MemberNotFound
+                    } else {
+                        PortError::Discord(err.to_string())
+                    }
+                })?;
         }
 
         if let Some(channel_id) = channel_id {
@@ -961,21 +1087,23 @@ impl DiscordPort for DiscordAdapter {
             if cached_channel_guild_id.is_some() {
                 Self::move_voice_channel_precheck(cached_channel_guild_id, guild_id)?;
             } else {
-                let channel = self.http.get_channel(cid).await.map_err(|err| {
-                    if Self::is_http_404(&err) {
-                        PortError::ChannelNotFound
-                    } else {
-                        PortError::Discord(err.to_string())
-                    }
-                })?;
+                let channel = self
+                    .rest(|http| http.get_channel(cid))
+                    .await
+                    .map_err(|err| {
+                        if Self::is_http_404(&err) {
+                            PortError::ChannelNotFound
+                        } else {
+                            PortError::Discord(err.to_string())
+                        }
+                    })?;
                 let channel_guild_id = channel.guild().map(|channel| channel.guild_id.get());
                 Self::move_voice_channel_precheck(channel_guild_id, guild_id)?;
             }
         }
 
         let body = json!({ "channel_id": channel_id.map(|v| v.to_string()) });
-        self.http
-            .edit_member(gid, uid, &body, Some("master-broker:move-voice"))
+        self.rest(|http| http.edit_member(gid, uid, &body, Some("master-broker:move-voice")))
             .await
             .map(|_| ())
             .map_err(|err| PortError::Discord(err.to_string()))
@@ -1163,8 +1291,7 @@ impl DiscordPort for DiscordAdapter {
         let gid = GuildId::new(guild_id);
         let rid = RoleId::new(role_id);
         let roles = self
-            .http
-            .get_guild_roles(gid)
+            .rest(|http| http.get_guild_roles(gid))
             .await
             .map_err(|err| PortError::Discord(err.to_string()))?;
         let role = roles
@@ -1175,8 +1302,7 @@ impl DiscordPort for DiscordAdapter {
         let mut after = None;
         loop {
             let page = self
-                .http
-                .get_guild_members(gid, Some(1000), after)
+                .rest(|http| http.get_guild_members(gid, Some(1000), after))
                 .await
                 .map_err(|err| PortError::Discord(err.to_string()))?;
             let Some(cursor) = page.iter().map(|member| member.user.id.get()).max() else {
@@ -1229,11 +1355,13 @@ impl DiscordPort for DiscordAdapter {
             };
             let member = match cached {
                 Some(member) => member,
-                None if guild_id.is_some() => match self.http.get_member(gid, target).await {
-                    Ok(member) => member,
-                    Err(err) if Self::is_unknown_member(&err) => continue,
-                    Err(err) => return Err(PortError::Discord(err.to_string())),
-                },
+                None if guild_id.is_some() => {
+                    match self.rest(|http| http.get_member(gid, target)).await {
+                        Ok(member) => member,
+                        Err(err) if Self::is_unknown_member(&err) => continue,
+                        Err(err) => return Err(PortError::Discord(err.to_string())),
+                    }
+                }
                 None => continue,
             };
             let Some(guild) = self.cache().guild(gid) else {
@@ -1276,7 +1404,7 @@ impl DiscordPort for DiscordAdapter {
 
         // 2. Cache-Miss → Live-REST (Python: guild.fetch_member). 404 = bestätigt
         //    abwesend, jeder andere Fehler = unbekannt (Rate-Limit/temporär).
-        match self.http.get_member(gid, uid).await {
+        match self.rest(|http| http.get_member(gid, uid)).await {
             Ok(_) => Ok(MemberPresence::Present),
             Err(err) if Self::is_http_404(&err) => Ok(MemberPresence::Absent),
             Err(_) => Ok(MemberPresence::Unknown),
@@ -1305,12 +1433,10 @@ impl DiscordPort for DiscordAdapter {
     }
 
     async fn resolve_user(&self, user_id: u64) -> Result<Option<ResolvedUser>, PortError> {
-        // Wie Pythons _resolve_user: REST-Lookup; nicht gefunden → Ok(None).
-        match self.http.get_user(UserId::new(user_id)).await {
+        match self.rest(|http| http.get_user(UserId::new(user_id))).await {
             Ok(user) => {
                 let name = user.name.to_string();
                 let global_name = user.global_name.as_ref().map(ToString::to_string);
-                // Discord-Präzedenz: global_name vor Username.
                 let display_name = Some(global_name.clone().unwrap_or_else(|| name.clone()));
                 Ok(Some(ResolvedUser {
                     user_id,
@@ -1319,7 +1445,8 @@ impl DiscordPort for DiscordAdapter {
                     display_name,
                 }))
             }
-            Err(_) => Ok(None),
+            Err(err) if Self::is_http_404(&err) => Ok(None),
+            Err(err) => Err(PortError::Discord(err.to_string())),
         }
     }
 
@@ -1407,9 +1534,7 @@ impl crate::interactions::ChannelSender for DiscordAdapter {
         if !embeds.is_empty() {
             body.insert("embeds".into(), json!(embeds));
         }
-        self.send_raw(channel_id, &body)
-            .await
-            .map_err(|err| err.to_string())
+        self.send_raw_bounded(channel_id, &body).await
     }
 }
 
@@ -1437,24 +1562,27 @@ impl ChangelogDiscord for DiscordAdapter {
                 json!({ "parse": ["roles"], "replied_user": false }),
             );
         }
-        self.send_raw(channel_id, &body).await.map_err(|err| {
-            if Self::is_unknown_channel(&err) {
-                ChangelogError::ChannelNotFound(channel_id)
-            } else {
-                ChangelogError::Discord(err.to_string())
-            }
-        })
+        self.send_raw_bounded_typed(channel_id, &body)
+            .await
+            .map_err(|err| {
+                if Self::is_unknown_channel(&err) {
+                    ChangelogError::ChannelNotFound(channel_id)
+                } else {
+                    ChangelogError::Discord(err.to_string())
+                }
+            })
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), ChangelogError> {
-        self.http
-            .delete_message(
+        self.rest(|http| {
+            http.delete_message(
                 ChannelId::new(channel_id),
                 MessageId::new(message_id),
                 Some("changelog: replace previous post"),
             )
-            .await
-            .map_err(|err| ChangelogError::Discord(err.to_string()))
+        })
+        .await
+        .map_err(|err| ChangelogError::Discord(err.to_string()))
     }
 
     async fn send_file(
@@ -1475,8 +1603,7 @@ impl ChangelogDiscord for DiscordAdapter {
         message_id: u64,
     ) -> Result<Value, ChangelogError> {
         let message = self
-            .http
-            .get_message(ChannelId::new(channel_id), MessageId::new(message_id))
+            .rest(|http| http.get_message(ChannelId::new(channel_id), MessageId::new(message_id)))
             .await
             .map_err(|err| {
                 if Self::is_unknown_channel(&err) {
@@ -1497,8 +1624,7 @@ impl ChangelogDiscord for DiscordAdapter {
         let pagination = before_id
             .map(|before| serenity::http::MessagePagination::Before(MessageId::new(before)));
         let messages = self
-            .http
-            .get_messages(ChannelId::new(channel_id), pagination, Some(limit))
+            .rest(|http| http.get_messages(ChannelId::new(channel_id), pagination, Some(limit)))
             .await
             .map_err(|err| {
                 if Self::is_unknown_channel(&err) {
@@ -1549,15 +1675,16 @@ mod tests {
                 held.push(socket);
             }
         });
-        let mut adapter = DiscordAdapter::with_http(
+        let mut adapter = DiscordAdapter::from_http(
             serenity::http::HttpBuilder::new("fixture-only-not-a-token")
                 .proxy(format!("http://{address}"))
                 .ratelimiter_disabled(true)
                 .build(),
         );
-        Arc::get_mut(&mut adapter)
-            .ok_or("adapter is shared")?
-            .call_timeout = std::time::Duration::from_millis(200);
+        let short_limit = std::time::Duration::from_millis(200);
+        let inner = Arc::get_mut(&mut adapter).ok_or("adapter is shared")?;
+        inner.call_timeout = short_limit;
+        inner.upload_timeout = short_limit;
         let message = RichMessage {
             channel_id: 42,
             content: Some("offline".to_string()),
@@ -1569,6 +1696,31 @@ mod tests {
         };
         let limit = std::time::Duration::from_secs(5);
         let edit = tokio::time::timeout(limit, adapter.edit_rich_message(55, &message)).await?;
+        let mut raw_body = Map::new();
+        raw_body.insert("content".into(), json!("offline"));
+        let send_raw = tokio::time::timeout(limit, adapter.send_raw_bounded(42, &raw_body)).await?;
+        let edit_raw =
+            tokio::time::timeout(limit, adapter.edit_raw_public(42, 55, &raw_body)).await?;
+        let react = tokio::time::timeout(limit, adapter.add_reaction(42, 55, "👀")).await?;
+        let history =
+            tokio::time::timeout(limit, adapter.channel_message_history(42, None)).await?;
+        let rest_call = tokio::time::timeout(
+            limit,
+            adapter.rest(|http| http.get_message(ChannelId::new(42), MessageId::new(55))),
+        )
+        .await?;
+        let rest_upload = tokio::time::timeout(
+            limit,
+            adapter.rest_upload(|http| http.get_message(ChannelId::new(42), MessageId::new(55))),
+        )
+        .await?;
+        let dm = tokio::time::timeout(limit, adapter.open_dm_channel(7, DmIntent::Reply)).await?;
+        let open_dm_res = tokio::time::timeout(limit, adapter.open_dm(7, DmIntent::Reply)).await?;
+        let create_ch_res =
+            tokio::time::timeout(limit, adapter.create_text_channel(42, "test", None)).await?;
+        let resolve_res = tokio::time::timeout(limit, adapter.resolve_user(7)).await?;
+        let roles_res =
+            tokio::time::timeout(limit, adapter.try_member_role_ids_or_fetch(1, 7)).await?;
         let held = adapter.streamer_voice_lock.lock().await;
         let streamer = tokio::time::timeout(limit, adapter.streamer_voice_invite(1, 7, 42)).await?;
         let community = tokio::time::timeout(limit, adapter.community_voice_invite(1, 42)).await?;
@@ -1578,6 +1730,44 @@ mod tests {
             tokio::time::timeout(limit, adapter.community_voice_invite_valid(1, 42, "x")).await?;
         drop(held);
         server.abort();
+        assert_eq!(
+            send_raw.err().as_deref(),
+            Some(DISCORD_CALL_TIMEOUT_MESSAGE)
+        );
+        assert!(edit_raw
+            .err()
+            .is_some_and(|err| err.to_string().contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert_eq!(
+            react.err(),
+            Some(PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))
+        );
+        assert_eq!(history.err().as_deref(), Some(DISCORD_CALL_TIMEOUT_MESSAGE));
+        assert!(matches!(
+            rest_call.err(),
+            Some(serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))
+        ));
+        assert!(matches!(
+            rest_upload.err(),
+            Some(serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))
+        ));
+        assert!(dm
+            .err()
+            .is_some_and(|err| err.to_string().contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert_eq!(
+            open_dm_res.err(),
+            Some(PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))
+        );
+        assert_eq!(
+            create_ch_res.err(),
+            Some(PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))
+        );
+        assert_eq!(
+            resolve_res.err(),
+            Some(PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))
+        );
+        assert!(roles_res
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
         for error in [
             edit.err(),
             streamer.err(),
@@ -1590,6 +1780,171 @@ mod tests {
             };
             assert_eq!(message, "Discord call timed out after 200 ms");
         }
+        Ok(())
+    }
+
+    async fn read_http_request_head(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Result<String, std::io::Error> {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte).await?;
+            request.push(byte[0]);
+        }
+        Ok(String::from_utf8_lossy(&request).into_owned())
+    }
+
+    async fn write_json_response(
+        socket: &mut tokio::net::TcpStream,
+        body: &str,
+    ) -> Result<(), std::io::Error> {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await
+    }
+
+    #[tokio::test]
+    async fn direct_sends_end_at_the_call_limit() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::interactions::ChannelSender;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let Ok(head) = read_http_request_head(&mut socket).await else {
+                    held.push(socket);
+                    continue;
+                };
+                if head.starts_with("GET ") && head.contains("/users/7") {
+                    let body = json!({
+                        "id": "7",
+                        "username": "tester",
+                        "discriminator": "0",
+                        "avatar": null
+                    })
+                    .to_string();
+                    let _ = write_json_response(&mut socket, &body).await;
+                } else if head.starts_with("POST ") && head.contains("/users/@me/channels") {
+                    let body = json!({
+                        "id": "99",
+                        "type": 1,
+                        "last_message_id": null,
+                        "recipients": [{
+                            "id": "7",
+                            "username": "tester",
+                            "discriminator": "0",
+                            "avatar": null
+                        }]
+                    })
+                    .to_string();
+                    let _ = write_json_response(&mut socket, &body).await;
+                } else {
+                    held.push(socket);
+                }
+            }
+        });
+        let mut adapter = DiscordAdapter::from_http(
+            serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        let short_limit = std::time::Duration::from_millis(150);
+        let inner = Arc::get_mut(&mut adapter).ok_or("adapter is shared")?;
+        inner.call_timeout = short_limit;
+        inner.upload_timeout = short_limit;
+
+        let outer_limit = std::time::Duration::from_secs(5);
+        let channel_send = tokio::time::timeout(
+            outer_limit,
+            adapter.send_to_channel(42, Some("offline"), &[]),
+        )
+        .await?;
+        let changelog_send = tokio::time::timeout(
+            outer_limit,
+            ChangelogDiscord::send(&*adapter, 42, Some("offline"), &[], false, None),
+        )
+        .await?;
+        let mut raw_body = Map::new();
+        raw_body.insert("content".into(), json!("offline"));
+        let raw_send =
+            tokio::time::timeout(outer_limit, adapter.send_raw_bounded(42, &raw_body)).await?;
+        server.abort();
+
+        assert!(channel_send
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(matches!(
+            changelog_send.err(),
+            Some(ChangelogError::Discord(ref message)) if message.contains(DISCORD_CALL_TIMEOUT_MESSAGE)
+        ));
+        assert!(raw_send
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broker_write_survives_past_call_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let slow_reply = std::time::Duration::from_millis(250);
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_http_request_head(&mut socket).await;
+            tokio::time::sleep(slow_reply).await;
+            let body = json!({
+                "id": "999",
+                "channel_id": "42",
+                "author": {
+                    "id": "1",
+                    "username": "bot",
+                    "discriminator": "0",
+                    "avatar": null
+                },
+                "content": "broker",
+                "timestamp": "2026-12-27T00:00:00Z",
+                "edited_timestamp": null,
+                "tts": false,
+                "mention_everyone": false,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            })
+            .to_string();
+            let _ = write_json_response(&mut socket, &body).await;
+        });
+        let mut adapter = DiscordAdapter::from_http(
+            serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+                .proxy(format!("http://{address}"))
+                .ratelimiter_disabled(true)
+                .build(),
+        );
+        let short_limit = std::time::Duration::from_millis(80);
+        let inner = Arc::get_mut(&mut adapter).ok_or("adapter is shared")?;
+        inner.call_timeout = short_limit;
+        inner.upload_timeout = short_limit;
+
+        let outer_limit = std::time::Duration::from_secs(5);
+        let result = tokio::time::timeout(
+            outer_limit,
+            DiscordPort::send_channel_message(&*adapter, 42, "broker"),
+        )
+        .await?;
+        server.abort();
+
+        assert_eq!(result, Ok(999));
         Ok(())
     }
 

@@ -10,8 +10,8 @@ use dl_discord::dm_gate::{attach_optout_button, DmError, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
 use serde_json::{json, Map, Value};
 use serenity::all::{
-    ChannelId, CreateAttachment, GuildId, Http, Message, MessageId, PermissionOverwriteType,
-    Permissions, ReactionType, RoleId, UserId,
+    ChannelId, CreateAttachment, GuildId, Message, MessageId, PermissionOverwriteType, Permissions,
+    ReactionType, RoleId, UserId,
 };
 use serenity::builder::GetMessages;
 use serenity::http::HttpError;
@@ -867,12 +867,12 @@ impl BrainDirectReplyPort for DiscordAdapter {
         {
             return None;
         }
-        let message = fetch_message(&self.http, event.channel_id, message_id).await?;
+        let message = fetch_message(self, event.channel_id, message_id).await?;
         if message.author.id.get() == bot_id {
             return None;
         }
         let later = fetch_messages(
-            &self.http,
+            self,
             event.channel_id,
             GetMessages::new()
                 .after(MessageId::new(message_id))
@@ -947,14 +947,16 @@ impl BrainDirectReplyPort for DiscordAdapter {
                 .await
                 .map_err(|err| err.to_string())
         } else {
-            self.http
-                .delete_reaction_me(
+            let emoji = ReactionType::Unicode(emoji.to_owned());
+            self.rest(|http| {
+                http.delete_reaction_me(
                     ChannelId::new(event.channel_id),
                     MessageId::new(event.message_id),
-                    &ReactionType::Unicode(emoji.to_owned()),
+                    &emoji,
                 )
-                .await
-                .map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
         }
     }
 
@@ -963,7 +965,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         event: &dl_discord::MessageEvent,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw_public(event.channel_id, body).await
+        self.send_raw_bounded(event.channel_id, body).await
     }
 }
 
@@ -1205,20 +1207,24 @@ fn reply_question(own: &str, referenced: &str, max_len: usize) -> String {
     format!("{prefix}{}{suffix}", truncate_chars(referenced, budget))
 }
 
-async fn fetch_message(http: &Http, channel_id: u64, message_id: u64) -> Option<Message> {
-    ChannelId::new(channel_id)
-        .message(http, MessageId::new(message_id))
+async fn fetch_message(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    message_id: u64,
+) -> Option<Message> {
+    adapter
+        .rest(|http| ChannelId::new(channel_id).message(http, MessageId::new(message_id)))
         .await
         .ok()
 }
 
 async fn fetch_messages(
-    http: &Http,
+    adapter: &DiscordAdapter,
     channel_id: u64,
     request: GetMessages,
 ) -> Option<Vec<Message>> {
-    ChannelId::new(channel_id)
-        .messages(http, request)
+    adapter
+        .rest(|http| ChannelId::new(channel_id).messages(http, request))
         .await
         .ok()
 }
@@ -2548,39 +2554,43 @@ fn spawn_brain_command_with_replies(
 impl dl_moderation::ModPort for ModGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
         self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
 
     async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64) -> bool {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        let body = json!({ "communication_disabled_until": until.to_rfc3339() });
         self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": until.to_rfc3339() }),
-                Some("AI-Moderation: Timeout"),
-            )
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some("AI-Moderation: Timeout"),
+                )
+            })
             .await
             .is_ok()
     }
 
     async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
         self.adapter
-            .http
-            .ban_user(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                1, // 1 Tag Nachrichten löschen (wie delete_message_days=1)
-                Some(reason),
-            )
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
@@ -2694,7 +2704,7 @@ impl dl_moderation::ModPort for ModGlue {
     ) -> Vec<String> {
         let fetch_limit = limit.saturating_add(1).min(100) as u8;
         let Some(mut messages) = fetch_messages(
-            &self.adapter.http,
+            &self.adapter,
             channel_id,
             GetMessages::new()
                 .before(MessageId::new(before_message_id))
@@ -2750,7 +2760,7 @@ impl dl_moderation::ModPort for ModGlue {
     ) -> Option<dl_moderation::ReplyContext> {
         let message_id = reply_message_id?;
         let channel_id = reply_channel_id.unwrap_or(channel_id);
-        let message = fetch_message(&self.adapter.http, channel_id, message_id).await?;
+        let message = fetch_message(&self.adapter, channel_id, message_id).await?;
         let mut content = strip_mentions(&message.content);
         if content.is_empty() {
             content = if message.attachments.is_empty() {
@@ -2770,12 +2780,13 @@ impl dl_moderation::ModPort for ModGlue {
 impl dl_moderation::moderation_system::ModerationPort for ModGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
         self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
@@ -2794,8 +2805,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             }),
         );
         self.adapter
-            .http
-            .send_message(ChannelId::new(channel_id), Vec::new(), &body)
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
             .await
             .is_ok()
     }
@@ -2906,27 +2916,30 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         reason: &str,
     ) -> bool {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
+        let body = json!({ "communication_disabled_until": until.to_rfc3339() });
         self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": until.to_rfc3339() }),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
 
     async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
         self.adapter
-            .http
-            .ban_user(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                1,
-                Some(reason),
-            )
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
@@ -2948,22 +2961,25 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
     }
 
     async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
+        let body = json!({ "communication_disabled_until": null });
         self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": null }),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
             .await
             .is_ok()
     }
 
     async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
         self.adapter
-            .http
-            .remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+            .rest(|http| {
+                http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+            })
             .await
             .is_ok()
     }
@@ -2982,12 +2998,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .into_iter()
             .map(|file| CreateAttachment::bytes(file.data, file.filename))
             .collect::<Vec<_>>();
-        self.adapter
-            .http
-            .send_message(ChannelId::new(channel_id), attachments, &body)
-            .await
-            .ok()
-            .map(|message| message.id.get())
+        let result = if attachments.is_empty() {
+            self.adapter
+                .rest(|http| http.send_message(ChannelId::new(channel_id), attachments, &body))
+                .await
+        } else {
+            self.adapter
+                .rest_upload(|http| {
+                    http.send_message(ChannelId::new(channel_id), attachments, &body)
+                })
+                .await
+        };
+        match result {
+            Ok(message) => Some(message.id.get()),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
+                None
+            }
+        }
     }
 
     async fn update_case_components(
@@ -2999,13 +3027,14 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("components".into(), components);
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .is_ok()
     }
@@ -3430,10 +3459,10 @@ impl BehaviorInviteResolver {
         }
     }
 
-    async fn refresh_allowlist(&self, http: &Http) {
+    async fn refresh_allowlist(&self, adapter: &DiscordAdapter) {
         let mut next = self.fallback_codes.clone();
-        match http
-            .get_guild_invites(GuildId::new(self.our_guild_id))
+        match adapter
+            .rest(|http| http.get_guild_invites(GuildId::new(self.our_guild_id)))
             .await
         {
             Ok(invites) => {
@@ -3445,8 +3474,8 @@ impl BehaviorInviteResolver {
                 tracing::warn!(%err, guild_id = self.our_guild_id, "BehaviorDetector: eigene Invites nicht abrufbar");
             }
         }
-        match http
-            .get_guild_vanity_url(GuildId::new(self.our_guild_id))
+        match adapter
+            .rest(|http| http.get_guild_vanity_url(GuildId::new(self.our_guild_id)))
             .await
         {
             Ok(code) if !code.trim().is_empty() => {
@@ -3485,7 +3514,7 @@ impl BehaviorInviteResolver {
         prune_invite_cache(&mut cache, now);
     }
 
-    async fn resolve(&self, http: &Http, code: &str) -> Option<u64> {
+    async fn resolve(&self, adapter: &DiscordAdapter, code: &str) -> Option<u64> {
         let code = code.trim();
         if code.is_empty() {
             return None;
@@ -3499,7 +3528,10 @@ impl BehaviorInviteResolver {
             return Some(guild_id);
         }
 
-        let guild_id = match http.get_invite(code, false, false, None).await {
+        let guild_id = match adapter
+            .rest(|http| http.get_invite(code, false, false, None))
+            .await
+        {
             Ok(invite) => invite.guild.map(|guild| guild.id.get()),
             Err(err) => {
                 tracing::debug!(%err, %code, "BehaviorDetector: Invite nicht aufloesbar");
@@ -3579,7 +3611,7 @@ impl BehaviorDetectorGlue {
 
     pub async fn refresh_invite_allowlist(&self) {
         self.invite_resolver
-            .refresh_allowlist(&self.adapter.http)
+            .refresh_allowlist(self.adapter.as_ref())
             .await;
     }
 }
@@ -3587,7 +3619,9 @@ impl BehaviorDetectorGlue {
 #[async_trait::async_trait]
 impl dl_moderation::behavior_detector::BehaviorDetectorPort for BehaviorDetectorGlue {
     async fn resolve_invite_guild(&self, code: &str) -> Option<u64> {
-        self.invite_resolver.resolve(&self.adapter.http, code).await
+        self.invite_resolver
+            .resolve(self.adapter.as_ref(), code)
+            .await
     }
 }
 
@@ -3643,26 +3677,33 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
         loop {
             let page = match self
                 .adapter
-                .http
-                .get_guild_members(guild_id, Some(1000), after)
+                .rest(|http| http.get_guild_members(guild_id, Some(1000), after))
                 .await
             {
                 Ok(page) => page,
                 Err(err) => {
                     tracing::warn!(%err, guild_id = self.guild_id, "Coach-Member-Fetch-Fallback fehlgeschlagen");
-                    break;
+                    return Vec::new();
                 }
             };
             if page.is_empty() {
                 break;
             }
-            after = page.last().map(|member| member.user.id.get());
+            let next = page.last().map(|member| member.user.id.get());
+            if next <= after {
+                tracing::warn!(
+                    guild_id = self.guild_id,
+                    "Coach-Member-Fetch-Fallback: Cursor bleibt stehen"
+                );
+                return Vec::new();
+            }
+            after = next;
             coaches.extend(
                 page.iter()
                     .filter(|member| member.roles.contains(&role))
                     .map(coach_member_tuple),
             );
-            if page.len() < 1000 || after.is_none() {
+            if page.len() < 1000 {
                 break;
             }
         }
@@ -3694,19 +3735,26 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
 
 // ── Website-Invite-Anbindung ───────────────────────────────────────────────
 
+fn is_message_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10008
+    )
+}
+
 pub struct InviteGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
 
 #[async_trait::async_trait]
 impl dl_community::invites::InvitePort for InviteGlue {
-    async fn guild_invite_codes(&self, guild_id: u64) -> Vec<String> {
+    async fn guild_invite_codes(&self, guild_id: u64) -> Result<Vec<String>, String> {
         self.adapter
-            .http
-            .get_guild_invites(GuildId::new(guild_id))
+            .rest(|http| http.get_guild_invites(GuildId::new(guild_id)))
             .await
             .map(|invites| invites.into_iter().map(|i| i.code).collect())
-            .unwrap_or_default()
+            .map_err(|err| err.to_string())
     }
 
     async fn create_permanent_invite(
@@ -3714,13 +3762,10 @@ impl dl_community::invites::InvitePort for InviteGlue {
         channel_id: u64,
         reason: &str,
     ) -> Result<String, String> {
+        let body = json!({ "max_age": 0, "max_uses": 0, "unique": true });
         self.adapter
             .http
-            .create_invite(
-                ChannelId::new(channel_id),
-                &json!({ "max_age": 0, "max_uses": 0, "unique": true }),
-                Some(reason),
-            )
+            .create_invite(ChannelId::new(channel_id), &body, Some(reason))
             .await
             .map(|invite| invite.code)
             .map_err(|e| e.to_string())
@@ -3855,13 +3900,11 @@ impl dl_community::faq::FaqPort for FaqGlue {
                 { "id": bot_id.to_string(), "type": 1, "allow": "68624" },
             ],
         });
+        let Some(body) = body.as_object() else {
+            return Err("invalid faq channel body".to_string());
+        };
         self.adapter
-            .http
-            .create_channel(
-                GuildId::new(guild_id),
-                body.as_object().expect("json object"),
-                Some("FAQ Chat"),
-            )
+            .rest(|http| http.create_channel(GuildId::new(guild_id), body, Some("FAQ Chat")))
             .await
             .map(|c| c.id.get())
             .map_err(|e| e.to_string())
@@ -3936,11 +3979,12 @@ impl dl_community::faq::FaqPort for FaqGlue {
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .delete_channel(
-                ChannelId::new(channel_id),
-                Some("FAQ-Transaktion fehlgeschlagen"),
-            )
+            .rest(|http| {
+                http.delete_channel(
+                    ChannelId::new(channel_id),
+                    Some("FAQ-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -3948,12 +3992,13 @@ impl dl_community::faq::FaqPort for FaqGlue {
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("FAQ-Transaktion fehlgeschlagen"),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("FAQ-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
             .map_err(|err| err.to_string())
     }
@@ -3971,29 +4016,35 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<bool, String> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_panel(&self, channel_id: u64, message_id: u64) {
         let _ = self
             .adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("FAQ: Duplikat-Panel aufräumen"),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("FAQ: Duplikat-Panel aufräumen"),
+                )
+            })
             .await;
     }
 }
@@ -4025,7 +4076,7 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         dl_voice::nudge::NudgePort::is_in_voice(&self.inner, guild_id, user_id).await
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         dl_voice::nudge::NudgePort::member_role_ids(&self.inner, guild_id, user_id).await
     }
 
@@ -4268,8 +4319,9 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             return Err("invalid channel body".to_string());
         };
         self.adapter
-            .http
-            .create_channel(GuildId::new(guild_id), body, Some("Concierge Fallback"))
+            .rest(|http| {
+                http.create_channel(GuildId::new(guild_id), body, Some("Concierge Fallback"))
+            })
             .await
             .map(|channel| channel.id.get())
             .map_err(|err| err.to_string())
@@ -4295,19 +4347,26 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         loop {
             let page = self
                 .adapter
-                .http
-                .get_guild_members(guild, Some(1000), after)
+                .rest(|http| http.get_guild_members(guild, Some(1000), after))
                 .await
                 .map_err(|err| err.to_string())?;
             if page.is_empty() {
                 break;
             }
-            after = page.last().map(|member| member.user.id.get());
+            let next = page.last().map(|member| member.user.id.get());
+            if next <= after {
+                return Err("Discord-Mitgliederliste bewegt sich nicht weiter".to_string());
+            }
+            after = next;
+            let page_len = page.len();
             ids.extend(
                 page.into_iter()
                     .filter(|member| member.roles.contains(&role))
                     .map(|member| member.user.id.get()),
             );
+            if page_len < 1000 {
+                break;
+            }
         }
         Ok(ids)
     }
@@ -4352,15 +4411,17 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     ) -> Result<(), String> {
         let channel = ChannelId::new(channel_id);
         for member_id in member_ids {
-            channel
-                .create_permission(
-                    &self.adapter.http,
-                    serenity::all::PermissionOverwrite {
-                        allow: Permissions::from_bits_truncate(1024 | 65536),
-                        deny: Permissions::from_bits_truncate(2048 | (1 << 38)),
-                        kind: PermissionOverwriteType::Member(UserId::new(*member_id)),
-                    },
-                )
+            self.adapter
+                .rest(|http| {
+                    channel.create_permission(
+                        http,
+                        serenity::all::PermissionOverwrite {
+                            allow: Permissions::from_bits_truncate(1024 | 65536),
+                            deny: Permissions::from_bits_truncate(2048 | (1 << 38)),
+                            kind: PermissionOverwriteType::Member(UserId::new(*member_id)),
+                        },
+                    )
+                })
                 .await
                 .map_err(|err| err.to_string())?;
         }
@@ -4371,16 +4432,17 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .delete_channel(
-                ChannelId::new(channel_id),
-                Some("Concierge-Transaktion fehlgeschlagen"),
-            )
+            .rest(|http| {
+                http.delete_channel(
+                    ChannelId::new(channel_id),
+                    Some("Concierge-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -4388,25 +4450,28 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("Concierge-Transaktion fehlgeschlagen"),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("Concierge-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
             .map_err(|err| err.to_string())
     }
 
     async fn add_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
+        let reaction = ReactionType::Unicode(emoji.to_string());
         if let Err(err) = self
             .adapter
-            .http
-            .create_reaction(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &ReactionType::Unicode(emoji.to_string()),
-            )
+            .rest(|http| {
+                http.create_reaction(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &reaction,
+                )
+            })
             .await
         {
             tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion fehlgeschlagen");
@@ -4414,14 +4479,16 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     }
 
     async fn remove_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
+        let reaction = ReactionType::Unicode(emoji.to_string());
         if let Err(err) = self
             .adapter
-            .http
-            .delete_reaction_me(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &ReactionType::Unicode(emoji.to_string()),
-            )
+            .rest(|http| {
+                http.delete_reaction_me(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &reaction,
+                )
+            })
             .await
         {
             tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
@@ -4431,8 +4498,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     async fn send_typing(&self, channel_id: u64) {
         if let Err(err) = self
             .adapter
-            .http
-            .broadcast_typing(ChannelId::new(channel_id))
+            .rest(|http| http.broadcast_typing(ChannelId::new(channel_id)))
             .await
         {
             tracing::debug!(%err, channel_id, "Concierge-Tippanzeige fehlgeschlagen");
@@ -4465,7 +4531,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 },
             ),
         );
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_channel_v2(
@@ -4475,13 +4541,14 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -4489,12 +4556,13 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
 
     async fn pin_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .pin_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("Paten-Leitfaden"),
-            )
+            .rest(|http| {
+                http.pin_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("Paten-Leitfaden"),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -4505,8 +4573,9 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         message_id: u64,
     ) -> Result<Option<bool>, String> {
-        match ChannelId::new(channel_id)
-            .message(&self.adapter.http, MessageId::new(message_id))
+        match self
+            .adapter
+            .rest(|http| ChannelId::new(channel_id).message(http, MessageId::new(message_id)))
             .await
         {
             Ok(message) => Ok(Some(message.pinned)),
@@ -4552,8 +4621,12 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             if let Some(message_id) = before {
                 pagination = pagination.before(MessageId::new(message_id));
             }
-            let messages = ChannelId::new(dl_community::concierge::PATE_REQUEST_CHANNEL_ID)
-                .messages(&self.adapter.http, pagination)
+            let messages = self
+                .adapter
+                .rest(|http| {
+                    ChannelId::new(dl_community::concierge::PATE_REQUEST_CHANNEL_ID)
+                        .messages(http, pagination)
+                })
                 .await
                 .map_err(|err| err.to_string())?;
             if messages.is_empty() {
@@ -4625,18 +4698,23 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<bool, String> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -4675,13 +4753,14 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some("reaction-role:add"),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some("reaction-role:add"),
+                )
+            })
             .await
             .map_err(reaction_role_port_err)
     }
@@ -4694,13 +4773,14 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         reason: &str,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
             .map_err(reaction_role_port_err)
     }
@@ -4712,13 +4792,14 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
         self.adapter
-            .http
-            .remove_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some("reaction-role:remove"),
-            )
+            .rest(|http| {
+                http.remove_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some("reaction-role:remove"),
+                )
+            })
             .await
             .map_err(reaction_role_port_err)
     }
@@ -5179,18 +5260,27 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<(), dl_community::team_applications::ModeratorEditError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                Err(dl_community::team_applications::ModeratorEditError::NotFound)
+            }
+            Err(error) => Err(dl_community::team_applications::ModeratorEditError::Other(
+                error.to_string(),
+            )),
+        }
     }
 
     async fn post_moderator_application(
@@ -5209,13 +5299,14 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     ) -> Result<(), dl_community::team_applications::ModeratorEditError> {
         match self
             .adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
         {
             Ok(_) => Ok(()),
@@ -5237,12 +5328,13 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("DSGVO-Löschung einer Team-Bewerbung"),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("DSGVO-Löschung einer Team-Bewerbung"),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5283,13 +5375,14 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         reason: &str,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
             .map_err(|err| err.to_string())
     }
@@ -5352,19 +5445,24 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.recipients.posts_allowed()?;
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String> {
@@ -5401,8 +5499,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
         match self
             .adapter
-            .http
-            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .rest(|http| http.get_member(GuildId::new(guild_id), UserId::new(user_id)))
             .await
         {
             Ok(member) => Ok(member.roles.iter().map(|r| r.get()).collect()),
@@ -5480,13 +5577,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5503,13 +5601,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .remove_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.remove_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5605,13 +5704,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -5620,8 +5720,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            .rest(|http| {
+                http.delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5654,8 +5755,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
         match self
             .adapter
-            .http
-            .get_channel(ChannelId::new(thread_id))
+            .rest(|http| http.get_channel(ChannelId::new(thread_id)))
             .await
         {
             Ok(serenity::all::Channel::Guild(channel)) => Ok(channel.thread_metadata.is_some()),
@@ -5671,14 +5771,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+        let body = json!({ "archived": true, "locked": true });
         match self
             .adapter
-            .http
-            .edit_thread(
-                ChannelId::new(thread_id),
-                &json!({ "archived": true, "locked": true }),
-                None,
-            )
+            .rest(|http| http.edit_thread(ChannelId::new(thread_id), &body, None))
             .await
         {
             Ok(_) => Ok(()),
@@ -5693,13 +5789,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+        let body = json!({ "archived": false, "locked": false });
         self.adapter
-            .http
-            .edit_thread(
-                ChannelId::new(thread_id),
-                &json!({ "archived": false, "locked": false }),
-                None,
-            )
+            .rest(|http| http.edit_thread(ChannelId::new(thread_id), &body, None))
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -5736,8 +5828,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
         match self
             .adapter
-            .http
-            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .rest(|http| http.get_member(GuildId::new(guild_id), UserId::new(user_id)))
             .await
         {
             Ok(member) => Ok(Some(member.display_name().to_string())),
@@ -5842,8 +5933,7 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
     async fn fetch_user_name(&self, user_id: u64) -> Option<String> {
         let user = self
             .adapter
-            .http
-            .get_user(UserId::new(user_id))
+            .rest(|http| http.get_user(UserId::new(user_id)))
             .await
             .ok()?;
         // Discord-Präzedenz: global_name vor Username (wie resolve_user).
@@ -11493,5 +11583,264 @@ mod tests {
     fn lfg_member_count_filtert_bots() {
         let members = visible_lfg_member_ids(&[(1, false), (2, true), (3, false)]);
         assert_eq!(members, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn concierge_startup_discord_calls_end_at_call_limit() {
+        use dl_community::concierge::ConciergePort;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let call_limit = Duration::from_millis(120);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let glue = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        let mut body = Map::new();
+        body.insert("content".into(), json!("ping"));
+
+        let pinned = tokio::time::timeout(guard, glue.pinned_message(42, 55))
+            .await
+            .expect("pinned_message finished within guard");
+        let cards = tokio::time::timeout(guard, glue.existing_pate_request_cards())
+            .await
+            .expect("existing_pate_request_cards finished within guard");
+        let roles = tokio::time::timeout(guard, glue.role_member_ids(7, 9))
+            .await
+            .expect("role_member_ids finished within guard");
+        let send = tokio::time::timeout(guard, glue.send_channel_text(42, "ping"))
+            .await
+            .expect("send_channel_text finished within guard");
+        let edit = tokio::time::timeout(guard, glue.edit_channel_v2(42, 55, body))
+            .await
+            .expect("edit_channel_v2 finished within guard");
+        let pin = tokio::time::timeout(guard, glue.pin_message(42, 55))
+            .await
+            .expect("pin_message finished within guard");
+        server.abort();
+
+        for error in [
+            pinned.err(),
+            cards.err(),
+            roles.err(),
+            send.err(),
+            edit.err(),
+            pin.err(),
+        ] {
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)),
+                "unexpected result: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coach_members_fetch_fallback_returns_empty_on_later_page_timeout() {
+        use dl_community::coaching::CoachingPort;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/api/v10/guilds/{guild}/members",
+            axum::routing::get(move || {
+                let seen = seen.clone();
+                async move {
+                    if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let page: Vec<Value> = (1_u64..=1000)
+                            .map(|id| crate::discord_pages::member_fixture(id, &["77"]))
+                            .collect();
+                        axum::Json(Value::Array(page))
+                    } else {
+                        std::future::pending::<axum::Json<Value>>().await
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coach mock");
+        let addr = listener.local_addr().expect("coach mock addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve coach mock");
+        });
+
+        let call_limit = Duration::from_millis(150);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let glue = CoachingGlue {
+            adapter,
+            guild_id: 1,
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+        };
+        let result = tokio::time::timeout(guard, glue.coach_members_fetch_fallback(77))
+            .await
+            .expect("coach fallback finished within guard");
+        server.abort();
+
+        assert!(result.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invite_and_panel_edits_return_err_not_missing_on_stall() {
+        use dl_community::coaching_requests::CoachingPort;
+        use dl_community::faq::FaqPort;
+        use dl_community::feedback_hub::FeedbackPort;
+        use dl_community::invites::InvitePort;
+        use dl_community::team_applications::{ModeratorEditError, TeamApplicationPort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let call_limit = Duration::from_millis(120);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let mut body = Map::new();
+        body.insert("content".into(), json!("panel"));
+
+        let invite_glue = InviteGlue {
+            adapter: adapter.clone(),
+        };
+        let faq_glue = FaqGlue {
+            adapter: adapter.clone(),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        let feedback_glue = FeedbackGlue {
+            adapter: adapter.clone(),
+        };
+        let team_glue = TeamApplicationGlue {
+            adapter: adapter.clone(),
+        };
+        let coaching_glue = CoachingReqGlue {
+            adapter: adapter.clone(),
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let invites = tokio::time::timeout(guard, invite_glue.guild_invite_codes(1))
+            .await
+            .expect("invites finished");
+        let faq_edit = tokio::time::timeout(guard, faq_glue.edit_rich(42, 55, body.clone()))
+            .await
+            .expect("faq edit finished");
+        let feedback_edit =
+            tokio::time::timeout(guard, feedback_glue.edit_rich(42, 55, body.clone()))
+                .await
+                .expect("feedback edit finished");
+        let team_edit = tokio::time::timeout(guard, team_glue.edit_panel(42, 55, body.clone()))
+            .await
+            .expect("team edit finished");
+        let coaching_edit = tokio::time::timeout(guard, coaching_glue.edit_panel(42, 55, body))
+            .await
+            .expect("coaching edit finished");
+        server.abort();
+
+        assert!(invites
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(faq_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(feedback_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(matches!(
+            team_edit,
+            Err(ModeratorEditError::Other(ref err))
+                if err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)
+        ));
+        assert!(coaching_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+    }
+
+    #[tokio::test]
+    async fn coaching_thread_creation_survives_past_call_limit() {
+        use axum::{routing::post, Json, Router};
+        use dl_community::coaching_requests::CoachingPort;
+
+        let slow_reply = Duration::from_millis(220);
+        let app = Router::new().route(
+            "/api/v10/channels/42/threads",
+            post(move || async move {
+                tokio::time::sleep(slow_reply).await;
+                Json(json!({
+                    "id": "777",
+                    "type": 11,
+                    "guild_id": "1",
+                    "name": "coaching-thread",
+                    "parent_id": "42",
+                    "message_count": 0,
+                    "member_count": 1,
+                    "thread_metadata": {
+                        "archived": false,
+                        "auto_archive_duration": 10080,
+                        "archive_timestamp": "2026-12-27T00:00:00+00:00",
+                        "locked": false
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coaching thread mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve coaching thread mock");
+        });
+
+        let call_limit = Duration::from_millis(80);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let coaching_glue = CoachingReqGlue {
+            adapter,
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let created = tokio::time::timeout(guard, coaching_glue.create_thread(42, "Coaching"))
+            .await
+            .expect("create_thread finished within guard");
+        server.abort();
+
+        assert_eq!(created, Ok(777));
     }
 }

@@ -371,6 +371,7 @@ pub struct ReactionRoleAddEvent {
 }
 
 async fn reaction_user_is_bot(
+    adapter: &DiscordAdapter,
     ctx: &Context,
     guild_id: Option<GuildId>,
     user_id: UserId,
@@ -395,7 +396,7 @@ async fn reaction_user_is_bot(
             return is_bot;
         }
     }
-    match ctx.http.get_user(user_id).await {
+    match adapter.rest(|http| http.get_user(user_id)).await {
         Ok(user) => user.bot,
         Err(err) => {
             tracing::debug!(%err, user_id = user_id.get(), "Reaction-User nicht auflösbar; Event wird verarbeitet");
@@ -604,7 +605,8 @@ impl EventHandler for Handler {
             .member
             .as_ref()
             .map(|member| member.display_name().to_string());
-        let is_bot = reaction_user_is_bot(&ctx, add.guild_id, user_id, member_is_bot).await;
+        let is_bot =
+            reaction_user_is_bot(&self.adapter, &ctx, add.guild_id, user_id, member_is_bot).await;
         port.reaction_add(ReactionRoleAddEvent {
             guild_id: guild_id.get(),
             channel_id: add.channel_id.get(),
@@ -624,7 +626,8 @@ impl EventHandler for Handler {
         let (Some(guild_id), Some(user_id)) = (removed.guild_id, removed.user_id) else {
             return;
         };
-        let is_bot = reaction_user_is_bot(&ctx, removed.guild_id, user_id, None).await;
+        let is_bot =
+            reaction_user_is_bot(&self.adapter, &ctx, removed.guild_id, user_id, None).await;
         port.reaction_remove(
             guild_id.get(),
             removed.channel_id.get(),
@@ -982,21 +985,24 @@ pub async fn build_client(
         adapter.invite_snapshot_health(),
     ));
     adapter.link_invite_tracker(invite_tracker.clone());
-    serenity::Client::builder(token, intents)
-        .register_songbird_with(songbird_manager)
-        .event_handler(Handler {
-            adapter,
-            dispatcher,
-            router,
-            invite_tracker,
-            core_user_sync: Arc::new(CoreUserSync::new(options.pool)),
-            reaction_roles: options.reaction_roles,
-            presence_status: options.presence_status,
-            recording_readiness: options.recording_readiness,
-            recording_guild_id: options.recording_guild_id,
-        })
-        .await
-        .map_err(Box::new)
+    serenity::client::ClientBuilder::new_with_http(
+        crate::adapter::build_bounded_http(token),
+        intents,
+    )
+    .register_songbird_with(songbird_manager)
+    .event_handler(Handler {
+        adapter,
+        dispatcher,
+        router,
+        invite_tracker,
+        core_user_sync: Arc::new(CoreUserSync::new(options.pool)),
+        reaction_roles: options.reaction_roles,
+        presence_status: options.presence_status,
+        recording_readiness: options.recording_readiness,
+        recording_guild_id: options.recording_guild_id,
+    })
+    .await
+    .map_err(Box::new)
 }
 
 #[cfg(feature = "testing")]
@@ -1044,14 +1050,17 @@ pub async fn build_voice_worker_client(
     readiness: Arc<AtomicBool>,
     guild_id: u64,
 ) -> Result<serenity::Client, Box<serenity::Error>> {
-    serenity::Client::builder(token, voice_worker_intents())
-        .register_songbird_with(manager)
-        .event_handler(VoiceWorkerHandler {
-            readiness,
-            guild_id,
-        })
-        .await
-        .map_err(Box::new)
+    serenity::client::ClientBuilder::new_with_http(
+        crate::adapter::build_bounded_http(token),
+        voice_worker_intents(),
+    )
+    .register_songbird_with(manager)
+    .event_handler(VoiceWorkerHandler {
+        readiness,
+        guild_id,
+    })
+    .await
+    .map_err(Box::new)
 }
 
 #[cfg(test)]
