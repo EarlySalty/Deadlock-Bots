@@ -73,9 +73,9 @@ pub fn build_custom_id(streamer_login: &str, tracking_token: &str) -> String {
 // ── API-Client ─────────────────────────────────────────────────────────────
 
 pub struct TwitchApiClient {
-    http: reqwest::Client,
-    base_url: String,
-    token: String,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base_url: String,
+    pub(crate) token: String,
 }
 
 impl TwitchApiClient {

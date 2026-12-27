@@ -147,6 +147,7 @@ pub trait ResponseMessageHook: Send + Sync {
 }
 
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const SCAM_REVOKE_PREFIX: &str = "scam-revoke:";
 
 #[derive(Debug, Clone)]
 pub struct BridgeAttachment {

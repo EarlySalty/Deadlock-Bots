@@ -905,8 +905,18 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         scrim_runtime_gate.clone(),
         scrim_relay_handler,
     );
+    let our_guild_id = env("OUR_GUILD_ID")
+        .or_else(|| env("MAIN_GUILD_ID"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(onboardglue::MAIN_GUILD_ID);
     let twitch_registry = dl_bridges::twitch::TrackingRegistry::new();
     let twitch_client = dl_bridges::twitch::TwitchApiClient::from_env(operating_value);
+    dl_bridges::scam_revoke::register(
+        &mut router,
+        twitch_client.clone(),
+        adapter.clone(),
+        our_guild_id,
+    );
     let matcher = match &twitch_client {
         Some(twitch_client) => {
             dl_bridges::twitch::register(
@@ -1282,10 +1292,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .unwrap_or("nicht_verfügbar"),
         "Moderation Bildprüfung konfiguriert"
     );
-    let our_guild_id = env("OUR_GUILD_ID")
-        .or_else(|| env("MAIN_GUILD_ID"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(onboardglue::MAIN_GUILD_ID);
     let fallback_invites = env("INVITE_ALLOWLIST_FALLBACK")
         .map(|raw| modglue::parse_invite_allowlist_fallback(&raw))
         .unwrap_or_default();
