@@ -83,7 +83,7 @@ impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
         Self::from_http(build_bounded_http(token))
     }
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
         assert!(
             addr.ip().is_loopback(),
@@ -96,7 +96,7 @@ impl DiscordAdapter {
                 .build(),
         )
     }
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn local_simulator_with_timeout(
         addr: std::net::SocketAddr,
         call_timeout: std::time::Duration,

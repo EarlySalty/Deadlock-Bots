@@ -560,14 +560,14 @@ async fn respond(
     };
 
     if let Some(channel_message) = &reply.channel_message {
-        let sent = send_channel_panel(adapter, channel_id, channel_message).await;
-        if let Some(message_id) = sent {
+        let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let ChannelPanelOutcome::Sent(message_id) = outcome {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
         }
         let confirmation = json!({
-            "content": channel_message_confirmation_text(sent, &channel_message.confirmation),
+            "content": channel_message_confirmation_text(outcome, &channel_message.confirmation),
             "flags": EPHEMERAL_FLAG,
         });
         if let Err(err) = adapter
@@ -662,12 +662,20 @@ async fn send_followups(adapter: &DiscordAdapter, token: &str, followups: &[Brid
 }
 
 const CHANNEL_PANEL_FAILURE_TEXT: &str = "⚠️ Nachricht konnte nicht im Zielkanal gesendet werden.";
+const CHANNEL_PANEL_UNCERTAIN_TEXT: &str = "⚠️ Antwort von Discord hat zu lange gedauert. Bitte prüfe zuerst den Zielkanal, bevor du den Befehl erneut ausführst.";
 
-fn channel_message_confirmation_text<'a>(sent: Option<u64>, confirmation: &'a str) -> &'a str {
-    if sent.is_some() {
-        confirmation
-    } else {
-        CHANNEL_PANEL_FAILURE_TEXT
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelPanelOutcome {
+    Sent(u64),
+    Uncertain,
+    Failed,
+}
+
+fn channel_message_confirmation_text(outcome: ChannelPanelOutcome, confirmation: &str) -> &str {
+    match outcome {
+        ChannelPanelOutcome::Sent(_) => confirmation,
+        ChannelPanelOutcome::Uncertain => CHANNEL_PANEL_UNCERTAIN_TEXT,
+        ChannelPanelOutcome::Failed => CHANNEL_PANEL_FAILURE_TEXT,
     }
 }
 
@@ -710,8 +718,8 @@ async fn send_initial(
         return;
     }
     if let Some(channel_message) = &reply.channel_message {
-        let sent = send_channel_panel(adapter, channel_id, channel_message).await;
-        if let Some(message_id) = sent {
+        let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let ChannelPanelOutcome::Sent(message_id) = outcome {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
@@ -719,7 +727,7 @@ async fn send_initial(
         let response = json!({
             "type": CB_MESSAGE,
             "data": {
-                "content": channel_message_confirmation_text(sent, &channel_message.confirmation),
+                "content": channel_message_confirmation_text(outcome, &channel_message.confirmation),
                 "flags": EPHEMERAL_FLAG,
             },
         });
@@ -777,7 +785,7 @@ async fn send_channel_panel(
     adapter: &Arc<DiscordAdapter>,
     channel_id: u64,
     panel: &crate::interactions::ChannelMessage,
-) -> Option<u64> {
+) -> ChannelPanelOutcome {
     let target_channel_id = panel.target_channel_id.unwrap_or(channel_id);
     let mut body = Map::new();
     if let Some(content) = &panel.content {
@@ -794,21 +802,28 @@ async fn send_channel_panel(
             .edit_raw_public(target_channel_id, message_id, &body)
             .await
         {
-            Ok(()) => return Some(message_id),
+            Ok(()) => return ChannelPanelOutcome::Sent(message_id),
             Err(err) => {
                 let status = panel_edit_status_code(&err);
                 tracing::warn!(%err, ?status, target_channel_id, message_id, "Panel-Edit fehlgeschlagen");
+                if is_call_timeout(&err) {
+                    return ChannelPanelOutcome::Uncertain;
+                }
                 if !should_repost_after_panel_edit_error(&err) {
-                    return None;
+                    return ChannelPanelOutcome::Failed;
                 }
             }
         }
     }
     match adapter.send_raw_bounded(target_channel_id, &body).await {
-        Ok(message_id) => Some(message_id),
+        Ok(message_id) => ChannelPanelOutcome::Sent(message_id),
         Err(err) => {
             tracing::warn!(%err, channel_id = target_channel_id, "Panel-Post fehlgeschlagen");
-            None
+            if err.contains(crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE) {
+                ChannelPanelOutcome::Uncertain
+            } else {
+                ChannelPanelOutcome::Failed
+            }
         }
     }
 }
@@ -1228,18 +1243,60 @@ mod tests {
     }
 
     #[test]
-    fn channel_panel_failure_does_not_confirm_success() {
+    fn channel_panel_outcome_distinguishes_sent_uncertain_and_failed() {
         assert_eq!(
-            channel_message_confirmation_text(Some(99), "Gesendet"),
+            channel_message_confirmation_text(ChannelPanelOutcome::Sent(99), "Gesendet"),
             "Gesendet"
         );
         assert_eq!(
-            channel_message_confirmation_text(None, "Gesendet"),
+            channel_message_confirmation_text(ChannelPanelOutcome::Uncertain, "Gesendet"),
+            CHANNEL_PANEL_UNCERTAIN_TEXT
+        );
+        assert_eq!(
+            channel_message_confirmation_text(ChannelPanelOutcome::Failed, "Gesendet"),
             CHANNEL_PANEL_FAILURE_TEXT
         );
         assert!(is_call_timeout(&serenity::Error::Other(
             crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE
         )));
         assert!(!is_call_timeout(&serenity::Error::Other("other")));
+    }
+
+    #[tokio::test]
+    async fn stalled_channel_panel_post_returns_uncertain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled panel mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let short_limit = Duration::from_millis(80);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, short_limit);
+        let panel = crate::interactions::ChannelMessage {
+            content: Some("Panel".to_string()),
+            embeds: Vec::new(),
+            components: None,
+            confirmation: "Gesendet".to_string(),
+            target_channel_id: Some(42),
+            edit_message_id: None,
+            response_message_hook: None,
+        };
+
+        let outcome = tokio::time::timeout(guard, send_channel_panel(&adapter, 42, &panel))
+            .await
+            .expect("panel send finished within guard");
+        server.abort();
+
+        assert_eq!(outcome, ChannelPanelOutcome::Uncertain);
+        assert_eq!(
+            channel_message_confirmation_text(outcome, &panel.confirmation),
+            CHANNEL_PANEL_UNCERTAIN_TEXT
+        );
     }
 }
