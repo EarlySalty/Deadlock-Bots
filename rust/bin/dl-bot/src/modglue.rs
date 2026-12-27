@@ -3764,7 +3764,8 @@ impl dl_community::invites::InvitePort for InviteGlue {
     ) -> Result<String, String> {
         let body = json!({ "max_age": 0, "max_uses": 0, "unique": true });
         self.adapter
-            .rest(|http| http.create_invite(ChannelId::new(channel_id), &body, Some(reason)))
+            .http
+            .create_invite(ChannelId::new(channel_id), &body, Some(reason))
             .await
             .map(|invite| invite.code)
             .map_err(|e| e.to_string())
@@ -4007,7 +4008,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_bounded(channel_id, &body).await
+        self.adapter.send_raw_public(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4689,7 +4690,7 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_bounded(channel_id, &body).await
+        self.adapter.send_raw_public(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -5744,7 +5745,8 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         self.recipients.posts_allowed()?;
         let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
         self.adapter
-            .rest(|http| http.create_thread(ChannelId::new(channel_id), &body, None))
+            .http
+            .create_thread(ChannelId::new(channel_id), &body, None)
             .await
             .map(|thread| thread.id.get())
             .map_err(|err| err.to_string())
@@ -11779,5 +11781,66 @@ mod tests {
         assert!(coaching_edit
             .err()
             .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+    }
+
+    #[tokio::test]
+    async fn coaching_thread_creation_survives_past_call_limit() {
+        use axum::{routing::post, Json, Router};
+        use dl_community::coaching_requests::CoachingPort;
+
+        let slow_reply = Duration::from_millis(220);
+        let app = Router::new().route(
+            "/api/v10/channels/42/threads",
+            post(move || async move {
+                tokio::time::sleep(slow_reply).await;
+                Json(json!({
+                    "id": "777",
+                    "type": 11,
+                    "guild_id": "1",
+                    "name": "coaching-thread",
+                    "parent_id": "42",
+                    "message_count": 0,
+                    "member_count": 1,
+                    "thread_metadata": {
+                        "archived": false,
+                        "auto_archive_duration": 10080,
+                        "archive_timestamp": "2026-12-27T00:00:00+00:00",
+                        "locked": false
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coaching thread mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve coaching thread mock");
+        });
+
+        let call_limit = Duration::from_millis(80);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let coaching_glue = CoachingReqGlue {
+            adapter,
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let created = tokio::time::timeout(guard, coaching_glue.create_thread(42, "Coaching"))
+            .await
+            .expect("create_thread finished within guard");
+        server.abort();
+
+        assert_eq!(created, Ok(777));
     }
 }
