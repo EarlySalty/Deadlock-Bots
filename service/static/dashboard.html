@@ -3908,13 +3908,13 @@
 <script type="application/json" id="page-data">{{PAGE_DATA}}</script>
 <script>
     const DASHBOARD_CHART_THEME = Object.freeze({
-        text: '#e8e5dd', ticks: '#c8c5bd', grid: 'rgba(255,255,255,0.14)',
-        tooltip: '#202126', tooltipText: '#f5f2eb', surface: '#111216',
-        font: 'system-ui, -apple-system, "Segoe UI", sans-serif',
+        text: '#f7e9d5', ticks: '#b9ab96', grid: 'rgba(247,233,213,0.12)',
+        tooltip: '#28231d', tooltipText: '#f7e9d5', surface: '#1b1815',
+        font: 'Manrope, system-ui, sans-serif',
     });
     const DASHBOARD_CHART_COLORS = Object.freeze({
-        blue: '#00D9FF', orange: '#E8A33D', teal: '#43B581',
-        purple: '#D6B676', rose: '#FF5A3C', neutral: '#9d968a', gold: '#C5A059',
+        paper: '#f0dfc4', orange: '#e07a35', patina: '#6fb3a2',
+        brass: '#e5bc73', crimson: '#c24d4d', neutral: '#8a7f70', bronze: '#a0733a',
     });
 
     // Canvas erbt keine CSS-Textfarben. Jede Instanz bekommt daher ihr vollständiges
@@ -4049,7 +4049,7 @@
                         ...tooltip, backgroundColor: theme.tooltip, titleColor: theme.tooltipText,
                         bodyColor: theme.tooltipText, footerColor: theme.tooltipText,
                         titleFont: font(tooltip.titleFont, 14), bodyFont: font(tooltip.bodyFont), footerFont: font(tooltip.footerFont),
-                        borderColor: '#696763', borderWidth: 1, padding: 12,
+                        borderColor: '#5a4c39', borderWidth: 1, padding: 12,
                     },
                     title: { ...plugins.title, color: theme.text, font: font(plugins.title?.font, 14) },
                     subtitle: { ...plugins.subtitle, color: theme.ticks, font: font(plugins.subtitle?.font) },
@@ -7721,8 +7721,8 @@ function renderVoiceHourlyChart(rows, mode, userInfo) {
                 {
                     label: `${baseLabel}: Stunden im Voice`,
                     data: hoursData,
-                    borderColor: DASHBOARD_CHART_COLORS.blue,
-                    backgroundColor: 'rgba(101,181,239,0.16)',
+                    borderColor: DASHBOARD_CHART_COLORS.paper,
+                    backgroundColor: 'rgba(240,223,196,0.16)',
                     fill: true,
                     tension: 0.35,
                     yAxisID: 'yHours',
@@ -7731,8 +7731,8 @@ function renderVoiceHourlyChart(rows, mode, userInfo) {
                 {
                     label: `${baseLabel}: im Schnitt gleichzeitig`,
                     data: peakData,
-                    borderColor: DASHBOARD_CHART_COLORS.purple,
-                    backgroundColor: 'rgba(188,156,234,0.15)',
+                    borderColor: DASHBOARD_CHART_COLORS.brass,
+                    backgroundColor: 'rgba(229,188,115,0.15)',
                     borderDash: [6, 4],
                     fill: false,
                     tension: 0.35,
@@ -8291,12 +8291,12 @@ function renderMemberSourceAnalytics(data) {
     const total = Number(analytics.tracked_joins || 0);
 
     const series = [
-        { key: 'public', label: 'Server entdecken', color: DASHBOARD_CHART_COLORS.teal },
-        { key: 'vanity', label: 'Server-Link', color: DASHBOARD_CHART_COLORS.gold },
-        { key: 'website', label: 'Website', color: DASHBOARD_CHART_COLORS.blue },
-        { key: 'twitch', label: 'Twitch', color: DASHBOARD_CHART_COLORS.purple },
+        { key: 'public', label: 'Server entdecken', color: DASHBOARD_CHART_COLORS.patina },
+        { key: 'vanity', label: 'Server-Link', color: DASHBOARD_CHART_COLORS.bronze },
+        { key: 'website', label: 'Website', color: DASHBOARD_CHART_COLORS.paper },
+        { key: 'twitch', label: 'Twitch', color: DASHBOARD_CHART_COLORS.brass },
         { key: 'personal', label: 'Persönlich', color: DASHBOARD_CHART_COLORS.orange },
-        { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.rose },
+        { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.crimson },
         { key: 'pretracking', label: 'Vor Tracking', color: '#6c675e' },
         { key: 'unknown', label: 'Unbekannt', color: DASHBOARD_CHART_COLORS.neutral },
     ];
@@ -9197,7 +9197,7 @@ async function loadCoNetworkRun() {
 document.getElementById('co-network-range').addEventListener('change', loadCoNetwork);
 
     (function () {
-        const REPO_COLORS = [DASHBOARD_CHART_COLORS.blue, DASHBOARD_CHART_COLORS.purple, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.teal, DASHBOARD_CHART_COLORS.rose, DASHBOARD_CHART_COLORS.neutral, DASHBOARD_CHART_COLORS.gold];
+        const REPO_COLORS = [DASHBOARD_CHART_COLORS.paper, DASHBOARD_CHART_COLORS.brass, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.patina, DASHBOARD_CHART_COLORS.crimson, DASHBOARD_CHART_COLORS.neutral, DASHBOARD_CHART_COLORS.bronze];
         let data = null;
         let period = 30;     // Tage; 0 = Gesamt
         let metric = 'c';    // 'c' | 'lines' | 'f'
@@ -9952,16 +9952,16 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
 const SOURCES = [
   { key: "personal", label: "Persönlich",       color: DASHBOARD_CHART_COLORS.orange },
-  { key: "website",  label: "Website",          color: DASHBOARD_CHART_COLORS.blue },
-  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.gold },
-  { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.purple },
-  { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.teal },
-  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.rose },
+  { key: "website",  label: "Website",          color: DASHBOARD_CHART_COLORS.paper },
+  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.bronze },
+  { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.brass },
+  { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.patina },
+  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.crimson },
   { key: "unknown",  label: "Unbekannt",        color: DASHBOARD_CHART_COLORS.neutral },
 ];
 const SURFACE = DASHBOARD_CHART_THEME.surface;
-const ACCENT = DASHBOARD_CHART_COLORS.gold;
-const AUDIENCE_COLORS = [DASHBOARD_CHART_COLORS.blue, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.teal, DASHBOARD_CHART_COLORS.purple];
+const ACCENT = DASHBOARD_CHART_COLORS.brass;
+const AUDIENCE_COLORS = [DASHBOARD_CHART_COLORS.paper, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.patina, DASHBOARD_CHART_COLORS.brass];
 
 const nf = new Intl.NumberFormat("de-DE");
 const nf1 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
@@ -10096,8 +10096,8 @@ function renderGrowth(growth, interval) {
       datasets: [{
         label: "Mitglieder",
         data: periods.map(p => p.member_total),
-        borderColor: DASHBOARD_CHART_COLORS.blue,
-        backgroundColor: "rgba(101, 181, 239, 0.12)",
+        borderColor: DASHBOARD_CHART_COLORS.paper,
+        backgroundColor: "rgba(240,223,196,0.12)",
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -10114,7 +10114,7 @@ function renderGrowth(growth, interval) {
 
   const leaveSeries = [
     { key: "lt_1_month", label: "Unter 1 Monat dabei", color: DASHBOARD_CHART_COLORS.orange },
-    { key: "ge_1_month", label: "1 Monat+ dabei", color: DASHBOARD_CHART_COLORS.blue },
+    { key: "ge_1_month", label: "1 Monat+ dabei", color: DASHBOARD_CHART_COLORS.paper },
     { key: "unknown", label: "Unbekannt", color: DASHBOARD_CHART_COLORS.neutral },
   ];
   renderChart("insights-leavesChart", {
@@ -10187,8 +10187,8 @@ function renderActivation(activation, interval) {
       datasets: [{
         label: "% mit Nachricht oder Voice am Beitrittstag",
         data: rows.map(r => ratePercent(r, 'same_day_interaction_rate')),
-        borderColor: DASHBOARD_CHART_COLORS.blue,
-        backgroundColor: DASHBOARD_CHART_COLORS.blue,
+        borderColor: DASHBOARD_CHART_COLORS.paper,
+        backgroundColor: DASHBOARD_CHART_COLORS.paper,
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -10235,8 +10235,8 @@ function renderRetention(retention) {
       datasets: [{
         label: "Woche-1-Bindung",
         data: rows.map(r => ratePercent(r, 'retention_rate')),
-        borderColor: DASHBOARD_CHART_COLORS.teal,
-        backgroundColor: DASHBOARD_CHART_COLORS.teal,
+        borderColor: DASHBOARD_CHART_COLORS.patina,
+        backgroundColor: DASHBOARD_CHART_COLORS.patina,
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -10284,14 +10284,14 @@ function renderEngagement(engagement, interval) {
         {
           label: "Besucher",
           data: rows.map(r => r.visitors),
-          backgroundColor: DASHBOARD_CHART_COLORS.blue,
+          backgroundColor: DASHBOARD_CHART_COLORS.paper,
           borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
           maxBarThickness: 22,
         },
         {
           label: "Aktive",
           data: rows.map(r => r.contributors),
-          backgroundColor: DASHBOARD_CHART_COLORS.teal,
+          backgroundColor: DASHBOARD_CHART_COLORS.patina,
           borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
           maxBarThickness: 22,
         },
@@ -10355,7 +10355,7 @@ function renderEngagement(engagement, interval) {
       datasets: [{
         label: "Sprachminuten",
         data: rows.map(r => Math.round(r.voice_minutes_total)),
-        backgroundColor: DASHBOARD_CHART_COLORS.purple,
+        backgroundColor: DASHBOARD_CHART_COLORS.brass,
         borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
         maxBarThickness: 28,
       }],
