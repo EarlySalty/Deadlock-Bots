@@ -7,6 +7,7 @@
 
 pub mod glue;
 pub mod matcher;
+pub mod scam_revoke;
 pub mod steam;
 pub mod steam_operating;
 pub mod streamer_intent;

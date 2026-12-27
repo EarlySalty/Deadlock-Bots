@@ -371,7 +371,7 @@ impl DiscordAdapter {
                     "type": 2,
                     "style": 4,
                     "label": "Rückgängig",
-                    "custom_id": format!("scam-revoke:{verdict_id}"),
+                    "custom_id": format!("{}{verdict_id}", crate::interactions::SCAM_REVOKE_PREFIX),
                 }],
             }]),
         }
@@ -601,6 +601,26 @@ impl DiscordAdapter {
             })
             .await?;
         Ok(message.id.get())
+    }
+
+    pub async fn edit_message_components(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        components: Value,
+    ) -> Result<(), String> {
+        let mut body = Map::new();
+        body.insert("components".into(), components);
+        self.within_call_limit(self.http.edit_message(
+            ChannelId::new(channel_id),
+            MessageId::new(message_id),
+            &body,
+            Vec::new(),
+        ))
+        .await
+        .map_err(|err| err.to_string())?
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
 
     pub async fn edit_raw_public(

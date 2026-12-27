@@ -16,7 +16,7 @@ use serenity::all::{
 };
 
 use crate::adapter::DiscordAdapter;
-use crate::interactions::{BridgeInteraction, BridgeReply, InteractionRouter};
+use crate::interactions::{BridgeInteraction, BridgeReply, InteractionRouter, SCAM_REVOKE_PREFIX};
 
 /// Discord-Antwort-Typen (Interaction-Callback).
 const CB_MESSAGE: u8 = 4;
@@ -39,6 +39,7 @@ fn needs_immediate_defer(custom_id: &str) -> bool {
         "aimod:unban:",
         "coach_claim_",
         "devzugang:ok:",
+        SCAM_REVOKE_PREFIX,
     ]
     .iter()
     .any(|prefix| custom_id.starts_with(prefix))
@@ -1125,6 +1126,7 @@ mod tests {
             "aimod:untimeout:case-1",
             "aimod:unban:case-1",
             "coach_claim_42",
+            "scam-revoke:42",
         ] {
             assert!(needs_immediate_defer(custom_id), "{custom_id}");
         }
