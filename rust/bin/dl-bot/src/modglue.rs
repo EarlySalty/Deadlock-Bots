@@ -965,7 +965,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         event: &dl_discord::MessageEvent,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw_public(event.channel_id, body).await
+        self.send_raw_bounded(event.channel_id, body).await
     }
 }
 
@@ -3735,18 +3735,26 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
 
 // ── Website-Invite-Anbindung ───────────────────────────────────────────────
 
+fn is_message_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10008
+    )
+}
+
 pub struct InviteGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
 
 #[async_trait::async_trait]
 impl dl_community::invites::InvitePort for InviteGlue {
-    async fn guild_invite_codes(&self, guild_id: u64) -> Vec<String> {
+    async fn guild_invite_codes(&self, guild_id: u64) -> Result<Vec<String>, String> {
         self.adapter
             .rest(|http| http.get_guild_invites(GuildId::new(guild_id)))
             .await
             .map(|invites| invites.into_iter().map(|i| i.code).collect())
-            .unwrap_or_default()
+            .map_err(|err| err.to_string())
     }
 
     async fn create_permanent_invite(
@@ -3999,7 +4007,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4007,8 +4015,9 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
+    ) -> Result<bool, String> {
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -4018,8 +4027,11 @@ impl dl_community::faq::FaqPort for FaqGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_panel(&self, channel_id: u64, message_id: u64) {
@@ -4388,7 +4400,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn set_channel_read_only(
@@ -4419,7 +4431,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
@@ -4518,7 +4530,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 },
             ),
         );
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_channel_v2(
@@ -4677,7 +4689,7 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4685,8 +4697,9 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
+    ) -> Result<bool, String> {
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -4696,8 +4709,11 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -5243,8 +5259,9 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
+    ) -> Result<(), dl_community::team_applications::ModeratorEditError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -5254,8 +5271,15 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                Err(dl_community::team_applications::ModeratorEditError::NotFound)
+            }
+            Err(error) => Err(dl_community::team_applications::ModeratorEditError::Other(
+                error.to_string(),
+            )),
+        }
     }
 
     async fn post_moderator_application(
@@ -5420,9 +5444,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.recipients.posts_allowed()?;
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -5432,8 +5457,11 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String> {
@@ -11654,7 +11682,7 @@ mod tests {
         let glue = CoachingGlue {
             adapter,
             guild_id: 1,
-            recipients: crate::coaching_seam::RecipientPolicy::new(None),
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
         };
         let result = tokio::time::timeout(guard, glue.coach_members_fetch_fallback(77))
             .await
@@ -11663,5 +11691,93 @@ mod tests {
 
         assert!(result.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invite_and_panel_edits_return_err_not_missing_on_stall() {
+        use dl_community::coaching_requests::CoachingPort;
+        use dl_community::faq::FaqPort;
+        use dl_community::feedback_hub::FeedbackPort;
+        use dl_community::invites::InvitePort;
+        use dl_community::team_applications::{ModeratorEditError, TeamApplicationPort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let call_limit = Duration::from_millis(120);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let mut body = Map::new();
+        body.insert("content".into(), json!("panel"));
+
+        let invite_glue = InviteGlue {
+            adapter: adapter.clone(),
+        };
+        let faq_glue = FaqGlue {
+            adapter: adapter.clone(),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        let feedback_glue = FeedbackGlue {
+            adapter: adapter.clone(),
+        };
+        let team_glue = TeamApplicationGlue {
+            adapter: adapter.clone(),
+        };
+        let coaching_glue = CoachingReqGlue {
+            adapter: adapter.clone(),
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let invites = tokio::time::timeout(guard, invite_glue.guild_invite_codes(1))
+            .await
+            .expect("invites finished");
+        let faq_edit = tokio::time::timeout(guard, faq_glue.edit_rich(42, 55, body.clone()))
+            .await
+            .expect("faq edit finished");
+        let feedback_edit =
+            tokio::time::timeout(guard, feedback_glue.edit_rich(42, 55, body.clone()))
+                .await
+                .expect("feedback edit finished");
+        let team_edit = tokio::time::timeout(guard, team_glue.edit_panel(42, 55, body.clone()))
+            .await
+            .expect("team edit finished");
+        let coaching_edit = tokio::time::timeout(guard, coaching_glue.edit_panel(42, 55, body))
+            .await
+            .expect("coaching edit finished");
+        server.abort();
+
+        assert!(invites
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(faq_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(feedback_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(matches!(
+            team_edit,
+            Err(ModeratorEditError::Other(ref err))
+                if err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)
+        ));
+        assert!(coaching_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
     }
 }

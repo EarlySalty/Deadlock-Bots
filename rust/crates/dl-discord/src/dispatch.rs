@@ -776,7 +776,7 @@ async fn send_channel_panel(
             }
         }
     }
-    match adapter.send_raw_public(target_channel_id, &body).await {
+    match adapter.send_raw_bounded(target_channel_id, &body).await {
         Ok(message_id) => Some(message_id),
         Err(err) => {
             tracing::warn!(%err, channel_id = target_channel_id, "Panel-Post fehlgeschlagen");

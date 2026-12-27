@@ -702,7 +702,7 @@ pub trait FaqPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
     /// Löscht eine Nachricht (Aufräumen eines Duplikat-Panels).
     async fn delete_panel(&self, channel_id: u64, message_id: u64);
 }
@@ -1034,13 +1034,17 @@ impl FaqChat {
         let body = panel_body();
         let stored = self.panel_message_id().await;
         if let Some(message_id) = stored {
-            if self
+            match self
                 .port
                 .edit_rich(PANEL_CHANNEL_ID, message_id, body.clone())
                 .await
-                .is_ok()
             {
-                return;
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, message_id, "FAQ-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
+                    return;
+                }
             }
         }
         match self.port.post_rich(PANEL_CHANNEL_ID, body).await {
@@ -3119,9 +3123,9 @@ mod tests {
             _c: u64,
             _m: u64,
             _b: serde_json::Map<String, serde_json::Value>,
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             *self.edits.lock().unwrap() += 1;
-            Ok(())
+            Ok(true)
         }
         async fn delete_panel(&self, _c: u64, message_id: u64) {
             self.deleted.lock().unwrap().push(message_id);

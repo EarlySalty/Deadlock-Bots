@@ -498,36 +498,6 @@ impl DiscordAdapter {
         Ok((dm_channel, message_id))
     }
 
-    async fn send_gated_dm_bounded(
-        &self,
-        user_id: u64,
-        intent: DmIntent,
-        body: &Map<String, Value>,
-    ) -> Result<(ChannelId, u64), PortError> {
-        let dm_channel = self.open_dm(user_id, intent).await?;
-        let _slot = if intent.is_gated() {
-            let slot = tokio::time::timeout(self.call_timeout, self.gated_dm_slots.acquire())
-                .await
-                .map_err(|_| PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string()))?;
-            Some(slot.map_err(|err| PortError::Discord(err.to_string()))?)
-        } else {
-            None
-        };
-        let _claim = self
-            .claim_dm_dispatch(user_id, intent)
-            .await
-            .map_err(Self::gate_port_error)?;
-        let mut body = body.clone();
-        if intent.is_gated() {
-            crate::dm_gate::attach_optout_button(&mut body);
-        }
-        let message_id = self
-            .send_raw_public_typed(dm_channel.get(), &body)
-            .await
-            .map_err(|err| PortError::Discord(err.to_string()))?;
-        Ok((dm_channel, message_id))
-    }
-
     async fn within_call_limit<T>(
         &self,
         call: impl std::future::Future<Output = T> + Send,
@@ -554,12 +524,34 @@ impl DiscordAdapter {
         Ok(message.id.get())
     }
 
+    pub async fn send_raw_bounded(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<u64, String> {
+        self.send_raw_bounded_typed(channel_id, body)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    pub async fn send_raw_bounded_typed(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+    ) -> Result<u64, Box<serenity::Error>> {
+        let message = self
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), body))
+            .await?;
+        Ok(message.id.get())
+    }
+
+    /// Öffentliche Variante für den Interaction-Dispatch (Panel-Posts).
     pub async fn send_raw_public(
         &self,
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw_public_typed(channel_id, body)
+        self.send_raw(channel_id, body)
             .await
             .map_err(|err| err.to_string())
     }
@@ -576,21 +568,19 @@ impl DiscordAdapter {
             .filter(|value| *value > 0)
             .ok_or_else(|| "Discord-DM-Recipient-ID ungueltig".to_string())?;
         let (dm_channel, message_id) = self
-            .send_gated_dm_bounded(user_id, intent, body)
+            .send_gated_dm(user_id, intent, body)
             .await
             .map_err(|err| format!("Discord-DM fehlgeschlagen: {err}"))?;
         Ok((dm_channel.get().to_string(), message_id.to_string()))
     }
 
+    /// Öffentliche Variante, wenn Aufrufer den typisierten Serenity-Fehler brauchen.
     pub async fn send_raw_public_typed(
         &self,
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, Box<serenity::Error>> {
-        let message = self
-            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), body))
-            .await?;
-        Ok(message.id.get())
+        self.send_raw(channel_id, body).await
     }
 
     /// Sendet eine lokale Datei als Attachment und liefert die Discord-Message-ID.
@@ -1514,7 +1504,7 @@ impl crate::interactions::ChannelSender for DiscordAdapter {
         if !embeds.is_empty() {
             body.insert("embeds".into(), json!(embeds));
         }
-        self.send_raw_public(channel_id, &body).await
+        self.send_raw_bounded(channel_id, &body).await
     }
 }
 
@@ -1542,7 +1532,7 @@ impl ChangelogDiscord for DiscordAdapter {
                 json!({ "parse": ["roles"], "replied_user": false }),
             );
         }
-        self.send_raw_public_typed(channel_id, &body)
+        self.send_raw_bounded_typed(channel_id, &body)
             .await
             .map_err(|err| {
                 if Self::is_unknown_channel(&err) {
@@ -1678,7 +1668,7 @@ mod tests {
         let edit = tokio::time::timeout(limit, adapter.edit_rich_message(55, &message)).await?;
         let mut raw_body = Map::new();
         raw_body.insert("content".into(), json!("offline"));
-        let send_raw = tokio::time::timeout(limit, adapter.send_raw_public(42, &raw_body)).await?;
+        let send_raw = tokio::time::timeout(limit, adapter.send_raw_bounded(42, &raw_body)).await?;
         let edit_raw =
             tokio::time::timeout(limit, adapter.edit_raw_public(42, 55, &raw_body)).await?;
         let react = tokio::time::timeout(limit, adapter.add_reaction(42, 55, "👀")).await?;
@@ -1846,13 +1836,10 @@ mod tests {
             ChangelogDiscord::send(&*adapter, 42, Some("offline"), &[], false, None),
         )
         .await?;
-        let mut dm_body = Map::new();
-        dm_body.insert("content".into(), json!("offline"));
-        let dm_send = tokio::time::timeout(
-            outer_limit,
-            adapter.send_raw_dm_public("7", DmIntent::Reply, &dm_body),
-        )
-        .await?;
+        let mut raw_body = Map::new();
+        raw_body.insert("content".into(), json!("offline"));
+        let raw_send =
+            tokio::time::timeout(outer_limit, adapter.send_raw_bounded(42, &raw_body)).await?;
         server.abort();
 
         assert!(channel_send
@@ -1862,7 +1849,7 @@ mod tests {
             changelog_send.err(),
             Some(ChangelogError::Discord(ref message)) if message.contains(DISCORD_CALL_TIMEOUT_MESSAGE)
         ));
-        assert!(dm_send
+        assert!(raw_send
             .err()
             .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
         Ok(())

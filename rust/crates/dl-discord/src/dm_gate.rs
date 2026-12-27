@@ -256,7 +256,8 @@ impl DiscordAdapter {
         }
         let claim = self.claim_dm_dispatch(user_id, intent).await?;
         let message = self
-            .rest(|http| http.send_message(channel_id, Vec::new(), &body))
+            .http
+            .send_message(channel_id, Vec::new(), &body)
             .await?;
         drop(claim);
         Ok(DmDelivery {
