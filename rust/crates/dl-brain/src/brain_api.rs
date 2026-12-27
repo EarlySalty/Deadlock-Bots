@@ -2,7 +2,8 @@ use crate::images::ImageFetcher;
 use crate::links::{
     leading_units, only_forum_links, truncate_utf16, without_links, wrap_forum_links,
 };
-use crate::receipt::{shortened_above, split_receipt, units_above};
+use crate::receipt::{shortened_above, split_receipt, units_above, GRAPHIC, PARAGRAPH};
+use crate::request_sent::{answered_by, mark_identified_request_sent};
 use crate::{
     AiAnswerer, AnswerContext, AttachedImages, BrainError, BrainOutcome, ChatEntry,
     ConversationReply, DialogEntry, DialogSpeaker, DiscordConversation, DiscordConversationRequest,
@@ -14,9 +15,10 @@ use brain_client::{
     BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
-    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, TaskFailure,
-    BUILD_PUBLICATION_STATUS_QUESTION, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS,
-    MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
+    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, SilentReason,
+    TaskFailure, BUILD_PUBLICATION_STATUS_QUESTION, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS,
+    MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS,
+    MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
 use brain_contracts::invite::{
@@ -159,6 +161,19 @@ impl BrainApiAnswerer {
         Ok((permit, task_request))
     }
 
+    async fn within_timeout<T>(
+        &self,
+        answer: impl std::future::Future<Output = Result<T, BrainError>>,
+    ) -> Result<T, BrainError> {
+        answered_by(
+            tokio::time::Instant::now() + self.timeout,
+            answer,
+            Err(BrainError::OutcomeUnknown),
+        )
+        .await
+        .unwrap_or_else(|| Err(classified_backend_error("transport")))
+    }
+
     async fn publish(
         &self,
         request: &DiscordConversationRequest,
@@ -176,7 +191,7 @@ impl BrainApiAnswerer {
         let Ok(sent) = tokio::time::timeout_at(deadline, self.client.task(&task_request)).await
         else {
             tracing::warn!(klasse = "frist", "Build-Veröffentlichung ohne Antwort");
-            return Err(BrainError::PublishOutcomeUnknown);
+            return Err(BrainError::OutcomeUnknown);
         };
         let response = match sent {
             Ok(response) => response,
@@ -184,7 +199,7 @@ impl BrainApiAnswerer {
         };
         tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
         project_conversation_bounded(response.result, conversation_units(&request.task))
-            .map_err(|_| BrainError::PublishOutcomeUnknown)
+            .map_err(|_| BrainError::OutcomeUnknown)
     }
 
     async fn answer_ticket(
@@ -254,7 +269,7 @@ impl BrainApiAnswerer {
         if question.trim().is_empty() || question.chars().count() > 4000 || user_id == Some(0) {
             return Err(classified_backend_error("anfrage"));
         }
-        tokio::time::timeout(self.timeout, async {
+        let answer = async {
             let _permit = self
                 .admission
                 .acquire()
@@ -284,6 +299,10 @@ impl BrainApiAnswerer {
             });
             if user_questions.is_empty() && message.is_none() {
                 query.answer_context = answer_context;
+            }
+            let identified = user_id.is_some() && message.is_some();
+            if identified {
+                mark_identified_request_sent();
             }
             let client = self.client.with_discord_options(DiscordAnswerOptions {
                 voice: reads.voiced && reads.asked_in.is_some(),
@@ -330,16 +349,15 @@ impl BrainApiAnswerer {
                 (None, _, _) if !user_questions.is_empty() => return Err(backend_error()),
                 (None, _, _) => self.client.answer(&query).await,
             }
-            .map_err(client_error)?;
+            .map_err(|error| request_error(error, identified))?;
             tracing::info!(
                 request_id = %response.request_id,
                 status = ?response.status,
                 "Discord-Brain-Antwort empfangen"
             );
             project_bounded(response, max_units)
-        })
-        .await
-        .map_err(|_| classified_backend_error("transport"))?
+        };
+        self.within_timeout(answer).await
     }
 }
 
@@ -713,7 +731,30 @@ fn publication_error(error: ClientError) -> Result<ConversationReply, BrainError
     match failure {
         PublishFailure::Refused => Ok(ConversationReply::Rejected),
         PublishFailure::NotSent => Err(backend),
-        PublishFailure::OutcomeUnknown => Err(BrainError::PublishOutcomeUnknown),
+        PublishFailure::OutcomeUnknown => Err(BrainError::OutcomeUnknown),
+    }
+}
+
+fn request_error(error: ClientError, identified: bool) -> BrainError {
+    let unknown = identified && publish_failure(&error) == PublishFailure::OutcomeUnknown;
+    let backend = client_error(error);
+    if unknown {
+        BrainError::OutcomeUnknown
+    } else {
+        backend
+    }
+}
+
+fn reply_withheld(result: &BotTaskResult) -> bool {
+    match result {
+        BotTaskResult::Conversation { reply, .. } => matches!(
+            reply,
+            BotReply::Silent {
+                reason: SilentReason::OutputRejected,
+            }
+        ),
+        BotTaskResult::Failed { .. } => false,
+        _ => true,
     }
 }
 
@@ -746,8 +787,11 @@ fn project_bounded(
                 split_receipt(&response.text, &response.citations, unchanged)
             {
                 return Ok(BrainOutcome::ActionAnswer {
-                    answer: bounded_answer(&response, answer, units_above(receipt, max_units))
-                        .unwrap_or_default(),
+                    answer: answer_above_receipt(
+                        &response,
+                        answer,
+                        units_above(receipt, max_units),
+                    ),
                     receipt: receipt.to_owned(),
                 });
             }
@@ -770,6 +814,14 @@ fn public_text(text: &str) -> (String, bool) {
         text.replace("[[coaching]]", COACHING_CHANNEL_REFERENCE),
         had_links,
     )
+}
+
+fn answer_above_receipt(response: &PublicAnswerResponse, text: &str, max_units: usize) -> String {
+    bounded_answer(response, text, max_units).unwrap_or_else(|| {
+        public_links(response, max_units + PARAGRAPH.len())
+            .trim_start()
+            .to_owned()
+    })
 }
 
 fn bounded_answer(response: &PublicAnswerResponse, text: &str, max_units: usize) -> Option<String> {
@@ -804,7 +856,7 @@ fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
             if had_links {
                 tracing::warn!(klasse = "link", "Links aus Brain-Artefakttitel entfernt");
             }
-            format!("\n\nGrafik: {}\n<{}>", title.trim(), artifact.page_url)
+            format!("{GRAPHIC}{}\n<{}>", title.trim(), artifact.page_url)
         });
     let mut links = String::new();
     let mut units = 0;
@@ -831,18 +883,25 @@ impl AiAnswerer for BrainApiAnswerer {
         if let DiscordConversation::PublishBuild { deadline, .. } = &request.task {
             return self.publish(request, *deadline).await;
         }
-        tokio::time::timeout(self.timeout, async {
+        self.within_timeout(async {
             let (_permit, task_request) = self.prepare_conversation(request).await?;
+            let identified = task_request.discord_message.is_some();
+            if identified {
+                mark_identified_request_sent();
+            }
             let response = self
                 .client
                 .task(&task_request)
                 .await
-                .map_err(client_error)?;
+                .map_err(|error| request_error(error, identified))?;
             tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
+            if identified && reply_withheld(&response.result) {
+                tracing::warn!(klasse = "vertrag", "Brain hat seine Antwort zurückgehalten");
+                return Err(BrainError::OutcomeUnknown);
+            }
             project_conversation_bounded(response.result, conversation_units(&request.task))
         })
         .await
-        .map_err(|_| classified_backend_error("transport"))?
     }
 
     async fn answer_discord_task(
@@ -2377,6 +2436,60 @@ mod tests {
     }
 
     #[test]
+    fn graphic_links_stay_above_a_receipt_with_and_without_an_answer() {
+        let graphic = brain_client::PublicArtifact::hero_compare(&"a".repeat(64), "Vergleich")
+            .expect("Artefakt");
+        let link = format!("Grafik: Vergleich\n<{}>", graphic.page_url);
+        let paragraph_and_receipt = format!("Kurz.\n\n{BUILD_RECEIPT}");
+        for (text, expected, receipt) in [
+            (BUILD_RECEIPT.to_owned(), link.clone(), BUILD_RECEIPT),
+            (
+                format!("https://example.invalid/a\n\n{BUILD_RECEIPT}"),
+                link.clone(),
+                BUILD_RECEIPT,
+            ),
+            (
+                paragraph_and_receipt.clone(),
+                link.clone(),
+                &paragraph_and_receipt,
+            ),
+            (
+                format!("Erst.\n\n{paragraph_and_receipt}"),
+                format!("Erst.\n\n{link}"),
+                &paragraph_and_receipt,
+            ),
+        ] {
+            let mut response = answered(&text, vec![action_citation()]);
+            response.artifacts = vec![graphic.clone()];
+            assert_eq!(
+                project(response).expect("Quittung"),
+                BrainOutcome::ActionAnswer {
+                    answer: expected,
+                    receipt: receipt.to_owned(),
+                }
+            );
+        }
+        let mut long = answered(
+            &format!("{}\n\n{BUILD_RECEIPT}", "ä".repeat(5000)),
+            vec![action_citation()],
+        );
+        long.artifacts = vec![graphic];
+        let BrainOutcome::ActionAnswer { answer, receipt } =
+            project_bounded(long, 1800).expect("Quittung")
+        else {
+            panic!("Antwort mit Quittung erwartet");
+        };
+        assert!(answer.ends_with(&format!("ä\n\n{link}")));
+        assert_eq!(receipt, BUILD_RECEIPT);
+        assert!(
+            crate::with_receipt(&answer, &receipt)
+                .encode_utf16()
+                .count()
+                <= 1800
+        );
+    }
+
+    #[test]
     fn model_links_above_a_receipt_stay_filtered() {
         let text = format!("Kurz.\n\nSiehe https://example.invalid/a hier.\n\n{BUILD_RECEIPT}");
         assert_eq!(
@@ -2585,6 +2698,236 @@ mod tests {
         assert!(headers
             .iter()
             .any(|line| line.starts_with("x-discord-message:")));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Lost {
+        Hang,
+        Drop,
+        Status(u16),
+        Body(&'static str),
+        Task(&'static str),
+    }
+
+    fn losing_brain(lost: Lost) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                let body = loop {
+                    let count = stream.read(&mut buffer).expect("Testanfrage");
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&request[end + 4..]) {
+                        break body;
+                    }
+                };
+                let (status, answer) = match lost {
+                    Lost::Hang => {
+                        let _ = stream.read(&mut buffer);
+                        continue;
+                    }
+                    Lost::Drop => continue,
+                    Lost::Status(status) => (status, "{}".to_owned()),
+                    Lost::Body(body) => (200, body.to_owned()),
+                    Lost::Task(result) => (
+                        200,
+                        json!({
+                            "contract_version": BOT_TASK_VERSION,
+                            "request_id": body["request_id"],
+                            "result": serde_json::from_str::<Value>(result).expect("Ergebnis"),
+                        })
+                        .to_string(),
+                    ),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+            }
+        });
+        endpoint
+    }
+
+    fn identity_brain(endpoint: &str, timeout: Duration) -> BrainApiAnswerer {
+        BrainApiAnswerer::new(
+            endpoint,
+            "fixture-brain-bearer",
+            timeout,
+            "discord-identity".into(),
+            BTreeSet::from(["bot.public".into()]),
+        )
+        .expect("Testconsumer")
+    }
+
+    async fn asked(
+        answerer: &BrainApiAnswerer,
+        message: Option<DiscordMessage>,
+    ) -> Result<BrainOutcome, BrainError> {
+        let question = "Welche Lanes gibt es?";
+        answerer
+            .answer_for_discord_with_history(
+                question,
+                &DiscordQueryContext {
+                    user_id: 3,
+                    allow_discord_reads: true,
+                    readable_channel_ids: BTreeSet::from([7, 8]),
+                    asked_in_channel_id: Some(7),
+                    voiced: false,
+                    message,
+                    answer_context: None,
+                    images: crate::AttachedImages::default(),
+                },
+                &crate::UserDialog::bounded(&[], question),
+            )
+            .await
+    }
+
+    async fn conversed(
+        answerer: &BrainApiAnswerer,
+        message: Option<DiscordMessage>,
+    ) -> Result<ConversationReply, BrainError> {
+        answerer
+            .converse(&DiscordConversationRequest {
+                user_id: 3,
+                channel_id: 7,
+                guild_id: Some(1),
+                task: DiscordConversation::Concierge {
+                    question: "Frage".into(),
+                    history: Vec::new(),
+                    readable_channel_ids: BTreeSet::new(),
+                },
+                images: crate::AttachedImages::default(),
+                message,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_unknown_only_for_a_request_with_identity() {
+        for (lost, unknown) in [
+            (Lost::Hang, true),
+            (Lost::Drop, true),
+            (Lost::Status(500), true),
+            (Lost::Status(502), true),
+            (Lost::Status(503), true),
+            (Lost::Status(504), true),
+            (Lost::Body("kaputt"), true),
+            (Lost::Body("{}"), true),
+            (Lost::Status(400), false),
+            (Lost::Status(401), false),
+            (Lost::Status(403), false),
+            (Lost::Status(429), false),
+        ] {
+            let timeout = match lost {
+                Lost::Hang => Duration::from_millis(300),
+                _ => Duration::from_secs(5),
+            };
+            let answerer = identity_brain(&losing_brain(lost), timeout);
+            let results = [
+                asked(&answerer, Some(MEMBER_MESSAGE)).await.err(),
+                conversed(&answerer, Some(MEMBER_MESSAGE)).await.err(),
+            ];
+            for error in results {
+                assert_eq!(
+                    matches!(error, Some(BrainError::OutcomeUnknown)),
+                    unknown,
+                    "{lost:?}"
+                );
+                assert!(error.is_some(), "{lost:?}");
+            }
+            assert!(
+                matches!(asked(&answerer, None).await, Err(BrainError::Backend(_))),
+                "{lost:?}"
+            );
+            assert!(
+                matches!(
+                    conversed(&answerer, None).await,
+                    Err(BrainError::Backend(_))
+                ),
+                "{lost:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_brain_held_back_is_unknown_and_a_refused_task_is_not() {
+        let held_back = r#"{"kind":"conversation","capability":"discord_concierge","reply":{"kind":"silent","reason":"output_rejected"}}"#;
+        let answerer = identity_brain(&losing_brain(Lost::Task(held_back)), Duration::from_secs(5));
+        assert!(matches!(
+            conversed(&answerer, Some(MEMBER_MESSAGE)).await,
+            Err(BrainError::OutcomeUnknown)
+        ));
+        assert!(matches!(
+            conversed(&answerer, None).await,
+            Ok(ConversationReply::Silent)
+        ));
+        let failed = r#"{"kind":"failed","capability":"discord_concierge","failure":"timeout"}"#;
+        let answerer = identity_brain(&losing_brain(Lost::Task(failed)), Duration::from_secs(5));
+        assert!(matches!(
+            conversed(&answerer, Some(MEMBER_MESSAGE)).await,
+            Err(BrainError::Backend(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_left_keeps_the_ordinary_outcome() {
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
+            format!("http://{}", listener.local_addr().expect("Testadresse"))
+        };
+        let answerer = identity_brain(&closed, Duration::from_secs(5));
+        assert!(matches!(
+            asked(&answerer, Some(MEMBER_MESSAGE)).await,
+            Err(BrainError::Backend(_))
+        ));
+        let answerer = identity_brain(&losing_brain(Lost::Hang), Duration::from_millis(200));
+        let permits = u32::try_from(answerer.admission.available_permits()).expect("Plätze");
+        let _held = answerer
+            .admission
+            .acquire_many(permits)
+            .await
+            .expect("Plätze belegt");
+        assert!(matches!(
+            asked(&answerer, Some(MEMBER_MESSAGE)).await,
+            Err(BrainError::Backend(_))
+        ));
+        assert!(matches!(
+            conversed(&answerer, Some(MEMBER_MESSAGE)).await,
+            Err(BrainError::Backend(_))
+        ));
+        let outer = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(crate::answered_by(
+            outer,
+            asked(&answerer, Some(MEMBER_MESSAGE)),
+            Err(BrainError::OutcomeUnknown)
+        )
+        .await
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn an_outer_deadline_knows_whether_the_request_left_with_identity() {
+        let answerer = identity_brain(&losing_brain(Lost::Hang), Duration::from_secs(30));
+        for (message, unknown) in [(Some(MEMBER_MESSAGE), true), (None, false)] {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+            let outcome = crate::answered_by(
+                deadline,
+                asked(&answerer, message),
+                Err(BrainError::OutcomeUnknown),
+            )
+            .await;
+            assert_eq!(outcome.is_some(), unknown);
+        }
+        assert!(crate::answered_by(
+            tokio::time::Instant::now(),
+            asked(&answerer, Some(MEMBER_MESSAGE)),
+            Err(BrainError::OutcomeUnknown),
+        )
+        .await
+        .is_none());
     }
 
     #[tokio::test]

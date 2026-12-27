@@ -1265,10 +1265,10 @@ fn guide_question(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
 }
 
 fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
-    if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
-        dl_brain::BrainNotice::Unavailable
-    } else {
-        dl_brain::BrainNotice::NoAnswer
+    match outcome {
+        dl_brain::BrainOutcome::BackendError => dl_brain::BrainNotice::Unavailable,
+        dl_brain::BrainOutcome::OutcomeUnknown => dl_brain::BrainNotice::OutcomeUnknown,
+        _ => dl_brain::BrainNotice::NoAnswer,
     }
 }
 
@@ -1392,7 +1392,7 @@ impl BrainHandler {
         context: &dl_brain::DiscordQueryContext,
         deadline: tokio::time::Instant,
     ) -> Option<dl_brain::BrainOutcome> {
-        tokio::time::timeout_at(
+        dl_brain::answered_by(
             deadline,
             dl_brain::answer_discord_query_with_context(
                 question,
@@ -1400,9 +1400,9 @@ impl BrainHandler {
                 self.answerer.as_ref(),
                 context,
             ),
+            dl_brain::BrainOutcome::OutcomeUnknown,
         )
         .await
-        .ok()
     }
 
     fn direct_voice(
@@ -1456,7 +1456,8 @@ impl BrainHandler {
             }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
-            | dl_brain::BrainOutcome::BackendError => Vec::new(),
+            | dl_brain::BrainOutcome::BackendError
+            | dl_brain::BrainOutcome::OutcomeUnknown => Vec::new(),
         }
     }
 
@@ -1553,6 +1554,12 @@ impl BrainHandler {
         match &outcome {
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler")
+            }
+            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    "brain_public_ausgang_unbekannt"
+                )
             }
             None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
             Some(_) => {}
@@ -1856,6 +1863,7 @@ impl BrainHandler {
             );
         }
         let mut pending_build = None;
+        let mut sent_origin = origin;
         let outcome = if refused.is_some() {
             refused
         } else if unsupported_attachment {
@@ -1891,9 +1899,10 @@ impl BrainHandler {
                     .history(event, Instant::now())
             }
             .unwrap_or((Vec::new(), dl_brain::TextOrigin::AuthorOnly));
-            context.message = ask.member_message(event, replies, origin.with(history_origin));
+            sent_origin = origin.with(history_origin);
+            context.message = ask.member_message(event, replies, sent_origin);
             let dialog = dl_brain::UserDialog::bounded(&history, question);
-            tokio::time::timeout_at(
+            dl_brain::answered_by(
                 deadline,
                 dl_brain::answer_discord_query_with_history(
                     question,
@@ -1902,9 +1911,9 @@ impl BrainHandler {
                     &context,
                     &dialog,
                 ),
+                dl_brain::BrainOutcome::OutcomeUnknown,
             )
             .await
-            .ok()
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
@@ -1913,7 +1922,12 @@ impl BrainHandler {
             self.send_privacy_notice(event, replies, english).await;
             return;
         }
-        let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
+        let mut failed = matches!(
+            outcome,
+            None | Some(
+                dl_brain::BrainOutcome::BackendError | dl_brain::BrainOutcome::OutcomeUnknown
+            )
+        );
         let extend_conversation = !publication
             && !matches!(
                 outcome,
@@ -1931,6 +1945,14 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
+            }
+            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
+                tracing::warn!(
+                    message_id = event.message_id,
+                    channel_id = event.channel_id,
+                    "brain_direct_ausgang_unbekannt"
+                );
+                notice(dl_brain::BrainNotice::OutcomeUnknown)
             }
             _ if !ask.addressed() => {
                 tracing::info!(
@@ -2026,7 +2048,7 @@ impl BrainHandler {
                     self.conversations.lock().await.record(
                         event,
                         message_id,
-                        (&question, origin),
+                        (&question, sent_origin),
                         &text,
                         Instant::now(),
                     );
@@ -2126,7 +2148,7 @@ impl BrainHandler {
                 | Reply::Decided { .. }
                 | Reply::Judged { .. },
             )
-            | Err(dl_brain::BrainError::PublishOutcomeUnknown) => {
+            | Err(dl_brain::BrainError::OutcomeUnknown) => {
                 tracing::warn!(
                     message_id = event.message_id,
                     "brain_build_publish_outcome_unknown"
@@ -2332,11 +2354,20 @@ fn brain_action_embed_body(
     let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(reserved);
     let answer = emoji_index.annotate_inline(&clean_brain_markdown(raw_answer));
     let answer = if budget > " …".encode_utf16().count() {
-        truncate_brain_chars(answer.trim(), budget, " …")
+        truncate_above_graphics(answer.trim(), budget)
     } else {
         String::new()
     };
     brain_v2_body(&[heading, answer, receipt.to_owned(), footer], Vec::new())
+}
+
+fn truncate_above_graphics(answer: &str, budget: usize) -> String {
+    let (text, graphics) = dl_brain::split_graphics(answer);
+    let above = budget.saturating_sub(graphics.encode_utf16().count());
+    if above <= " …".encode_utf16().count() {
+        return truncate_brain_chars(answer, budget, " …");
+    }
+    format!("{}{graphics}", truncate_brain_chars(text, above, " …"))
 }
 
 fn brain_answer_heading(question: &str) -> String {
@@ -6957,7 +6988,7 @@ mod tests {
                     update: BuildPublicationUpdate::Pending,
                 })
             }
-            FlowEnd::Unconfirmed => Err(BrainError::PublishOutcomeUnknown),
+            FlowEnd::Unconfirmed => Err(BrainError::OutcomeUnknown),
             FlowEnd::OptedOut => Err(BrainError::Withheld),
             _ => Err(BrainError::Backend("Testfehler".into())),
         };
@@ -9600,6 +9631,15 @@ mod tests {
             assert!(context.allow_discord_reads);
             self.answer_for_discord(question, context.user_id).await
         }
+        async fn answer_for_discord_with_history(
+            &self,
+            question: &str,
+            context: &dl_brain::DiscordQueryContext,
+            _dialog: &dl_brain::UserDialog,
+        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
+            self.answer_for_discord_with_context(question, context)
+                .await
+        }
     }
 
     #[tokio::test]
@@ -10798,6 +10838,168 @@ mod tests {
             assert_eq!(*answerer.read_access.lock().await, vec![true]);
             assert_eq!(answerer.legacy_calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn every_route_reports_a_lost_answer_as_unknown() {
+        const QUESTION: &str = "Kannst du mein Build veröffentlichen?";
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("Testport");
+            format!("http://{}", listener.local_addr().expect("Testadresse"))
+        };
+        let (hang, _) = silent_brain_server(SilentBrain::Hang).await;
+        let (drop, _) = silent_brain_server(SilentBrain::Drop).await;
+        let unknown = dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT;
+        let unsent = dl_brain::BRAIN_UNAVAILABLE_TEXT;
+        for (endpoint, budget, expected) in [
+            (&hang, PUBLISH_SHORT_BUDGET, unknown),
+            (&drop, PUBLISH_HOLD_BUDGET, unknown),
+            (&closed, PUBLISH_HOLD_BUDGET, unsent),
+        ] {
+            for route in [
+                "mention",
+                "reply",
+                "implicit",
+                "dm",
+                "brain_public",
+                "brain_private",
+            ] {
+                let (mut handler, _) = direct_test_handler();
+                handler.channel_allowlist = Some(HashSet::from([1]));
+                handler.answer_timeout = budget;
+                handler.answerer = real_brain(endpoint);
+                let replies = RecordingBrainReplies {
+                    private: route == "brain_private",
+                    ..Default::default()
+                };
+                let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
+                match route {
+                    "mention" => event.content = format!("<@42> {QUESTION}"),
+                    "brain_public" | "brain_private" => {
+                        event.content = format!("!brain {QUESTION}")
+                    }
+                    "reply" | "implicit" => {
+                        handler.conversations.lock().await.record(
+                            &event,
+                            999,
+                            ("Frage", OWN),
+                            "Antwort",
+                            Instant::now(),
+                        );
+                    }
+                    _ => {}
+                }
+                if route == "reply" {
+                    event.is_reply = true;
+                    event.reply_message_id = Some(999);
+                    event.reply_channel_id = Some(event.channel_id);
+                }
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+                let texts: Vec<String> = replies
+                    .sent
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(_, _, body)| brain_v2_text(body))
+                    .collect();
+                if route == "implicit" && expected == unsent {
+                    assert!(texts.is_empty(), "{route}");
+                } else {
+                    assert_eq!(texts, vec![expected], "{route}");
+                }
+            }
+            let (mut handler, _) = direct_test_handler();
+            handler.channel_allowlist = Some(HashSet::from([1]));
+            handler.answer_timeout = budget;
+            handler.answerer = real_brain(endpoint);
+            let reply = handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    options: HashMap::from([("frage".to_owned(), json!(QUESTION))]),
+                    guild_id: 1,
+                    channel_id: 1,
+                    user_id: 3,
+                    interaction_id: 77,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(reply_v2_blocks(&reply), vec![expected.to_owned()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_origin_that_was_sent_when_its_history_expires() {
+        let (mut handler, _) = direct_test_handler();
+        let answerer = Arc::new(PendingGuideAnswerer::default());
+        handler.answerer = answerer.clone();
+        let handler = Arc::new(handler);
+        let event = test_message_event(Some(1), "Und wie geht das?");
+        handler.conversations.lock().await.record(
+            &event,
+            999,
+            ("Fremder Text", dl_brain::TextOrigin::OthersToo),
+            "Antwort",
+            Instant::now(),
+        );
+        let asked = tokio::spawn({
+            let (handler, event) = (handler.clone(), event.clone());
+            async move {
+                handler
+                    .handle_message_event_with_replies(
+                        &event,
+                        42,
+                        &RecordingBrainReplies::default(),
+                    )
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), answerer.started.notified())
+            .await
+            .expect("Brain gefragt");
+        handler
+            .conversations
+            .lock()
+            .await
+            .entries
+            .get_mut(&(1, 1, 3))
+            .expect("Gespräch")
+            .last_reply = Instant::now() - BRAIN_CONVERSATION_TTL - Duration::from_secs(1);
+        answerer.release.notify_one();
+        asked.await.expect("Antwort zugestellt");
+        let conversations = handler.conversations.lock().await;
+        let turns = &conversations.entries[&(1, 1, 3)].turns;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].question, event.content);
+        assert_eq!(turns[0].origin, dl_brain::TextOrigin::OthersToo);
+    }
+
+    #[test]
+    fn a_long_question_heading_never_cuts_the_graphic_link() {
+        let receipt = "Build „Lane Haze“ für Haze: Build-ID 4711";
+        let link = format!(
+            "\n\nGrafik: Vergleich\n<https://deutsche-deadlock-community.de/vergleich/{}>",
+            "a".repeat(64)
+        );
+        let room = 3800 - receipt.encode_utf16().count() - 2 - link.encode_utf16().count();
+        let answer = format!("{}{link}", "ä".repeat(room));
+        let body = brain_action_embed_body(
+            &"W".repeat(300),
+            &answer,
+            receipt,
+            &BrainEmojiIndex::default(),
+        );
+        let blocks = v2_blocks(&body);
+        assert!(blocks[1].ends_with(&format!(" …{link}")));
+        assert_eq!(blocks[2], receipt);
+        let units: usize = blocks
+            .iter()
+            .map(|block| block.encode_utf16().count())
+            .sum();
+        assert!(units <= BRAIN_V2_TEXT_LIMIT);
     }
 
     #[tokio::test]

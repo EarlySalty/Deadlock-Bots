@@ -5475,14 +5475,11 @@ impl Concierge {
             images: binding.images.clone(),
             message: self.member_message(&binding),
         };
-        let request = async {
-            if tokio::time::Instant::now() >= binding.deadline {
-                return None;
-            }
-            tokio::time::timeout_at(binding.deadline, self.brain.converse(&conversation))
-                .await
-                .ok()
-        };
+        let request = dl_brain::answered_by(
+            binding.deadline,
+            self.brain.converse(&conversation),
+            Err(dl_brain::BrainError::OutcomeUnknown),
+        );
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -5516,6 +5513,12 @@ impl Concierge {
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::PrivacyStateless,
+            ),
+            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
+                notice(dl_brain::BrainNotice::OutcomeUnknown),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::Error,
             ),
             Some(Err(_)) => (
                 notice(dl_brain::BrainNotice::Unavailable),
@@ -8594,6 +8597,43 @@ mod tests {
                     author_is_admin: admin,
                 })
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_concierge_answer_never_invites_a_blind_repeat() {
+        for (message_id, scripted, expected) in [
+            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                Some(77),
+                Some(dl_brain::BrainError::OutcomeUnknown),
+                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+            ),
+        ] {
+            let hanging = scripted.is_none();
+            let brain = ScriptedBrain::replying(scripted.map(Err).into_iter().collect());
+            let _gate = hanging.then(|| brain.gate_first_call());
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), test_config(true, &[]), brain);
+            let feedback = message_id.map(BrainFeedback::new);
+            let decision = concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id: 42,
+                        channel_id: 10,
+                        guild_id: None,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_millis(200),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(decision.answer.reply, expected);
+            assert!(!decision.knowledge_hit);
         }
     }
 

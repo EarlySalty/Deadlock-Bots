@@ -2,7 +2,8 @@ use crate::links::truncate_utf16;
 use brain_contracts::{public_api::PublicCitation, static_facts::ACTION_STATUS_EVIDENCE_ID};
 use sha2::{Digest, Sha256};
 
-const PARAGRAPH: &str = "\n\n";
+pub(crate) const PARAGRAPH: &str = "\n\n";
+pub(crate) const GRAPHIC: &str = "\n\nGrafik: ";
 const RECEIPT_TAIL_UNITS: usize = 1900;
 
 pub fn with_receipt(answer: &str, receipt: &str) -> String {
@@ -11,6 +12,18 @@ pub fn with_receipt(answer: &str, receipt: &str) -> String {
     } else {
         format!("{answer}{PARAGRAPH}{receipt}")
     }
+}
+
+pub fn split_graphics(answer: &str) -> (&str, &str) {
+    let mut start = answer.len();
+    while let Some(index) = answer[..start].rfind(GRAPHIC) {
+        let link = &answer[index + GRAPHIC.len()..start];
+        if !link.ends_with('>') || link.matches('\n').count() != 1 {
+            break;
+        }
+        start = index;
+    }
+    answer.split_at(start)
 }
 
 pub(crate) fn split_receipt<'a>(
