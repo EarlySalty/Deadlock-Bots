@@ -99,10 +99,12 @@ Every text that claims an abort, invites a repeat or can follow such a request:
 | `BRAIN_NO_ANSWER_TEXT` and its Concierge version | exempt | complete reply without a receipt; asks for a more precise question |
 | `BRAIN_DAILY_LIMIT_TEXT` and its Concierge version, `BRAIN_OPTED_OUT_TEXT` | exempt | decided before sending |
 | `FAQ_MESSAGE_ERROR_TEXT` | exempt | both uses are database errors before Brain is asked; errors after the answer no longer reach it |
-| `FAQ_MESSAGE_UNCERTAIN_TEXT` | exempt, see open points | can follow an answer, but claims no abort and invites no repeat; it sends the member to a ticket |
+| `FAQ_MESSAGE_UNCERTAIN_TEXT` | exempt | can follow an answer, but claims no abort and invites no repeat; it sends the member to a ticket |
 | `FAQ_SESSION_*`, `FAQ_CLOSE_ERROR_TEXT`, `FAQ_TIMEOUT_PENDING_TEXT` | exempt | opening and closing the chat, no question to Brain |
 | `OPTOUT_PERSIST_ERROR_TEXT`, `FORGET_PERSIST_ERROR_TEXT`, `STECKBRIEF_*`, `PATE_*` | exempt | control words and buttons, no request with identity |
-| `BRAIN_PUBLISH_NOT_SENT` and the other publish texts (modglue) | exempt | typed publish flow without message identity; own text for an unconfirmed result |
+| `BRAIN_PUBLISH_UNCONFIRMED` (modglue) | value fixed, text unchanged | without a receipt store a lost publish came back as `BackendError`; it is now `OutcomeUnknown`. The member got this text before and after: the status is unclear, do not publish the same build again. The general text for an unknown outcome is not used here, because it invites a repeat and is German only. The live bot always sets a receipt store, so this path is a fallback |
+| `BRAIN_PUBLISH_NOT_SENT` (modglue) | exempt | only when the publish request was never sent |
+| The other publish texts (modglue) | exempt | refused, or ended before sending |
 | Failed delivery on the direct routes (modglue) | exempt | sends no text, only the reaction |
 
 Other round 1 fixes:
@@ -203,8 +205,6 @@ unchanged. Without that citation the code path is the previous one.
   cannot tell the difference.
 - Two texts wait for the user's approval: the new one for a lost answer and the changed one for
   an answer that was delivered but not saved (both under "Lost answers").
-- `FAQ_MESSAGE_UNCERTAIN_TEXT` tells the member not to rely on an answer that may already show a
-  valid receipt. It invites no repeat, so it was left unchanged.
 - `!brain` and `/brain` do not add emoji to a receipt, by design.
 - Nothing goes out from this change alone: Brain offers actions only with
   `engine.core.discord_actions`, which is not set live.
@@ -216,9 +216,11 @@ unchanged. Without that citation the code path is the previous one.
   `dl-bot`, the last two with a throwaway database: 58, 726 and 625 passed, 0 failed, 52
   ignored (40 of them need their own database variable).
 - After the changed Concierge text, on `e64f629ba`: `dl-brain` 58 and `dl-community` 727 passed,
-  0 failed, 40 ignored. `dl-bot` was not rerun; no code in it uses that text.
+  0 failed, 40 ignored.
+- After the publish fix, on `3cd1d131b`: `dl-bot` 626 passed, 0 failed, 12 ignored.
 - The class tests were seen failing. Each defect was put back into the working tree, the suite
-  was run on the build machine, and the fix was restored. These failed, and nothing else did:
+  was run on the build machine, and the fix was restored. These failed, and nothing else did
+  (the publish row ran without a database, so 12 database tests refused to start there):
 
 | Class | Tests that failed without the fix |
 |---|---|
@@ -227,6 +229,7 @@ unchanged. Without that citation the code path is the previous one.
 | Graphic links lost | `graphic_links_stay_above_a_receipt_with_and_without_an_answer`, `a_long_question_heading_never_cuts_the_graphic_link` |
 | Reply Brain held back | `a_reply_brain_held_back_is_unknown_and_a_refused_task_is_not` |
 | FAQ chat closed while Brain answers | `faq_answer_survives_a_chat_closed_while_brain_answers`; the defect dropped every unstored answer, so `faq_antwort_bleibt_bei_speicherfehler_erhalten` and the opt-out and erasure tests (`optout_waehrend_…`, `erasure_waehrend_faq_retrieval_wartet_nicht_und_speichert_den_turn_nicht`) failed with it |
+| Publish without a receipt store | `a_lost_publish_without_a_receipt_store_is_unknown_and_never_invites_a_repeat`, once with the old value and once with the message route not handling the new one; the second also broke `every_build_publish_end_follows_the_command_language` and `discord_build_publish_uses_only_the_current_addressed_event_and_never_falls_back` |
 | Stored origin | `a_turn_keeps_the_origin_that_was_sent_when_its_history_expires` |
 
 - `cargo fmt --check` for the three crates, `git diff --check` and gitleaks: clean.
