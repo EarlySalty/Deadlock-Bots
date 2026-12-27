@@ -366,6 +366,7 @@ pub(super) fn status_request(
             },
         },
         images: Default::default(),
+        message: None,
     }
 }
 

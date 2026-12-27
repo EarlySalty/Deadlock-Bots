@@ -2,10 +2,11 @@ use crate::images::ImageFetcher;
 use crate::links::{
     leading_units, only_forum_links, truncate_utf16, without_links, wrap_forum_links,
 };
+use crate::receipt::{shortened_above, split_receipt, units_above};
 use crate::{
     AiAnswerer, AnswerContext, AttachedImages, BrainError, BrainOutcome, ChatEntry,
     ConversationReply, DialogEntry, DialogSpeaker, DiscordConversation, DiscordConversationRequest,
-    DiscordQueryContext, ImageLimits,
+    DiscordMessage, DiscordQueryContext, ImageLimits,
 };
 use brain_client::{
     AnswerProfile, AnswerStatus, AsyncBrainClient, BotIdentity, BotTask, BotTaskRequest,
@@ -22,6 +23,7 @@ use brain_contracts::invite::{
     HandledChatLine, InviteChatLine, InviteHandledCheck, InviteTurn, InviteTurnAction,
     InviteTurnDecision,
 };
+use brain_contracts::public_api::PublicCitation;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -30,6 +32,7 @@ use std::{
 };
 
 static INSTANCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const CONVERSATION_ANSWER_UNITS: usize = 3800;
 const COACHING_CHANNEL_REFERENCE: &str = "<#1494373349944459355>";
 
 pub struct BrainApiAnswerer {
@@ -139,7 +142,7 @@ impl BrainApiAnswerer {
         }
         let sequence = next_sequence(&self.sequence).ok_or_else(backend_error)?;
         let task_request = BotTaskRequest {
-            discord_message: None,
+            discord_message: request_message(request),
             contract_version: BOT_TASK_VERSION.to_owned(),
             request_id: format!("{}-{sequence}", self.namespace),
             identity: BotIdentity::Discord {
@@ -180,7 +183,8 @@ impl BrainApiAnswerer {
             Err(error) => return publication_error(error),
         };
         tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
-        project_conversation(response.result).map_err(|_| BrainError::PublishOutcomeUnknown)
+        project_conversation_bounded(response.result, conversation_units(&request.task))
+            .map_err(|_| BrainError::PublishOutcomeUnknown)
     }
 
     async fn answer_ticket(
@@ -271,14 +275,28 @@ impl BrainApiAnswerer {
             };
             let mut query = self.query(question)?;
             query.images = images;
-            if user_questions.is_empty() {
+            let message = reads
+                .message
+                .filter(|message| message.valid() && reads.asked_in == Some(message.channel_id));
+            if user_questions.is_empty() && message.is_none() {
                 query.answer_context = answer_context;
             }
             let client = self.client.with_discord_options(DiscordAnswerOptions {
                 voice: reads.voiced && reads.asked_in.is_some(),
             });
-            let response = match (user_id, within) {
-                (Some(user_id), Some(readable)) => {
+            let response = match (user_id, within, message) {
+                (Some(user_id), within, Some(message)) => {
+                    client
+                        .answer_for_discord_message(
+                            &query,
+                            user_id,
+                            (user_questions, user_answers),
+                            &within.map(bounded_readable).unwrap_or_default(),
+                            message,
+                        )
+                        .await
+                }
+                (Some(user_id), Some(readable), None) => {
                     client
                         .answer_for_discord_scoped(
                             &query,
@@ -289,7 +307,7 @@ impl BrainApiAnswerer {
                         )
                         .await
                 }
-                (Some(user_id), _) if !user_questions.is_empty() => {
+                (Some(user_id), None, None) if !user_questions.is_empty() => {
                     client
                         .answer_for_discord_with_dialog_and_read_access(
                             &query,
@@ -300,13 +318,13 @@ impl BrainApiAnswerer {
                         )
                         .await
                 }
-                (Some(user_id), _) => {
+                (Some(user_id), None, None) => {
                     client
                         .answer_for_discord_with_read_access(&query, user_id, false)
                         .await
                 }
-                (None, _) if !user_questions.is_empty() => return Err(backend_error()),
-                (None, _) => self.client.answer(&query).await,
+                (None, _, _) if !user_questions.is_empty() => return Err(backend_error()),
+                (None, _, _) => self.client.answer(&query).await,
             }
             .map_err(client_error)?;
             tracing::info!(
@@ -395,6 +413,14 @@ pub fn bounded_handled(check: &InviteHandledCheck) -> InviteHandledCheck {
         request: check.request.chars().take(MAX_TASK_TEXT_CHARS).collect(),
         after,
     }
+}
+
+fn request_message(request: &DiscordConversationRequest) -> Option<DiscordMessage> {
+    request.message.filter(|message| {
+        message.valid()
+            && message.channel_id == request.channel_id
+            && message.guild_id == request.guild_id
+    })
 }
 
 fn follows_up(task: &DiscordConversation) -> bool {
@@ -512,6 +538,7 @@ struct Reads<'a> {
     within: Option<&'a BTreeSet<u64>>,
     asked_in: Option<u64>,
     voiced: bool,
+    message: Option<DiscordMessage>,
 }
 
 impl Reads<'_> {
@@ -519,6 +546,7 @@ impl Reads<'_> {
         within: None,
         asked_in: None,
         voiced: false,
+        message: None,
     };
 }
 
@@ -530,7 +558,30 @@ fn bounded_readable(readable_channel_ids: &BTreeSet<u64>) -> BTreeSet<u64> {
         .collect()
 }
 
+fn conversation_units(task: &DiscordConversation) -> usize {
+    match task {
+        DiscordConversation::Faq { .. } => crate::FAQ_ANSWER_UNITS,
+        _ => CONVERSATION_ANSWER_UNITS,
+    }
+}
+
+fn conversation_reply_text(text: &str, citations: &[PublicCitation], max_units: usize) -> String {
+    let unchanged = |paragraph: &str| wrap_forum_links(paragraph) == paragraph;
+    match split_receipt(text, citations, unchanged) {
+        Some((answer, receipt)) => shortened_above(&wrap_forum_links(answer), receipt, max_units),
+        None => wrap_forum_links(text),
+    }
+}
+
+#[cfg(test)]
 fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, BrainError> {
+    project_conversation_bounded(result, CONVERSATION_ANSWER_UNITS)
+}
+
+fn project_conversation_bounded(
+    result: BotTaskResult,
+    max_units: usize,
+) -> Result<ConversationReply, BrainError> {
     match result {
         BotTaskResult::Conversation {
             reply:
@@ -538,11 +589,12 @@ fn project_conversation(result: BotTaskResult) -> Result<ConversationReply, Brai
                     text,
                     actions,
                     signals,
+                    citations,
                     ..
                 },
             ..
         } if !text.trim().is_empty() => {
-            let text = wrap_forum_links(&text);
+            let text = conversation_reply_text(&text, &citations, max_units);
             match signals.as_slice() {
                 [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
                     Ok(ConversationReply::BuildPublication {
@@ -677,25 +729,18 @@ fn project_bounded(
             Ok(BrainOutcome::NoAnswer)
         }
         AnswerStatus::Answered => {
-            let (text, had_links) = only_forum_links(&response.text);
-            if had_links {
-                tracing::warn!(klasse = "link", "Links aus Brain-Antwort entfernt");
+            let unchanged = |paragraph: &str| public_text(paragraph) == (paragraph.into(), false);
+            if let Some((answer, receipt)) =
+                split_receipt(&response.text, &response.citations, unchanged)
+            {
+                return Ok(BrainOutcome::ActionAnswer {
+                    answer: bounded_answer(&response, answer, units_above(receipt, max_units))
+                        .unwrap_or_default(),
+                    receipt: receipt.to_owned(),
+                });
             }
-            let text = text.replace("[[coaching]]", COACHING_CHANNEL_REFERENCE);
-            let text = text.trim();
-            if text.is_empty() {
-                return Ok(BrainOutcome::NoAnswer);
-            }
-            let links = public_links(&response, max_units.saturating_sub(leading_units(text)));
-            let budget = max_units.saturating_sub(links.encode_utf16().count());
-            let bounded = truncate_utf16(text, budget);
-            if bounded.len() < text.len() {
-                tracing::warn!(klasse = "laenge", "Brain-Antwort gekürzt");
-            }
-            if bounded.is_empty() {
-                return Ok(BrainOutcome::NoAnswer);
-            }
-            Ok(BrainOutcome::Answer(format!("{bounded}{links}")))
+            Ok(bounded_answer(&response, &response.text, max_units)
+                .map_or(BrainOutcome::NoAnswer, BrainOutcome::Answer))
         }
         AnswerStatus::Unverified | AnswerStatus::UnauthorizedEvidence => {
             tracing::warn!(status = ?response.status, "Brain hat keine verwendbare Antwort geliefert");
@@ -705,6 +750,32 @@ fn project_bounded(
             Err(classified_backend_error("vertrag"))
         }
     }
+}
+
+fn public_text(text: &str) -> (String, bool) {
+    let (text, had_links) = only_forum_links(text);
+    (
+        text.replace("[[coaching]]", COACHING_CHANNEL_REFERENCE),
+        had_links,
+    )
+}
+
+fn bounded_answer(response: &PublicAnswerResponse, text: &str, max_units: usize) -> Option<String> {
+    let (text, had_links) = public_text(text);
+    if had_links {
+        tracing::warn!(klasse = "link", "Links aus Brain-Antwort entfernt");
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let links = public_links(response, max_units.saturating_sub(leading_units(text)));
+    let budget = max_units.saturating_sub(links.encode_utf16().count());
+    let bounded = truncate_utf16(text, budget);
+    if bounded.len() < text.len() {
+        tracing::warn!(klasse = "laenge", "Brain-Antwort gekürzt");
+    }
+    (!bounded.is_empty()).then(|| format!("{bounded}{links}"))
 }
 
 fn public_links(response: &PublicAnswerResponse, max_units: usize) -> String {
@@ -756,7 +827,7 @@ impl AiAnswerer for BrainApiAnswerer {
                 .await
                 .map_err(client_error)?;
             tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
-            project_conversation(response.result)
+            project_conversation_bounded(response.result, conversation_units(&request.task))
         })
         .await
         .map_err(|_| classified_backend_error("transport"))?
@@ -882,6 +953,7 @@ impl AiAnswerer for BrainApiAnswerer {
                     .then_some(&context.readable_channel_ids),
                 asked_in: context.asked_in_channel_id,
                 voiced: context.voiced,
+                message: context.message,
             },
             context.answer_context.clone().map(AnswerContext::Discord),
             (dialog.questions(), dialog.answers()),
@@ -894,7 +966,7 @@ impl AiAnswerer for BrainApiAnswerer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -1116,6 +1188,7 @@ mod tests {
                             readable_channel_ids: BTreeSet::new(),
                             asked_in_channel_id: None,
                             voiced: false,
+                            message: None,
                             answer_context: Some(crate::DiscordAnswerContext {
                                 topic: Some(
                                     "Dieser Ortskontext bleibt bei privatem Verlauf lokal".into(),
@@ -1278,6 +1351,7 @@ mod tests {
                     guild_id: Some(1),
                     task,
                     images: crate::AttachedImages::default(),
+                    message: None,
                 };
                 let (_permit, prepared) = answerer
                     .prepare_conversation(&request)
@@ -1716,6 +1790,7 @@ mod tests {
                         readable_channel_ids: within,
                         asked_in_channel_id: Some(7),
                         voiced: false,
+                        message: None,
                         answer_context: None,
                         images: crate::AttachedImages::default(),
                     },
@@ -2215,6 +2290,323 @@ mod tests {
         assert_eq!(text, "ä".repeat(1800));
     }
 
+    const BUILD_RECEIPT: &str = "Build „Lane Haze“ für Haze: Build-ID 4711, sichtbar im Spiel.\nPro Nachricht kann ich nur ein Build veröffentlichen. Weitere Builds wurden nicht veröffentlicht.";
+    const ANNOUNCEMENT_RECEIPT: &str = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier heute: https://example.invalid/turnier [[coaching]]\nSie ist aktiv und erscheint im Twitch-Chat.";
+
+    fn action_citation() -> brain_client::PublicCitation {
+        brain_client::PublicCitation {
+            citation_id: "cite-0e745a5ba838c5cf66eb34faf54bc9c87efc82b56b32451794b4ba1e151ab7f3"
+                .into(),
+            label: "Aktionsstatus".into(),
+        }
+    }
+
+    fn answered(text: &str, citations: Vec<brain_client::PublicCitation>) -> PublicAnswerResponse {
+        PublicAnswerResponse {
+            actions: Vec::new(),
+            contract_version: brain_client::PUBLIC_API_VERSION.into(),
+            request_id: "receipt-projection".into(),
+            knowledge_release: "test-release".into(),
+            status: AnswerStatus::Answered,
+            text: text.into(),
+            citations,
+            artifacts: vec![],
+            uncited: None,
+        }
+    }
+
+    #[test]
+    fn action_receipts_survive_links_and_overlong_answers_unchanged() {
+        let both = format!("{BUILD_RECEIPT}\n\n{ANNOUNCEMENT_RECEIPT}");
+        for receipt in [BUILD_RECEIPT, ANNOUNCEMENT_RECEIPT, both.as_str()] {
+            for max_units in [1800, 3800] {
+                let text = format!("{}\n\n{receipt}", "ä".repeat(5000));
+                let BrainOutcome::ActionAnswer {
+                    answer,
+                    receipt: kept,
+                } = project_bounded(answered(&text, vec![action_citation()]), max_units)
+                    .expect("Quittung")
+                else {
+                    panic!("Antwort mit Quittung erwartet");
+                };
+                assert_eq!(kept, receipt);
+                assert!(!answer.is_empty());
+                assert!(crate::with_receipt(&answer, &kept).encode_utf16().count() <= max_units);
+            }
+            assert_eq!(
+                project(answered(receipt, vec![action_citation()])).expect("Nur Quittung"),
+                BrainOutcome::ActionAnswer {
+                    answer: String::new(),
+                    receipt: receipt.into(),
+                }
+            );
+            for task in [
+                DiscordConversation::Concierge {
+                    question: "Frage".into(),
+                    history: Vec::new(),
+                    readable_channel_ids: BTreeSet::new(),
+                },
+                DiscordConversation::Faq {
+                    question: "Frage".into(),
+                    history: Vec::new(),
+                    readable_channel_ids: BTreeSet::new(),
+                },
+            ] {
+                let max_units = conversation_units(&task);
+                let text = conversation_reply_text(
+                    &format!("{}\n\n{receipt}", "ä".repeat(5000)),
+                    &[action_citation()],
+                    max_units,
+                );
+                assert!(text.ends_with(&format!("ä\n\n{receipt}")));
+                assert!(text.encode_utf16().count() <= max_units);
+            }
+        }
+    }
+
+    #[test]
+    fn model_links_above_a_receipt_stay_filtered() {
+        let text = format!("Kurz.\n\nSiehe https://example.invalid/a hier.\n\n{BUILD_RECEIPT}");
+        assert_eq!(
+            project(answered(&text, vec![action_citation()])).expect("Quittung"),
+            BrainOutcome::ActionAnswer {
+                answer: "Kurz.\n\nSiehe  hier.".into(),
+                receipt: BUILD_RECEIPT.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn answers_without_an_action_keep_the_ordinary_projection() {
+        let text = format!("Antwort.\n\n{ANNOUNCEMENT_RECEIPT}");
+        assert_eq!(
+            project(answered(&text, Vec::new())).expect("Antwort"),
+            BrainOutcome::Answer(
+                "Antwort.\n\nTwitch-Ankündigung 3 ist neu gespeichert:\n> Turnier heute:  <#1494373349944459355>\nSie ist aktiv und erscheint im Twitch-Chat.".into()
+            )
+        );
+        let linked = "[Haze](https://forums.playdeadlock.com/threads/haze.1/post-2) kurz";
+        assert_eq!(
+            conversation_reply_text(linked, &[], CONVERSATION_ANSWER_UNITS),
+            wrap_forum_links(linked)
+        );
+        let long = "ä".repeat(5000);
+        assert_eq!(
+            conversation_reply_text(&long, &[], CONVERSATION_ANSWER_UNITS),
+            long
+        );
+    }
+
+    fn recording_brain(text: String) -> (String, thread::JoinHandle<(Vec<String>, Value)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("Testverbindung");
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let (headers, body) = loop {
+                let count = stream.read(&mut buffer).expect("Testanfrage");
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse().ok())
+                        .expect("Inhaltslänge");
+                    if request.len() >= end + 4 + length {
+                        break (headers, request[end + 4..end + 4 + length].to_vec());
+                    }
+                }
+            };
+            let mut body: Value = serde_json::from_slice(&body).expect("Anfragevertrag");
+            let query = if body.get("query").is_some() {
+                &mut body["query"]
+            } else {
+                &mut body
+            };
+            let response = json!({
+                "contract_version": brain_client::PUBLIC_API_VERSION,
+                "request_id": query["request_id"],
+                "knowledge_release": "test-release",
+                "status": "answered",
+                "text": text,
+                "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+            })
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).expect("Testantwort");
+            query["request_id"] = Value::Null;
+            query["conversation_id"] = Value::Null;
+            let mut headers: Vec<String> = headers
+                .lines()
+                .filter(|line| !line.starts_with("host:") && !line.starts_with("content-length:"))
+                .map(str::to_owned)
+                .collect();
+            headers.sort();
+            (headers, body)
+        });
+        (endpoint, server)
+    }
+
+    async fn asked_with(message: Option<DiscordMessage>) -> (BrainOutcome, Vec<String>, Value) {
+        asked_from(message, true, None).await
+    }
+
+    async fn asked_from(
+        message: Option<DiscordMessage>,
+        allow_discord_reads: bool,
+        answer_context: Option<crate::DiscordAnswerContext>,
+    ) -> (BrainOutcome, Vec<String>, Value) {
+        let (endpoint, server) =
+            recording_brain("Antwort https://example.invalid/a aus dem Brain".into());
+        let answerer = BrainApiAnswerer::new(
+            &endpoint,
+            "fixture-brain-bearer",
+            Duration::from_secs(3),
+            "discord-identity".into(),
+            BTreeSet::from(["bot.public".into()]),
+        )
+        .expect("Testconsumer");
+        let outcome = answerer
+            .answer_for_discord_with_history(
+                "Welche Lanes gibt es?",
+                &DiscordQueryContext {
+                    user_id: 3,
+                    allow_discord_reads,
+                    readable_channel_ids: BTreeSet::from([7, 8]),
+                    asked_in_channel_id: Some(7),
+                    voiced: false,
+                    message,
+                    answer_context,
+                    images: crate::AttachedImages::default(),
+                },
+                &crate::UserDialog::bounded(&[], "Welche Lanes gibt es?"),
+            )
+            .await
+            .expect("Antwort");
+        let (headers, body) = server.join().expect("Testserver");
+        (outcome, headers, body)
+    }
+
+    const MEMBER_MESSAGE: DiscordMessage = DiscordMessage {
+        guild_id: Some(1),
+        channel_id: 7,
+        message_id: 99,
+        author_is_admin: false,
+    };
+
+    #[tokio::test]
+    async fn message_identity_adds_one_header_and_changes_nothing_else() {
+        let (plain, plain_headers, plain_body) = asked_with(None).await;
+        assert_eq!(plain, BrainOutcome::Answer("Antwort  aus dem Brain".into()));
+        let (identified, mut headers, body) = asked_with(Some(MEMBER_MESSAGE)).await;
+        let position = headers
+            .iter()
+            .position(|line| line.starts_with("x-discord-message:"))
+            .expect("Nachrichtenkopf");
+        let sent = headers.remove(position);
+        assert_eq!(
+            serde_json::from_str::<DiscordMessage>(
+                sent.trim_start_matches("x-discord-message:").trim()
+            )
+            .expect("Nachrichtenidentität"),
+            MEMBER_MESSAGE
+        );
+        assert_eq!(identified, plain);
+        assert_eq!(headers, plain_headers);
+        assert_eq!(body, plain_body);
+        let (_, foreign, _) = asked_with(Some(DiscordMessage {
+            channel_id: 8,
+            ..MEMBER_MESSAGE
+        }))
+        .await;
+        assert_eq!(foreign, plain_headers);
+    }
+
+    #[tokio::test]
+    async fn message_identity_leaves_the_location_context_to_the_brain() {
+        let location = crate::DiscordAnswerContext {
+            is_direct_message: Some(false),
+            ..Default::default()
+        };
+        for allow_reads in [true, false] {
+            let (outcome, headers, body) =
+                asked_from(Some(MEMBER_MESSAGE), allow_reads, Some(location.clone())).await;
+            assert_eq!(
+                outcome,
+                BrainOutcome::Answer("Antwort  aus dem Brain".into())
+            );
+            assert!(headers
+                .iter()
+                .any(|line| line.starts_with("x-discord-message:")));
+            assert_eq!(
+                headers
+                    .iter()
+                    .any(|line| line.starts_with("x-discord-read-access:")),
+                !allow_reads
+            );
+            assert!(body["query"].is_object());
+            assert!(body["query"]["answer_context"].is_null());
+        }
+        let (_, _, body) = asked_from(None, false, Some(location)).await;
+        assert_eq!(body["answer_context"]["is_direct_message"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn conversation_identity_must_match_its_place() {
+        let answerer = BrainApiAnswerer::new(
+            "http://127.0.0.1:9",
+            "fixture-brain-bearer",
+            Duration::from_secs(3),
+            "discord-identity".into(),
+            BTreeSet::from(["bot.public".into()]),
+        )
+        .expect("Testconsumer");
+        for (message, expected) in [
+            (None, None),
+            (Some(MEMBER_MESSAGE), Some(MEMBER_MESSAGE)),
+            (
+                Some(DiscordMessage {
+                    guild_id: None,
+                    ..MEMBER_MESSAGE
+                }),
+                None,
+            ),
+            (
+                Some(DiscordMessage {
+                    channel_id: 8,
+                    ..MEMBER_MESSAGE
+                }),
+                None,
+            ),
+            (
+                Some(DiscordMessage {
+                    message_id: 0,
+                    ..MEMBER_MESSAGE
+                }),
+                None,
+            ),
+        ] {
+            let (_permit, prepared) = answerer
+                .prepare_conversation(&DiscordConversationRequest {
+                    user_id: 3,
+                    channel_id: 7,
+                    guild_id: Some(1),
+                    task: DiscordConversation::Concierge {
+                        question: "Frage".into(),
+                        history: Vec::new(),
+                        readable_channel_ids: BTreeSet::new(),
+                    },
+                    images: crate::AttachedImages::default(),
+                    message,
+                })
+                .await
+                .expect("Aufgabe");
+            assert_eq!(prepared.discord_message, expected);
+        }
+    }
+
     #[tokio::test]
     async fn consumer_sendet_ereignisidentitaet_und_trennt_anfragekontexte() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("Lokaler Testport");
@@ -2296,6 +2688,7 @@ mod tests {
                     readable_channel_ids: BTreeSet::new(),
                     asked_in_channel_id: None,
                     voiced: false,
+                    message: None,
                     answer_context: Some(location.clone()),
                     images: crate::AttachedImages::default(),
                 },

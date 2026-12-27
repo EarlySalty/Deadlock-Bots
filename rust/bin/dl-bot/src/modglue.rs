@@ -563,6 +563,22 @@ impl BrainAsk {
     fn proactive(self) -> bool {
         self == Self::Proactive
     }
+
+    fn member_message(
+        self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+    ) -> Option<dl_brain::DiscordMessage> {
+        match self {
+            Self::Addressed | Self::Implicit => Some(dl_brain::DiscordMessage {
+                guild_id: event.guild_id,
+                channel_id: event.channel_id,
+                message_id: event.message_id,
+                author_is_admin: replies.author_is_admin(event),
+            }),
+            Self::AddressedPublication | Self::Proactive => None,
+        }
+    }
 }
 
 fn implicit_brain_question(text: &str) -> bool {
@@ -634,6 +650,33 @@ struct ChannelPlace {
     category: Option<u64>,
 }
 
+fn cached_member_is_admin(adapter: &DiscordAdapter, guild_id: u64, user_id: u64) -> bool {
+    let Some(guild) = adapter.cache().guild(GuildId::new(guild_id)) else {
+        return false;
+    };
+    if guild.owner_id.get() == user_id {
+        return true;
+    }
+    guild
+        .members
+        .get(&UserId::new(user_id))
+        .is_some_and(|member| {
+            member.roles.iter().any(|role| {
+                guild
+                    .roles
+                    .get(role)
+                    .is_some_and(|role| role.permissions.administrator())
+            })
+        })
+}
+
+fn author_is_admin(adapter: &DiscordAdapter, guild_id: Option<u64>, user_id: u64) -> bool {
+    let main_guild = crate::serversync::GUILD_ID;
+    user_id != 0
+        && guild_id.is_none_or(|guild_id| guild_id == main_guild)
+        && cached_member_is_admin(adapter, main_guild, user_id)
+}
+
 fn is_thread_kind(kind: serenity::all::ChannelType) -> bool {
     matches!(
         kind,
@@ -679,6 +722,7 @@ trait BrainDirectReplyPort: Send + Sync {
     fn is_direct_message_from_member(&self, _event: &dl_discord::MessageEvent) -> bool {
         false
     }
+    fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool;
     fn answer_context(
         &self,
         _event: &dl_discord::MessageEvent,
@@ -871,6 +915,10 @@ impl BrainDirectReplyPort for DiscordAdapter {
                         .get(&UserId::new(event.author_id))
                         .is_some_and(|member| !member.user.bot)
                 })
+    }
+
+    fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool {
+        author_is_admin(self, event.guild_id, event.author_id)
     }
 
     async fn reaction(
@@ -1356,6 +1404,14 @@ impl BrainHandler {
                     .into_iter()
                     .collect()
             }
+            dl_brain::BrainOutcome::ActionAnswer { answer, receipt } => {
+                vec![brain_action_embed_body(
+                    question,
+                    &answer,
+                    &receipt,
+                    self.emoji_index.as_ref(),
+                )]
+            }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
             | dl_brain::BrainOutcome::BackendError => Vec::new(),
@@ -1583,6 +1639,7 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
             voiced: self.direct_voice(replies, event.guild_id, event.channel_id),
+            message: BrainAsk::Addressed.member_message(event, replies),
         };
         self.handle_brain_question(event, context, &question, replies, deadline)
             .await;
@@ -1714,6 +1771,7 @@ impl BrainHandler {
             voiced: !proactive
                 && !publication
                 && self.direct_voice(replies, event.guild_id, event.channel_id),
+            message: ask.member_message(event, replies),
         };
         let refused = self.refused_outcome(context.user_id, deadline).await;
         if refused.is_some() && !ask.addressed() {
@@ -1814,6 +1872,9 @@ impl BrainHandler {
                 publish_end_text(PublishEnd::DailyLimit, english).to_owned()
             }
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
+            Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
+                dl_brain::with_receipt(&answer, &receipt)
+            }
             _ if !ask.addressed() => {
                 tracing::info!(
                     message_id = event.message_id,
@@ -1973,6 +2034,7 @@ impl BrainHandler {
                 deadline,
             },
             images: Default::default(),
+            message: None,
         };
         let english = dl_brain::build_publish_is_english(question);
         let answered = |end| {
@@ -2085,6 +2147,16 @@ impl InteractionHandler for BrainHandler {
             ),
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(interaction.channel_id),
+            message: Some(dl_brain::DiscordMessage {
+                guild_id: Some(interaction.guild_id),
+                channel_id: interaction.channel_id,
+                message_id: interaction.interaction_id,
+                author_is_admin: author_is_admin(
+                    self.adapter.as_ref(),
+                    Some(interaction.guild_id),
+                    interaction.user_id,
+                ),
+            }),
         };
         let deadline = self.answer_deadline();
         let Some(outcome) = self
@@ -2181,6 +2253,28 @@ fn brain_answer_embed_body(
         return None;
     }
     Some(brain_v2_body(&[heading, answer, footer], Vec::new()))
+}
+
+fn brain_action_embed_body(
+    question: &str,
+    raw_answer: &str,
+    receipt: &str,
+    emoji_index: &BrainEmojiIndex,
+) -> Map<String, Value> {
+    let heading = brain_answer_heading(question);
+    let footer = format!("-# {BRAIN_EMBED_FOOTER}");
+    let reserved: usize = [heading.as_str(), receipt, footer.as_str()]
+        .iter()
+        .map(|block| block.encode_utf16().count())
+        .sum();
+    let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(reserved);
+    let answer = emoji_index.annotate_inline(&clean_brain_markdown(raw_answer));
+    let answer = if budget > " …".encode_utf16().count() {
+        truncate_brain_chars(answer.trim(), budget, " …")
+    } else {
+        String::new()
+    };
+    brain_v2_body(&[heading, answer, receipt.to_owned(), footer], Vec::new())
 }
 
 fn brain_answer_heading(question: &str) -> String {
@@ -3643,6 +3737,10 @@ pub struct FaqGlue {
 
 #[async_trait::async_trait]
 impl dl_community::faq::FaqPort for FaqGlue {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+        author_is_admin(&self.adapter, guild_id, user_id)
+    }
+
     async fn create_faq_channel(
         &self,
         guild_id: u64,
@@ -3951,6 +4049,10 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
 
 #[async_trait::async_trait]
 impl dl_community::concierge::ConciergePort for ConciergeGlue {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+        author_is_admin(&self.adapter, guild_id, user_id)
+    }
+
     async fn readable_channel_ids(
         &self,
         guild_id: u64,
@@ -5225,26 +5327,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn member_is_admin(&self, guild_id: u64, user_id: u64) -> bool {
-        let guild_id = GuildId::new(guild_id);
-        let Some(guild) = self.adapter.cache().guild(guild_id) else {
-            return false;
-        };
-        if guild.owner_id.get() == user_id {
-            return true;
-        }
-        guild
-            .members
-            .get(&UserId::new(user_id))
-            .map(|m| {
-                m.roles.iter().any(|rid| {
-                    guild
-                        .roles
-                        .get(rid)
-                        .map(|r| r.permissions.administrator())
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
+        cached_member_is_admin(&self.adapter, guild_id, user_id)
     }
 
     async fn edit_request_message(
@@ -6124,6 +6207,7 @@ mod tests {
         dialog_answers: Mutex<Vec<Vec<String>>>,
         read_access: Mutex<Vec<bool>>,
         scopes: Mutex<Vec<std::collections::BTreeSet<u64>>>,
+        messages: Mutex<Vec<Option<dl_brain::DiscordMessage>>>,
         legacy_calls: AtomicUsize,
         outcome: Option<dl_brain::BrainOutcome>,
     }
@@ -6148,6 +6232,7 @@ mod tests {
                 .lock()
                 .await
                 .push(context.readable_channel_ids.clone());
+            self.messages.lock().await.push(context.message);
             self.answer_for_discord_with_context(question, context)
                 .await
         }
@@ -6212,6 +6297,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BrainDirectReplyPort for RecordingBrainReplies {
+        fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool {
+            self.classification.as_ref().is_some_and(|adapter| {
+                super::author_is_admin(adapter, event.guild_id, event.author_id)
+            })
+        }
+
         async fn is_human(&self, _event: &dl_discord::MessageEvent) -> bool {
             !self.bot
         }
@@ -7714,6 +7805,316 @@ mod tests {
         }
     }
 
+    const ADMIN_TEST_OWNER: u64 = 900;
+    const ADMIN_TEST_ADMIN: u64 = 901;
+    const ADMIN_TEST_MODERATOR: u64 = 902;
+    const ADMIN_TEST_MEMBER: u64 = 903;
+    const ADMIN_TEST_CHANNEL: u64 = 1;
+
+    fn admin_test_adapter(guild_id: u64) -> Arc<DiscordAdapter> {
+        let adapter = public_test_adapter();
+        let mut guild = adapter
+            .cache()
+            .guild(GuildId::new(1))
+            .expect("Testguild im Cache")
+            .clone();
+        guild.id = GuildId::new(guild_id);
+        guild.owner_id = UserId::new(ADMIN_TEST_OWNER);
+        guild.roles.clear();
+        for (role_id, permissions) in [
+            (guild_id, Permissions::VIEW_CHANNEL),
+            (20, Permissions::ADMINISTRATOR),
+            (
+                21,
+                Permissions::MANAGE_GUILD | Permissions::MANAGE_MESSAGES | Permissions::BAN_MEMBERS,
+            ),
+        ] {
+            let mut role = serenity::all::Role::default();
+            role.id = RoleId::new(role_id);
+            role.permissions = permissions;
+            guild.roles.insert(role.id, role);
+        }
+        for channel in guild.channels.values_mut() {
+            channel.guild_id = guild.id;
+        }
+        for (user_id, role) in [
+            (ADMIN_TEST_ADMIN, Some(20)),
+            (ADMIN_TEST_MODERATOR, Some(21)),
+            (ADMIN_TEST_MEMBER, None),
+        ] {
+            let mut member = serenity::all::Member::default();
+            member.guild_id = guild.id;
+            member.user.id = UserId::new(user_id);
+            member.roles = role.into_iter().map(RoleId::new).collect();
+            guild.members.insert(member.user.id, member);
+        }
+        let mut event: serenity::all::GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild).expect("Testguild"))
+                .expect("Testcacheereignis");
+        adapter.cache().update(&mut event);
+        adapter
+    }
+
+    #[test]
+    fn only_main_guild_administrators_count_as_admin() {
+        let main = crate::serversync::GUILD_ID;
+        let adapter = admin_test_adapter(main);
+        for (guild_id, user_id, expected) in [
+            (Some(main), ADMIN_TEST_OWNER, true),
+            (Some(main), ADMIN_TEST_ADMIN, true),
+            (None, ADMIN_TEST_ADMIN, true),
+            (Some(main), ADMIN_TEST_MODERATOR, false),
+            (Some(main), ADMIN_TEST_MEMBER, false),
+            (None, ADMIN_TEST_MEMBER, false),
+            (Some(main), 999, false),
+            (None, 999, false),
+            (Some(main), 0, false),
+            (Some(1), ADMIN_TEST_OWNER, false),
+            (Some(1), ADMIN_TEST_ADMIN, false),
+        ] {
+            assert_eq!(
+                super::author_is_admin(&adapter, guild_id, user_id),
+                expected,
+                "{guild_id:?} {user_id}"
+            );
+        }
+        let foreign = admin_test_adapter(main + 1);
+        for guild_id in [Some(main + 1), Some(main), None] {
+            assert!(!super::author_is_admin(
+                &foreign,
+                guild_id,
+                ADMIN_TEST_OWNER
+            ));
+        }
+    }
+
+    fn sent_identity(event: &dl_discord::MessageEvent, admin: bool) -> dl_brain::DiscordMessage {
+        dl_brain::DiscordMessage {
+            guild_id: event.guild_id,
+            channel_id: event.channel_id,
+            message_id: event.message_id,
+            author_is_admin: admin,
+        }
+    }
+
+    #[tokio::test]
+    async fn member_messages_carry_their_own_identity_on_every_direct_route() {
+        let main = crate::serversync::GUILD_ID;
+        for (guild_id, content) in [
+            (Some(main), "<@42> Welche Lanes gibt es?"),
+            (Some(main), "!brain Welche Lanes gibt es?"),
+            (None, "Welche Lanes gibt es?"),
+        ] {
+            for (author_id, admin) in [
+                (ADMIN_TEST_ADMIN, true),
+                (ADMIN_TEST_MODERATOR, false),
+                (999, false),
+            ] {
+                let (mut handler, answerer) = direct_test_handler();
+                handler.all_guild_channels = true;
+                let replies = RecordingBrainReplies {
+                    classification: Some(admin_test_adapter(main)),
+                    ..Default::default()
+                };
+                let mut event = test_message_event(guild_id, content);
+                event.author_id = author_id;
+                event.author_is_admin = !admin;
+                let mut expected = Vec::new();
+                for message_id in [500, 500, 501] {
+                    event.message_id = message_id;
+                    handler
+                        .handle_message_event_with_replies(&event, 42, &replies)
+                        .await;
+                    expected.push(Some(sent_identity(&event, admin)));
+                }
+                assert_eq!(
+                    *answerer.messages.lock().await,
+                    expected,
+                    "{content} {author_id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_ups_carry_identity_and_proactive_answers_do_not() {
+        let (handler, answerer) = direct_test_handler();
+        let replies = RecordingBrainReplies::default();
+        let mut event = test_message_event(Some(1), "Und welche Items passen dazu?");
+        handler.conversations.lock().await.record(
+            &event,
+            999,
+            &event.content,
+            "Antwort",
+            Instant::now(),
+        );
+        event.message_id = 502;
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        assert_eq!(
+            *answerer.messages.lock().await,
+            vec![Some(sent_identity(&event, false))]
+        );
+
+        let (handler, answerer) = direct_test_handler();
+        handler
+            .handle_message_event_with_replies(
+                &guide_test_event("Wie finde ich eine Lane?"),
+                42,
+                &replies,
+            )
+            .await;
+        assert_eq!(*answerer.messages.lock().await, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn slash_question_uses_the_interaction_as_identity() {
+        let main = crate::serversync::GUILD_ID;
+        let (mut handler, answerer) = direct_test_handler();
+        handler.all_guild_channels = true;
+        handler.adapter = admin_test_adapter(main);
+        for (user_id, admin) in [(ADMIN_TEST_ADMIN, true), (ADMIN_TEST_MODERATOR, false)] {
+            handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    interaction_id: 600 + user_id,
+                    options: HashMap::from([("frage".into(), json!("Welche Lanes gibt es?"))]),
+                    guild_id: main,
+                    channel_id: ADMIN_TEST_CHANNEL,
+                    user_id,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(
+                answerer.messages.lock().await.last().copied().flatten(),
+                Some(dl_brain::DiscordMessage {
+                    guild_id: Some(main),
+                    channel_id: ADMIN_TEST_CHANNEL,
+                    message_id: 600 + user_id,
+                    author_is_admin: admin,
+                })
+            );
+        }
+    }
+
+    async fn answering_brain_server(text: String, citation: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let request: Value = loop {
+                    let mut buffer = [0_u8; 4096];
+                    let count = socket.read(&mut buffer).await.expect("test setup");
+                    assert!(count > 0);
+                    seen.extend_from_slice(&buffer[..count]);
+                    let Some(end) = seen.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(request) = serde_json::from_slice(&seen[end + 4..]) {
+                        break request;
+                    }
+                };
+                let query = request.get("query").unwrap_or(&request);
+                let response = json!({
+                    "contract_version": "brain.public.v1",
+                    "request_id": query["request_id"],
+                    "knowledge_release": "test-release",
+                    "status": "answered",
+                    "text": text,
+                    "citations": [{"citation_id": citation, "label": "Beleg"}],
+                })
+                .to_string();
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())
+                            .as_bytes(),
+                    )
+                    .await
+                    .expect("test setup");
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn receipts_reach_every_direct_route_unchanged() {
+        let citation = "cite-0e745a5ba838c5cf66eb34faf54bc9c87efc82b56b32451794b4ba1e151ab7f3";
+        let build = "Build „Lane Haze“ für Haze: Build-ID 4711.";
+        let announcement = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier **heute**: https://example.invalid/t @everyone\nSie ist aktiv und erscheint im Twitch-Chat.";
+        let receipt = format!("{build}\n\n{announcement}");
+        for model in ["Kurz.".to_owned(), "ä".repeat(6000)] {
+            let endpoint =
+                answering_brain_server(format!("{model}\n\n{receipt}"), citation.into()).await;
+            let (mut handler, _) = direct_test_handler();
+            handler.all_guild_channels = true;
+            handler.answerer = real_brain(&endpoint);
+            let replies = RecordingBrainReplies::default();
+            let mut bodies = Vec::new();
+            for event in [
+                test_message_event(Some(1), "<@42> Veröffentliche mein Build"),
+                test_message_event(Some(1), "!brain Veröffentliche mein Build"),
+                test_message_event(None, "Veröffentliche mein Build"),
+            ] {
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+            }
+            bodies.extend(replies.sent.lock().await.iter().map(|sent| sent.2.clone()));
+            let reply = handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    interaction_id: 600,
+                    options: HashMap::from([("frage".into(), json!("Veröffentliche mein Build"))]),
+                    guild_id: 1,
+                    channel_id: 1,
+                    user_id: 3,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            let mut slash = Map::new();
+            slash.insert("components".into(), reply.components.unwrap_or_default());
+            slash.insert(
+                "allowed_mentions".into(),
+                reply.allowed_mentions.unwrap_or_default(),
+            );
+            bodies.push(slash);
+            assert_eq!(bodies.len(), 4);
+            for body in bodies {
+                let text = brain_v2_text(&body);
+                assert!(text.contains(&receipt), "{text}");
+                assert!(text.contains(model.chars().next().expect("Antworttext")));
+                assert!(text.encode_utf16().count() <= BRAIN_V2_TEXT_LIMIT + 8);
+                assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_without_an_action_keep_their_message_body() {
+        let endpoint = answering_brain_server(
+            "Erste https://example.invalid/a Zeile.\n\nZweite Zeile.".into(),
+            "cite-doc".into(),
+        )
+        .await;
+        let (mut handler, _) = direct_test_handler();
+        handler.answerer = real_brain(&endpoint);
+        let replies = RecordingBrainReplies::default();
+        let event = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        assert_eq!(
+            replies.sent.lock().await[0].2,
+            direct_brain_reply_body(&event, "Erste  Zeile.\n\nZweite Zeile.")
+        );
+    }
+
     #[tokio::test]
     async fn brain_guide_ohne_erwaehnung_bleibt_bei_fehler_still() {
         for outcome in [
@@ -9141,8 +9542,15 @@ mod tests {
                 assert_eq!(requests.len(), before + 1);
                 let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
                 let history = guild_id.is_some() && index > 0;
-                assert_eq!(body.get("query").is_some(), history || allow_reads);
-                let query = body.get("query").unwrap_or(body);
+                let query = &body["query"];
+                assert!(query["answer_context"].is_null());
+                let identity: Value =
+                    serde_json::from_slice(headers["x-discord-message"].as_bytes())
+                        .expect("Nachrichtenidentität");
+                assert_eq!(identity["guild_id"].as_u64(), guild_id);
+                assert_eq!(identity["channel_id"], channel_id);
+                assert_eq!(identity["message_id"], event.message_id);
+                assert_eq!(identity["author_is_admin"], false);
                 assert_eq!(headers["x-discord-user-id"], "3");
                 assert_eq!(
                     headers
@@ -9151,7 +9559,6 @@ mod tests {
                     (!allow_reads).then_some(b"disabled".as_slice())
                 );
                 if history {
-                    assert!(query["answer_context"].is_null());
                     assert_eq!(body["user_questions"], json!(questions[..index]));
                 }
                 assert_eq!(query["text"], question);
@@ -10472,6 +10879,7 @@ mod tests {
                     readable_channel_ids: std::collections::BTreeSet::new(),
                     asked_in_channel_id: Some(42),
                     voiced: false,
+                    message: None,
                 };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 let _ = brain

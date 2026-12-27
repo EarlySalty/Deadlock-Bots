@@ -7,6 +7,7 @@ pub mod brain_api;
 pub mod dialog;
 pub mod images;
 pub mod links;
+mod receipt;
 pub mod voice;
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
@@ -17,6 +18,7 @@ pub use brain_contracts::bot_conversation::{
     MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
 pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
+pub use brain_contracts::discord_task::DiscordMessage;
 
 pub fn build_publish_is_english(question: &str) -> bool {
     brain_contracts::discord_build_publish::selection(question)
@@ -33,6 +35,7 @@ pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
+pub use receipt::with_receipt;
 pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
@@ -44,6 +47,7 @@ pub struct DiscordQueryContext {
     pub readable_channel_ids: BTreeSet<u64>,
     pub asked_in_channel_id: Option<u64>,
     pub voiced: bool,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +115,7 @@ pub struct DiscordConversationRequest {
     pub guild_id: Option<u64>,
     pub task: DiscordConversation,
     pub images: AttachedImages,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +152,7 @@ impl ConversationReply {
 }
 
 pub const DISCORD_MESSAGE_LIMIT: usize = 2000;
+pub const FAQ_ANSWER_UNITS: usize = 1900;
 pub const BRAIN_NO_ANSWER_TEXT: &str =
     "Dazu habe ich keine belastbare Antwort gefunden. Versuch es gern mit einer genaueren Frage.";
 pub const BRAIN_UNAVAILABLE_TEXT: &str =
@@ -164,6 +170,7 @@ pub enum BrainOutcome {
     DailyLimit,
     OptedOut,
     Answer(String),
+    ActionAnswer { answer: String, receipt: String },
     OutOfDomain,
     NoAnswer,
     BackendError,
@@ -334,6 +341,7 @@ pub async fn answer_discord_query_with_read_access(
             readable_channel_ids: BTreeSet::new(),
             asked_in_channel_id: None,
             voiced: false,
+            message: None,
         },
     )
     .await

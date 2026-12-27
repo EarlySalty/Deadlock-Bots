@@ -1577,6 +1577,7 @@ enum SteckbriefPostOutcome {
 
 #[async_trait]
 pub trait ConciergePort: Send + Sync {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
     async fn send_dm_v2(&self, user_id: u64, body: Map<String, Value>) -> ConciergeDmDelivery;
     async fn send_privacy_notice_dm(
@@ -5440,6 +5441,15 @@ impl Concierge {
             .await
     }
 
+    fn member_message(&self, binding: &AnswerBinding<'_>) -> Option<dl_brain::DiscordMessage> {
+        binding.feedback.map(|feedback| dl_brain::DiscordMessage {
+            guild_id: binding.guild_id,
+            channel_id: binding.channel_id,
+            message_id: feedback.message_id,
+            author_is_admin: self.port.author_is_admin(binding.guild_id, binding.user_id),
+        })
+    }
+
     async fn answer_bound_decision(
         &self,
         binding: AnswerBinding<'_>,
@@ -5458,6 +5468,7 @@ impl Concierge {
                 readable_channel_ids,
             },
             images: binding.images.clone(),
+            message: self.member_message(&binding),
         };
         let request = async {
             if tokio::time::Instant::now() >= binding.deadline {
@@ -7916,7 +7927,10 @@ impl InteractionHandler for ConciergeHandler {
                     )
                     .await;
                 let lobby_fill = self.concierge.config.router_lobby_fill_enabled;
-                v2_reply(tour_body_for(lobby_fill), &tour_fallback_text_for(lobby_fill))
+                v2_reply(
+                    tour_body_for(lobby_fill),
+                    &tour_fallback_text_for(lobby_fill),
+                )
             }
             community::TWITCH_LINK_CUSTOM_ID => {
                 let url = self
@@ -7932,9 +7946,9 @@ impl InteractionHandler for ConciergeHandler {
                 let (text, buttons) = community::twitch_link_reply(url.as_deref());
                 v2_reply(v2_body(text, buttons), text)
             }
-            "concierge:play" => {
-                text_reply(play_text_for(self.concierge.config.router_lobby_fill_enabled))
-            }
+            "concierge:play" => text_reply(play_text_for(
+                self.concierge.config.router_lobby_fill_enabled,
+            )),
             "concierge:later" => text_reply(LATER_TEXT),
             "concierge:steckbrief:draft" => {
                 match self
@@ -8536,6 +8550,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_member_messages_carry_their_identity() {
+        for (guild_id, user_id, message_id, admin) in [
+            (None, 42, Some(77), false),
+            (None, 4711, Some(78), true),
+            (Some(1), 4711, Some(79), true),
+            (Some(1), 42, None, false),
+        ] {
+            let brain = ScriptedBrain::answering("Antwort");
+            let concierge = Concierge::brain_only(
+                lazy_pool(),
+                mock_port(),
+                test_config(true, &[]),
+                brain.clone(),
+            );
+            let feedback = message_id.map(BrainFeedback::new);
+            concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id,
+                        channel_id: 10,
+                        guild_id,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(
+                brain.requests.lock().unwrap()[0].message,
+                message_id.map(|message_id| dl_brain::DiscordMessage {
+                    guild_id,
+                    channel_id: 10,
+                    message_id,
+                    author_is_admin: admin,
+                })
+            );
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_receipt_reaches_the_concierge_message_unchanged() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("Concierge-Testdatenbank");
+        let receipt = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier: https://example.invalid/t @everyone\nSie ist aktiv und erscheint im Twitch-Chat.";
+        let text = format!("{}\n\n{receipt}", "ä".repeat(3600));
+        let port = mock_port();
+        let brain = ScriptedBrain::always(&text);
+        let concierge = Concierge::brain_only(
+            db.pool().clone(),
+            port.clone(),
+            test_config(true, &[]),
+            brain.clone(),
+        );
+        assert!(
+            concierge
+                .handle_user_message_locked(
+                    10,
+                    None,
+                    42,
+                    "Speicher die Ankündigung",
+                    Some(77),
+                    &dl_brain::AttachedImages::default(),
+                )
+                .await
+        );
+        assert_eq!(
+            brain.requests.lock().unwrap()[0]
+                .message
+                .map(|message| message.message_id),
+            Some(77)
+        );
+        let sent = port.sent_channel_v2.lock().expect("Nachrichtenrecorder");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_v2_content(&sent[0]), text);
+        assert_eq!(sent[0]["allowed_mentions"]["parse"], json!([]));
+    }
+
+    #[tokio::test]
     async fn every_binding_carries_the_askers_readable_channels() {
         for (guild_id, expected) in [
             (None, BTreeSet::from([7, 8])),
@@ -8857,6 +8954,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConciergePort for MockConciergePort {
+        fn author_is_admin(&self, _: Option<u64>, user_id: u64) -> bool {
+            user_id == 4711
+        }
+
         async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
             self.readable_channels.lock().unwrap().clone()
         }
@@ -10096,12 +10197,8 @@ mod tests {
         for enabled in [false, true] {
             let mut config = test_config(true, &[]);
             config.router_lobby_fill_enabled = enabled;
-            let concierge = Concierge::brain_only(
-                lazy_pool(),
-                mock_port(),
-                config,
-                ScriptedBrain::failing(),
-            );
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), config, ScriptedBrain::failing());
             let reply = ConciergeHandler { concierge }
                 .handle(BridgeInteraction {
                     custom_id: "concierge:play".to_string(),

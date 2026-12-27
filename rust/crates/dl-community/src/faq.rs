@@ -686,6 +686,7 @@ pub trait FaqPort: Send + Sync {
         user_id: u64,
     ) -> bool;
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
     async fn user_name(&self, user_id: u64) -> String;
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String>;
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
@@ -768,13 +769,19 @@ impl TicketOpening {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FaqTurn<'a> {
+    guild_id: u64,
+    channel_id: u64,
+    message_id: Option<u64>,
+    images: &'a dl_brain::AttachedImages,
+    deadline: tokio::time::Instant,
+}
+
 struct FaqAsk<'a> {
     question: &'a str,
     user_id: u64,
-    channel_id: u64,
-    guild_id: u64,
-    images: &'a dl_brain::AttachedImages,
-    deadline: tokio::time::Instant,
+    turn: FaqTurn<'a>,
 }
 
 pub struct FaqChat {
@@ -817,10 +824,14 @@ impl FaqChat {
         let FaqAsk {
             question,
             user_id,
-            channel_id,
-            guild_id,
-            images,
-            deadline,
+            turn:
+                FaqTurn {
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    images,
+                    deadline,
+                },
         } = ask;
         let readable_channel_ids = self.port.readable_channel_ids(guild_id, user_id).await;
         let request = dl_brain::DiscordConversationRequest {
@@ -833,6 +844,12 @@ impl FaqChat {
                 readable_channel_ids,
             },
             images: images.clone(),
+            message: message_id.map(|message_id| dl_brain::DiscordMessage {
+                guild_id: Some(guild_id),
+                channel_id,
+                message_id,
+                author_is_admin: self.port.author_is_admin(Some(guild_id), user_id),
+            }),
         };
         let reply = if tokio::time::Instant::now() >= deadline {
             None
@@ -847,7 +864,8 @@ impl FaqChat {
                 if !text.trim().is_empty() =>
             {
                 (
-                    dl_brain::links::truncate_utf16(text.trim(), 1900).to_owned(),
+                    dl_brain::links::truncate_utf16(text.trim(), dl_brain::FAQ_ANSWER_UNITS)
+                        .to_owned(),
                     "answered",
                 )
             }
@@ -1083,12 +1101,14 @@ impl FaqChat {
     async fn answer_statefully(
         &self,
         session_id: &str,
-        channel_id: u64,
-        guild_id: u64,
         question: &str,
-        images: &dl_brain::AttachedImages,
-        deadline: tokio::time::Instant,
+        turn: FaqTurn<'_>,
     ) -> Result<FaqMessageWrite, FaqAnswerDeliveryError> {
+        let FaqTurn {
+            channel_id,
+            deadline,
+            ..
+        } = turn;
         let _stateful_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
             .await
             .ok();
@@ -1101,10 +1121,7 @@ impl FaqChat {
                 FaqAsk {
                     question,
                     user_id: u64::try_from(user_id).map_err(|_| sqlx::Error::RowNotFound)?,
-                    channel_id,
-                    guild_id,
-                    images,
-                    deadline,
+                    turn,
                 },
                 dialog,
             )
@@ -1284,14 +1301,14 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        author_name: &str,
+        _author_name: &str,
         content: &str,
     ) -> bool {
         self.handle_chat_message_with_images(
             guild_id,
             channel_id,
             author_id,
-            author_name,
+            None,
             content,
             &dl_brain::AttachedImages::default(),
         )
@@ -1303,7 +1320,7 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        _author_name: &str,
+        message_id: Option<u64>,
         content: &str,
         images: &dl_brain::AttachedImages,
     ) -> bool {
@@ -1315,7 +1332,14 @@ impl FaqChat {
         } else {
             content
         };
-        self.handle_chat_message_inner(guild_id, channel_id, author_id, content, images, deadline)
+        let turn = FaqTurn {
+            guild_id,
+            channel_id,
+            message_id,
+            images,
+            deadline,
+        };
+        self.handle_chat_message_inner(turn, author_id, content)
             .await
     }
 
@@ -1335,13 +1359,16 @@ impl FaqChat {
 
     async fn handle_chat_message_inner(
         self: &Arc<Self>,
-        guild_id: u64,
-        channel_id: u64,
+        turn: FaqTurn<'_>,
         author_id: u64,
         content: &str,
-        images: &dl_brain::AttachedImages,
-        deadline: tokio::time::Instant,
     ) -> bool {
+        let FaqTurn {
+            guild_id,
+            channel_id,
+            images,
+            ..
+        } = turn;
         let (session_id, owner_id) = match self
             .store
             .active_session_in_channel_checked(channel_id)
@@ -1367,10 +1394,7 @@ impl FaqChat {
                             FaqAsk {
                                 question: &question,
                                 user_id: author_id,
-                                channel_id,
-                                guild_id,
-                                images,
-                                deadline,
+                                turn,
                             },
                             Vec::new(),
                         )
@@ -1416,17 +1440,7 @@ impl FaqChat {
             return true;
         };
         let question = question.as_str();
-        match self
-            .answer_statefully(
-                &session_id,
-                channel_id,
-                guild_id,
-                question,
-                images,
-                deadline,
-            )
-            .await
-        {
+        match self.answer_statefully(&session_id, question, turn).await {
             Ok(FaqMessageWrite::Stored) => {}
             Ok(FaqMessageWrite::PrivacyBlocked | FaqMessageWrite::Missing) => {
                 let stateless_answer = self
@@ -1434,10 +1448,7 @@ impl FaqChat {
                         FaqAsk {
                             question,
                             user_id: author_id,
-                            channel_id,
-                            guild_id,
-                            images,
-                            deadline,
+                            turn,
                         },
                         Vec::new(),
                     )
@@ -1482,7 +1493,7 @@ impl FaqChat {
                     event.guild_id.unwrap_or_default(),
                     event.channel_id,
                     event.author_id,
-                    &event.author_display_name,
+                    Some(event.message_id),
                     &event.content,
                     &dl_brain::AttachedImages::new(
                         event.channel_id,
@@ -2504,11 +2515,14 @@ mod tests {
                 .expect("FAQ-Session"));
             faq.answer_statefully(
                 &session_id,
-                100,
-                1,
                 "Wie funktioniert Parry?",
-                &Default::default(),
-                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                FaqTurn {
+                    guild_id: 1,
+                    channel_id: 100,
+                    message_id: Some(77),
+                    images: &Default::default(),
+                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                },
             )
             .await
             .expect("FAQ-Antwort");
@@ -2562,11 +2576,14 @@ mod tests {
         assert_eq!(
             faq.answer_statefully(
                 "own",
-                100,
-                1,
                 "Wie mache ich das?",
-                &Default::default(),
-                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                FaqTurn {
+                    guild_id: 1,
+                    channel_id: 100,
+                    message_id: Some(77),
+                    images: &Default::default(),
+                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                },
             )
             .await
             .expect("Zustandsbehaftete FAQ-Antwort"),
@@ -2600,15 +2617,20 @@ mod tests {
             brain.clone(),
             TEST_ANSWER_TIMEOUT,
         );
-        for (user_id, channel_id) in [(42, 100), (42, 101), (99, 100)] {
+        for (user_id, channel_id, message_id) in
+            [(42, 100, Some(77)), (42, 101, None), (99, 100, Some(78))]
+        {
             faq.lookup_bound(
                 FaqAsk {
                     question: "Was steht in <#7>?",
                     user_id,
-                    channel_id,
-                    guild_id: 1,
-                    images: &Default::default(),
-                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                    turn: FaqTurn {
+                        guild_id: 1,
+                        channel_id,
+                        message_id,
+                        images: &Default::default(),
+                        deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                    },
                 },
                 Vec::new(),
             )
@@ -2628,6 +2650,22 @@ mod tests {
             })
             .collect();
         assert_eq!(sets, vec![BTreeSet::from([7, 8]); 3]);
+        let messages: Vec<_> = brain
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.message)
+            .collect();
+        let sent = |message_id, author_is_admin| {
+            Some(dl_brain::DiscordMessage {
+                guild_id: Some(1),
+                channel_id: 100,
+                message_id,
+                author_is_admin,
+            })
+        };
+        assert_eq!(messages, vec![sent(77, true), None, sent(78, false)]);
     }
 
     #[test]
@@ -2975,6 +3013,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FaqPort for MockPanelPort {
+        fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+            guild_id == Some(1) && user_id == 42
+        }
+
         async fn create_faq_channel(
             &self,
             guild_id: u64,
