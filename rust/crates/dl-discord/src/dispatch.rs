@@ -16,7 +16,10 @@ use serenity::all::{
 };
 
 use crate::adapter::DiscordAdapter;
-use crate::interactions::{BridgeInteraction, BridgeReply, InteractionRouter, SCAM_REVOKE_PREFIX};
+use crate::interactions::{
+    BridgeInteraction, BridgeReply, InteractionRouter, CREW_BAN_PREFIX, SCAM_REVOKE_PREFIX,
+    SPAM_LEARNING_PREFIX, TWITCH_LIVE_TRACKING_PREFIX,
+};
 
 /// Discord-Antwort-Typen (Interaction-Callback).
 const CB_MESSAGE: u8 = 4;
@@ -40,6 +43,9 @@ fn needs_immediate_defer(custom_id: &str) -> bool {
         "coach_claim_",
         "devzugang:ok:",
         SCAM_REVOKE_PREFIX,
+        TWITCH_LIVE_TRACKING_PREFIX,
+        SPAM_LEARNING_PREFIX,
+        CREW_BAN_PREFIX,
     ]
     .iter()
     .any(|prefix| custom_id.starts_with(prefix))
@@ -1076,6 +1082,9 @@ mod tests {
             "aimod:unban:case-1",
             "coach_claim_42",
             "scam-revoke:42",
+            "twitch-live:streamer:tok123",
+            "spam-learning:correct:spam:123",
+            "crew_ban:1509530433:sieg_deutschland",
         ] {
             assert!(needs_immediate_defer(custom_id), "{custom_id}");
         }

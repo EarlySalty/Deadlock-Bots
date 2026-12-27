@@ -1,39 +1,36 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
     SCAM_REVOKE_PREFIX,
 };
-use reqwest::StatusCode;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::twitch::{TwitchApiClient, TWITCH_INTERNAL_API_BASE_PATH};
+pub use crate::card_action::CardEditor as ScamRevokeCardEditor;
+use crate::card_action::{
+    disable_card_components, disabled_button_components, post_internal_json, sanitize_code_span,
+    ActionClaim, ActionGuardState, CardEditor, TwitchWriteHttpResult, MSG_CARD_UPDATE_FAILED,
+    MSG_NOT_CONFIGURED, MSG_UNAUTHORIZED,
+};
+use crate::twitch::TwitchApiClient;
 
 const REVOKE_PATH: &str = "/scam-guard/revoke";
-const MAX_COMPLETED_ENTRIES: usize = 4_096;
 const BUTTON_LABEL_REVOKED: &str = "Zurückgenommen";
 const BUTTON_LABEL_UNBAN_OPEN: &str = "Zurückgenommen (Unban offen)";
 
 const MSG_DENIED: &str = "Dafür fehlen dir die Moderationsrechte.";
 const MSG_INVALID_BUTTON: &str = "Dieser Rückgängig-Button ist ungültig.";
-const MSG_NOT_CONFIGURED: &str =
-    "Die Verbindung zum Twitch-Bot ist gerade nicht eingerichtet. Bitte melde das einem Admin.";
 const MSG_IN_FLIGHT: &str = "Diese Rücknahme läuft bereits.";
 const MSG_ALREADY_REVOKED: &str = "Diese Entscheidung wurde bereits zurückgenommen.";
 const MSG_NOT_FOUND: &str = "Dieser Scam-Fall wurde nicht gefunden.";
 const MSG_UNAVAILABLE: &str =
     "Der Scam-Fall konnte gerade nicht gelesen werden. Bitte versuch es gleich noch einmal.";
-const MSG_UNAUTHORIZED: &str =
-    "Die interne Anmeldung am Twitch-Bot wurde abgelehnt. Bitte melde das einem Admin.";
 const MSG_REJECTED: &str =
     "Die Rücknahme wurde vom Twitch-Bot abgelehnt. Der Fall wurde nicht geändert.";
 const MSG_UNKNOWN: &str = "Das Ergebnis der Rücknahme ist unbekannt (keine lesbare Antwort vom Twitch-Bot). Bitte prüfe im Twitch-Chat oder im Dashboard, ob der Fall zurückgenommen wurde, bevor du es noch einmal versuchst.";
 const MSG_STILL_BANNED_FALLBACK: &str = "Der Fall wurde zurückgenommen, aber der Account konnte auf Twitch nicht entbannt werden. Bitte prüfe die Moderator-Rechte oder entbanne selbst mit /unban.";
 const MSG_UNBAN_UNCERTAIN_FALLBACK: &str = "Der Fall wurde zurückgenommen, aber ein möglicher Twitch-Ban wurde nicht aufgehoben. Bitte prüfe den Status im Twitch-Chat.";
-const MSG_CARD_UPDATE_FAILED: &str =
-    "Hinweis: Der Button an der Karte konnte nicht deaktiviert werden.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScamRevokeSuccess {
@@ -73,53 +70,24 @@ impl TwitchApiClient {
         if verdict_id <= 0 {
             return ScamRevokeApiOutcome::Rejected { status: 400 };
         }
-        let url = format!(
-            "{}{TWITCH_INTERNAL_API_BASE_PATH}{REVOKE_PATH}",
-            self.base_url
-        );
-        let response = match self
-            .http
-            .post(&url)
-            .header("X-Internal-Token", &self.token)
-            .json(&json!({ "verdictId": verdict_id }))
-            .send()
-            .await
+        match post_internal_json(
+            &self.http,
+            &self.base_url,
+            &self.token,
+            REVOKE_PATH,
+            &json!({ "verdictId": verdict_id }),
+        )
+        .await
         {
-            Ok(response) => response,
-            Err(err) => {
-                return ScamRevokeApiOutcome::Unknown {
-                    detail: err.to_string(),
-                };
+            TwitchWriteHttpResult::OkBody(body) => parse_revoke_response_body(&body),
+            TwitchWriteHttpResult::ServiceUnavailable => ScamRevokeApiOutcome::Unavailable,
+            TwitchWriteHttpResult::Unauthorized => ScamRevokeApiOutcome::Unauthorized,
+            TwitchWriteHttpResult::NotFound => ScamRevokeApiOutcome::Rejected { status: 404 },
+            TwitchWriteHttpResult::Rejected { status, .. } => {
+                ScamRevokeApiOutcome::Rejected { status }
             }
-        };
-
-        let status = response.status();
-        if status == StatusCode::SERVICE_UNAVAILABLE {
-            return ScamRevokeApiOutcome::Unavailable;
+            TwitchWriteHttpResult::Unknown { detail } => ScamRevokeApiOutcome::Unknown { detail },
         }
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return ScamRevokeApiOutcome::Unauthorized;
-        }
-        if status.is_client_error() {
-            return ScamRevokeApiOutcome::Rejected {
-                status: status.as_u16(),
-            };
-        }
-        if !status.is_success() {
-            return ScamRevokeApiOutcome::Unknown {
-                detail: format!("HTTP {}", status.as_u16()),
-            };
-        }
-
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(err) => {
-                return ScamRevokeApiOutcome::Unknown {
-                    detail: err.to_string(),
-                };
-            }
-        };
-        parse_revoke_response_body(&body)
     }
 }
 
@@ -166,129 +134,10 @@ impl ScamRevokeClient for TwitchApiClient {
     }
 }
 
-#[async_trait::async_trait]
-pub trait ScamRevokeCardEditor: Send + Sync {
-    async fn update_components(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        components: Value,
-    ) -> Result<(), String>;
-}
-
-#[async_trait::async_trait]
-impl ScamRevokeCardEditor for DiscordAdapter {
-    async fn update_components(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        components: Value,
-    ) -> Result<(), String> {
-        self.edit_message_components(channel_id, message_id, components)
-            .await
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompletedRevoke {
     button_label: &'static str,
     still_banned_message: Option<String>,
-    card_updated: bool,
-}
-
-#[derive(Default)]
-struct ScamRevokeStateInner {
-    in_flight: HashSet<i64>,
-    completed: HashMap<i64, CompletedRevoke>,
-    completed_order: VecDeque<i64>,
-}
-
-#[derive(Default)]
-pub struct ScamRevokeState {
-    inner: Mutex<ScamRevokeStateInner>,
-}
-
-enum Claim {
-    Acquired(InFlightGuard),
-    AlreadyInFlight,
-    AlreadyCompleted(CompletedRevoke),
-}
-
-struct InFlightGuard {
-    state: Arc<ScamRevokeState>,
-    verdict_id: i64,
-    disarmed: bool,
-}
-
-impl InFlightGuard {
-    fn mark_completed(&mut self, done: CompletedRevoke) {
-        let mut inner = self
-            .state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.in_flight.remove(&self.verdict_id);
-        if !inner.completed.contains_key(&self.verdict_id) {
-            while inner.completed.len() >= MAX_COMPLETED_ENTRIES {
-                let Some(oldest) = inner.completed_order.pop_front() else {
-                    break;
-                };
-                inner.completed.remove(&oldest);
-            }
-            inner.completed_order.push_back(self.verdict_id);
-        }
-        inner.completed.insert(self.verdict_id, done);
-        self.disarmed = true;
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        let mut inner = self
-            .state
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.in_flight.remove(&self.verdict_id);
-    }
-}
-
-impl ScamRevokeState {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    fn try_claim(self: &Arc<Self>, verdict_id: i64) -> Claim {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.in_flight.contains(&verdict_id) {
-            return Claim::AlreadyInFlight;
-        }
-        if let Some(done) = inner.completed.get(&verdict_id).cloned() {
-            return Claim::AlreadyCompleted(done);
-        }
-        inner.in_flight.insert(verdict_id);
-        Claim::Acquired(InFlightGuard {
-            state: Arc::clone(self),
-            verdict_id,
-            disarmed: false,
-        })
-    }
-
-    fn mark_card_updated(&self, verdict_id: i64) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = inner.completed.get_mut(&verdict_id) {
-            entry.card_updated = true;
-        }
-    }
 }
 
 pub fn parse_scam_revoke_custom_id(custom_id: &str) -> Option<i64> {
@@ -306,26 +155,8 @@ pub fn is_authorized_moderator(interaction: &BridgeInteraction, expected_guild_i
         && (interaction.author_can_moderate_members || interaction.author_can_ban_members)
 }
 
-fn revoked_components(verdict_id: i64, label: &str) -> Value {
-    json!([{
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "style": 2,
-            "label": label,
-            "custom_id": format!("{SCAM_REVOKE_PREFIX}{verdict_id}"),
-            "disabled": true,
-        }],
-    }])
-}
-
-fn sanitize_code_span(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| !ch.is_control() && *ch != '`')
-        .collect::<String>()
-        .trim()
-        .to_string()
+fn revoked_components(verdict_id: i64, label: &str) -> serde_json::Value {
+    disabled_button_components(2, label, &format!("{SCAM_REVOKE_PREFIX}{verdict_id}"))
 }
 
 fn target_phrase(chatter_login: &str, channel_login: &str) -> String {
@@ -372,22 +203,22 @@ fn format_revoked_reply(success: &ScamRevokeSuccess) -> (String, &'static str, b
 
 pub struct ScamRevokeHandler {
     client: Option<Arc<dyn ScamRevokeClient>>,
-    card_editor: Arc<dyn ScamRevokeCardEditor>,
+    card_editor: Arc<dyn CardEditor>,
     expected_guild_id: u64,
-    state: Arc<ScamRevokeState>,
+    state: Arc<ActionGuardState<i64, CompletedRevoke>>,
 }
 
 impl ScamRevokeHandler {
     pub fn new(
         client: Option<Arc<dyn ScamRevokeClient>>,
-        card_editor: Arc<dyn ScamRevokeCardEditor>,
+        card_editor: Arc<dyn CardEditor>,
         expected_guild_id: u64,
     ) -> Self {
         Self {
             client,
             card_editor,
             expected_guild_id,
-            state: ScamRevokeState::new(),
+            state: ActionGuardState::new(),
         }
     }
 
@@ -397,35 +228,13 @@ impl ScamRevokeHandler {
         verdict_id: i64,
         label: &'static str,
     ) -> bool {
-        let Some(message_id) = interaction.message_id else {
-            tracing::warn!(verdict_id, "Scam-Revoke-Klick ohne message_id");
-            return false;
-        };
-        if interaction.channel_id == 0 {
-            tracing::warn!(verdict_id, message_id, "Scam-Revoke-Klick ohne channel_id");
-            return false;
-        }
-        match self
-            .card_editor
-            .update_components(
-                interaction.channel_id,
-                message_id,
-                revoked_components(verdict_id, label),
-            )
-            .await
-        {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    verdict_id,
-                    channel_id = interaction.channel_id,
-                    message_id,
-                    "Scam-Revoke-Karte konnte nicht aktualisiert werden"
-                );
-                false
-            }
-        }
+        disable_card_components(
+            &*self.card_editor,
+            interaction,
+            revoked_components(verdict_id, label),
+            "scam_revoke",
+        )
+        .await
     }
 }
 
@@ -465,8 +274,8 @@ impl InteractionHandler for ScamRevokeHandler {
         };
 
         let mut claim_guard = match self.state.try_claim(verdict_id) {
-            Claim::Acquired(guard) => guard,
-            Claim::AlreadyInFlight => {
+            ActionClaim::Acquired(guard) => guard,
+            ActionClaim::AlreadyInFlight => {
                 tracing::info!(
                     actor_id = interaction.user_id,
                     verdict_id,
@@ -475,13 +284,14 @@ impl InteractionHandler for ScamRevokeHandler {
                 );
                 return BridgeReply::ephemeral_text(MSG_IN_FLIGHT);
             }
-            Claim::AlreadyCompleted(done) => {
-                if !done.card_updated
+            ActionClaim::AlreadyCompleted(done) => {
+                if done.needs_card_update(interaction.message_id)
                     && self
-                        .disable_card_button(&interaction, verdict_id, done.button_label)
+                        .disable_card_button(&interaction, verdict_id, done.value.button_label)
                         .await
                 {
-                    self.state.mark_card_updated(verdict_id);
+                    self.state
+                        .mark_card_updated(&verdict_id, interaction.message_id);
                 }
                 tracing::info!(
                     actor_id = interaction.user_id,
@@ -489,7 +299,7 @@ impl InteractionHandler for ScamRevokeHandler {
                     result = "already_revoked",
                     "Scam-Revoke-Klick"
                 );
-                let text = match done.still_banned_message {
+                let text = match done.value.still_banned_message {
                     Some(message) => format!("{MSG_ALREADY_REVOKED}\n{message}"),
                     None => MSG_ALREADY_REVOKED.to_string(),
                 };
@@ -503,13 +313,13 @@ impl InteractionHandler for ScamRevokeHandler {
                 claim_guard.mark_completed(CompletedRevoke {
                     button_label,
                     still_banned_message: unban_open.then(|| text.clone()),
-                    card_updated: false,
                 });
                 let card_updated = self
                     .disable_card_button(&interaction, verdict_id, button_label)
                     .await;
                 if card_updated {
-                    self.state.mark_card_updated(verdict_id);
+                    self.state
+                        .mark_card_updated(&verdict_id, interaction.message_id);
                 } else {
                     text.push('\n');
                     text.push_str(MSG_CARD_UPDATE_FAILED);
@@ -598,8 +408,10 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::Notify;
 

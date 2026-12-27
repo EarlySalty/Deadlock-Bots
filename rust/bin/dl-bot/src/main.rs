@@ -917,6 +917,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         adapter.clone(),
         our_guild_id,
     );
+    dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone(), adapter.clone());
+    dl_bridges::twitch::register_crew_ban(
+        &mut router,
+        twitch_client.clone(),
+        adapter.clone(),
+        owner_id,
+    );
     let matcher = match &twitch_client {
         Some(twitch_client) => {
             dl_bridges::twitch::register(
@@ -924,8 +931,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 twitch_client.clone(),
                 twitch_registry.clone(),
             );
-            dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone());
-            dl_bridges::twitch::register_crew_ban(&mut router, twitch_client.clone(), owner_id);
             // Streamer-Link-Matcher (Review-Buttons immer registrieren —
             // offene Vorschläge überleben Neustarts über den State-File)
             let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
