@@ -23,7 +23,7 @@ pub mod member_chunks;
 pub mod supporter_welcome;
 pub mod voice_cache;
 
-pub use adapter::DiscordAdapter;
+pub use adapter::{DiscordAdapter, DISCORD_CALL_TIMEOUT_MESSAGE};
 pub use dispatcher::{
     ChannelEvent, Dispatcher, GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment,
     MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent, VoiceEvent,

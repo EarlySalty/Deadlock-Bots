@@ -200,10 +200,8 @@ impl DiscordAdapter {
         intent: DmIntent,
     ) -> Result<ChannelId, DmError> {
         check_dm_allowed(self.dm_gate.get(), user_id, intent).await?;
-        let channel = self
-            .http
-            .create_private_channel(&json!({ "recipient_id": user_id.to_string() }))
-            .await?;
+        let body = json!({ "recipient_id": user_id.to_string() });
+        let channel = self.rest(|http| http.create_private_channel(&body)).await?;
         Ok(channel.id)
     }
 
@@ -235,7 +233,9 @@ impl DiscordAdapter {
     ) -> Result<DmDelivery, DmError> {
         let channel_id = self.open_dm_channel(user_id, DmIntent::Reply).await?;
         let claim = claim_requested_reply(self.dm_gate.get(), user_id).await?;
-        let message = self.http.send_message(channel_id, Vec::new(), body).await?;
+        let message = self
+            .rest(|http| http.send_message(channel_id, Vec::new(), body))
+            .await?;
         drop(claim);
         Ok(DmDelivery {
             channel_id: channel_id.get(),
@@ -256,8 +256,7 @@ impl DiscordAdapter {
         }
         let claim = self.claim_dm_dispatch(user_id, intent).await?;
         let message = self
-            .http
-            .send_message(channel_id, Vec::new(), &body)
+            .rest(|http| http.send_message(channel_id, Vec::new(), &body))
             .await?;
         drop(claim);
         Ok(DmDelivery {
