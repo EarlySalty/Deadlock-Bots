@@ -906,7 +906,7 @@ struct CompletedSpamLearning {
 pub struct SpamLearningHandler {
     client: Option<Arc<dyn SpamLearningClient>>,
     card_editor: Arc<dyn CardEditor>,
-    state: Arc<ActionGuardState<String, CompletedSpamLearning>>,
+    state: Arc<ActionGuardState<CardClickKey, CompletedSpamLearning>>,
 }
 
 impl SpamLearningHandler {
@@ -926,7 +926,7 @@ pub struct CrewBanHandler {
     client: Option<Arc<dyn CrewBanClient>>,
     card_editor: Arc<dyn CardEditor>,
     owner_id: Option<u64>,
-    state: Arc<ActionGuardState<String, ()>>,
+    state: Arc<ActionGuardState<CardClickKey, ()>>,
 }
 
 impl CrewBanHandler {
@@ -973,13 +973,10 @@ fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'
     Some(SpamLearningAction::Legacy)
 }
 
-fn spam_learning_action_key(action: &SpamLearningAction<'_>) -> Option<String> {
-    match action {
-        SpamLearningAction::Correct { table, id } => Some(format!("correct:{table}:{id}")),
-        SpamLearningAction::Safe { pattern } => Some(format!("safe:{}", pattern.trim())),
-        SpamLearningAction::Learn { pattern } => Some(format!("learn:{}", pattern.trim())),
-        SpamLearningAction::Legacy => None,
-    }
+type CardClickKey = (Option<u64>, String);
+
+fn card_click_key(interaction: &BridgeInteraction) -> CardClickKey {
+    (interaction.message_id, interaction.custom_id.clone())
 }
 
 fn corrected_components(label: &str) -> Value {
@@ -1018,7 +1015,7 @@ impl InteractionHandler for SpamLearningHandler {
             return BridgeReply::ephemeral_text(MSG_SPAM_INVALID_BUTTON);
         };
 
-        let Some(action_key) = spam_learning_action_key(&action) else {
+        if action == SpamLearningAction::Legacy {
             tracing::info!(
                 actor_id = interaction.user_id,
                 custom_id = %interaction.custom_id,
@@ -1026,7 +1023,7 @@ impl InteractionHandler for SpamLearningHandler {
                 "Spam-Learning-Klick"
             );
             return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY);
-        };
+        }
 
         let Some(client) = &self.client else {
             tracing::error!(
@@ -1038,12 +1035,14 @@ impl InteractionHandler for SpamLearningHandler {
             return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
         };
 
+        let action_key = card_click_key(&interaction);
         let mut claim_guard = match self.state.try_claim(action_key.clone()) {
             ActionClaim::Acquired(guard) => guard,
             ActionClaim::AlreadyInFlight => {
                 tracing::info!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "already_in_flight",
                     "Spam-Learning-Klick"
                 );
@@ -1064,7 +1063,8 @@ impl InteractionHandler for SpamLearningHandler {
                 }
                 tracing::info!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "already_completed",
                     "Spam-Learning-Klick"
                 );
@@ -1092,7 +1092,7 @@ impl InteractionHandler for SpamLearningHandler {
                 SPAM_BUTTON_LABEL_SPAM,
                 MSG_SPAM_DONE_SPAM,
             ),
-            SpamLearningAction::Legacy => unreachable!(),
+            SpamLearningAction::Legacy => return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY),
         };
 
         match outcome {
@@ -1115,7 +1115,8 @@ impl InteractionHandler for SpamLearningHandler {
                 }
                 tracing::info!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     card_updated,
                     result = "done",
                     "Spam-Learning-Klick"
@@ -1125,7 +1126,8 @@ impl InteractionHandler for SpamLearningHandler {
             SpamLearningApiOutcome::AlreadyRemoved => {
                 tracing::info!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "already_removed",
                     "Spam-Learning-Klick"
                 );
@@ -1136,7 +1138,8 @@ impl InteractionHandler for SpamLearningHandler {
             } => {
                 tracing::info!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "refused_too_generic",
                     "Spam-Learning-Klick"
                 );
@@ -1147,7 +1150,8 @@ impl InteractionHandler for SpamLearningHandler {
             } => {
                 tracing::warn!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "refused_not_recorded",
                     "Spam-Learning-Klick"
                 );
@@ -1156,7 +1160,8 @@ impl InteractionHandler for SpamLearningHandler {
             SpamLearningApiOutcome::Unauthorized => {
                 tracing::error!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     result = "unauthorized",
                     "Spam-Learning-Klick"
                 );
@@ -1165,7 +1170,8 @@ impl InteractionHandler for SpamLearningHandler {
             SpamLearningApiOutcome::Rejected { status, detail } => {
                 tracing::error!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     status,
                     %detail,
                     result = "rejected",
@@ -1176,7 +1182,8 @@ impl InteractionHandler for SpamLearningHandler {
             SpamLearningApiOutcome::Unknown { detail } => {
                 tracing::error!(
                     actor_id = interaction.user_id,
-                    action_key = %action_key,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
                     %detail,
                     result = "unknown",
                     "Spam-Learning-Klick"
@@ -1230,7 +1237,7 @@ impl InteractionHandler for CrewBanHandler {
             return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
         };
 
-        let action_key = chatter_id.to_string();
+        let action_key = card_click_key(&interaction);
         let mut claim_guard = match self.state.try_claim(action_key.clone()) {
             ActionClaim::Acquired(guard) => guard,
             ActionClaim::AlreadyInFlight => {
@@ -2158,6 +2165,51 @@ mod tests {
         assert_eq!(after_done.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
         assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
         assert_eq!(editor.edits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_correction_on_a_new_card_is_sent_again() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        handler
+            .handle(spam_mod_click("spam-learning:learn:billige viewer kaufen"))
+            .await;
+        let mut later_card = spam_mod_click("spam-learning:learn:billige viewer kaufen");
+        later_card.message_id = Some(701);
+        let later = handler.handle(later_card).await;
+
+        assert_eq!(later.content.as_deref(), Some(MSG_SPAM_DONE_SPAM));
+        assert_eq!(received.lock().expect("lock").len(), 2);
+        assert_eq!(editor.edits().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_crew_ban_on_a_new_card_is_sent_again() {
+        let (url, received, server) = mock_global_ban_bot(200).await;
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+
+        handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        let mut later_card = crew_owner_click("crew_ban:1509530433:sieg_deutschland");
+        later_card.message_id = Some(701);
+        let later = handler.handle(later_card).await;
+
+        assert!(later
+            .content
+            .expect("later")
+            .contains("globale Banliste gesetzt"));
+        assert_eq!(received.lock().expect("lock").len(), 2);
+        assert_eq!(editor.edits().len(), 2);
+        server.abort();
     }
 
     #[tokio::test]
