@@ -33,26 +33,64 @@ bot drops such an identity before sending, so the member still gets an answer, w
 
 ## Routes
 
-| Route | Identity | Idempotency key | Admin source |
-|---|---|---|---|
-| Guild mention, reply to the bot, thread | yes | message id | main guild cache |
-| Implicit follow-up in an open conversation | yes | message id | main guild cache |
-| Direct message, Brain route | yes | message id | main guild cache |
-| `!brain`, public and private channel | yes | message id | main guild cache |
-| Slash command `/brain` | yes | interaction id | main guild cache |
-| Concierge: DM, private fallback channel, support channel, Paten mention | yes | message id | main guild cache |
-| FAQ chat, with session and without | yes | message id | main guild cache |
-| Typed publish command (existing flow) | no | has its own publish origin | none |
-| Build status poll | no | no member message | none |
-| Proactive guide answer | no | member did not address the bot | none |
-| Ticket auto help | no | staff shadow log only | none |
-| Passive help, voice change hint, invite lounge | no | ambient read | none |
-| Concierge tour question | no | no production caller | none |
+| Route | Identity | Idempotency key | Admin source | Outcome unknown |
+|---|---|---|---|---|
+| Guild mention, reply to the bot, thread | yes | message id | main guild cache | the new text |
+| Implicit follow-up in an open conversation | yes | message id | main guild cache | the new text; silent when nothing was sent |
+| Direct message, Brain route | yes | message id | main guild cache | the new text |
+| `!brain`, public and private channel | yes | message id | main guild cache | the new text, in both kinds of channel |
+| Slash command `/brain` | yes | interaction id | main guild cache | the new text |
+| Concierge: DM, private fallback channel, support channel, Paten mention | yes | message id | main guild cache | the new text |
+| FAQ chat, with session and without | yes | message id | main guild cache | the new text |
+| Typed publish command (existing flow) | no | has its own publish origin | none | its own existing texts, unchanged |
+| Build status poll | no | no member message | none | cannot happen, no action possible |
+| Proactive guide answer | no | member did not address the bot | none | cannot happen, no action possible |
+| Ticket auto help | no | staff shadow log only | none | cannot happen, no action possible |
+| Passive help, voice change hint, invite lounge | no | ambient read | none | cannot happen, no action possible |
+| Concierge tour question | no | no production caller | none | cannot happen, no action possible |
 
 Admin check: the existing coaching check (owner or a role with ADMINISTRATOR, read from the
 cache) is now one shared function. The new wrapper accepts only the main guild or a direct
 message and always looks the member up in the main guild. Uncached guild, uncached member,
 other guild and moderator roles give false.
+
+## Lost answers (gate round 1)
+
+Brain claims a write once per message id, so a repeated question with a new message is a new
+write. A text may therefore neither claim an abort nor simply invite a repeat once a request
+with an identity has left the bot without a complete answer coming back.
+
+New text, **still to be approved by the user**:
+
+> Ich habe gerade keine Antwort bekommen. Frag bitte gleich noch einmal. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.
+
+- `dl-brain` decides. `BrainError::OutcomeUnknown` and `BrainOutcome::OutcomeUnknown` are the
+  one variant; the publish flow uses the same one with its own texts.
+- `request_sent.rs` holds a marker that is set directly before the client call, only with an
+  identity. `answered_by` reads it when a deadline ends the wait. All routes and the internal
+  timeout use this one function, so it does not matter which deadline fires first.
+- Waiting for a free slot and loading images happen before the marker. A deadline there stays
+  an ordinary notice.
+
+| What happened to a request with identity | Text |
+|---|---|
+| Deadline after sending, connection lost, any 5xx, unreadable or foreign response | new text |
+| Brain held its finished reply back (`output_rejected`) | new text |
+| 400, 401, 403, 413, 415, 429, connection refused, request invalid before sending | as before |
+| Complete reply that names a failure (provider, budget, task failed) | as before |
+| Any of these without identity | as before |
+
+Other round 1 fixes:
+
+- **An answer in memory is not replaced by an error.** FAQ: if storing the turn fails or the
+  chat was closed meanwhile, the answer is sent without being stored. Concierge and the direct
+  routes were checked: they already send first, or send without storing.
+- **Graphic links survive.** They stay above the receipt when the model text is empty or was
+  only a link, and a long embed heading shortens the text, not the link.
+- **The stored origin is the sent origin.** The turn is recorded with the value that went to
+  Brain, not with a second look at a dialog that may have expired by then.
+- **Receipt order (finding 13), no change.** Brain builds `[build, announcement]` in that order,
+  joined by one blank line, and quotes the announcement line by line. No other order exists.
 
 ## Text of other people
 
@@ -122,6 +160,9 @@ unchanged. Without that citation the code path is the previous one.
 - Images of a quoted message are never kept for later questions (`AttachedImages::transient`).
 - The slash command uses the interaction id. Brain uses the id only as key and origin.
 - Implicit follow-ups count as own messages to the bot.
+- A request that hangs while connecting counts as sent, because the bot cannot prove otherwise.
+- A complete but empty answer without a receipt stays the normal "no answer" notice.
+- A FAQ answer is still delivered when the member closed the chat while Brain was working.
 - Without the marker citation nothing is treated as a receipt, even if the text looks like one.
 
 ## Open points
@@ -132,8 +173,10 @@ unchanged. Without that citation the code path is the previous one.
   action, but that is an instruction to the model, not a technical barrier.
 - An administrator who copies a member's text by hand sends it as an own message. The bot
   cannot tell the difference.
-- If a FAQ session closes while Brain is still answering, the reply is dropped as before, and
-  with it a receipt.
+- The new text for a lost answer waits for the user's approval.
+- If saving fails after a Concierge or FAQ answer was already delivered, the existing second
+  message still follows ("Frag später einfach nochmal nach" in the Concierge). It is untouched,
+  because the answer with its receipt stands right above it.
 - `!brain` and `/brain` do not add emoji to a receipt, by design.
 - Nothing goes out from this change alone: Brain offers actions only with
   `engine.core.discord_actions`, which is not set live.
@@ -141,14 +184,29 @@ unchanged. Without that citation the code path is the previous one.
 
 ## Checks
 
-- Tests of `dl-brain`, `dl-community` (feature `testing`) and `dl-bot` with a throwaway
-  database: 53, 723 and 622
-  passed, 0 failed, 52 ignored (40 of them need their own database variable).
+- Round 1, on `35fabda00`: tests of `dl-brain`, `dl-community` (feature `testing`) and
+  `dl-bot`, the last two with a throwaway database: 58, 726 and 625 passed, 0 failed, 52
+  ignored (40 of them need their own database variable).
+- The class tests were seen failing. Each defect was put back into the working tree, the suite
+  was run on the build machine, and the fix was restored. These failed, and nothing else did:
+
+| Class | Tests that failed without the fix |
+|---|---|
+| Unknown outcome | `a_lost_answer_is_unknown_only_for_a_request_with_identity`, `an_outer_deadline_knows_whether_the_request_left_with_identity`, `every_route_reports_a_lost_answer_as_unknown` (stops at the first route), `a_lost_faq_answer_never_invites_a_blind_repeat`, `a_lost_concierge_answer_never_invites_a_blind_repeat` |
+| Answer lost by a later step | `faq_antwort_bleibt_bei_speicherfehler_erhalten` (before, this test demanded the error text) |
+| Graphic links lost | `graphic_links_stay_above_a_receipt_with_and_without_an_answer`, `a_long_question_heading_never_cuts_the_graphic_link` |
+| Stored origin | `a_turn_keeps_the_origin_that_was_sent_when_its_history_expires` |
+
+- Green, but not checked against the old code: the reply Brain held back
+  (`a_reply_brain_held_back_is_unknown_and_a_refused_task_is_not`) and the FAQ chat closed
+  while Brain answers (`faq_answer_survives_a_chat_closed_while_brain_answers`).
 - `cargo fmt --check` for the three crates, `git diff --check` and gitleaks: clean.
-- `clippy -D warnings`: red, only in files this branch does not touch, or about code it does
-  not touch: `dl-discord/src/gateway.rs`, `team_applications.rs`, `scout_privacy.rs`,
-  `rang_guide_publish.rs` and test helpers that are unused without the `testing` feature. With
-  `--cap-lints warn` and `testing` on, every target compiles and no touched file has a finding.
+- `cargo clippy --all-targets` with `testing`, without `-D warnings`: exit 0. The only warning
+  in files of this branch is about code generated by the `async_trait` macro (`double_must_use`),
+  which this clippy version reports on such traits in the whole workspace (476 times). All other
+  warnings are in files the branch does not touch (`scout_privacy.rs`, `team_applications.rs`,
+  `dl-discord/src/gateway.rs`, `dl-voice`). `-D warnings` is therefore still red and was not
+  rerun in round 1.
 - `rustfmt` also reformatted three older places in `concierge.rs`; without them the format
   check of that crate is red.
 
