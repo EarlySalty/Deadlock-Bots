@@ -1946,6 +1946,12 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
             }
+            None
+            | Some(dl_brain::BrainOutcome::BackendError | dl_brain::BrainOutcome::OutcomeUnknown)
+                if publication =>
+            {
+                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
+            }
             Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
                 tracing::warn!(
                     message_id = event.message_id,
@@ -1977,9 +1983,6 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 publish_end_text(PublishEnd::TooLong, english)
                     .replace("{max}", &self.config.max_question_len.to_string())
-            }
-            None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
-                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
             }
             None => {
                 tracing::warn!(
@@ -2156,7 +2159,7 @@ impl BrainHandler {
                 if track_receipt {
                     pending_publication(english)
                 } else {
-                    (Some(Outcome::BackendError), None)
+                    (Some(Outcome::OutcomeUnknown), None)
                 }
             }
         }
@@ -7074,6 +7077,37 @@ mod tests {
         ] {
             assert_eq!(publish_flow_text(end, PUBLISH_DE).await, german, "{end:?}");
             assert_eq!(publish_flow_text(end, PUBLISH_EN).await, english, "{end:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_publish_without_a_receipt_store_is_unknown_and_never_invites_a_repeat() {
+        for reply in [
+            Err(dl_brain::BrainError::OutcomeUnknown),
+            Ok(dl_brain::ConversationReply::Silent),
+        ] {
+            for (command, expected) in [
+                (PUBLISH_DE, BRAIN_PUBLISH_UNCONFIRMED),
+                (PUBLISH_EN, BRAIN_PUBLISH_UNCONFIRMED_EN),
+            ] {
+                let (mut handler, _) = direct_test_handler();
+                handler.build_publish_enabled = true;
+                handler.answerer = Arc::new(PublishEndBrain(reply.clone()));
+                let event = test_message_event(Some(1), &format!("<@42> {command}"));
+                assert_eq!(
+                    handler
+                        .publish_discord_build(&event, command, handler.answer_deadline())
+                        .await,
+                    (Some(dl_brain::BrainOutcome::OutcomeUnknown), None)
+                );
+                let replies = RecordingBrainReplies::default();
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+                let sent = replies.sent.lock().await;
+                assert_eq!(sent.len(), 1);
+                assert_eq!(brain_v2_text(&sent[0].2), expected);
+            }
         }
     }
 
