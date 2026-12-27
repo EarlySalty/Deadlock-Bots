@@ -1946,10 +1946,7 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
             }
-            None
-            | Some(dl_brain::BrainOutcome::BackendError | dl_brain::BrainOutcome::OutcomeUnknown)
-                if publication =>
-            {
+            Some(dl_brain::BrainOutcome::OutcomeUnknown) if publication => {
                 publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
             }
             Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
@@ -1983,6 +1980,9 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
                 publish_end_text(PublishEnd::TooLong, english)
                     .replace("{max}", &self.config.max_question_len.to_string())
+            }
+            None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
+                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
             }
             None => {
                 tracing::warn!(
