@@ -46,6 +46,8 @@ pub const BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
 pub const BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
+pub const BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=15_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
@@ -397,6 +399,7 @@ section!(AiOptions {
     brain_notice_dm_timeout_ms: u64,
     brain_privacy_check_timeout_ms: u64,
     brain_daily_admission_timeout_ms: u64,
+    brain_followup_check_timeout_ms: u64,
     brain_voice: bool,
     brain_voice_channels: Vec<u64>,
     brain_serious_channels: Vec<u64>,
@@ -599,6 +602,10 @@ impl RuntimeConfig {
                 .ai
                 .brain_daily_admission_timeout_ms
                 .is_some_and(|ms| !BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_followup_check_timeout_ms
+                .is_some_and(|ms| !BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -1562,6 +1569,10 @@ mod supporter_bound_tests {
             (
                 "brain_daily_admission_timeout_ms",
                 BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE,
+            ),
+            (
+                "brain_followup_check_timeout_ms",
+                BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE,
             ),
         ] {
             assert!(ai(&format!("{key}={}", range.start())), "{key}");

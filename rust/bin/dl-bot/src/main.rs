@@ -1374,9 +1374,20 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     max_question_len: options.brain_max_question_len.unwrap_or(300),
                 }),
                 daily_limit: brain_daily_limit.clone(),
+                privacy_gate: brain_privacy_gate.clone(),
+                privacy_budget: brain_privacy_budget,
+                followup_budget: std::time::Duration::from_millis(
+                    options.brain_followup_check_timeout_ms.unwrap_or(
+                        dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS,
+                    ),
+                ),
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
+                followup_classifier: chat_text_generator(
+                    dl_ai::LlmUseCase::BrainFollowupAddressee,
+                    true,
+                ),
                 build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
                 build_receipts: Some(central_pool.clone()),
                 channel_allowlist: None,
