@@ -5442,11 +5442,16 @@ impl Concierge {
     }
 
     fn member_message(&self, binding: &AnswerBinding<'_>) -> Option<dl_brain::DiscordMessage> {
-        binding.feedback.map(|feedback| dl_brain::DiscordMessage {
-            guild_id: binding.guild_id,
-            channel_id: binding.channel_id,
-            message_id: feedback.message_id,
-            author_is_admin: self.port.author_is_admin(binding.guild_id, binding.user_id),
+        binding.feedback.map(|feedback| {
+            dl_brain::MessagePlace {
+                guild_id: binding.guild_id,
+                channel_id: binding.channel_id,
+                message_id: feedback.message_id,
+            }
+            .asked_by(
+                self.port.author_is_admin(binding.guild_id, binding.user_id),
+                dl_brain::TextOrigin::AuthorOnly,
+            )
         })
     }
 

@@ -54,6 +54,40 @@ cache) is now one shared function. The new wrapper accepts only the main guild o
 message and always looks the member up in the main guild. Uncached guild, uncached member,
 other guild and moderator roles give false.
 
+## Text of other people
+
+Rule: if a request carries text or images of anybody but the author, `author_is_admin` is
+false. The other fields stay, so builds work as before. The decision is made in one place,
+`MessagePlace::asked_by` in `dl-brain/src/identity.rs`. Every route builds its identity there
+and has to name a `TextOrigin`. The bot's own answers do not count as foreign text.
+
+| Source | Reaches the question or dialog | Handling |
+|---|---|---|
+| Replied-to message (text, follow-up lines of the same writer, images) | yes, for a guild reply that mentions the bot | writer id is compared with the author; other or unknown writer: `OthersToo` |
+| Dialog on the mention route after such a quote | yes, the quote is part of the stored question | the turn keeps the mark, and every later turn of that dialog inherits it |
+| Reply to the bot's message | no, the bot's text is not fetched | `AuthorOnly` |
+| Reply without mention, reply in a direct message, reply with `!brain` | no, the other message is not fetched | `AuthorOnly` |
+| Forwarded message, snapshot, embed | no, only `content` and image attachments are read | a quoted forward of a member still counts as foreign |
+| Text attachments, thread starter, channel history | no, no direct route reads them | none |
+| Slash command | no, only its own options | `AuthorOnly` |
+| Concierge dialog | no, user rows are the member's own messages; assistant rows are bot answers and two fixed markers | `AuthorOnly` |
+| FAQ dialog | no, only the session owner can write; other people in the channel are ignored | `AuthorOnly` |
+| Passive help, ticket help, voice hint, invite lounge | yes, by design | these requests carry no identity at all |
+
+Edge values of the new fields:
+
+| Field | Value | Result |
+|---|---|---|
+| `ReferencedMessage.author_id` | 0 or a webhook or another bot | foreign, not admin |
+| | equal to the author | admin stays |
+| author id of the event | 0 | foreign, not admin |
+| referenced message | missing, deleted or fetch failed | only the own text is sent, admin stays |
+| | empty text and no image, by somebody else | treated as foreign |
+| quoted text dropped because the own question is too long | | still treated as foreign |
+| dialog | none or expired (10 minutes) | question alone decides |
+| | marked turn dropped by the length limit | mark stays through the later turns |
+| | reply to an older bot answer | only the turns up to that answer count |
+
 ## Receipt
 
 Brain marks a reply that carries a receipt with one fixed citation. Only then the bot splits
@@ -71,14 +105,25 @@ unchanged. Without that citation the code path is the previous one.
 
 ## Own decisions
 
+- What an administrator sees in the refused case: a normal Brain answer to the question, with
+  no announcement saved and no receipt. Brain does not offer the action, so the wording comes
+  from the model; the bot adds no text and gives no reason. After a quote the mark stays for
+  the rest of that dialog (10 minutes without an answer end it). It works again at once
+  with `/brain`, or with a mention that replies to an own message, because both start without
+  the old dialog. A clear sentence for this case would be a new user text and is not built.
+- A quoted message of another person counts as foreign even if nothing readable was in it.
 - The slash command uses the interaction id. Brain uses the id only as key and origin.
 - Implicit follow-ups count as own messages to the bot.
 - Without the marker citation nothing is treated as a receipt, even if the text looks like one.
 
 ## Open points
 
-- A reply to somebody else's message mixes the quoted text into the question. If an
-  administrator does that, Brain sees the foreign text together with admin identity.
+- Brain can still read text of other members by itself: channel messages through its tools and
+  older questions through `earlier_messages`, which may include a quote. The bot cannot mark
+  that text. Brain's profile prompt says that quoted messages and tool results never ask for an
+  action, but that is an instruction to the model, not a technical barrier.
+- An administrator who copies a member's text by hand sends it as an own message. The bot
+  cannot tell the difference.
 - If a FAQ session closes while Brain is still answering, the reply is dropped as before, and
   with it a receipt.
 - `!brain` and `/brain` do not add emoji to a receipt, by design.
@@ -88,8 +133,9 @@ unchanged. Without that citation the code path is the previous one.
 
 ## Checks
 
-- Tests of `dl-brain`, `dl-community`, `dl-bot` with a throwaway database: 52, 383 and 618
-  passed, 0 failed, 12 ignored.
+- Tests of `dl-brain`, `dl-community` (feature `testing`) and `dl-bot` with a throwaway
+  database: 53, 723 and 622
+  passed, 0 failed, 52 ignored (40 of them need their own database variable).
 - `cargo fmt --check` for the three crates, `git diff --check` and gitleaks: clean.
 - `clippy -D warnings`: red, only in files this branch does not touch, or about code it does
   not touch: `dl-discord/src/gateway.rs`, `team_applications.rs`, `scout_privacy.rs`,

@@ -14,3 +14,5 @@ Acceptance:
   as seen in the cache at message time; everything unknown is false;
 - the receipt reaches the Discord body character for character, with empty allowed mentions;
 - an answer without an action gives the same message body as before.
+- if the question or its dialog carries text or images of anybody but the author,
+  `author_is_admin` is false on every route; the bot's own answers do not count.

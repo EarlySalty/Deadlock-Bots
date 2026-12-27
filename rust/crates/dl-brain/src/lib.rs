@@ -5,6 +5,7 @@ use thiserror::Error;
 pub mod api_ingest;
 pub mod brain_api;
 pub mod dialog;
+mod identity;
 pub mod images;
 pub mod links;
 mod receipt;
@@ -31,6 +32,7 @@ pub use brain_contracts::invite::{
     InviteTurnDecision, NoticeTarget,
 };
 pub use dialog::UserDialog;
+pub use identity::{MessagePlace, TextOrigin};
 pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,

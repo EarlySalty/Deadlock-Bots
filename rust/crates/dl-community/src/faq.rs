@@ -844,11 +844,16 @@ impl FaqChat {
                 readable_channel_ids,
             },
             images: images.clone(),
-            message: message_id.map(|message_id| dl_brain::DiscordMessage {
-                guild_id: Some(guild_id),
-                channel_id,
-                message_id,
-                author_is_admin: self.port.author_is_admin(Some(guild_id), user_id),
+            message: message_id.map(|message_id| {
+                dl_brain::MessagePlace {
+                    guild_id: Some(guild_id),
+                    channel_id,
+                    message_id,
+                }
+                .asked_by(
+                    self.port.author_is_admin(Some(guild_id), user_id),
+                    dl_brain::TextOrigin::AuthorOnly,
+                )
             }),
         };
         let reply = if tokio::time::Instant::now() >= deadline {
