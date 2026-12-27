@@ -8106,8 +8106,15 @@ mod tests {
         own.message_id = 499;
         own.content = "<@42> Welche Lanes gibt es?".into();
         assert_eq!(
-            admin_flags(&[own, quoting, follow_up], foreign).await,
+            admin_flags(&[own.clone(), quoting, follow_up.clone()], foreign).await,
             [true, false, false]
+        );
+
+        let mut on_answer = admin_reply_event(502, "Speicher das");
+        on_answer.reply_message_id = Some(1001);
+        assert_eq!(
+            admin_flags(&[own, follow_up, on_answer], None).await,
+            [true, true, true]
         );
     }
 

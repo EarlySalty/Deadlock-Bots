@@ -86,7 +86,12 @@ Edge values of the new fields:
 | quoted text dropped because the own question is too long | | still treated as foreign |
 | dialog | none or expired (10 minutes) | question alone decides |
 | | marked turn dropped by the length limit | mark stays through the later turns |
-| | reply to an older bot answer | only the turns up to that answer count |
+| | reply to an older bot answer | only the turns up to that answer count; a quote always starts a new dialog, so this is no way around the mark |
+
+Read of the diff against the defect classes: F5 one decision for all routes; F8 no retry added;
+F14 tests show the guard both blocking and letting through; F18 Brain reads the field unchanged,
+the coaching check uses the raw Discord right as before; H15 see the failed fetch under "Own
+decisions"; H16 the length limit cuts turns but keeps the mark; H17 no new user text.
 
 ## Receipt
 
@@ -112,6 +117,9 @@ unchanged. Without that citation the code path is the previous one.
   with `/brain`, or with a mention that replies to an own message, because both start without
   the old dialog. A clear sentence for this case would be a new user text and is not built.
 - A quoted message of another person counts as foreign even if nothing readable was in it.
+- If the replied-to message cannot be loaded, the admin mark stays. Nothing foreign is sent
+  then, only the administrator's own words.
+- Images of a quoted message are never kept for later questions (`AttachedImages::transient`).
 - The slash command uses the interaction id. Brain uses the id only as key and origin.
 - Implicit follow-ups count as own messages to the bot.
 - Without the marker citation nothing is treated as a receipt, even if the text looks like one.
