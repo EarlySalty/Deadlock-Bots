@@ -275,9 +275,13 @@ impl BrainApiAnswerer {
             };
             let mut query = self.query(question)?;
             query.images = images;
-            let message = reads
-                .message
-                .filter(|message| message.valid() && reads.asked_in == Some(message.channel_id));
+            let needs_plain_request =
+                within.is_none() && user_questions.is_empty() && asks_invite_status(&query);
+            let message = reads.message.filter(|message| {
+                message.valid()
+                    && reads.asked_in == Some(message.channel_id)
+                    && !needs_plain_request
+            });
             if user_questions.is_empty() && message.is_none() {
                 query.answer_context = answer_context;
             }
@@ -337,6 +341,14 @@ impl BrainApiAnswerer {
         .await
         .map_err(|_| classified_backend_error("transport"))?
     }
+}
+
+fn asks_invite_status(query: &Query) -> bool {
+    brain_contracts::invite::requested(query)
+        || brain_contracts::invite::requested(&Query {
+            text: brain_contracts::discord_task::without_platform_ids(&query.text),
+            ..query.clone()
+        })
 }
 
 fn bounded_dialog(entries: &[DialogEntry]) -> Vec<DialogTurn> {
@@ -2450,10 +2462,11 @@ mod tests {
     }
 
     async fn asked_with(message: Option<DiscordMessage>) -> (BrainOutcome, Vec<String>, Value) {
-        asked_from(message, true, None).await
+        asked_from("Welche Lanes gibt es?", message, true, None).await
     }
 
     async fn asked_from(
+        question: &str,
         message: Option<DiscordMessage>,
         allow_discord_reads: bool,
         answer_context: Option<crate::DiscordAnswerContext>,
@@ -2470,7 +2483,7 @@ mod tests {
         .expect("Testconsumer");
         let outcome = answerer
             .answer_for_discord_with_history(
-                "Welche Lanes gibt es?",
+                question,
                 &DiscordQueryContext {
                     user_id: 3,
                     allow_discord_reads,
@@ -2481,7 +2494,7 @@ mod tests {
                     answer_context,
                     images: crate::AttachedImages::default(),
                 },
-                &crate::UserDialog::bounded(&[], "Welche Lanes gibt es?"),
+                &crate::UserDialog::bounded(&[], question),
             )
             .await
             .expect("Antwort");
@@ -2497,7 +2510,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn message_identity_adds_one_header_and_changes_nothing_else() {
+    async fn message_identity_without_location_context_only_adds_one_header() {
         let (plain, plain_headers, plain_body) = asked_with(None).await;
         assert_eq!(plain, BrainOutcome::Answer("Antwort  aus dem Brain".into()));
         let (identified, mut headers, body) = asked_with(Some(MEMBER_MESSAGE)).await;
@@ -2531,8 +2544,13 @@ mod tests {
             ..Default::default()
         };
         for allow_reads in [true, false] {
-            let (outcome, headers, body) =
-                asked_from(Some(MEMBER_MESSAGE), allow_reads, Some(location.clone())).await;
+            let (outcome, headers, body) = asked_from(
+                "Welche Lanes gibt es?",
+                Some(MEMBER_MESSAGE),
+                allow_reads,
+                Some(location.clone()),
+            )
+            .await;
             assert_eq!(
                 outcome,
                 BrainOutcome::Answer("Antwort  aus dem Brain".into())
@@ -2549,8 +2567,24 @@ mod tests {
             assert!(body["query"].is_object());
             assert!(body["query"]["answer_context"].is_null());
         }
-        let (_, _, body) = asked_from(None, false, Some(location)).await;
+        let (_, _, body) = asked_from("Welche Lanes gibt es?", None, false, Some(location)).await;
         assert_eq!(body["answer_context"]["is_direct_message"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn invite_status_questions_under_a_read_lock_stay_plain() {
+        for question in ["Wo ist mein Invite?", "<@77> Wo ist mein Invite?"] {
+            let (_, plain_headers, plain_body) = asked_from(question, None, false, None).await;
+            let (_, headers, body) = asked_from(question, Some(MEMBER_MESSAGE), false, None).await;
+            assert_eq!(headers, plain_headers);
+            assert_eq!(body, plain_body);
+            assert!(body["query"].is_null());
+        }
+        let (_, headers, _) =
+            asked_from("Wo ist mein Invite?", Some(MEMBER_MESSAGE), true, None).await;
+        assert!(headers
+            .iter()
+            .any(|line| line.starts_with("x-discord-message:")));
     }
 
     #[tokio::test]

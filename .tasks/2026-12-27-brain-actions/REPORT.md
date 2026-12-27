@@ -1,5 +1,26 @@
 # Report: bot side of the Brain actions (WP10)
 
+## Read this first
+
+- **"Byte-identical without an action" holds for the bot's output, not for Brain's input.**
+  Tests prove that the same Brain reply without an action gives the same message as before.
+  The request itself changes on first questions: `brain-client` offers an identity only
+  together with the wrapper body, and Brain refuses a location context in there (403). The bot
+  therefore leaves out the location context (channel name, thread and direct message flag) on
+  these requests. Brain's prompt differs, so the model may word an answer differently.
+- **Possible existing defect, unverified live:** by code, first questions in public channels
+  and direct messages from members on the Brain route already send wrapper body plus location
+  context today, which `admit` in `brain-api/src/lib.rs` refuses with 403. The journal starts
+  on 2026-12-25 and shows no 403. With an identity these questions pass. The proactive guide
+  answer has the same shape and was left alone, because fixing it would start unprompted posts.
+- **Read-locked channels:** a wrapper request without readable channels gets no Discord context
+  in Brain. Only the member's own invite status needs it there. Such a first question is sent
+  as today, without identity. Brain answers invite questions before it considers actions, so
+  no action is lost.
+- The live release has its own test for a direct message identity with an empty readable set
+  through the real client and HTTP layer (`brain-api/src/tests/action_offer.rs`,
+  `direct_answers_take_the_message_from_the_header_only`). The shape is accepted.
+
 ## Contract
 
 `brain-client` and `brain-contracts` stay at `de0b53eea`. Both crates are unchanged between
@@ -58,17 +79,6 @@ unchanged. Without that citation the code path is the previous one.
 
 - A reply to somebody else's message mixes the quoted text into the question. If an
   administrator does that, Brain sees the foreign text together with admin identity.
-- Private channels and direct messages, first question: the request now uses the wrapper body
-  (the only form `brain-client` offers with an identity) and no longer carries the bot's
-  location context (direct message flag, thread flag). Brain sets its own context there, as it
-  already does for follow-up questions. The question text and the read lock stay the same. The
-  model prompt for these questions is therefore not identical to today.
-- Found on the way: Brain refuses a wrapper body that carries a location context with 403
-  (`admit` in `brain-api/src/lib.rs`). By code, the first question in a public channel is sent
-  exactly like that today. With an identity the bot now leaves the location context out, so
-  these questions pass. This is read from code, not from a live 403: six days of service logs
-  hold no matching request. The proactive guide answer has the same defect and was left alone,
-  because fixing it would start unprompted posts.
 - If a FAQ session closes while Brain is still answering, the reply is dropped as before, and
   with it a receipt.
 - `!brain` and `/brain` do not add emoji to a receipt, by design.
@@ -78,7 +88,7 @@ unchanged. Without that citation the code path is the previous one.
 
 ## Checks
 
-- Tests of `dl-brain`, `dl-community`, `dl-bot` with a throwaway database: 51, 383 and 618
+- Tests of `dl-brain`, `dl-community`, `dl-bot` with a throwaway database: 52, 383 and 618
   passed, 0 failed, 12 ignored.
 - `cargo fmt --check` for the three crates, `git diff --check` and gitleaks: clean.
 - `clippy -D warnings`: red, only in files this branch does not touch, or about code it does
@@ -87,3 +97,5 @@ unchanged. Without that citation the code path is the previous one.
   `--cap-lints warn` and `testing` on, every target compiles and no touched file has a finding.
 - `rustfmt` also reformatted three older places in `concierge.rs`; without them the format
   check of that crate is red.
+
+WIRKUNGSPRUEFUNG[WP-1]: 1 Befund (proaktive Guide-Antwort, siehe oben) | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft (Antwort, Konversation, Veröffentlichung) | Außenwirkung: 0 neue Sendestellen, 0 im Inventar, Admin-Prüfung fail-closed, 0/0 Jobs mit Launch-Anker

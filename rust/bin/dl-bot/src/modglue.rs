@@ -9542,15 +9542,19 @@ mod tests {
                 assert_eq!(requests.len(), before + 1);
                 let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
                 let history = guild_id.is_some() && index > 0;
-                let query = &body["query"];
+                let plain_invite = index == 3 && !history && !allow_reads;
+                assert_eq!(body.get("query").is_none(), plain_invite);
+                let query = body.get("query").unwrap_or(body);
                 assert!(query["answer_context"].is_null());
-                let identity: Value =
-                    serde_json::from_slice(headers["x-discord-message"].as_bytes())
-                        .expect("Nachrichtenidentität");
-                assert_eq!(identity["guild_id"].as_u64(), guild_id);
-                assert_eq!(identity["channel_id"], channel_id);
-                assert_eq!(identity["message_id"], event.message_id);
-                assert_eq!(identity["author_is_admin"], false);
+                assert_eq!(headers.get("x-discord-message").is_none(), plain_invite);
+                if let Some(identity) = headers.get("x-discord-message") {
+                    let identity: Value =
+                        serde_json::from_slice(identity.as_bytes()).expect("Nachrichtenidentität");
+                    assert_eq!(identity["guild_id"].as_u64(), guild_id);
+                    assert_eq!(identity["channel_id"], channel_id);
+                    assert_eq!(identity["message_id"], event.message_id);
+                    assert_eq!(identity["author_is_admin"], false);
+                }
                 assert_eq!(headers["x-discord-user-id"], "3");
                 assert_eq!(
                     headers
