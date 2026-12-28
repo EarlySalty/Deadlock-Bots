@@ -40,6 +40,9 @@ Checked by reading the source at `3e5987466`, not by running bot and Brain toget
 - Announcements: `earlier_change` returns the stored change and waits while it is pending
   (`announcements.rs`).
 - The Brain has no daily question limit. Its daily build limit applies only to new reservations.
+- Conversation history is not doubled: the bot sends it with the request, and the only conversation row
+  the Brain writes on the request path is the owner claim above. `ops.answer_trace` gets one row per
+  attempt, so usage figures there count a repeated question twice.
 - The bot counts a question once in the handler, before the Brain call. The repeat is below that.
 
 ## Proof
@@ -53,9 +56,12 @@ Final code state, all remote through `cargo-slot`, database tests against a thro
 | `test-db-run ... cargo-slot test -p dl-bot` | 641 passed, 0 failed, 12 ignored |
 | `cargo fmt --check` for the three crates, `git diff --check` | clean |
 | `cargo-slot clippy`, three crates, all targets | exit 0 without `-D warnings` |
+| `cargo-slot check -p dl-verbinder -p dl-brain-community --all-targets` (other users of `dl-brain`) | exit 0 |
+| `gitleaks git --redact`, branch commits | no leaks |
 
-Clippy with `-D warnings` is red, as before this branch: `clippy::double_must_use` fires on
-`async_trait` code across the workspace. In the touched files that is the only lint reported.
+**Clippy with `-D warnings` is red**: `clippy::double_must_use` fires on `async_trait` code across the
+workspace, first in crates this branch does not touch. That this is the baseline comes from the previous
+report; `origin/main` was not measured again. In the touched files that is the only lint reported.
 This branch adds no ignored test.
 
 Tests for the acceptance points:
@@ -73,19 +79,29 @@ client tests on `/v1/task`, the call both use.
 
 ## Open points
 
-1. **A hanging request is not repeated.** One request may use the whole budget (120 s in
-   `config/bot.toml`), so nothing is left and the member gets the Timeout notice. A repeat would need a
-   shorter limit per attempt, which would cut off slow but good answers. Not changed.
-2. **The general notices invite the member to ask again.** That is a new message, so the Brain cannot
-   recognise it as the same request, and a write whose answer was lost could happen twice. The brief
-   orders these texts.
-3. **The typed build publication command keeps its fixed texts** (`BRAIN_PUBLISH_UNCONFIRMED` and
-   relatives). It has its own receipt polling, and existing tests require exactly one write. Given the
-   user's wish against fixed texts, this needs a decision.
+1. **A hanging request can still end in a double write. User decision.** One request may use the whole
+   budget (120 s in `config/bot.toml`), so a hang gets no repeat and ends in the Timeout notice
+   (`rust/bin/dl-bot/src/modglue.rs:2272`, `rust/crates/dl-community/src/faq.rs:876`,
+   `rust/crates/dl-community/src/concierge.rs:5520`). That notice, like `Unavailable`, asks the member to
+   try again. A new message is a new origin for the Brain, so a build or announcement whose answer was
+   lost could be written twice. The removed text warned about this; the brief orders the general notices.
+2. **A Brain timeout is repeated too.** The Brain answers 504 when its own limit runs out: 63 s, the
+   default at `3e5987466`, with no override in the live config. The bot cannot tell whether something was
+   written, so it repeats with about 56 s left. A second run as slow as the first does not finish, and the
+   member gets Timeout after 120 s instead of Unavailable after 63 s
+   (`rust/crates/dl-brain/src/brain_api.rs:360`).
+3. **The typed build publication command is not repeated and keeps its fixed texts**
+   (`BRAIN_PUBLISH_UNCONFIRMED` and relatives, `rust/bin/dl-bot/src/modglue.rs:2435`). It has its own
+   receipt polling, and existing tests require exactly one write. Leaving it out was my choice; given the
+   user's wish against fixed texts it needs a decision.
 4. The 1 second pause and the silence of failed implicit follow-ups are my own choices.
 5. Not checked against the live bot or Brain; there was no deploy.
 
-WIRKUNGSPRUEFUNG[WP-1]: 3 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft | Außenwirkung: 0 Sendestellen, 0 im Inventar, 0 fail-closed, 0/0 Jobs mit Launch-Anker
+WIRKUNGSPRUEFUNG[WP-1]: 3 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft | Außenwirkung: 4 Sendestellen, 0 im Inventar, 0 fail-closed, 0/0 Jobs mit Launch-Anker
 
-The three findings are open points 1 to 3. No send site was added; existing ones lost a text. The three
-paths are `/v1/answer`, `/v1/task` and the publish path. The first loss and the final failure are both logged.
+- The three findings are open points 1 to 3. The paths are `/v1/answer`, `/v1/task` and the publish path.
+- Four existing send sites now show other wording: the notice on the direct routes, in the FAQ and in the
+  concierge, and `ANSWER_UNCERTAIN_TEXT` (`concierge.rs:5677`). None is new.
+- No message inventory covers them; the only `MESSAGES.md` in the repository belongs to a coaching task.
+  The wording itself was already in use, and the brief orders it.
+- The switches and allowlists in front of these sites were not changed and not checked here.
