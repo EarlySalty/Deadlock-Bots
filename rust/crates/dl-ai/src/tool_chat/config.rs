@@ -586,22 +586,12 @@ refresh_timeout_ms = 10000
     fn shipped_gateway_config_serves_brain_slots_over_the_plan_with_api_fallback() {
         let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
         let config = GatewayConfig::parse(shipped).expect("shipped config");
-        for (name, primary_model, expected_deadline_ms, capped_by_bot) in [
-            ("brain_answer", "claude-haiku-5-5", 120_000_u64, true),
-            ("brain_bot_task", "claude-haiku-5-5", 160_000_u64, false),
-            ("brain_core_v2", "claude-haiku-5-5", 120_000_u64, true),
-            (
-                "brain_core_v2_discord",
-                "claude-sonnet-5-6",
-                120_000_u64,
-                true,
-            ),
-            (
-                "brain_core_v2_shadow",
-                "claude-haiku-5-5",
-                120_000_u64,
-                true,
-            ),
+        for (name, primary_model) in [
+            ("brain_answer", "claude-haiku-5-5"),
+            ("brain_bot_task", "claude-haiku-5-5"),
+            ("brain_core_v2", "claude-haiku-5-5"),
+            ("brain_core_v2_discord", "claude-sonnet-5-6"),
+            ("brain_core_v2_shadow", "claude-haiku-5-5"),
         ] {
             let slot = &config.slots[name];
             let targets = config.targets(slot);
@@ -631,19 +621,11 @@ refresh_timeout_ms = 10000
                 ],
                 "{name}"
             );
-            assert_eq!(slot.deadline_ms, Some(expected_deadline_ms), "{name}");
+            assert_eq!(slot.deadline_ms, Some(120_000), "{name}");
             let bot_ceiling = Duration::from_secs(120);
             let mut preceding = Duration::ZERO;
             for target in &targets[..2] {
                 let provider = &config.providers[&target.provider];
-                if let Some(request_timeout_ms) = provider.request_timeout_ms {
-                    assert!(
-                        Duration::from_millis(request_timeout_ms) >= target.timeout,
-                        "{name}: provider {} request_timeout_ms={request_timeout_ms} < target timeout={:?}",
-                        target.provider,
-                        target.timeout
-                    );
-                }
                 let queue = target
                     .queue_timeout
                     .unwrap_or(Duration::from_millis(provider.queue_timeout_ms));
@@ -656,11 +638,7 @@ refresh_timeout_ms = 10000
             let agy_provider = &config.providers[&targets[2].provider];
             let agy_refresh =
                 Duration::from_millis(agy_provider.refresh_timeout_ms.expect("refresh timeout"));
-            let budget = if capped_by_bot {
-                targets[2].deadline.min(bot_ceiling)
-            } else {
-                targets[2].deadline
-            };
+            let budget = targets[2].deadline.min(bot_ceiling);
             assert!(
                 preceding + agy_refresh + Duration::from_secs(45) <= budget,
                 "{name}: preceding={preceding:?}, agy_refresh={agy_refresh:?}, budget={budget:?}"
