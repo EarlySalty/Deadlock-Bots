@@ -1120,11 +1120,29 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let (lfg_panel_channel_id, lfg_panel_channel_reason) = lfg_panel_channel_id_from_env();
     let (lfg_forum_channel_id, lfg_forum_channel_reason) = lfg_forum_channel_id_from_env();
     let lfg_cutover_active = lfg_cutover_active(lfg_forum_cutover_enabled, lfg_forum_channel_id);
-    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::new(
+    let voice_lane_panel_enabled = operating
+        .runtime
+        .community
+        .voice_lane_panel_enabled
+        .unwrap_or(false);
+    let lane_panels = voice_lane_panel_enabled.then(|| {
+        dl_voice::tempvoice::lane_panel::service::LanePanels::new(
+            tempvoice.clone(),
+            cache_snapshot.clone(),
+            lfg_forum_channel_id.filter(|_| lfg_cutover_active),
+        )
+    });
+    dl_voice::tempvoice::lane_panel::my_lane::register(
+        &mut router,
+        tempvoice.clone(),
+        lane_panels.clone(),
+    );
+    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::with_lane_panels(
         tempvoice.clone(),
         cache_snapshot.clone(),
         lfg_cutover_active,
         router_lobby_fill_enabled,
+        lane_panels,
     );
 
     // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
@@ -1161,8 +1179,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     retired_buttons::register(&mut router, central_pool.clone());
 
-    let router_interface =
-        dl_voice::router::RouterInterface::new(central_pool.clone(), router_glue.clone());
+    let router_interface = dl_voice::router::RouterInterface::with_open_panel(
+        central_pool.clone(),
+        router_glue.clone(),
+        voice_lane_panel_enabled,
+    );
     router_interface.ensure_panel().await;
     serversync_concrete
         .set_router_interface(router_interface.clone())

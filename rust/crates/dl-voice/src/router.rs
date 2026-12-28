@@ -44,6 +44,9 @@ use crate::router_lobby_fill::{
 use crate::tempvoice::store::DefaultPresetRecord;
 use crate::tempvoice::TempVoiceEngine;
 
+mod open_panel;
+pub use open_panel::{open_panel_body, open_panel_components};
+
 pub const ROUTER_VC_ID: u64 = 1513468587195633674;
 pub const ROUTER_GUILD_ID: u64 = 1289721245281292288;
 pub const ROUTER_TEXT_CHANNEL_ID: u64 = 1513468476365209670;
@@ -735,11 +738,28 @@ pub trait RouterInterfacePort: Send + Sync {
 pub struct RouterInterface {
     pool: PgPool,
     port: Arc<dyn RouterInterfacePort>,
+    open_panel: bool,
 }
 
 impl RouterInterface {
     pub fn new(pool: PgPool, port: Arc<dyn RouterInterfacePort>) -> Arc<Self> {
-        Arc::new(Self { pool, port })
+        Self::with_open_panel(pool, port, false)
+    }
+
+    pub fn with_open_panel(
+        pool: PgPool,
+        port: Arc<dyn RouterInterfacePort>,
+        open_panel: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            port,
+            open_panel,
+        })
+    }
+
+    pub fn owns_open_panel(&self) -> bool {
+        self.open_panel
     }
 
     pub async fn ensure_panel(&self) {
@@ -749,6 +769,9 @@ impl RouterInterface {
     }
 
     pub async fn apply_panel(&self, confirm: bool) -> Result<RouterApplyOutput, String> {
+        if self.open_panel {
+            return self.apply_open_panel(confirm).await;
+        }
         let attachments = router_panel_attachments();
         let body =
             router_panel_body_for_attachments(&attachments, crate::tempvoice::RANK_GATE_ENABLED);
@@ -2380,9 +2403,9 @@ fn router_dm_stay_reply(mode: &str, lane_id: u64) -> BridgeReply {
 
 fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) -> BridgeReply {
     match outcome {
-        RouterSpawnOutcome::Created { lane_id } => {
-            router_dm_reply(format!("Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."))
-        }
+        RouterSpawnOutcome::Created { lane_id } => router_dm_reply(format!(
+            "Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."
+        )),
         RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
             router_dm_reply(format!("Du bist schon in deiner Lane <#{lane_id}>."))
         }
@@ -3029,6 +3052,69 @@ mod tests {
             }
             Ok(self.recent.lock().expect("recent").clone())
         }
+    }
+
+    #[tokio::test]
+    async fn open_panel_edits_the_existing_message_and_only_reports_the_surplus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = [12_u64, 11]
+            .map(|message_id| RouterPanelMessage {
+                message_id,
+                has_embeds: false,
+                has_components: true,
+                custom_ids: vec!["router_spawn_casual".to_string()],
+            })
+            .to_vec();
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(11));
+        assert_eq!(output.warnings.len(), 1);
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 11);
+        assert!(port.posts.lock().expect("posts").is_empty());
+        assert!(port.deletes.lock().expect("deletes").is_empty());
+        println!("{}", output.payload);
+    }
+
+    #[tokio::test]
+    async fn switch_off_keeps_the_previous_central_panel_payload() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(db.pool().clone(), port);
+
+        let output = interface.apply_panel(false).await.expect("dry run");
+
+        let expected = router_panel_body_for_attachments(
+            &router_panel_attachments(),
+            crate::tempvoice::RANK_GATE_ENABLED,
+        );
+        assert_eq!(output.payload, Value::Object(expected));
+        assert!(!output.payload.to_string().contains("tv_panel_post"));
+    }
+
+    #[test]
+    fn open_panel_is_grey_complete_and_within_limits() {
+        let components = open_panel_components();
+        dl_discord::components_v2::validate_limits(&components).expect("limits");
+        let text = serde_json::to_string(&components).expect("json");
+        for custom_id in [
+            "router_spawn_casual",
+            "router_spawn_ranked",
+            "router_spawn_street_brawl",
+            "tv_prefs_open",
+            "voice:guide:detail",
+            "tv_panel_post",
+        ] {
+            assert!(text.contains(custom_id), "{custom_id}");
+        }
+        assert_eq!(text.matches("\"style\":").count(), 6);
+        assert_eq!(text.matches("\"style\":2").count(), 6);
     }
 
     struct NoopRouterPort;

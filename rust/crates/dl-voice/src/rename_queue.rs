@@ -207,6 +207,19 @@ impl RenameQueue {
     }
 }
 
+pub async fn is_throttled(pool: &PgPool, channel_id: u64) -> bool {
+    let Ok(channel_id) = i64::try_from(channel_id) else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM voice.rename_requests WHERE channel_id = $1 AND status IN ('PENDING', 'PROCESSING') AND last_error LIKE 'HTTP 429%')",
+    )
+    .bind(channel_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 /// Führt die eigentliche Discord-Umbenennung aus (vom Worker genutzt).
 #[async_trait::async_trait]
 pub trait RenameExec: Send + Sync {

@@ -5141,6 +5141,19 @@ impl ServerSyncOps for ServerSyncService {
         )
         .map_err(ServerSyncError::bad_request)?;
         let bot_user_id = self.fetch_current_bot_user_id().await?;
+        let panel_owned_by_bot = self
+            .router_interface
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|interface| interface.owns_open_panel());
+        if panel_owned_by_bot {
+            output.targets.clear();
+            output.warnings.push(
+                "Voice-UX: die Panel-Nachrichten verwaltet der Bot selbst, hier läuft nur der Forum-Teil."
+                    .to_string(),
+            );
+        }
 
         let mut voice_extras = Vec::new();
         let mut voice_scans = Vec::new();
@@ -5215,9 +5228,12 @@ impl ServerSyncOps for ServerSyncService {
             voice_adopted.push(adopted_from_history);
         }
 
-        let (legacy_candidates, legacy_warnings) = self
-            .fetch_voice_ux_legacy_cleanup_candidates(bot_user_id)
-            .await?;
+        let (legacy_candidates, legacy_warnings) = if panel_owned_by_bot {
+            Default::default()
+        } else {
+            self.fetch_voice_ux_legacy_cleanup_candidates(bot_user_id)
+                .await?
+        };
         output.legacy_cleanup_candidates = legacy_candidates;
         output.warnings.extend(legacy_warnings);
 
