@@ -19,6 +19,7 @@ use dl_discord::{
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::card_action::MSG_NOT_CONFIGURED;
 use crate::twitch::TwitchApiClient;
 
 pub const DEFAULT_NOTIFY_CHANNEL_ID: u64 = 1374364800817303632;
@@ -1050,7 +1051,7 @@ fn error_embed(text: &str) -> Value {
 // ── Router-Anbindung + Listener + Loop ─────────────────────────────────────
 
 struct ReviewHandler {
-    matcher: Arc<Matcher>,
+    matcher: Option<Arc<Matcher>>,
 }
 
 #[async_trait::async_trait]
@@ -1061,6 +1062,15 @@ impl InteractionHandler for ReviewHandler {
                 "Nur Mods mit Rollen-Rechten können das bestätigen.",
             );
         }
+        let Some(matcher) = &self.matcher else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "not_configured",
+                "Streamer-Matcher-Klick ohne Twitch-API-Client"
+            );
+            return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
+        };
         let moderator = format!("<@{}>", interaction.user_id);
         let rest = interaction
             .custom_id
@@ -1068,8 +1078,8 @@ impl InteractionHandler for ReviewHandler {
             .unwrap_or_default();
         let (action, token) = rest.split_once(':').unwrap_or(("", ""));
         match action {
-            "link" => self.matcher.confirm_pending(token, true, &moderator).await,
-            "reject" => self.matcher.confirm_pending(token, false, &moderator).await,
+            "link" => matcher.confirm_pending(token, true, &moderator).await,
+            "reject" => matcher.confirm_pending(token, false, &moderator).await,
             "manual" => {
                 // token = login; Button öffnet Modal
                 BridgeReply {
@@ -1092,14 +1102,14 @@ impl InteractionHandler for ReviewHandler {
             }
             "manual_submit" => {
                 // token = login; Modaleingabe verarbeiten
-                self.matcher.handle_manual_submit(token, &interaction).await
+                matcher.handle_manual_submit(token, &interaction).await
             }
             _ => BridgeReply::ephemeral_text("Unbekannte Aktion."),
         }
     }
 }
 
-pub fn register(router: &mut InteractionRouter, matcher: Arc<Matcher>) {
+pub fn register(router: &mut InteractionRouter, matcher: Option<Arc<Matcher>>) {
     router.on_prefix(REVIEW_PREFIX, Arc::new(ReviewHandler { matcher }));
 }
 
@@ -1518,7 +1528,7 @@ mod tests {
             }),
         );
         let handler = ReviewHandler {
-            matcher: matcher.clone(),
+            matcher: Some(matcher.clone()),
         };
         let _ = handler
             .handle(BridgeInteraction {

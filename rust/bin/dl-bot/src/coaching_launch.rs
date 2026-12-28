@@ -87,7 +87,7 @@ async fn execute(
 ) -> anyhow::Result<ExitCode> {
     let pool = connect().await?;
     let token = crate::env("DISCORD_TOKEN").context("DISCORD_TOKEN fehlt")?;
-    let adapter = crate::discord_http::adapter(&token);
+    let adapter = dl_discord::DiscordAdapter::new(&token);
     adapter.link_dm_gate(pool.clone());
     let website = dl_community::coaching::WebsiteClient::from_env(dl_core::runtime_config::lookup);
     let glue = crate::coaching_seam::coaching_glue(adapter, options, website.clone(), false)

@@ -147,6 +147,10 @@ pub trait ResponseMessageHook: Send + Sync {
 }
 
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub const SCAM_REVOKE_PREFIX: &str = "scam-revoke:";
+pub const TWITCH_LIVE_TRACKING_PREFIX: &str = "twitch-live:";
+pub const SPAM_LEARNING_PREFIX: &str = "spam-learning:";
+pub const CREW_BAN_PREFIX: &str = "crew_ban:";
 
 #[derive(Debug, Clone)]
 pub struct BridgeAttachment {

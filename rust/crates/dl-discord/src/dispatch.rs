@@ -12,11 +12,14 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use serenity::all::{
     CommandDataOption, CommandDataOptionValue, CommandInteraction, ComponentInteraction,
-    ComponentInteractionDataKind, CreateAttachment, Http, Interaction, ModalInteraction,
+    ComponentInteractionDataKind, CreateAttachment, Interaction, ModalInteraction,
 };
 
 use crate::adapter::DiscordAdapter;
-use crate::interactions::{BridgeInteraction, BridgeReply, InteractionRouter};
+use crate::interactions::{
+    BridgeInteraction, BridgeReply, InteractionRouter, CREW_BAN_PREFIX, SCAM_REVOKE_PREFIX,
+    SPAM_LEARNING_PREFIX, TWITCH_LIVE_TRACKING_PREFIX,
+};
 
 /// Discord-Antwort-Typen (Interaction-Callback).
 const CB_MESSAGE: u8 = 4;
@@ -39,6 +42,10 @@ fn needs_immediate_defer(custom_id: &str) -> bool {
         "aimod:unban:",
         "coach_claim_",
         "devzugang:ok:",
+        SCAM_REVOKE_PREFIX,
+        TWITCH_LIVE_TRACKING_PREFIX,
+        SPAM_LEARNING_PREFIX,
+        CREW_BAN_PREFIX,
     ]
     .iter()
     .any(|prefix| custom_id.starts_with(prefix))
@@ -522,7 +529,6 @@ async fn respond(
             Ok(reply) => {
                 send_initial(
                     adapter,
-                    &http,
                     reply,
                     interaction_id,
                     token,
@@ -559,19 +565,19 @@ async fn respond(
         }
     };
 
-    // Followup nach Defer
     if let Some(channel_message) = &reply.channel_message {
-        if let Some(message_id) = send_channel_panel(adapter, channel_id, channel_message).await {
+        let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let ChannelPanelOutcome::Sent(message_id) = outcome {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
         }
         let confirmation = json!({
-            "content": channel_message.confirmation,
+            "content": channel_message_confirmation_text(outcome, &channel_message.confirmation),
             "flags": EPHEMERAL_FLAG,
         });
-        if let Err(err) = http
-            .create_followup_message(token, &confirmation, Vec::new())
+        if let Err(err) = adapter
+            .rest(|http| http.create_followup_message(token, &confirmation, Vec::new()))
             .await
         {
             tracing::warn!(%err, "Followup (Bestätigung) fehlgeschlagen");
@@ -582,47 +588,108 @@ async fn respond(
         tracing::warn!("Modal nach Defer nicht möglich — Handler-Design prüfen");
         return;
     }
-    match http
-        .create_followup_message(token, &message_data(&reply), build_files(&reply))
-        .await
-    {
+    match create_followup(adapter, token, &reply).await {
         Ok(message) => {
             run_response_hook(&reply, message.id.get()).await;
-            send_followups(&http, token, &reply.followups).await;
+            send_followups(adapter, token, &reply.followups).await;
         }
         Err(err) => {
             tracing::warn!(%err, "Followup fehlgeschlagen");
-            if let Some(fallback) = &reply.fallback {
-                if let Err(fallback_err) = http
-                    .create_followup_message(token, &message_data(fallback), build_files(fallback))
-                    .await
-                {
-                    tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
+            if !is_call_timeout(&err) {
+                if let Some(fallback) = &reply.fallback {
+                    if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                        tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
+                    }
                 }
             }
         }
     }
 }
 
-async fn send_followups(http: &Http, token: &str, followups: &[BridgeReply]) {
-    for followup in followups {
-        let Err(err) = http
-            .create_followup_message(token, &message_data(followup), build_files(followup))
+#[allow(clippy::result_large_err)]
+async fn create_followup(
+    adapter: &DiscordAdapter,
+    token: &str,
+    reply: &BridgeReply,
+) -> Result<serenity::all::Message, serenity::Error> {
+    let payload = message_data(reply);
+    let files = build_files(reply);
+    if files.is_empty() {
+        adapter
+            .rest(|http| http.create_followup_message(token, &payload, files))
             .await
-        else {
+    } else {
+        adapter
+            .rest_upload(|http| http.create_followup_message(token, &payload, files))
+            .await
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn create_response(
+    adapter: &DiscordAdapter,
+    interaction_id: u64,
+    token: &str,
+    cb: u8,
+    reply: &BridgeReply,
+) -> Result<(), serenity::Error> {
+    let response = json!({ "type": cb, "data": message_data(reply) });
+    let files = build_files(reply);
+    if files.is_empty() {
+        adapter
+            .rest(|http| {
+                http.create_interaction_response(interaction_id.into(), token, &response, files)
+            })
+            .await
+    } else {
+        adapter
+            .rest_upload(|http| {
+                http.create_interaction_response(interaction_id.into(), token, &response, files)
+            })
+            .await
+    }
+}
+
+async fn send_followups(adapter: &DiscordAdapter, token: &str, followups: &[BridgeReply]) {
+    for followup in followups {
+        let Err(err) = create_followup(adapter, token, followup).await else {
             continue;
         };
         tracing::warn!(%err, "Folgenachricht fehlgeschlagen");
-        if let Some(fallback) = &followup.fallback {
-            if let Err(fallback_err) = http
-                .create_followup_message(token, &message_data(fallback), build_files(fallback))
-                .await
-            {
-                tracing::warn!(%fallback_err, "Fallback der Folgenachricht fehlgeschlagen");
+        if !is_call_timeout(&err) {
+            if let Some(fallback) = &followup.fallback {
+                if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                    tracing::warn!(%fallback_err, "Fallback der Folgenachricht fehlgeschlagen");
+                }
             }
         }
         return;
     }
+}
+
+const CHANNEL_PANEL_FAILURE_TEXT: &str = "⚠️ Nachricht konnte nicht im Zielkanal gesendet werden.";
+const CHANNEL_PANEL_UNCERTAIN_TEXT: &str = "⚠️ Antwort von Discord hat zu lange gedauert. Bitte prüfe zuerst den Zielkanal, bevor du den Befehl erneut ausführst.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelPanelOutcome {
+    Sent(u64),
+    Uncertain,
+    Failed,
+}
+
+fn channel_message_confirmation_text(outcome: ChannelPanelOutcome, confirmation: &str) -> &str {
+    match outcome {
+        ChannelPanelOutcome::Sent(_) => confirmation,
+        ChannelPanelOutcome::Uncertain => CHANNEL_PANEL_UNCERTAIN_TEXT,
+        ChannelPanelOutcome::Failed => CHANNEL_PANEL_FAILURE_TEXT,
+    }
+}
+
+fn is_call_timeout(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Other(msg) if *msg == crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE
+    )
 }
 
 async fn run_response_hook(reply: &BridgeReply, message_id: u64) {
@@ -633,7 +700,6 @@ async fn run_response_hook(reply: &BridgeReply, message_id: u64) {
 
 async fn send_initial(
     adapter: &Arc<DiscordAdapter>,
-    http: &Arc<Http>,
     reply: BridgeReply,
     interaction_id: u64,
     token: &str,
@@ -642,8 +708,15 @@ async fn send_initial(
 ) {
     if let Some(modal) = &reply.modal {
         let response = json!({ "type": CB_MODAL, "data": modal_data(modal) });
-        if let Err(err) = http
-            .create_interaction_response(interaction_id.into(), token, &response, Vec::new())
+        if let Err(err) = adapter
+            .rest(|http| {
+                http.create_interaction_response(
+                    interaction_id.into(),
+                    token,
+                    &response,
+                    Vec::new(),
+                )
+            })
             .await
         {
             tracing::warn!(%err, "Modal-Response fehlgeschlagen");
@@ -651,59 +724,63 @@ async fn send_initial(
         return;
     }
     if let Some(channel_message) = &reply.channel_message {
-        if let Some(message_id) = send_channel_panel(adapter, channel_id, channel_message).await {
+        let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
+        if let ChannelPanelOutcome::Sent(message_id) = outcome {
             if let Some(hook) = &channel_message.response_message_hook {
                 hook.on_response_message(message_id).await;
             }
         }
         let response = json!({
             "type": CB_MESSAGE,
-            "data": { "content": channel_message.confirmation, "flags": EPHEMERAL_FLAG },
+            "data": {
+                "content": channel_message_confirmation_text(outcome, &channel_message.confirmation),
+                "flags": EPHEMERAL_FLAG,
+            },
         });
-        if let Err(err) = http
-            .create_interaction_response(interaction_id.into(), token, &response, Vec::new())
+        if let Err(err) = adapter
+            .rest(|http| {
+                http.create_interaction_response(
+                    interaction_id.into(),
+                    token,
+                    &response,
+                    Vec::new(),
+                )
+            })
             .await
         {
             tracing::warn!(%err, "Panel-Bestätigung fehlgeschlagen");
         }
         return;
     }
-    // Komponenten-Handler mit update_message → die bestehende Nachricht editieren.
     let cb = if reply.update_message && allow_update {
         CB_UPDATE_MESSAGE
     } else {
         CB_MESSAGE
     };
-    let response = json!({ "type": cb, "data": message_data(&reply) });
-    match http
-        .create_interaction_response(interaction_id.into(), token, &response, build_files(&reply))
-        .await
-    {
+    match create_response(adapter, interaction_id, token, cb, &reply).await {
         Ok(()) => {
             if reply.response_message_hook.is_some() {
-                match http.get_original_interaction_response(token).await {
+                match adapter
+                    .rest(|http| http.get_original_interaction_response(token))
+                    .await
+                {
                     Ok(message) => run_response_hook(&reply, message.id.get()).await,
                     Err(err) => {
                         tracing::warn!(%err, "Interaction-Response-ID konnte nicht geladen werden");
                     }
                 }
             }
-            send_followups(http, token, &reply.followups).await;
+            send_followups(adapter, token, &reply.followups).await;
         }
         Err(err) => {
             tracing::warn!(%err, "Interaction-Response fehlgeschlagen");
-            if let Some(fallback) = &reply.fallback {
-                let fallback_response = json!({ "type": cb, "data": message_data(fallback) });
-                if let Err(fallback_err) = http
-                    .create_interaction_response(
-                        interaction_id.into(),
-                        token,
-                        &fallback_response,
-                        build_files(fallback),
-                    )
-                    .await
-                {
-                    tracing::warn!(%fallback_err, "Fallback-Interaction-Response fehlgeschlagen");
+            if !is_call_timeout(&err) {
+                if let Some(fallback) = &reply.fallback {
+                    if let Err(fallback_err) =
+                        create_response(adapter, interaction_id, token, cb, fallback).await
+                    {
+                        tracing::warn!(%fallback_err, "Fallback-Interaction-Response fehlgeschlagen");
+                    }
                 }
             }
         }
@@ -714,7 +791,7 @@ async fn send_channel_panel(
     adapter: &Arc<DiscordAdapter>,
     channel_id: u64,
     panel: &crate::interactions::ChannelMessage,
-) -> Option<u64> {
+) -> ChannelPanelOutcome {
     let target_channel_id = panel.target_channel_id.unwrap_or(channel_id);
     let mut body = Map::new();
     if let Some(content) = &panel.content {
@@ -731,21 +808,28 @@ async fn send_channel_panel(
             .edit_raw_public(target_channel_id, message_id, &body)
             .await
         {
-            Ok(()) => return Some(message_id),
+            Ok(()) => return ChannelPanelOutcome::Sent(message_id),
             Err(err) => {
                 let status = panel_edit_status_code(&err);
                 tracing::warn!(%err, ?status, target_channel_id, message_id, "Panel-Edit fehlgeschlagen");
+                if is_call_timeout(&err) {
+                    return ChannelPanelOutcome::Uncertain;
+                }
                 if !should_repost_after_panel_edit_error(&err) {
-                    return None;
+                    return ChannelPanelOutcome::Failed;
                 }
             }
         }
     }
-    match adapter.send_raw_public(target_channel_id, &body).await {
-        Ok(message_id) => Some(message_id),
+    match adapter.send_raw_bounded(target_channel_id, &body).await {
+        Ok(message_id) => ChannelPanelOutcome::Sent(message_id),
         Err(err) => {
             tracing::warn!(%err, channel_id = target_channel_id, "Panel-Post fehlgeschlagen");
-            None
+            if err.contains(crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE) {
+                ChannelPanelOutcome::Uncertain
+            } else {
+                ChannelPanelOutcome::Failed
+            }
         }
     }
 }
@@ -783,19 +867,23 @@ pub fn panel_edit_status_code(err: &serenity::Error) -> Option<u16> {
 
 /// Slash-Commands syncen (Bulk-Overwrite). Guild-scoped wenn guild_id gesetzt.
 pub async fn sync_commands(
-    http: &Http,
+    adapter: &DiscordAdapter,
     router: &InteractionRouter,
     guild_id: Option<u64>,
 ) -> Result<usize, Box<serenity::Error>> {
     let definitions = router.command_definitions();
     let count = definitions.len();
+    let payload = json!(definitions);
     match guild_id {
         Some(guild_id) => {
-            http.create_guild_commands(guild_id.into(), &json!(definitions))
+            adapter
+                .rest(|http| http.create_guild_commands(guild_id.into(), &payload))
                 .await?;
         }
         None => {
-            http.create_global_commands(&json!(definitions)).await?;
+            adapter
+                .rest(|http| http.create_global_commands(&payload))
+                .await?;
         }
     }
     Ok(count)
@@ -910,12 +998,16 @@ pub struct MissingCommandRegistration {
 }
 
 async fn registered_commands(
-    http: &Http,
+    adapter: &DiscordAdapter,
     guild_id: Option<u64>,
 ) -> Result<Vec<Value>, Box<serenity::Error>> {
     let commands = match guild_id {
-        Some(guild_id) => http.get_guild_commands(guild_id.into()).await?,
-        None => http.get_global_commands().await?,
+        Some(guild_id) => {
+            adapter
+                .rest(|http| http.get_guild_commands(guild_id.into()))
+                .await?
+        }
+        None => adapter.rest(|http| http.get_global_commands()).await?,
     };
     Ok(commands
         .into_iter()
@@ -924,23 +1016,31 @@ async fn registered_commands(
 }
 
 async fn create_command(
-    http: &Http,
+    adapter: &DiscordAdapter,
     guild_id: Option<u64>,
     definition: &Value,
 ) -> Result<(), Box<serenity::Error>> {
     let created = match guild_id {
-        Some(guild_id) => http.create_guild_command(guild_id.into(), definition).await,
-        None => http.create_global_command(definition).await,
+        Some(guild_id) => {
+            adapter
+                .rest(|http| http.create_guild_command(guild_id.into(), definition))
+                .await
+        }
+        None => {
+            adapter
+                .rest(|http| http.create_global_command(definition))
+                .await
+        }
     };
     created.map(|_| ()).map_err(Box::new)
 }
 
 pub async fn register_missing_commands(
-    http: &Http,
+    adapter: &DiscordAdapter,
     router: &InteractionRouter,
     guild_id: Option<u64>,
 ) -> Result<MissingCommandRegistration, Box<serenity::Error>> {
-    let registered = registered_commands(http, guild_id).await?;
+    let registered = registered_commands(adapter, guild_id).await?;
     let plan = plan_missing_commands(router.command_definitions(), &registered);
     let mut outcome = MissingCommandRegistration {
         drifted: plan.drifted,
@@ -950,7 +1050,7 @@ pub async fn register_missing_commands(
         let name = command_key(&definition)
             .map(|(name, _)| name)
             .unwrap_or_default();
-        match create_command(http, guild_id, &definition).await {
+        match create_command(adapter, guild_id, &definition).await {
             Ok(()) => outcome.created.push(name),
             Err(err) => outcome.failed.push((name, err.to_string())),
         }
@@ -1074,6 +1174,10 @@ mod tests {
             "aimod:untimeout:case-1",
             "aimod:unban:case-1",
             "coach_claim_42",
+            "scam-revoke:42",
+            "twitch-live:streamer:tok123",
+            "spam-learning:correct:spam:123",
+            "crew_ban:1509530433:sieg_deutschland",
         ] {
             assert!(needs_immediate_defer(custom_id), "{custom_id}");
         }
@@ -1145,5 +1249,63 @@ mod tests {
         assert_eq!(completed.0, 7);
         assert!(completed.1.is_err(), "Defer muss als Timeout enden");
         assert!(handler_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn channel_panel_outcome_distinguishes_sent_uncertain_and_failed() {
+        assert_eq!(
+            channel_message_confirmation_text(ChannelPanelOutcome::Sent(99), "Gesendet"),
+            "Gesendet"
+        );
+        assert_eq!(
+            channel_message_confirmation_text(ChannelPanelOutcome::Uncertain, "Gesendet"),
+            CHANNEL_PANEL_UNCERTAIN_TEXT
+        );
+        assert_eq!(
+            channel_message_confirmation_text(ChannelPanelOutcome::Failed, "Gesendet"),
+            CHANNEL_PANEL_FAILURE_TEXT
+        );
+        assert!(is_call_timeout(&serenity::Error::Other(
+            crate::adapter::DISCORD_CALL_TIMEOUT_MESSAGE
+        )));
+        assert!(!is_call_timeout(&serenity::Error::Other("other")));
+    }
+
+    #[tokio::test]
+    async fn stalled_channel_panel_post_returns_uncertain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled panel mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let short_limit = Duration::from_millis(80);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, short_limit);
+        let panel = crate::interactions::ChannelMessage {
+            content: Some("Panel".to_string()),
+            embeds: Vec::new(),
+            components: None,
+            confirmation: "Gesendet".to_string(),
+            target_channel_id: Some(42),
+            edit_message_id: None,
+            response_message_hook: None,
+        };
+
+        let outcome = tokio::time::timeout(guard, send_channel_panel(&adapter, 42, &panel))
+            .await
+            .expect("panel send finished within guard");
+        server.abort();
+
+        assert_eq!(outcome, ChannelPanelOutcome::Uncertain);
+        assert_eq!(
+            channel_message_confirmation_text(outcome, &panel.confirmation),
+            CHANNEL_PANEL_UNCERTAIN_TEXT
+        );
     }
 }

@@ -431,7 +431,14 @@ async fn handle_alert(State(state): State<SharedChangelog>, body: Option<Json<Va
         Err(ChangelogError::ChannelNotFound(channel_id)) => {
             err(404, &format!("channel {channel_id} not found"))
         }
-        Err(error) => err(500, &error.to_string()),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                channel_id = SERVER_ALERT_CHANNEL_ID,
+                "Server-Alert-Post fehlgeschlagen"
+            );
+            err(500, &error.to_string())
+        }
     }
 }
 
@@ -690,6 +697,7 @@ async fn handle_highlights(
         if matches!(e, ChangelogError::ChannelNotFound(_)) {
             return err(404, &format!("channel {channel_id} not found"));
         }
+        tracing::warn!(%e, channel_id, "Highlight-Header-Post fehlgeschlagen");
         return err(500, &e.to_string());
     }
 

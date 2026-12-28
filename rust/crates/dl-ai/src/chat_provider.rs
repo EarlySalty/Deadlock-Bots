@@ -215,6 +215,7 @@ pub enum LlmUseCase {
     VerbinderKritik,
     AiOnboarding,
     BrainAntwort,
+    BrainFollowupAddressee,
     CoachingAnfrage,
     ModerationText,
     ModerationVerify,
@@ -234,6 +235,7 @@ impl LlmUseCase {
             Self::VerbinderKritik,
             Self::AiOnboarding,
             Self::BrainAntwort,
+            Self::BrainFollowupAddressee,
             Self::CoachingAnfrage,
             Self::ModerationText,
             Self::ModerationVerify,
@@ -253,6 +255,7 @@ impl LlmUseCase {
             Self::VerbinderKritik => "VERBINDER_KRITIK",
             Self::AiOnboarding => "AI_ONBOARDING",
             Self::BrainAntwort => "BRAIN_ANTWORT",
+            Self::BrainFollowupAddressee => "BRAIN_FOLLOWUP_ADDRESSEE",
             Self::CoachingAnfrage => "COACHING_ANFRAGE",
             Self::ModerationText => "MODERATION_TEXT",
             Self::ModerationVerify => "MODERATION_VERIFY",
@@ -272,6 +275,7 @@ impl LlmUseCase {
             Self::VerbinderKritik => "verbinder_kritik",
             Self::AiOnboarding => "ai_onboarding",
             Self::BrainAntwort => "brain_antwort",
+            Self::BrainFollowupAddressee => "brain_followup_addressee",
             Self::CoachingAnfrage => "coaching_anfrage",
             Self::ModerationText => "moderation_text",
             Self::ModerationVerify => "moderation_verify",
@@ -475,9 +479,12 @@ impl LlmProviderConfig {
                 retry,
             )?)) as Arc<dyn ChatProvider>,
         };
+        let tracked = crate::usage::wrap(overrides.wrap(built), format!("{use_case:?}"));
+        if !wraps_transparency(use_case) {
+            return Ok(tracked);
+        }
         Ok(crate::transparency::wrap_with_transparency(
-            crate::usage::wrap(overrides.wrap(built), format!("{use_case:?}")),
-            use_case,
+            tracked, use_case,
         ))
     }
 
@@ -585,12 +592,16 @@ pub fn request_timeout_for(
 }
 
 fn retry_for_use_case(use_case: LlmUseCase) -> RetryConfig {
-    RetryConfig {
-        request_timeout: match use_case {
-            LlmUseCase::BotPate => BOT_PATE_REQUEST_TIMEOUT,
-            _ => DEFAULT_REQUEST_TIMEOUT,
+    match use_case {
+        LlmUseCase::BotPate => RetryConfig {
+            request_timeout: BOT_PATE_REQUEST_TIMEOUT,
+            ..RetryConfig::default()
         },
-        ..RetryConfig::default()
+        LlmUseCase::BrainFollowupAddressee => RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        },
+        _ => RetryConfig::default(),
     }
 }
 
@@ -605,6 +616,10 @@ fn model_key_lookup(
         }
         lookup(key)
     }
+}
+
+fn wraps_transparency(use_case: LlmUseCase) -> bool {
+    use_case != LlmUseCase::BrainFollowupAddressee
 }
 
 fn default_provider_for(use_case: LlmUseCase) -> LlmProviderKind {
@@ -1902,6 +1917,12 @@ mod tests {
         assert_eq!(
             default_provider_for(LlmUseCase::ModerationVerify),
             LlmProviderKind::Gateway
+        );
+        assert!(!wraps_transparency(LlmUseCase::BrainFollowupAddressee));
+        assert!(wraps_transparency(LlmUseCase::BrainAntwort));
+        assert_eq!(
+            retry_for_use_case(LlmUseCase::BrainFollowupAddressee).max_retries,
+            0
         );
     }
 

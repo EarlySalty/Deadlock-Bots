@@ -1245,9 +1245,16 @@ pub fn spawn_command(
                     let Some(reply) = commands.reply_for(event.content.trim()).await else {
                         continue;
                     };
-                    let _ = sender
+                    if let Err(err) = sender
                         .send_to_channel(event.channel_id, Some(&reply), &[])
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(
+                            %err,
+                            channel_id = event.channel_id,
+                            "Voice-Status-Antwort fehlgeschlagen"
+                        );
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

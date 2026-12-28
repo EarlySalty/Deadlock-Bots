@@ -1257,6 +1257,7 @@ impl InviteLoungeWatcher {
             guild_id: Some(self.guild_id),
             task,
             images: dl_brain::AttachedImages::default(),
+            message: None,
         };
         match self.brain.converse(&conversation).await {
             Ok(reply) => Some(reply),

@@ -13,7 +13,6 @@ mod clip_studio;
 mod coaching_launch;
 mod coaching_seam;
 mod dev_access;
-mod discord_http;
 mod discord_pages;
 mod gateway_watchdog;
 mod journeyglue;
@@ -761,7 +760,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let Some(discord_token) = env("DISCORD_TOKEN") else {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
     };
-    let adapter = discord_http::adapter(&discord_token);
+    let adapter = dl_discord::DiscordAdapter::new(&discord_token);
     match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
         Some(value) => {
             if let Err(error) =
@@ -907,19 +906,28 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         scrim_runtime_gate.clone(),
         scrim_relay_handler,
     );
+    let our_guild_id = env("OUR_GUILD_ID")
+        .or_else(|| env("MAIN_GUILD_ID"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(onboardglue::MAIN_GUILD_ID);
     let twitch_registry = dl_bridges::twitch::TrackingRegistry::new();
     let twitch_client = dl_bridges::twitch::TwitchApiClient::from_env(operating_value);
+    dl_bridges::scam_revoke::register(
+        &mut router,
+        twitch_client.clone(),
+        adapter.clone(),
+        our_guild_id,
+    );
+    dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone(), adapter.clone());
+    dl_bridges::twitch::register_crew_ban(
+        &mut router,
+        twitch_client.clone(),
+        adapter.clone(),
+        owner_id,
+    );
+    dl_bridges::twitch::register(&mut router, twitch_client.clone(), twitch_registry.clone());
     let matcher = match &twitch_client {
         Some(twitch_client) => {
-            dl_bridges::twitch::register(
-                &mut router,
-                twitch_client.clone(),
-                twitch_registry.clone(),
-            );
-            dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone());
-            dl_bridges::twitch::register_crew_ban(&mut router, twitch_client.clone(), owner_id);
-            // Streamer-Link-Matcher (Review-Buttons immer registrieren —
-            // offene Vorschläge überleben Neustarts über den State-File)
             let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
             let glue = Arc::new(dl_bridges::glue::AdapterGlue {
                 adapter: adapter.clone(),
@@ -961,7 +969,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 glue,
                 scorer,
             );
-            dl_bridges::matcher::register(&mut router, matcher.clone());
             Some(matcher)
         }
         None => {
@@ -969,6 +976,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             None
         }
     };
+    dl_bridges::matcher::register(&mut router, matcher.clone());
 
     // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
     // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
@@ -1284,10 +1292,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .unwrap_or("nicht_verfügbar"),
         "Moderation Bildprüfung konfiguriert"
     );
-    let our_guild_id = env("OUR_GUILD_ID")
-        .or_else(|| env("MAIN_GUILD_ID"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(onboardglue::MAIN_GUILD_ID);
     let fallback_invites = env("INVITE_ALLOWLIST_FALLBACK")
         .map(|raw| modglue::parse_invite_allowlist_fallback(&raw))
         .unwrap_or_default();
@@ -1370,9 +1374,20 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     max_question_len: options.brain_max_question_len.unwrap_or(300),
                 }),
                 daily_limit: brain_daily_limit.clone(),
+                privacy_gate: brain_privacy_gate.clone(),
+                privacy_budget: brain_privacy_budget,
+                followup_budget: std::time::Duration::from_millis(
+                    options.brain_followup_check_timeout_ms.unwrap_or(
+                        dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS,
+                    ),
+                ),
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
+                followup_classifier: chat_text_generator(
+                    dl_ai::LlmUseCase::BrainFollowupAddressee,
+                    true,
+                ),
                 build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
                 build_receipts: Some(central_pool.clone()),
                 channel_allowlist: None,
@@ -1380,6 +1395,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
                 guide_pending: Default::default(),
                 conversations: Default::default(),
+                followup_decisions: Default::default(),
                 reply_owners: brain_reply_owners.clone(),
                 asker_scope,
                 dev_access: dev_access.clone(),
@@ -2286,7 +2302,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             tokio::spawn(async move { missing_sync.register_missing(scope).await });
         }
         let mut client = dl_discord::gateway::build_client(
-            discord_http::timed(&discord_token),
+            &discord_token,
             adapter.clone(),
             dispatcher.clone(),
             router.clone(),
@@ -2311,7 +2327,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         // Voice-/Channel-/Member-Lookups None → TempVoice baut keine Lanes usw.).
         adapter.link_cache(client.cache.clone());
         let mut voice_worker_client = dl_discord::gateway::build_voice_worker_client(
-            discord_http::timed(&voice_worker_token),
+            &voice_worker_token,
             recording_worker_manager.clone(),
             recording_worker_readiness.clone(),
             dl_server_as_code::DEFAULT_GUILD_ID,

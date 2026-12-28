@@ -535,7 +535,7 @@ pub trait TeamApplicationPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-    ) -> Result<(), String>;
+    ) -> Result<(), ModeratorEditError>;
     async fn post_moderator_application(
         &self,
         channel_id: u64,
@@ -602,13 +602,17 @@ impl TeamApplications {
             .flatten()
             .and_then(|id| id.parse().ok());
         if let Some(message_id) = stored {
-            if self
+            match self
                 .port
                 .edit_panel(channel_id, message_id, body.clone())
                 .await
-                .is_ok()
             {
-                return;
+                Ok(()) => return,
+                Err(ModeratorEditError::NotFound) => {}
+                Err(ModeratorEditError::Other(error)) => {
+                    tracing::warn!(%error, message_id, "Team-Bewerbungs-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
+                    return;
+                }
             }
         }
         match self.port.post_panel(channel_id, body).await {
@@ -1954,7 +1958,7 @@ mod tests {
             _channel_id: u64,
             _message_id: u64,
             _body: Map<String, Value>,
-        ) -> Result<(), String> {
+        ) -> Result<(), ModeratorEditError> {
             Ok(())
         }
         async fn post_moderator_application(

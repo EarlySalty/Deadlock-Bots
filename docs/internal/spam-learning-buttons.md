@@ -59,9 +59,12 @@ Token-Auflösung: `TWITCH_INTERNAL_API_TOKEN` → `MASTER_BROKER_TOKEN` →
 `MAIN_BOT_INTERNAL_TOKEN`. Tokens werden nie geloggt.
 
 ## Live-Pfad
-Der Rust-Changelog-Empfaenger liest `spam_learning`, erzeugt die Buttons und haelt
-die zugehoerige Payload kurzzeitig im Speicher. Der Rust-Twitch-Bridge-Handler
-nimmt den Button-Klick entgegen und sendet das Urteil an die Twitch-API.
+Der Rust-Changelog-Empfänger liest `spam_learning` und erzeugt daraus den Button.
+Row-ID oder Muster stehen in der `custom_id`
+(`rust/crates/dl-changelog/src/lib.rs:239-272`). Der Rust-Twitch-Bridge-Handler
+nimmt den Button-Klick entgegen und sendet das Urteil an die Twitch-API. Im
+Speicher merkt er sich je Karte, welcher Klick läuft oder erledigt ist
+(`rust/crates/dl-bridges/src/twitch.rs:987-991`, `:1049-1084`).
 
 Die Python-Implementierung ist Legacy-Paritaet fuer alte Changelog-Pfade; live
 entscheidend ist der Rust-Bot.

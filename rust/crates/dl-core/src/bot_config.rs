@@ -341,6 +341,7 @@ pub enum UseCase {
     VerbinderKritik,
     AiOnboarding,
     BrainAntwort,
+    BrainFollowupAddressee,
     CoachingAnfrage,
     ModerationText,
     ModerationVerify,

@@ -202,9 +202,7 @@ impl InviteStore {
 
 #[async_trait::async_trait]
 pub trait InvitePort: Send + Sync {
-    /// Aktive Invite-Codes der Guild.
-    async fn guild_invite_codes(&self, guild_id: u64) -> Vec<String>;
-    /// Permanenten Invite erstellen (max_age=0, max_uses=0) → Code.
+    async fn guild_invite_codes(&self, guild_id: u64) -> Result<Vec<String>, String>;
     async fn create_permanent_invite(
         &self,
         channel_id: u64,
@@ -222,13 +220,15 @@ pub struct WebsiteInvites {
 impl WebsiteInvites {
     /// Beim Start: tote/fehlende Codes neu erstellen (wie _ensure_invite).
     pub async fn ensure_invites(&self) {
-        let alive: std::collections::HashSet<String> = self
-            .port
-            .guild_invite_codes(self.guild_id)
-            .await
-            .into_iter()
-            .map(|c| c.to_lowercase())
-            .collect();
+        let codes = match self.port.guild_invite_codes(self.guild_id).await {
+            Ok(codes) => codes,
+            Err(err) => {
+                tracing::warn!(%err, guild_id = self.guild_id, "Website-Invites: Invite-Liste nicht abrufbar, bestehende Codes bleiben unverändert");
+                return;
+            }
+        };
+        let alive: std::collections::HashSet<String> =
+            codes.into_iter().map(|c| c.to_lowercase()).collect();
         for (slug, label) in WEBSITE_SUBPAGES {
             let stored_code = self
                 .store
