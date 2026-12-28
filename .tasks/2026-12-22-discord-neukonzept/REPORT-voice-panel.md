@@ -1,6 +1,6 @@
 # Report: package 2, voice panel in the channel chat
 
-Branch `discord-neukonzept/voice-panel`, code commit `6a63fa717`, base `9a9ba0c03`.
+Branch `discord-neukonzept/voice-panel`, code commits `6a63fa717` and `5db484225`, base `9a9ba0c03`.
 
 ## Result
 
@@ -10,12 +10,14 @@ Implemented and pushed, behind `runtime.community.voice_lane_panel_enabled = fal
 - Panel clicks, including modals and select menus, act on the panel's channel and are refused for anyone not in it.
 - `sprachkanal-verwalten` is reduced to the "Sprachkanal öffnen" panel with an added "Mein Kanal" button.
 - No schema change, no new migration. The existing interface store is reused and the old lane panel code is removed.
+- With the switch off the central panel payload is unchanged (builder identical to base, same SHA-256) and nothing is posted. One difference remains: startup no longer runs `rehydrate_lane_interfaces`, which had no rows to work on because nothing created them.
 
 ### Creation paths found
 
 | Path | Goes through | Panel |
 |---|---|---|
-| Router entry, `spawn_fallback`, `lfg:open_lane` (`RouterLfgLaneSpawner`), `create_router_lane_for_group` | `create_router_lane_inner` | hook |
+| Router entry: `router.rs` `create_router_lane` calls (buttons, DM choice, `spawn_fallback`, `lfg:open_lane` via `RouterLfgLaneSpawner`) and `create_router_lane_for_group` | `create_router_lane_inner` | hook |
+| `apply_mode_to_current_lane` in `tempvoice/interface.rs`, when the clicker sits in the router or a staging channel | `create_router_lane_inner` | hook |
 | Staging channel (`on_join`, `create_lane`, `create_lane_from`) | `create_lane_inner` | hook |
 | Owner backfill in `on_join`, outage recovery | `upsert_lane` only | none |
 | `create_restricted_voice_channel`, only caller `bin/dl-bot/src/scrimglue.rs` (scrim team channels) | not a TempVoice lane | none |
@@ -28,13 +30,10 @@ All cargo runs used `CARGO_REMOTE_JOBSERVER=0`, because the make on `ddl-rust-bu
 |---|---|
 | `SQLX_OFFLINE=true cargo-slot clippy --workspace --all-targets -- -D warnings` | 101, `result_large_err` in `dl-discord/src/gateway.rs:1014`, file unchanged |
 | `SQLX_OFFLINE=true cargo-slot clippy --keep-going -p dl-voice -p dl-bot -p dl-core --all-targets -- --no-deps -D warnings -A clippy::result_large_err -A clippy::needless_range_loop` | 0 |
-| `test-db-run deadlock_test -- cargo-slot test --no-fail-fast -p dl-voice -p dl-bot -p dl-core` | 101: dl-bot 633 passed, dl-voice 499 passed and 1 failed (`lfg_lane_panel_draft_is_refused_after_leaving_the_lane`, the new test lacked its lane row), all other targets passed |
-| `test-db-run deadlock_test -- cargo-slot test -p dl-voice --lib -- lfg_ lane_panel open_panel clicks_from follow_up_controls --nocapture` (after fixing the test setup) | 0, 77 passed |
+| `test-db-run deadlock_test -- cargo-slot test --no-fail-fast -p dl-voice -p dl-bot -p dl-core` | 0: dl-bot 633 passed, dl-voice 504 passed, dl-core and the remaining targets passed |
 | `rustfmt --edition 2021 --check` on the changed Rust files | 0 |
 | `git diff --check 9a9ba0c03 HEAD` | 0 |
 | `gitleaks git --staged --redact` | 0, no leaks |
-
-The full `dl-voice` suite was not repeated after the test-only fix.
 
 The two lint allowances cover findings in code this package did not write: `result_large_err` (`gateway.rs`, four older functions in `tempvoice/interface.rs`) and `needless_range_loop` (`dl-bot/src/serversync/rang_guide_publish.rs:1255`).
 
@@ -354,4 +353,3 @@ The two lint allowances cover findings in code this package did not write: `resu
  "flags": 36864
 }
 ```
-
