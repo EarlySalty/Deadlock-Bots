@@ -3466,7 +3466,7 @@ impl InteractionHandler for CoachingHandler {
                     let card_ok = c.redraw_card_from_db(request_id).await;
                     if card_ok {
                         return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob deine Auswahl gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
+                            "⚠️ Ich konnte nicht sicher prüfen, ob deine Auswahl gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
                         );
                     }
                     return BridgeReply::ephemeral_text(
@@ -3516,7 +3516,7 @@ impl InteractionHandler for CoachingHandler {
             if release_unknown {
                 if card_ok {
                     return BridgeReply::ephemeral_text(
-                        "Du stehst als keine Zeit auf der Anfrage. Ob die Reservierung aufgehoben wurde, konnte ich gerade nicht sicher prüfen. Schau bitte kurz auf die Coaching-Karte.",
+                        "Du stehst als keine Zeit auf der Anfrage. Ob die Reservierung aufgehoben wurde, konnte ich gerade nicht sicher prüfen. Schau bitte kurz im Coaching-Channel nach.",
                     );
                 }
                 return BridgeReply::ephemeral_text(
@@ -3724,7 +3724,7 @@ impl InteractionHandler for CoachingHandler {
                     tracing::warn!(%err, request_id, "Coaching-Claim blieb ohne Bestätigung");
                     if c.redraw_card_from_db(request_id).await {
                         return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz auf die Coaching-Karte, bevor du es nochmal versuchst.",
+                            "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
                         );
                     }
                     return BridgeReply::ephemeral_text(
@@ -3991,7 +3991,7 @@ impl InteractionHandler for CoachingHandler {
                             tracing::warn!(%err, request_id, "Session-Status nach Abschlussversuch nicht lesbar");
                             if c.redraw_card_from_db(request_id).await {
                                 return BridgeReply::ephemeral_text(
-                                    "⚠️ Ich konnte nicht sicher prüfen, ob das Coaching abgeschlossen wurde. Schau bitte kurz auf die Coaching-Karte.",
+                                    "⚠️ Ich konnte nicht sicher prüfen, ob das Coaching abgeschlossen wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
                                 );
                             }
                             return BridgeReply::ephemeral_text(
@@ -4032,7 +4032,7 @@ impl InteractionHandler for CoachingHandler {
                             tracing::warn!(%verify_err, request_id, "Session-Status nach unbestätigtem Abschluss nicht lesbar");
                             if c.redraw_card_from_db(request_id).await {
                                 return BridgeReply::ephemeral_text(
-                                    "⚠️ Ich konnte nicht sicher prüfen, ob der Abschluss gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
+                                    "⚠️ Ich konnte nicht sicher prüfen, ob der Abschluss gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
                                 );
                             }
                             return BridgeReply::ephemeral_text(
@@ -4132,7 +4132,7 @@ impl InteractionHandler for CoachingHandler {
                     tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
                     if c.redraw_card_from_db(request_id).await {
                         return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
+                            "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
                         );
                     }
                     return BridgeReply::ephemeral_text(
@@ -4293,7 +4293,7 @@ impl InteractionHandler for CoachingHandler {
                     tracing::warn!(%err, %session_id, "Coaching-Abbruch blieb ohne Bestätigung");
                     if c.redraw_card_from_db(request_id).await {
                         return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde. Schau bitte kurz auf die Coaching-Karte, bevor du es nochmal versuchst.",
+                            "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
                         );
                     }
                     return BridgeReply::ephemeral_text(

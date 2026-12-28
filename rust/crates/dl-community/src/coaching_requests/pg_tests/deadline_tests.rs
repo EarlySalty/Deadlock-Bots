@@ -332,6 +332,10 @@ async fn keine_zeit_bei_weitergabe_fragt_den_naechsten_und_am_ende_den_owner() {
         .handle(click(format!("coach_handoff_notime_{request_id}"), COACH_B))
         .await;
     assert_eq!(reply.content.as_deref(), Some(texts::handoff_declined()));
+    let again = handler(&coaching)
+        .handle(click(format!("coach_handoff_notime_{request_id}"), COACH_B))
+        .await;
+    assert_eq!(again.content.as_deref(), Some(texts::handoff_declined()));
     coaching.run_coaching_tick().await;
     assert_eq!(
         chain_rows(&db, request_id).await,

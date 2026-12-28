@@ -721,7 +721,7 @@ impl CoachingRequests {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
                 if self.redraw_card_from_db(request_id).await {
                     BridgeReply::ephemeral_text(
-                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
                     )
                 } else {
                     BridgeReply::ephemeral_text(
