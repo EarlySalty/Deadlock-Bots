@@ -1459,3 +1459,14 @@ async fn pick_menu_buttons_browse_the_live_tournament_without_acting() {
     assert_eq!(posts.lock().map(|count| *count).unwrap_or(1), 0);
     server.abort();
 }
+
+#[test]
+fn pug_command_requests_a_private_immediate_defer() {
+    let service = super::PugService::from_env(|_| None).expect("service");
+    let mut router = dl_discord::InteractionRouter::new();
+    service.register(&mut router);
+    assert_eq!(
+        router.command_immediate_defer(super::COMMAND),
+        dl_discord::ImmediateDefer::Ephemeral
+    );
+}

@@ -24,7 +24,8 @@ use chrono_tz::Europe::Berlin;
 use dl_ai::TextGenerator;
 use dl_central_db::kv;
 use dl_discord::{
-    BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
+    BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer, InteractionHandler,
+    InteractionRouter,
 };
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
@@ -3314,7 +3315,7 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
         },
         handler.clone(),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "coaching-status",
         CommandSpec {
             definition: json!({
@@ -3323,6 +3324,7 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
                 "type": 1,
             }),
         },
+        ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     register_component_routes(router, handler);
@@ -3600,6 +3602,27 @@ mod tests {
                 .iter()
                 .any(|c| c["type"] == 1),
             "Endzustand darf keine Buttons mehr tragen"
+        );
+    }
+
+    #[tokio::test]
+    async fn coaching_status_requests_a_private_immediate_defer() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .expect("lazy pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let mut router = InteractionRouter::new();
+        register(
+            &mut router,
+            CoachingRequests::new(pool, port, None, 1, None),
+        );
+        assert_eq!(
+            router.command_immediate_defer("coaching-status"),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            router.command_immediate_defer("coaching-anfrage"),
+            ImmediateDefer::None
         );
     }
 

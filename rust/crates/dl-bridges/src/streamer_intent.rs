@@ -7,20 +7,21 @@
 //! Discord-ID dann mit einem Streamer, der in genau diesem Fenster neu auf der
 //! Twitch-Bot-Seite auftaucht — die zeitliche Nähe ist das Korrelationssignal.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::TryFromIntError;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dl_discord::{
-    BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
+    BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer, InteractionHandler,
+    InteractionRouter,
 };
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
 use crate::matcher::{norm_key, similarity};
-use crate::twitch::TwitchApiClient;
+use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
 
 /// Website, auf der der Streamer seinen Twitch-Account verbindet.
 pub const STREAMER_ONBOARDING_URL: &str =
@@ -119,10 +120,11 @@ impl StreamerIntents {
 
     /// Noch offene Absichten im Fenster (jüngste zuerst — wer gerade `/streamer`
     /// gemacht hat, ist am wahrscheinlichsten der, der gerade autorisiert).
-    pub async fn pending_intents(&self, now: i64) -> Vec<StreamerIntent> {
-        let Ok(now) = utc_from_unix_seconds(now) else {
-            return Vec::new();
-        };
+    pub async fn pending_intents(
+        &self,
+        now: i64,
+    ) -> Result<Vec<StreamerIntent>, StreamerIntentError> {
+        let now = utc_from_unix_seconds(now)?;
 
         let rows = sqlx::query!(
             r#"
@@ -135,31 +137,30 @@ impl StreamerIntents {
             now,
         )
         .fetch_all(&self.pool)
-        .await;
+        .await?;
 
-        match rows {
-            Ok(rows) => rows
-                .into_iter()
-                .filter_map(|row| {
-                    let discord_id = u64::try_from(row.discord_id).ok()?;
-                    Some(StreamerIntent {
-                        discord_id,
-                        discord_name: row.discord_name,
-                        created_at: row.created_at.timestamp(),
-                    })
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let discord_id = u64::try_from(row.discord_id).ok()?;
+                Some(StreamerIntent {
+                    discord_id,
+                    discord_name: row.discord_name,
+                    created_at: row.created_at.timestamp(),
                 })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+            })
+            .collect())
     }
 
     /// Markiert eine Absicht als verknüpft (vom Watcher aufgerufen).
-    pub async fn mark_linked(&self, discord_id: u64, login: &str) {
-        let Ok(discord_id) = discord_id_to_i64(discord_id) else {
-            return;
-        };
+    pub async fn mark_linked(
+        &self,
+        discord_id: u64,
+        login: &str,
+    ) -> Result<(), StreamerIntentError> {
+        let discord_id = discord_id_to_i64(discord_id)?;
         let login = login.to_string();
-        let _ = sqlx::query!(
+        sqlx::query!(
             r#"
             UPDATE bot.streamer_link_intents
             SET status = 'linked',
@@ -170,16 +171,15 @@ impl StreamerIntents {
             login,
         )
         .execute(&self.pool)
-        .await;
+        .await?;
+        Ok(())
     }
 
     /// Schließt abgelaufene Absichten (`pending` → `expired`).
-    pub async fn expire_old(&self, now: i64) {
-        let Ok(now) = utc_from_unix_seconds(now) else {
-            return;
-        };
+    pub async fn expire_old(&self, now: i64) -> Result<(), StreamerIntentError> {
+        let now = utc_from_unix_seconds(now)?;
 
-        let _ = sqlx::query!(
+        sqlx::query!(
             r#"
             UPDATE bot.streamer_link_intents
             SET status = 'expired'
@@ -189,7 +189,8 @@ impl StreamerIntents {
             now,
         )
         .execute(&self.pool)
-        .await;
+        .await?;
+        Ok(())
     }
 }
 
@@ -211,6 +212,9 @@ fn expires_at_from(now: i64) -> Result<DateTime<Utc>, StreamerIntentError> {
     utc_from_unix_seconds(expires)
 }
 
+const INTENT_NOT_CONFIRMED_TEXT: &str =
+    "Gerade ist unklar, ob deine Anmeldung gespeichert wurde. Bitte ruf `/streamer` gleich noch einmal auf, bevor du deinen Twitch-Account verbindest. Sonst können wir deine Accounts nicht automatisch verknüpfen.";
+
 struct StreamerHandler {
     intents: StreamerIntents,
 }
@@ -226,12 +230,13 @@ impl InteractionHandler for StreamerHandler {
                 .await
             {
                 tracing::warn!(%err, "Streamer-Intent konnte nicht gespeichert werden");
+                return BridgeReply::ephemeral_text(INTENT_NOT_CONFIRMED_TEXT);
             }
             return BridgeReply::ephemeral_text(format!(
                 "🎥 **Streamer-Partner werden**\n\n\
                  Verbinde deinen Twitch-Account hier:\n{STREAMER_ONBOARDING_URL}\n\n\
                  Sobald du dich in der nächsten **Stunde** dort verbindest, verknüpfen wir \
-                 deinen Discord- und Twitch-Account **automatisch** — du musst nichts weiter tun."
+                 deinen Discord- und Twitch-Account **automatisch**. Du musst nichts weiter tun."
             ));
         }
         BridgeReply::ephemeral_text("Unbekannte Aktion.")
@@ -241,7 +246,7 @@ impl InteractionHandler for StreamerHandler {
 /// Registriert die `/streamer`-Slash-Command.
 pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
     let handler = Arc::new(StreamerHandler { intents });
-    router.on_command(
+    router.on_command_with_defer(
         "streamer",
         CommandSpec {
             definition: json!({
@@ -250,6 +255,7 @@ pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
                 "type": 1,
             }),
         },
+        ImmediateDefer::Ephemeral,
         handler,
     );
 }
@@ -302,62 +308,124 @@ pub fn spawn_watcher(
     client: Arc<TwitchApiClient>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // Beim ersten Lauf alle bestehenden Candidates als „gesehen" markieren,
-        // damit ein Bot-Start keine Alt-Streamer fälschlich als „neu" verknüpft.
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut baselined = false;
+        let mut state = WatcherState::default();
         loop {
-            let now = chrono::Utc::now().timestamp();
-            intents.expire_old(now).await;
-
-            match client.link_candidates().await {
-                Ok(candidates) => {
-                    let logins = candidate_logins(&candidates);
-                    if !baselined {
-                        seen.extend(logins);
-                        baselined = true;
-                    } else {
-                        let mut pending = intents.pending_intents(now).await;
-                        for login in logins {
-                            if !seen.insert(login.clone()) {
-                                continue; // schon bekannt
-                            }
-                            if pending.is_empty() {
-                                continue;
-                            }
-                            let Some(discord_id) = correlate(&login, &pending, FUZZY_FLOOR) else {
-                                continue;
-                            };
-                            let name = pending
-                                .iter()
-                                .find(|i| i.discord_id == discord_id)
-                                .map(|i| i.discord_name.clone())
-                                .unwrap_or_default();
-                            match client.link_discord_profile(&login, discord_id, &name).await {
-                                Ok(_) => {
-                                    intents.mark_linked(discord_id, &login).await;
-                                    pending.retain(|i| i.discord_id != discord_id);
-                                    tracing::info!(
-                                        login = %login,
-                                        discord_id,
-                                        "Streamer-Absicht automatisch verknüpft"
-                                    );
-                                }
-                                Err(err) => tracing::warn!(
-                                    %err, login = %login,
-                                    "Streamer-Verknüpfung fehlgeschlagen"
-                                ),
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "link-candidates-Abruf fehlgeschlagen");
-                }
-            }
+            state
+                .tick(&intents, &client, chrono::Utc::now().timestamp())
+                .await;
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
+}
+
+#[derive(Default)]
+struct WatcherState {
+    baselined: bool,
+    seen: HashSet<String>,
+    unsettled: HashMap<u64, String>,
+}
+
+impl WatcherState {
+    async fn tick(&mut self, intents: &StreamerIntents, client: &TwitchApiClient, now: i64) {
+        if let Err(err) = intents.expire_old(now).await {
+            tracing::warn!(%err, "Abgelaufene Streamer-Absichten nicht geschlossen");
+        }
+        let logins = match client.link_candidates().await {
+            Ok(candidates) => candidate_logins(&candidates),
+            Err(err) => {
+                tracing::warn!(%err, "link-candidates-Abruf fehlgeschlagen");
+                return;
+            }
+        };
+        if !self.baselined {
+            self.seen.extend(logins);
+            self.baselined = true;
+            return;
+        }
+        self.settle_links(intents, &logins).await;
+        let mut pending = match intents.pending_intents(now).await {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(%err, "Offene Streamer-Absichten nicht lesbar");
+                return;
+            }
+        };
+        pending.retain(|intent| !self.unsettled.contains_key(&intent.discord_id));
+        for login in logins {
+            if self.seen.contains(&login) {
+                continue;
+            }
+            let Some(discord_id) = correlate(&login, &pending, FUZZY_FLOOR) else {
+                self.seen.insert(login);
+                continue;
+            };
+            let name = pending
+                .iter()
+                .find(|intent| intent.discord_id == discord_id)
+                .map(|intent| intent.discord_name.clone())
+                .unwrap_or_default();
+            let outcome = client
+                .link_discord_profile_checked(&login, discord_id, &name)
+                .await;
+            if self
+                .apply_outcome(intents, &login, discord_id, outcome)
+                .await
+            {
+                pending.retain(|intent| intent.discord_id != discord_id);
+            }
+        }
+    }
+
+    async fn settle_links(&mut self, intents: &StreamerIntents, logins: &[String]) {
+        for (discord_id, login) in std::mem::take(&mut self.unsettled) {
+            if !logins.contains(&login) {
+                self.record_link(intents, &login, discord_id).await;
+            }
+        }
+    }
+
+    async fn record_link(&mut self, intents: &StreamerIntents, login: &str, discord_id: u64) {
+        if let Err(err) = intents.mark_linked(discord_id, login).await {
+            tracing::warn!(%err, %login, discord_id, "Verknüpfte Streamer-Absicht nicht gespeichert");
+            self.unsettled.insert(discord_id, login.to_string());
+        }
+    }
+
+    async fn apply_outcome(
+        &mut self,
+        intents: &StreamerIntents,
+        login: &str,
+        discord_id: u64,
+        outcome: DiscordProfileLinkOutcome,
+    ) -> bool {
+        match outcome {
+            DiscordProfileLinkOutcome::Done => {
+                self.seen.insert(login.to_string());
+                self.record_link(intents, login, discord_id).await;
+                tracing::info!(%login, discord_id, "Streamer-Absicht automatisch verknüpft");
+                true
+            }
+            DiscordProfileLinkOutcome::Unknown { detail } => {
+                tracing::warn!(%detail, %login, discord_id, "Ausgang der Streamer-Verknüpfung unbekannt");
+                self.unsettled.insert(discord_id, login.to_string());
+                true
+            }
+            DiscordProfileLinkOutcome::Unauthorized => {
+                tracing::warn!(%login, "Streamer-Verknüpfung nicht autorisiert");
+                true
+            }
+            DiscordProfileLinkOutcome::NotFound => {
+                tracing::warn!(%login, "Streamer für die Verknüpfung nicht gefunden");
+                self.seen.insert(login.to_string());
+                false
+            }
+            DiscordProfileLinkOutcome::Rejected { status, detail } => {
+                tracing::warn!(status, %detail, %login, "Streamer-Verknüpfung abgelehnt");
+                self.seen.insert(login.to_string());
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -379,7 +447,7 @@ mod tests {
         let (_db, store) = mk().await?;
         let now = 1_000_000_000;
         store.record_intent(42, "Alice".into(), now).await?;
-        let pending = store.pending_intents(now).await;
+        let pending = store.pending_intents(now).await?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].discord_id, 42);
         assert_eq!(pending[0].discord_name, "Alice");
@@ -395,10 +463,10 @@ mod tests {
         store.record_intent(7, "Bob".into(), now).await?;
         // 1 Sekunde nach Ablauf des 1-h-Fensters.
         let later = now + INTENT_TTL_SECS + 1;
-        assert!(store.pending_intents(later).await.is_empty());
-        store.expire_old(later).await;
+        assert!(store.pending_intents(later).await?.is_empty());
+        store.expire_old(later).await?;
         // Auch nach expire_old bleibt sie draußen (jetzt status='expired').
-        assert!(store.pending_intents(now).await.is_empty());
+        assert!(store.pending_intents(now).await?.is_empty());
         Ok(())
     }
 
@@ -409,8 +477,8 @@ mod tests {
         let (_db, store) = mk().await?;
         let now = 1_000_000_000;
         store.record_intent(5, "Cara".into(), now).await?;
-        store.mark_linked(5, "cara_ttv").await;
-        assert!(store.pending_intents(now).await.is_empty());
+        store.mark_linked(5, "cara_ttv").await?;
+        assert!(store.pending_intents(now).await?.is_empty());
         Ok(())
     }
 
@@ -426,7 +494,7 @@ mod tests {
         store.record_intent(9, "Dee".into(), again).await?;
         // Zu einem Zeitpunkt, der nur dank Auffrischung noch im Fenster liegt.
         let check = first + INTENT_TTL_SECS + 100;
-        let pending = store.pending_intents(check).await;
+        let pending = store.pending_intents(check).await?;
         assert_eq!(
             pending.len(),
             1,
@@ -492,6 +560,62 @@ mod tests {
         let code = err.as_database_error().and_then(|db_err| db_err.code());
         assert_eq!(code.as_deref(), Some("23502"));
         Ok(())
+    }
+
+    fn closed_pool() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn streamer_command_defers_and_makes_no_promise_after_failed_write() {
+        let mut router = InteractionRouter::new();
+        register(&mut router, StreamerIntents::new(closed_pool()));
+        assert_eq!(
+            router.command_immediate_defer("streamer"),
+            ImmediateDefer::Ephemeral
+        );
+        let reply = router
+            .resolve_command("streamer")
+            .expect("handler")
+            .handle(BridgeInteraction {
+                command: "streamer".into(),
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(reply.ephemeral);
+        assert_eq!(reply.content.as_deref(), Some(INTENT_NOT_CONFIRMED_TEXT));
+    }
+
+    #[tokio::test]
+    async fn unknown_link_outcome_is_retried_and_rejection_is_final() {
+        let intents = StreamerIntents::new(closed_pool());
+        let mut state = WatcherState::default();
+        let unknown = DiscordProfileLinkOutcome::Unknown {
+            detail: "timeout".into(),
+        };
+        assert!(state.apply_outcome(&intents, "neu", 1, unknown).await);
+        assert!(!state.seen.contains("neu"));
+        assert_eq!(state.unsettled.get(&1).map(String::as_str), Some("neu"));
+
+        state.settle_links(&intents, &["neu".to_string()]).await;
+        assert!(state.unsettled.is_empty());
+
+        assert!(
+            state
+                .apply_outcome(&intents, "fertig", 2, DiscordProfileLinkOutcome::Done)
+                .await
+        );
+        assert!(state.unsettled.contains_key(&2));
+        state.settle_links(&intents, &[]).await;
+        assert!(state.unsettled.contains_key(&2));
+
+        let missing = DiscordProfileLinkOutcome::NotFound;
+        assert!(!state.apply_outcome(&intents, "weg", 3, missing).await);
+        assert!(state.seen.contains("weg"));
     }
 
     fn intent(id: u64, name: &str) -> StreamerIntent {

@@ -258,26 +258,6 @@ impl TwitchApiClient {
         Ok(entries.iter().filter(|e| e.is_object()).cloned().collect())
     }
 
-    pub async fn link_discord_profile(
-        &self,
-        login: &str,
-        discord_user_id: u64,
-        discord_display_name: &str,
-    ) -> Result<Value, TwitchBridgeError> {
-        let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
-        self.request(
-            reqwest::Method::POST,
-            &path,
-            Some(&json!({
-                "discord_user_id": discord_user_id.to_string(),
-                "discord_display_name": discord_display_name,
-                "mark_member": true,
-            })),
-            None,
-        )
-        .await
-    }
-
     pub async fn link_discord_profile_checked(
         &self,
         login: &str,

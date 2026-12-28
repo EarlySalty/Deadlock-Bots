@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use dl_discord::{
-    BridgeAttachment, BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler,
-    InteractionRouter,
+    BridgeAttachment, BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer,
+    InteractionHandler, InteractionRouter,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -275,12 +275,13 @@ pub fn register_with_scout_receipts(
             clear_runtime_state: clear_runtime_state.clone(),
         }),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "datenschutz-optin",
         command_spec(
             "datenschutz-optin",
             "Reaktiviere Speicherung nach einem Opt-out.",
         ),
+        ImmediateDefer::Ephemeral,
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
@@ -327,6 +328,20 @@ mod tests {
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_millis(10))
             .connect_lazy_with(options)
+    }
+
+    #[tokio::test]
+    async fn only_the_slow_privacy_command_requests_an_immediate_defer() {
+        let mut router = InteractionRouter::new();
+        register(&mut router, unavailable_pool(), Arc::new(|_| {}));
+        assert_eq!(
+            router.command_immediate_defer("datenschutz-optin"),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            router.command_immediate_defer("datenschutz"),
+            ImmediateDefer::None
+        );
     }
 
     fn unpack(bytes: &[u8]) -> serde_json::Value {
