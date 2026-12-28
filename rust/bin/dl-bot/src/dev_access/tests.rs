@@ -2122,13 +2122,14 @@ async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
     dl_discord::dispatch::dispatch(&adapter, &router, &make_click("devzugang:no:42")).await;
     {
         let recorded = calls.lock().expect("lock");
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].1["type"], 4);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].1["type"], 5);
+        assert_eq!(recorded[0].1["data"]["flags"], 64);
         assert_eq!(
-            recorded[0].1["data"]["content"],
+            recorded[1].1["content"],
             super::MSG_DEV_ACCESS_NOT_CONFIGURED
         );
-        assert_eq!(recorded[0].1["data"]["flags"], 64);
+        assert_eq!(recorded[1].1["flags"], 64);
     }
 
     calls.lock().expect("lock").clear();
