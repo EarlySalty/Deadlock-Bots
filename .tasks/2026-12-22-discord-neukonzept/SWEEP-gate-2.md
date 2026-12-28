@@ -11,9 +11,9 @@ Search: every `description` in `INTENT_ANSWERS` and `INTEREST_ANSWERS` that star
 | Spielersuche | none found in code; REGISTER 2026-12-28: no mention in the newest 100 messages of the two search channels | marked, blocks the apply |
 | Patchnotes | REGISTER 2026-12-28: 17 mentions in the patchnotes channel, sent by the patchnotes bot | not marked |
 | Streams | none found in code; REGISTER 2026-12-28: no mention in the newest 100 messages of the streamer channel | marked, blocks the apply |
-| Custom Games | none found in code, no entry in REGISTER | marked, blocks the apply |
+| Custom Games | members ping the mentionable role by hand: 2 mentions in the newest 100 messages of `custom-games-chat` 1412411665713987635, newest 2026-12-12 (measured 2026-12-29) | not marked |
 
-`CUSTOM_GAME_PING_EXCEPTION_ROLE_IDS` in `dl-server-as-code/src/rules.rs` is a channel permission exception, not a sender. If someone pings Custom Games by hand, the owner has to say so; then the marker comes off.
+`CUSTOM_GAME_PING_EXCEPTION_ROLE_IDS` in `dl-server-as-code/src/rules.rs` is a channel permission exception, not a sender.
 
 The mark is the field `ping_without_sender` in the answer table. The builder adds one blocker per marked answer, the preview still renders all answers, and `onboarding_apply` checks the same rule again for a stored preview, before any Discord request (test `onboarding_apply_refuses_a_ping_nothing_sends`). No text changed and no sender built.
 

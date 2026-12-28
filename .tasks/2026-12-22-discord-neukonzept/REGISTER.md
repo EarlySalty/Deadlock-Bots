@@ -50,6 +50,6 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 ## 2026-12-28 24:00, gate round 2 preparation
 
 - Fixer (Sonnet 5.6, high) closed the round 1 findings: `37824d453`, `7e4e1002c`; member lists in `SWEEP-gate-2.md`.
-- Integrator sweep over `origin/main...HEAD` with the same search patterns: no further member. "Custom Games" joined the unsent pings and blocks the onboarding apply as well.
+- Integrator sweep over `origin/main...HEAD` with the same search patterns: no further member. "Custom Games" was marked by the fixer and unmarked after a live check: the role is mentionable and was pinged by members, newest 2026-12-12.
 - Migration `20261229120000_steam_links_link_origin.sql` comes from the Steam branch `account-link/no-friend-request-2` (f6385e0) and has to be applied before that bot is deployed. Nullable column, no reader in this repository.
 - Package 3b finished, branch `discord-neukonzept/account-link` 6ef2ee353, one conflict in `lfg_panel.rs`; merged after this gate.

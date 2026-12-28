@@ -96,7 +96,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: Some(dl_voice::router::ROUTER_EMOJI_BRAWL),
         role_id: Some(dl_community::onboarding::ROLE_CUSTOM_GAMES_ID),
         channel_id: None,
-        ping_without_sender: true,
+        ping_without_sender: false,
     },
     Answer {
         title: "Turniere",
@@ -434,7 +434,7 @@ mod tests {
     use crate::serversync::{ensure_live_onboarding_unchanged, DEFAULT_ONBOARDING_CHANNELS};
 
     fn unsent_pings() -> Vec<String> {
-        ["Spielersuche", "Streams", "Custom Games"]
+        ["Spielersuche", "Streams"]
             .map(|title| {
                 format!("Antwort `{title}` verspricht einen Ping, den derzeit nichts verschickt")
             })
