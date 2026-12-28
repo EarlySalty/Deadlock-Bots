@@ -54,12 +54,16 @@ impl Notifier for AdapterGlue {
         }
     }
 
-    async fn finalize_review(&self, channel_id: u64, message_id: u64, status: String, color: u32) {
-        // Original-Embed holen, Status-Feld anhängen, Buttons entfernen.
+    async fn finalize_review(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        status: String,
+        color: u32,
+    ) -> bool {
         let original = self
             .adapter
-            .http
-            .get_message(ChannelId::new(channel_id), MessageId::new(message_id))
+            .rest(|http| http.get_message(ChannelId::new(channel_id), MessageId::new(message_id)))
             .await;
         let mut embed = match &original {
             Ok(message) => message
@@ -68,7 +72,10 @@ impl Notifier for AdapterGlue {
                 .and_then(|e| serde_json::to_value(e).ok())
                 .and_then(|v| v.as_object().cloned())
                 .unwrap_or_default(),
-            Err(_) => Map::new(),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, "Matcher: Original-Review-Nachricht nicht lesbar");
+                Map::new()
+            }
         };
         embed.insert("color".into(), json!(color));
         let mut fields = embed
@@ -80,18 +87,23 @@ impl Notifier for AdapterGlue {
         embed.insert("fields".into(), json!(fields));
 
         let body = json!({ "embeds": [embed], "components": [] });
-        if let Err(err) = self
+        match self
             .adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
         {
-            tracing::warn!(%err, message_id, "Matcher: Review-Finalisierung fehlgeschlagen");
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, "Matcher: Review-Finalisierung fehlgeschlagen");
+                false
+            }
         }
     }
 

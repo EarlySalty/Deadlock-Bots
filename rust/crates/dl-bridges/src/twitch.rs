@@ -69,6 +69,15 @@ const MSG_TRACKING_LOAD_FAILED: &str =
 /// Backoff der Start-Rehydrierung (der Twitch-Bot kann später hochkommen).
 const RESTORE_RETRY_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordProfileLinkOutcome {
+    Done,
+    NotFound,
+    Unauthorized,
+    Rejected { status: u16, detail: String },
+    Unknown { detail: String },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TwitchBridgeError {
     #[error("{0}")]
@@ -249,7 +258,6 @@ impl TwitchApiClient {
         Ok(entries.iter().filter(|e| e.is_object()).cloned().collect())
     }
 
-    /// Discord-Profil an einen Streamer hängen (Matcher: Auto-/Review-Link).
     pub async fn link_discord_profile(
         &self,
         login: &str,
@@ -268,6 +276,40 @@ impl TwitchApiClient {
             None,
         )
         .await
+    }
+
+    pub async fn link_discord_profile_checked(
+        &self,
+        login: &str,
+        discord_user_id: u64,
+        discord_display_name: &str,
+    ) -> DiscordProfileLinkOutcome {
+        let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
+        let payload = json!({
+            "discord_user_id": discord_user_id.to_string(),
+            "discord_display_name": discord_display_name,
+            "mark_member": true,
+        });
+        match post_internal_json(&self.http, &self.base_url, &self.token, &path, &payload).await {
+            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "ok") {
+                Ok(true) => DiscordProfileLinkOutcome::Done,
+                Ok(false) => DiscordProfileLinkOutcome::Unknown {
+                    detail: "ok=false in 2xx response".to_string(),
+                },
+                Err(detail) => DiscordProfileLinkOutcome::Unknown { detail },
+            },
+            TwitchWriteHttpResult::NotFound => DiscordProfileLinkOutcome::NotFound,
+            TwitchWriteHttpResult::Unauthorized => DiscordProfileLinkOutcome::Unauthorized,
+            TwitchWriteHttpResult::Rejected { status, detail } => {
+                DiscordProfileLinkOutcome::Rejected { status, detail }
+            }
+            TwitchWriteHttpResult::ServiceUnavailable => DiscordProfileLinkOutcome::Unknown {
+                detail: "HTTP 503".to_string(),
+            },
+            TwitchWriteHttpResult::Unknown { detail } => {
+                DiscordProfileLinkOutcome::Unknown { detail }
+            }
+        }
     }
 
     pub async fn active_announcements(&self) -> Result<Vec<Announcement>, TwitchBridgeError> {

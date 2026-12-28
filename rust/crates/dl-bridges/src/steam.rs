@@ -11,8 +11,8 @@ use std::time::Duration;
 use dl_central_db::kv;
 use dl_discord::interactions::{ChannelMessage, ModalField, ModalSpec};
 use dl_discord::{
-    BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, Dispatcher, InteractionHandler,
-    InteractionRouter, MemberEvent, ResponseMessageHook,
+    BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, Dispatcher, ImmediateDefer,
+    InteractionHandler, InteractionRouter, MemberEvent, ResponseMessageHook,
 };
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -63,12 +63,11 @@ pub const PANEL_CUSTOM_IDS: [&str; 8] = [
 /// im Steam-Bot-Repo; dort erkennt der Handler seine Aktionen am selben
 /// Präfix. Zwei Repos, eine Zeichenkette — wer sie hier ändert, muss sie dort
 /// mitändern, sonst laufen die Klicks ins Leere.
-pub const PLUS_CUSTOM_ID_PREFIX: &str = "steam_plus:";
+pub const PLUS_CUSTOM_ID_PREFIX: &str = dl_discord::STEAM_PLUS_PREFIX;
 
-/// custom_ids, die lokal das Freundescode-Modal öffnen statt zu forwarden.
 const FRIEND_CODE_MODAL_IDS: [&str; 2] = ["steam_link_panel:friend_code", "linkpanel_friend_code"];
 const RANKCHECK_IDS: [&str; 2] = ["steam_link_panel:rankcheck", "linkpanel_rank_check"];
-const FRIEND_CODE_MODAL_CUSTOM_ID: &str = "steam_bridge:friend_code_modal";
+const FRIEND_CODE_MODAL_CUSTOM_ID: &str = dl_discord::STEAM_FRIEND_CODE_MODAL_CUSTOM_ID;
 const FRIEND_CODE_SUBMIT_CUSTOM_ID: &str = "steam_link_panel:friend_code:submit";
 pub const STEAM_PANEL_KV_NS: &str = "steam_link_panel";
 pub const STEAM_PANEL_KV_KEY: &str = "panel_ref";
@@ -86,8 +85,23 @@ fn component_forward_timeout(custom_id: &str) -> Duration {
 
 const POSTED_IN_CHANNEL_MSG: &str = "✅ Antwort im Kanal gepostet.";
 
-const UNREACHABLE_MSG: &str =
-    "⚠️ Steam-Bot ist gerade nicht erreichbar. Bitte versuche es in wenigen Sekunden erneut.";
+const MSG_STEAM_UNREACHABLE: &str =
+    "Der Steam-Bot ist gerade nicht erreichbar. Es wurde nichts geändert. Bitte versuch es gleich noch einmal.";
+const MSG_STEAM_UNAUTHORIZED: &str =
+    "Die interne Anmeldung am Steam-Bot wurde abgelehnt. Bitte melde das einem Admin.";
+const MSG_STEAM_REJECTED: &str =
+    "Die Anfrage wurde vom Steam-Bot abgelehnt. Es wurde nichts geändert.";
+const MSG_STEAM_UNKNOWN: &str = "Ob die Aktion geklappt hat, ist nicht bekannt. Der Steam-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den aktuellen Stand, bevor du es noch einmal versuchst.";
+const MSG_STEAM_PANEL_REF_LOAD_FAILED: &str = "Die gespeicherte Panel-Referenz konnte gerade nicht geladen werden. Es wurde kein neues Panel gepostet. Bitte versuch es gleich noch einmal.";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SteamEventOutcome {
+    Ok(Value),
+    Unauthorized,
+    Rejected { status: u16 },
+    Unreachable { detail: String },
+    Unknown { detail: String },
+}
 
 /// Admin-Text-Kommandos (Prefix !), die an den Steam-Bot durchgereicht werden.
 const ADMIN_COMMANDS: [&str; 6] = [
@@ -131,13 +145,12 @@ impl SteamBotClient {
         })
     }
 
-    /// `POST {base}/events/discord` — `None` bei Nicht-200/Netzfehler (wie _post_event).
-    pub async fn post_event(
+    pub async fn post_event_outcome(
         &self,
         kind: &str,
         data: Map<String, Value>,
         timeout: Duration,
-    ) -> Option<Value> {
+    ) -> SteamEventOutcome {
         let url = format!("{}/events/discord", self.base_url);
         let mut payload = Map::new();
         payload.insert("kind".into(), json!(kind));
@@ -148,19 +161,65 @@ impl SteamBotClient {
             request = request.header("X-Internal-Token", token);
         }
         match request.send().await {
-            Ok(response) if response.status() == reqwest::StatusCode::OK => {
-                response.json::<Value>().await.ok()
-            }
             Ok(response) => {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                tracing::warn!(%url, %status, body = %body.chars().take(200).collect::<String>(),
-                    "steam-bridge: HTTP-Fehler");
-                None
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    tracing::error!(%url, %status, "steam-bridge: interne Anmeldung abgelehnt");
+                    return SteamEventOutcome::Unauthorized;
+                }
+                if status.is_client_error() {
+                    let body = response.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        %url,
+                        %status,
+                        body = %body.chars().take(200).collect::<String>(),
+                        "steam-bridge: Anfrage vom Steam-Bot abgelehnt"
+                    );
+                    return SteamEventOutcome::Rejected {
+                        status: status.as_u16(),
+                    };
+                }
+                if status != reqwest::StatusCode::OK {
+                    let body = response.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        %url,
+                        %status,
+                        body = %body.chars().take(200).collect::<String>(),
+                        "steam-bridge: unerwarteter HTTP-Status vom Steam-Bot"
+                    );
+                    return SteamEventOutcome::Unknown {
+                        detail: format!("HTTP {}", status.as_u16()),
+                    };
+                }
+                match response.json::<Value>().await {
+                    Ok(value) if value.is_object() => SteamEventOutcome::Ok(value),
+                    Ok(_) => {
+                        tracing::warn!(%url, "steam-bridge: unerwartetes JSON-Format vom Steam-Bot");
+                        SteamEventOutcome::Unknown {
+                            detail: "unexpected json root".to_string(),
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(%url, %err, "steam-bridge: Antwort-JSON nicht lesbar");
+                        SteamEventOutcome::Unknown {
+                            detail: err.to_string(),
+                        }
+                    }
+                }
+            }
+            Err(err) if err.is_connect() && !err.is_timeout() => {
+                tracing::warn!(%url, %err, "steam-bridge: Steam-Bot nicht erreichbar");
+                SteamEventOutcome::Unreachable {
+                    detail: err.to_string(),
+                }
             }
             Err(err) => {
-                tracing::warn!(%url, %err, "steam-bridge: Verbindungsfehler zum steam-bot");
-                None
+                tracing::warn!(%url, %err, "steam-bridge: Antwort vom Steam-Bot ausgeblieben");
+                SteamEventOutcome::Unknown {
+                    detail: err.to_string(),
+                }
             }
         }
     }
@@ -168,7 +227,9 @@ impl SteamBotClient {
     pub async fn post_voice_return(&self, user_id: u64) {
         let mut data = Map::new();
         data.insert("voice_return".into(), json!({ "user_id": user_id }));
-        let _ = self.post_event("voice_return", data, DEFAULT_TIMEOUT).await;
+        let _ = self
+            .post_event_outcome("voice_return", data, DEFAULT_TIMEOUT)
+            .await;
     }
 
     fn interaction_payload(interaction: &BridgeInteraction, custom_id: &str) -> Map<String, Value> {
@@ -221,8 +282,6 @@ impl SteamBotClient {
         data
     }
 
-    /// Nutzt denselben Slash-Event wie `/invite`. Der Aufrufer ist der Bot;
-    /// Audit und Dispatch-Schutz bleiben im vorhandenen Steam-Handler.
     pub async fn invite_from_bot(
         &self,
         bot_id: u64,
@@ -238,23 +297,27 @@ impl SteamBotClient {
             ("user".into(), json!(target_id)),
         ]);
         let payload = Self::slash_event_payload(bot_id, guild_id, "invite", Some(options));
-        self.post_event(
-            "slash_command",
-            payload,
-            Duration::from_secs(INVITE_FORWARD_TIMEOUT_SECS),
-        )
-        .await
-        .and_then(|value| {
-            value
+        match self
+            .post_event_outcome(
+                "slash_command",
+                payload,
+                Duration::from_secs(INVITE_FORWARD_TIMEOUT_SECS),
+            )
+            .await
+        {
+            SteamEventOutcome::Ok(value) => value
                 .get("reply_text")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-        })
-        .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| "Der Invite-Event hat keine Antwort geliefert".into())
+                .filter(|text| !text.trim().is_empty())
+                .ok_or_else(|| MSG_STEAM_UNKNOWN.to_string()),
+            SteamEventOutcome::Unreachable { .. } => Err(MSG_STEAM_UNREACHABLE.to_string()),
+            SteamEventOutcome::Unauthorized => Err(MSG_STEAM_UNAUTHORIZED.to_string()),
+            SteamEventOutcome::Rejected { .. } => Err(MSG_STEAM_REJECTED.to_string()),
+            SteamEventOutcome::Unknown { .. } => Err(MSG_STEAM_UNKNOWN.to_string()),
+        }
     }
 
-    /// Frische Einmal-Login-URL — öffentlicher Helfer (voice_nudge nutzt ihn).
     pub async fn fetch_steam_link_url(&self, user_id: u64) -> Option<String> {
         let mut inner = Map::new();
         inner.insert("custom_id".into(), json!("steam_link_panel:open"));
@@ -263,9 +326,12 @@ impl SteamBotClient {
         inner.insert("channel_id".into(), json!(0));
         let mut data = Map::new();
         data.insert("interaction".into(), Value::Object(inner));
-        let result = self
-            .post_event("interaction", data, DEFAULT_TIMEOUT)
-            .await?;
+        let SteamEventOutcome::Ok(result) = self
+            .post_event_outcome("interaction", data, DEFAULT_TIMEOUT)
+            .await
+        else {
+            return None;
+        };
         result
             .get("link_button")
             .and_then(|b| b.get("url"))
@@ -275,12 +341,21 @@ impl SteamBotClient {
     }
 }
 
-// ── Antwort-Rendering ──────────────────────────────────────────────────────
-
-/// Rust-Steam-Bot-Antwort → BridgeReply (wie _render_response).
-fn render(result: Option<Value>) -> BridgeReply {
-    let Some(result) = result else {
-        return BridgeReply::ephemeral_text(UNREACHABLE_MSG);
+fn render(outcome: SteamEventOutcome) -> BridgeReply {
+    let result = match outcome {
+        SteamEventOutcome::Ok(result) => result,
+        SteamEventOutcome::Unreachable { .. } => {
+            return BridgeReply::ephemeral_text(MSG_STEAM_UNREACHABLE);
+        }
+        SteamEventOutcome::Unauthorized => {
+            return BridgeReply::ephemeral_text(MSG_STEAM_UNAUTHORIZED);
+        }
+        SteamEventOutcome::Rejected { .. } => {
+            return BridgeReply::ephemeral_text(MSG_STEAM_REJECTED);
+        }
+        SteamEventOutcome::Unknown { .. } => {
+            return BridgeReply::ephemeral_text(MSG_STEAM_UNKNOWN);
+        }
     };
 
     let ephemeral = result
@@ -317,6 +392,10 @@ fn render(result: Option<Value>) -> BridgeReply {
             ephemeral: true,
             ..BridgeReply::default()
         };
+    }
+
+    if content.is_none() && embeds.is_empty() && components.is_none() {
+        return BridgeReply::ephemeral_text(MSG_STEAM_UNKNOWN);
     }
 
     BridgeReply {
@@ -418,13 +497,12 @@ impl InteractionHandler for ForwardComponent {
         let timeout = component_forward_timeout(&interaction.custom_id);
         let result = self
             .client
-            .post_event("interaction", payload, timeout)
+            .post_event_outcome("interaction", payload, timeout)
             .await;
         render(result)
     }
 }
 
-/// Modal-Submit des Freundescodes → forward als friend_code:submit.
 struct FriendCodeSubmit {
     client: Arc<SteamBotClient>,
 }
@@ -444,18 +522,15 @@ impl InteractionHandler for FriendCodeSubmit {
             SteamBotClient::interaction_payload(&with_value, FRIEND_CODE_SUBMIT_CUSTOM_ID);
         let result = self
             .client
-            .post_event("interaction", payload, DEFAULT_TIMEOUT)
+            .post_event_outcome("interaction", payload, DEFAULT_TIMEOUT)
             .await;
         render(result)
     }
 }
 
-/// Generischer Slash-Command-Forwarder.
 struct ForwardSlash {
     client: Arc<SteamBotClient>,
-    /// Wire-Name auf der Rust-Steam-Bot-Seite (z. B. "steam_links").
     wire_name: &'static str,
-    /// Optionen, die 1:1 aus der Interaction übernommen werden.
     passthrough_options: &'static [&'static str],
     timeout: Duration,
 }
@@ -474,7 +549,7 @@ impl InteractionHandler for ForwardSlash {
         let payload = SteamBotClient::slash_payload(&interaction, self.wire_name, Some(options));
         let result = self
             .client
-            .post_event("slash_command", payload, self.timeout)
+            .post_event_outcome("slash_command", payload, self.timeout)
             .await;
         render(result)
     }
@@ -496,18 +571,28 @@ impl SteamPanelStore {
         Self { pool }
     }
 
-    async fn get(&self) -> Option<SteamPanelRef> {
-        let raw = kv::get(&self.pool, STEAM_PANEL_KV_NS, STEAM_PANEL_KV_KEY)
+    async fn get(&self) -> Result<Option<SteamPanelRef>, String> {
+        let Some(raw) = kv::get(&self.pool, STEAM_PANEL_KV_NS, STEAM_PANEL_KV_KEY)
             .await
-            .ok()
-            .flatten()?;
-        let value = serde_json::from_str::<Value>(&raw).ok()?;
-        let channel_id = value.get("channel_id").and_then(Value::as_u64)?;
-        let message_id = value.get("message_id").and_then(Value::as_u64)?;
-        (channel_id > 0 && message_id > 0).then_some(SteamPanelRef {
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        let value = serde_json::from_str::<Value>(&raw).map_err(|err| err.to_string())?;
+        let channel_id = value
+            .get("channel_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "invalid panel channel_id".to_string())?;
+        let message_id = value
+            .get("message_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "invalid panel message_id".to_string())?;
+        Ok(Some(SteamPanelRef {
             channel_id,
             message_id,
-        })
+        }))
     }
 
     async fn set(&self, channel_id: u64, message_id: u64) {
@@ -546,7 +631,7 @@ async fn fetch_panel_result(
     wire_name: &str,
     user_id: u64,
     guild_id: u64,
-) -> Option<Value> {
+) -> SteamEventOutcome {
     let interaction = BridgeInteraction {
         user_id,
         guild_id,
@@ -554,11 +639,10 @@ async fn fetch_panel_result(
     };
     let payload = SteamBotClient::slash_payload(&interaction, wire_name, None);
     client
-        .post_event("slash_command", payload, DEFAULT_TIMEOUT)
+        .post_event_outcome("slash_command", payload, DEFAULT_TIMEOUT)
         .await
 }
 
-/// checkrank: Discord-User-Option → target_user_id + target_mention.
 struct CheckRank {
     client: Arc<SteamBotClient>,
 }
@@ -577,14 +661,12 @@ impl InteractionHandler for CheckRank {
         let payload = SteamBotClient::slash_payload(&interaction, "checkrank", Some(options));
         let result = self
             .client
-            .post_event("slash_command", payload, Duration::from_secs(120))
+            .post_event_outcome("slash_command", payload, Duration::from_secs(120))
             .await;
         render(result)
     }
 }
 
-/// publish_*: Rust liefert das Embed, wir posten das Panel ÖFFENTLICH in den
-/// Kanal (mit persistenten Buttons) und bestätigen ephemeral.
 struct PublishPanel {
     client: Arc<SteamBotClient>,
     wire_name: &'static str,
@@ -596,17 +678,16 @@ struct PublishPanel {
 #[async_trait::async_trait]
 impl InteractionHandler for PublishPanel {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
-        let Some(result) = fetch_panel_result(
+        let result = match fetch_panel_result(
             &self.client,
             self.wire_name,
             interaction.user_id,
             interaction.guild_id,
         )
         .await
-        else {
-            return BridgeReply::ephemeral_text(
-                "⚠️ Steam-Bot ist gerade nicht erreichbar. Bitte erneut versuchen.",
-            );
+        {
+            SteamEventOutcome::Ok(result) => result,
+            other => return render(other),
         };
         let target_channel_id = interaction
             .options
@@ -624,7 +705,17 @@ impl InteractionHandler for PublishPanel {
             })
             .filter(|id| *id > 0);
         let stored_ref = match &self.panel_store {
-            Some(store) if self.wire_name == "publish_steam_panel" => store.get().await,
+            Some(store)
+                if explicit_message_id.is_none() && self.wire_name == "publish_steam_panel" =>
+            {
+                match store.get().await {
+                    Ok(panel_ref) => panel_ref,
+                    Err(err) => {
+                        tracing::warn!(%err, "Steam-Panel-Referenz konnte nicht geladen werden");
+                        return BridgeReply::ephemeral_text(MSG_STEAM_PANEL_REF_LOAD_FAILED);
+                    }
+                }
+            }
             _ => None,
         };
         let edit_message_id = explicit_message_id.or_else(|| {
@@ -650,6 +741,9 @@ impl InteractionHandler for PublishPanel {
             .and_then(Value::as_object)
             .map(|e| vec![Value::Object(e.clone())])
             .unwrap_or_default();
+        if content.is_none() && embeds.is_empty() {
+            return BridgeReply::ephemeral_text(MSG_STEAM_UNKNOWN);
+        }
         BridgeReply {
             channel_message: Some(ChannelMessage {
                 target_channel_id: Some(target_channel_id),
@@ -731,16 +825,16 @@ fn register_inner(
             })
         };
 
-    // Öffentliche Commands
-    router.on_command(
+    router.on_command_with_defer(
         "account_verknüpfen",
         spec(json!({
             "name": "account_verknüpfen",
             "description": "Zeigt den Steam-OpenID-Link zur Account-Verknüpfung.",
         })),
+        ImmediateDefer::Ephemeral,
         forward_slash("account_verknüpfen", &[], 15),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "steam_rank",
         spec(json!({
             "name": "steam_rank",
@@ -751,9 +845,10 @@ fn register_inner(
                 "required": false,
             }],
         })),
+        ImmediateDefer::Ephemeral,
         forward_slash("steam_rank", &["target"], 60),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "checkrank",
         spec(json!({
             "name": "checkrank",
@@ -764,12 +859,12 @@ fn register_inner(
                 "required": false,
             }],
         })),
+        ImmediateDefer::Ephemeral,
         Arc::new(CheckRank {
             client: client.clone(),
         }),
     );
 
-    // steam-Gruppe
     let steam_group = json!({
         "name": "steam",
         "description": "Steam-Links verwalten",
@@ -791,28 +886,32 @@ fn register_inner(
                 "description": "SteamID64, Vanity oder steamcommunity-Link", "required": true }] },
         ],
     });
-    router.on_command(
+    router.on_command_with_defer(
         "steam links",
         spec(steam_group.clone()),
+        ImmediateDefer::Ephemeral,
         forward_slash("steam_links", &[], 15),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "steam whoami",
         spec(steam_group.clone()),
+        ImmediateDefer::Ephemeral,
         forward_slash("steam_whoami", &["steam"], 15),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "steam setprimary",
         spec(steam_group.clone()),
+        ImmediateDefer::Ephemeral,
         forward_slash("steam_setprimary", &["steam", "name"], 15),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "steam unlink",
         spec(steam_group),
+        ImmediateDefer::Ephemeral,
         forward_slash("steam_unlink", &["steam"], 15),
     );
 
-    router.on_command(
+    router.on_command_with_defer(
         "invite",
         spec(json!({
             "name": "invite",
@@ -822,9 +921,9 @@ fn register_inner(
                 {"type": 6, "name": "user", "description": "Das Discord-Mitglied, das den Playtest bekommt", "required": true}
             ],
         })),
+        ImmediateDefer::Ephemeral,
         forward_slash("invite", &["freundescode", "user"], INVITE_FORWARD_TIMEOUT_SECS),
     );
-    // Admin-Commands (default_member_permissions: 32 = Manage Guild, 8 = Administrator)
     for (name, description) in [
         (
             "steam_rank_sync",
@@ -839,13 +938,14 @@ fn register_inner(
             "(Admin) Synchronisiert die Steam-Freundesliste + Verified-Rollen.",
         ),
     ] {
-        router.on_command(
+        router.on_command_with_defer(
             name,
             spec(json!({
                 "name": name,
                 "description": description,
                 "default_member_permissions": "8",
             })),
+            ImmediateDefer::Ephemeral,
             match name {
                 "steam_rank_sync" => forward_slash("steam_rank_sync", &[], 180),
                 "subrank_sync" => forward_slash("subrank_sync", &[], 180),
@@ -853,7 +953,7 @@ fn register_inner(
             },
         );
     }
-    router.on_command(
+    router.on_command_with_defer(
         "publish_steam_panel",
         spec(json!({
             "name": "publish_steam_panel",
@@ -866,6 +966,7 @@ fn register_inner(
                 "required": false
             }],
         })),
+        ImmediateDefer::Ephemeral,
         Arc::new(PublishPanel {
             client,
             wire_name: "publish_steam_panel",
@@ -884,10 +985,17 @@ pub fn spawn_panel_restore(
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
         let store = SteamPanelStore::new(pool);
-        let Some(panel_ref) = store.get().await else {
-            return;
+        let panel_ref = match store.get().await {
+            Ok(Some(panel_ref)) => panel_ref,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, "Steam-Panel-Referenz konnte beim Start nicht geladen werden");
+                return;
+            }
         };
-        let Some(result) = fetch_panel_result(&client, "publish_steam_panel", 0, 0).await else {
+        let SteamEventOutcome::Ok(result) =
+            fetch_panel_result(&client, "publish_steam_panel", 0, 0).await
+        else {
             return;
         };
         let Some(embed) = result
@@ -943,7 +1051,7 @@ pub fn spawn_member_remove_listener(
                     let mut data = Map::new();
                     data.insert("member_remove".into(), Value::Object(inner));
                     let _ = client
-                        .post_event("member_remove", data, DEFAULT_TIMEOUT)
+                        .post_event_outcome("member_remove", data, DEFAULT_TIMEOUT)
                         .await;
                 }
                 Ok(MemberEvent::Join { .. })
@@ -999,14 +1107,20 @@ pub fn spawn_admin_command_listener(
             data.insert("admin_command".into(), Value::Object(inner));
 
             let result = client
-                .post_event("admin_command", data, DEFAULT_TIMEOUT)
+                .post_event_outcome("admin_command", data, DEFAULT_TIMEOUT)
                 .await;
             let (content, embeds) = match &result {
-                None => (
-                    Some("⚠️ Steam-Bot ist gerade nicht erreichbar.".to_string()),
-                    vec![],
-                ),
-                Some(result) => (
+                SteamEventOutcome::Unreachable { .. } => {
+                    (Some(MSG_STEAM_UNREACHABLE.to_string()), vec![])
+                }
+                SteamEventOutcome::Unauthorized => {
+                    (Some(MSG_STEAM_UNAUTHORIZED.to_string()), vec![])
+                }
+                SteamEventOutcome::Rejected { .. } => {
+                    (Some(MSG_STEAM_REJECTED.to_string()), vec![])
+                }
+                SteamEventOutcome::Unknown { .. } => (Some(MSG_STEAM_UNKNOWN.to_string()), vec![]),
+                SteamEventOutcome::Ok(result) => (
                     result
                         .get("reply_text")
                         .and_then(Value::as_str)
@@ -1037,7 +1151,7 @@ mod tests {
 
     #[test]
     fn post_in_channel_reply_goes_to_channel_with_ephemeral_confirmation() {
-        let reply = render(Some(json!({
+        let reply = render(SteamEventOutcome::Ok(json!({
             "reply_text": "<@1> abgelehnt",
             "ephemeral": true,
             "post_in_channel": true
@@ -1097,11 +1211,11 @@ mod tests {
             client
                 .invite_from_bot(99, 7, "123456789", 42)
                 .await
-                .unwrap(),
+                .expect("invite response"),
             response
         );
         assert_eq!(
-            received.lock().unwrap().as_slice(),
+            received.lock().expect("received lock").as_slice(),
             &[json!({
                 "kind": "slash_command",
                 "interaction": {
@@ -1111,7 +1225,7 @@ mod tests {
             })]
         );
         assert!(client.invite_from_bot(0, 7, "123456789", 42).await.is_err());
-        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(received.lock().expect("received lock").len(), 1);
         server.abort();
     }
 
@@ -1576,5 +1690,416 @@ mod tests {
             component_forward_timeout("steam_link_panel:open"),
             DEFAULT_TIMEOUT
         );
+    }
+
+    #[test]
+    fn panel_ids_are_partitioned_into_modal_and_deferred() {
+        for id in PANEL_CUSTOM_IDS {
+            let is_modal = FRIEND_CODE_MODAL_IDS.contains(&id);
+            let is_deferred = dl_discord::STEAM_DEFERRED_COMPONENT_IDS.contains(&id);
+            assert_ne!(is_modal, is_deferred, "{id}");
+        }
+    }
+
+    #[test]
+    fn all_steam_slash_commands_request_ephemeral_immediate_defer() {
+        let mut router = InteractionRouter::new();
+        register(&mut router, SteamBotClient::new("http://127.0.0.1:9", None));
+        for name in [
+            "account_verknüpfen",
+            "steam_rank",
+            "checkrank",
+            "steam links",
+            "steam whoami",
+            "steam setprimary",
+            "steam unlink",
+            "invite",
+            "steam_rank_sync",
+            "subrank_sync",
+            "sync_steam_friends",
+            "publish_steam_panel",
+        ] {
+            assert_eq!(
+                router.command_immediate_defer(name),
+                ImmediateDefer::Ephemeral,
+                "{name}"
+            );
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct DiscordCall {
+        path: String,
+        body: Value,
+    }
+
+    async fn mock_discord_api() -> (
+        Arc<dl_discord::DiscordAdapter>,
+        Arc<Mutex<Vec<DiscordCall>>>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let calls: Arc<Mutex<Vec<DiscordCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_clone = calls.clone();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_clone = notify.clone();
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls_clone.clone();
+                let notify = notify_clone.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    calls.lock().expect("calls lock").push(DiscordCall {
+                        path: path.clone(),
+                        body: parsed,
+                    });
+                    notify.notify_waiters();
+                    if path.contains("/callback") {
+                        (axum::http::StatusCode::NO_CONTENT, String::new())
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "id": "9001",
+                                "channel_id": "42",
+                                "author": {
+                                    "id": "1",
+                                    "username": "bot",
+                                    "discriminator": "0000"
+                                },
+                                "content": "",
+                                "timestamp": "2026-12-28T00:00:00Z",
+                                "tts": false,
+                                "mention_everyone": false,
+                                "mentions": [],
+                                "mention_roles": [],
+                                "attachments": [],
+                                "embeds": [],
+                                "pinned": false,
+                                "type": 0
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let adapter = dl_discord::DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        (adapter, calls, notify, server)
+    }
+
+    fn steam_component_interaction(custom_id: &str) -> serenity::all::Interaction {
+        serde_json::from_value(json!({
+            "id": "2010",
+            "application_id": "1",
+            "type": 3,
+            "data": { "custom_id": custom_id, "component_type": 2 },
+            "guild_id": "7",
+            "channel_id": "42",
+            "message": {
+                "id": "888",
+                "channel_id": "42",
+                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                "content": "",
+                "timestamp": "2026-12-28T00:00:00Z",
+                "tts": false,
+                "mention_everyone": false,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            },
+            "member": {
+                "user": { "id": "42", "username": "Nani", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "permissions": "8"
+            },
+            "token": "tok-steam",
+            "version": 1
+        }))
+        .expect("component interaction")
+    }
+
+    fn steam_modal_interaction(code: &str) -> serenity::all::Interaction {
+        serde_json::from_value(json!({
+            "id": "2011",
+            "application_id": "1",
+            "type": 5,
+            "data": {
+                "custom_id": FRIEND_CODE_MODAL_CUSTOM_ID,
+                "components": [{
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "friend_code",
+                        "value": code
+                    }]
+                }]
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "member": {
+                "user": { "id": "42", "username": "Nani", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "permissions": "8"
+            },
+            "token": "tok-steam-modal",
+            "version": 1
+        }))
+        .expect("modal interaction")
+    }
+
+    fn steam_command_interaction(name: &str, options: Value) -> serenity::all::Interaction {
+        serde_json::from_value(json!({
+            "id": "2012",
+            "application_id": "1",
+            "type": 2,
+            "data": {
+                "id": "3001",
+                "name": name,
+                "type": 1,
+                "options": options
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "member": {
+                "user": { "id": "42", "username": "Nani", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "permissions": "8"
+            },
+            "token": "tok-steam-cmd",
+            "version": 1
+        }))
+        .expect("command interaction")
+    }
+
+    #[tokio::test]
+    async fn friend_code_buttons_open_modal_without_defer_through_dispatcher() {
+        for custom_id in FRIEND_CODE_MODAL_IDS {
+            let (adapter, calls, _notify, discord_server) = mock_discord_api().await;
+            let mut router = InteractionRouter::new();
+            register(&mut router, SteamBotClient::new("http://127.0.0.1:9", None));
+            let router = Arc::new(router);
+
+            dl_discord::dispatch::dispatch(
+                &adapter,
+                &router,
+                &steam_component_interaction(custom_id),
+            )
+            .await;
+
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1, "{custom_id}");
+            assert!(recorded[0].path.contains("/callback"), "{custom_id}");
+            assert_eq!(recorded[0].body["type"], 9, "{custom_id}");
+            assert_eq!(
+                recorded[0].body["data"]["custom_id"], FRIEND_CODE_MODAL_CUSTOM_ID,
+                "{custom_id}"
+            );
+            discord_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn steam_button_modal_and_slash_defer_before_slow_steam_bot_through_dispatcher() {
+        let release_steam = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/events/discord",
+            axum::routing::post({
+                let release_steam = release_steam.clone();
+                move || {
+                    let release_steam = release_steam.clone();
+                    async move {
+                        release_steam.notified().await;
+                        axum::Json(json!({ "reply_text": "Antwort", "ephemeral": true }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind steam mock");
+        let steam_addr = listener.local_addr().expect("addr");
+        let steam_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cases = vec![
+            (
+                "button:open",
+                steam_component_interaction("steam_link_panel:open"),
+            ),
+            (
+                "button:plus",
+                steam_component_interaction("steam_plus:slot_add:76561198000000001"),
+            ),
+            ("modal:friend_code", steam_modal_interaction("123456789")),
+            (
+                "slash:checkrank",
+                steam_command_interaction("checkrank", json!([])),
+            ),
+            (
+                "slash:steam_links",
+                steam_command_interaction(
+                    "steam",
+                    json!([{ "name": "links", "type": 1, "options": [] }]),
+                ),
+            ),
+        ];
+
+        for (label, interaction) in cases {
+            let (adapter, calls, notify, discord_server) = mock_discord_api().await;
+            let mut router = InteractionRouter::new();
+            register(
+                &mut router,
+                SteamBotClient::new(format!("http://{steam_addr}"), None),
+            );
+            let router = Arc::new(router);
+
+            let task = tokio::spawn({
+                let adapter = adapter.clone();
+                let router = router.clone();
+                async move {
+                    dl_discord::dispatch::dispatch(&adapter, &router, &interaction).await;
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !calls.lock().expect("lock").is_empty() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("immediate defer before steam responds");
+
+            {
+                let recorded = calls.lock().expect("lock");
+                assert_eq!(recorded.len(), 1, "{label}");
+                assert_eq!(recorded[0].body["type"], 5, "{label}");
+                assert_eq!(recorded[0].body["data"]["flags"], 64, "{label}");
+            }
+
+            release_steam.notify_one();
+            task.await.expect("dispatch task");
+
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2, "{label}");
+            assert!(recorded[1].path.contains("/webhooks/"), "{label}");
+            assert_eq!(recorded[1].body["content"], "Antwort", "{label}");
+            assert_eq!(recorded[1].body["flags"], 64, "{label}");
+            discord_server.abort();
+        }
+        steam_server.abort();
+    }
+
+    #[tokio::test]
+    async fn steam_outcomes_distinguish_unauthorized_rejected_and_unknown() {
+        for (status, body, expected) in [
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "invalid token".to_string(),
+                MSG_STEAM_UNAUTHORIZED,
+            ),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                "raw bad request detail".to_string(),
+                MSG_STEAM_REJECTED,
+            ),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal panic".to_string(),
+                MSG_STEAM_UNKNOWN,
+            ),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "gateway error".to_string(),
+                MSG_STEAM_UNKNOWN,
+            ),
+            (
+                axum::http::StatusCode::OK,
+                "not-json".to_string(),
+                MSG_STEAM_UNKNOWN,
+            ),
+            (
+                axum::http::StatusCode::OK,
+                "{}".to_string(),
+                MSG_STEAM_UNKNOWN,
+            ),
+        ] {
+            let app = axum::Router::new().route(
+                "/events/discord",
+                axum::routing::post(move || {
+                    let body = body.clone();
+                    async move { (status, body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let client = SteamBotClient::new(format!("http://{addr}"), None);
+            let handler = ForwardComponent { client };
+            let reply = handler.handle(interaction("steam_link_panel:open")).await;
+            assert!(reply.ephemeral, "status={status}");
+            let content = reply.content.expect("content");
+            assert_eq!(content, expected, "status={status}");
+            assert!(!content.contains("raw"));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn steam_timeout_after_send_reports_unknown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled steam");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let client = SteamBotClient::new(format!("http://{addr}"), None);
+        let outcome = client
+            .post_event_outcome("interaction", Map::new(), Duration::from_millis(80))
+            .await;
+        assert!(matches!(outcome, SteamEventOutcome::Unknown { .. }));
+        let reply = render(outcome);
+        assert_eq!(reply.content.as_deref(), Some(MSG_STEAM_UNKNOWN));
+        assert!(reply.ephemeral);
+        server.abort();
     }
 }
