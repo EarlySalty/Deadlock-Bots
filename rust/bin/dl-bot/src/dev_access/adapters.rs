@@ -51,7 +51,7 @@ fn rate_limited() -> ApiError {
 
 fn transport_error(err: reqwest::Error) -> ApiError {
     tracing::warn!(err = %err.without_url(), "dev_access_http_transport_failed");
-    ApiError::Failed("Dienst nicht erreichbar, bitte später erneut versuchen".into())
+    ApiError::Failed("Dienst hat nicht geantwortet, bitte später erneut versuchen".into())
 }
 
 fn invite_error(err: reqwest::Error) -> ApiError {
