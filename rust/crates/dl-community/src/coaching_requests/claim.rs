@@ -270,7 +270,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
         let cycle = match self
@@ -494,7 +494,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let session = match self.active_session(request_id_i32).await {
             Ok(Some(session)) => session,
@@ -666,7 +666,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let session = match self.active_session(request_id_i32).await {
             Ok(Some(session)) => session,

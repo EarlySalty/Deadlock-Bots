@@ -2875,7 +2875,7 @@ impl InteractionHandler for CoachingHandler {
                 Ok(user_id) => user_id,
                 Err(err) => {
                     tracing::warn!(%err, user_id = interaction.user_id, "Ungültige User-ID bei /coaching-status");
-                    return BridgeReply::ephemeral_text("❌ User-ID ungültig.");
+                    return BridgeReply::ephemeral_text("❌ Die Nutzer-ID ist ungültig.");
                 }
             };
             let status = match sqlx::query_scalar!(
@@ -2913,7 +2913,10 @@ impl InteractionHandler for CoachingHandler {
                 Some("active") => "🎮 Deine Coaching-Session läuft gerade.".to_string(),
                 Some("completed") => "✅ Deine letzte Session ist abgeschlossen.".to_string(),
                 Some("cancelled") => "❌ Deine Anfrage wurde abgebrochen.".to_string(),
-                Some(other) => format!("Status: {other}"),
+                Some(other) => {
+                    tracing::warn!(status = other, "Unbekannter Status einer Coaching-Anfrage");
+                    "Den Stand deiner Anfrage kann ich gerade nicht anzeigen. Frag bitte im Coaching-Channel nach.".to_string()
+                }
             };
             return BridgeReply::ephemeral_text(msg);
         }
@@ -2930,21 +2933,21 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_claim_") {
             let Ok(request_id) = rest.parse::<i64>() else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             return c.claim_handoff(request_id, interaction.user_id).await;
         }
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_handoff_notime_") {
             let Ok(request_id) = rest.parse::<i64>() else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             return c.decline_handoff(request_id, interaction.user_id).await;
         }
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_notime_") {
             let Ok(request_id) = rest.parse::<i64>() else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             match c.interaction_is_coach(&interaction).await {
                 Ok(true) => {}
@@ -2970,7 +2973,9 @@ impl InteractionHandler for CoachingHandler {
             };
             let (_, status, assigned, _, _, _) = match c.load_request(request_id).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return BridgeReply::ephemeral_text("❌ Request nicht gefunden."),
+                Ok(None) => {
+                    return BridgeReply::ephemeral_text("❌ Diese Anfrage wurde nicht gefunden.")
+                }
                 Err(err) => {
                     tracing::warn!(%err, request_id, "Coaching-Anfrage konnte nicht geladen werden");
                     return BridgeReply::ephemeral_text(
@@ -3064,7 +3069,7 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_claim_") {
             let Ok(request_id) = rest.parse::<i64>() else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             match c.interaction_is_coach(&interaction).await {
                 Ok(true) => {}
@@ -3103,7 +3108,9 @@ impl InteractionHandler for CoachingHandler {
                 .await
             {
                 Ok(Some(row)) => row,
-                Ok(None) => return BridgeReply::ephemeral_text("❌ Request nicht gefunden."),
+                Ok(None) => {
+                    return BridgeReply::ephemeral_text("❌ Diese Anfrage wurde nicht gefunden.")
+                }
                 Err(err) => {
                     tracing::warn!(%err, request_id, "Coaching-Anfrage konnte nicht geladen werden");
                     return BridgeReply::ephemeral_text(
@@ -3135,11 +3142,13 @@ impl InteractionHandler for CoachingHandler {
                 .await;
             let request_id_i32 = match i64_to_i32(request_id, "request_id") {
                 Ok(value) => value,
-                Err(_) => return BridgeReply::ephemeral_text("❌ Request-ID ungültig."),
+                Err(_) => {
+                    return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
+                }
             };
             let uid = match u64_to_i64(request.user_id, "request.user_id") {
                 Ok(value) => value,
-                Err(_) => return BridgeReply::ephemeral_text("❌ User-ID ungültig."),
+                Err(_) => return BridgeReply::ephemeral_text("❌ Die Nutzer-ID ist ungültig."),
             };
             let channel_id = match u64_to_i64(interaction.channel_id, "interaction.channel_id") {
                 Ok(value) => value,
@@ -3276,7 +3285,7 @@ impl InteractionHandler for CoachingHandler {
                     {
                         ""
                     } else {
-                        " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
+                        " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
                     }
                 }
                 Ok(false) => {
@@ -3336,11 +3345,13 @@ impl InteractionHandler for CoachingHandler {
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coaching_complete_") {
             let Ok(request_id) = rest.parse::<i64>() else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             let request_id_i32 = match i64_to_i32(request_id, "request_id") {
                 Ok(value) => value,
-                Err(_) => return BridgeReply::ephemeral_text("❌ Request-ID ungültig."),
+                Err(_) => {
+                    return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
+                }
             };
             let row = match sqlx::query(&format!(
                 r#"
@@ -3524,11 +3535,13 @@ impl InteractionHandler for CoachingHandler {
         if let Some(rest) = interaction.custom_id.strip_prefix("coach_release_") {
             let Some(request_id) = rest.split('_').next().and_then(|r| r.parse::<i64>().ok())
             else {
-                return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+                return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
             let (_, status, assigned, _, _, _) = match c.load_request(request_id).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return BridgeReply::ephemeral_text("❌ Request nicht gefunden."),
+                Ok(None) => {
+                    return BridgeReply::ephemeral_text("❌ Diese Anfrage wurde nicht gefunden.")
+                }
                 Err(err) => {
                     tracing::warn!(%err, request_id, "Coaching-Anfrage für Freigabe nicht lesbar");
                     return BridgeReply::ephemeral_text(
@@ -3576,14 +3589,14 @@ impl InteractionHandler for CoachingHandler {
             match c.open_request_to_all(request_id, "manual").await {
                 Ok(OpenToAllOutcome::Opened { card_updated: true }) => {
                     return BridgeReply::ephemeral_text(
-                        "✅ Coaching freigegeben – jetzt für alle Coaches offen.",
+                        "✅ Coaching freigegeben, jetzt für alle Coaches offen.",
                     );
                 }
                 Ok(OpenToAllOutcome::Opened {
                     card_updated: false,
                 }) => {
                     return BridgeReply::ephemeral_text(
-                        "✅ Coaching freigegeben – jetzt für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
+                        "✅ Coaching freigegeben, jetzt für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
                     );
                 }
                 Ok(OpenToAllOutcome::NotOpen) => {
@@ -3673,7 +3686,9 @@ impl InteractionHandler for CoachingHandler {
             }
             let request_id_i32 = match i64_to_i32(request_id, "request_id") {
                 Ok(value) => value,
-                Err(_) => return BridgeReply::ephemeral_text("❌ Request-ID ungültig."),
+                Err(_) => {
+                    return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
+                }
             };
             let now_dt = c.now();
             let cancel_result: Result<bool, DbWriteError> = async {
@@ -7312,7 +7327,7 @@ mod pg_tests {
         assert_eq!(
             card_failed.content.as_deref(),
             Some(
-                "✅ Coaching freigegeben – jetzt für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden."
+                "✅ Coaching freigegeben, jetzt für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden."
             )
         );
 
