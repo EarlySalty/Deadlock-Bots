@@ -35,3 +35,14 @@ The Codex image tool answers 403 for every prompt since 2026-12-28, so Gemini pa
 The onboarding options "Streams" (role 1522384962207088773) and "Spielersuche" (role 1411798947936342097) promise a ping. Checked live: neither role is mentioned in the newest 100 messages of deadlock-streamer (1304169815505637458) or of the two mitspieler-suche text channels (1376335502919335936, 1563950781441384458). Control: the role "Patchnotes" shows 17 mentions in patchnotes (1326973956825284628). Both roles are not mentionable. The gap already exists with the current onboarding. Not checked: forum posts (LFG forum) and older messages.
 
 Open decision for the owner, to be asked with the onboarding preview: send the pings, or change the wording. Sending pings reaches real members, so it is not decided here.
+
+## Integration state 2026-12-28, 22:40
+
+| Package | Branch and head | State |
+|---|---|---|
+| 2 voice panel | `discord-neukonzept/voice-panel` d9aa93244 | merged into umbau, switch stays off, thread settled |
+| 3a onboarding and server guide | `discord-neukonzept/onboarding` d53527528 | merged into umbau, thread settled |
+| 3b account link panels | `discord-neukonzept/account-link` | worker running, resumed after the usage limit |
+| Steam bot | `account-link/no-friend-request-2` | worker running |
+
+Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 passed, 0 failed, all other targets passed. Clippy on the three crates: 0, with the two older lints allowed as in the voice panel report. Nothing of the two packages is visible in Discord before the owner approves the previews: the panel switch is off, onboarding and server guide are written only by their apply endpoints.
