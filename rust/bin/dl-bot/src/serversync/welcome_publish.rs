@@ -9,10 +9,9 @@ use dl_server_as_code::{ChannelSpec, GuildModel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::normalized_name;
 use super::publish_check::{check_publishable, publish_result};
 
-pub const WELCOME_CHANNEL_NAME: &str = "willkommen";
+pub const WELCOME_CHANNEL_ID: u64 = 1_522_460_852_114_948_166;
 pub const WELCOME_BANNER_DIR: &str = "assets/welcome-banners";
 pub const WELCOME_BANNER_FILE: &str = "hero.png";
 pub const WELCOME_TEXTS_FILE: &str = "assets/welcome_texts.toml";
@@ -47,6 +46,7 @@ pub(super) struct WelcomeConfig {
     texts: WelcomeTexts,
     step: Vec<WelcomeStep>,
     group: Vec<WelcomeGroup>,
+    channels: BTreeMap<String, String>,
     urls: WelcomeUrls,
     buttons: WelcomeButtons,
     pub(super) team: WelcomeTeamTexts,
@@ -313,7 +313,9 @@ pub fn build_welcome_publish_output(
     stored_payload_format: Option<&str>,
     dry_run: bool,
 ) -> Result<WelcomePublishOutput, String> {
-    let welcome_channel = resolve_channel(model, WELCOME_CHANNEL_NAME)?;
+    let welcome_channel = model.channels.get(&WELCOME_CHANNEL_ID).ok_or_else(|| {
+        format!("Der Willkommenskanal mit der ID {WELCOME_CHANNEL_ID} fehlt auf dem Server")
+    })?;
     let mut warnings = Vec::new();
     let config = load_welcome_config(repo_root, &mut warnings)?;
     let (banner, attachments) = welcome_banner(repo_root, &mut warnings)?;
@@ -371,7 +373,7 @@ fn compass_components(
     }
     parts.push(text(format!("### {}", config.texts.steps_title)));
     for step in &config.step {
-        let body = mention_channels(model, &step.text, &mut problems);
+        let body = mention_channels(model, &config.channels, &step.text, &mut problems);
         parts.push(text(format!("**{}**\n{body}", step.title)));
     }
     parts.push(separator());
@@ -379,7 +381,7 @@ fn compass_components(
         let mentions = group
             .channels
             .iter()
-            .filter_map(|key| channel_mention(model, key, &mut problems))
+            .filter_map(|key| channel_mention(model, &config.channels, key, &mut problems))
             .collect::<Vec<_>>()
             .join(" · ");
         parts.push(text(format!("**{}**\n{mentions}", group.title)));
@@ -417,7 +419,12 @@ fn optional_link(label: &str, url: &str) -> Option<Value> {
     (!url.is_empty()).then(|| link_button(label, url))
 }
 
-fn mention_channels(model: &GuildModel, raw: &str, problems: &mut Vec<String>) -> String {
+fn mention_channels(
+    model: &GuildModel,
+    channels: &BTreeMap<String, String>,
+    raw: &str,
+    problems: &mut Vec<String>,
+) -> String {
     let mut output = String::new();
     let mut rest = raw;
     while let Some((before, after)) = rest.split_once(CHANNEL_TOKEN_START) {
@@ -426,15 +433,20 @@ fn mention_channels(model: &GuildModel, raw: &str, problems: &mut Vec<String>) -
             problems.push(format!("Kanal-Baustein ohne schließende Klammer: {raw}"));
             return output;
         };
-        output.extend(channel_mention(model, key, problems));
+        output.extend(channel_mention(model, channels, key, problems));
         rest = tail;
     }
     output.push_str(rest);
     output
 }
 
-fn channel_mention(model: &GuildModel, key: &str, problems: &mut Vec<String>) -> Option<String> {
-    match resolve_channel(model, key) {
+fn channel_mention(
+    model: &GuildModel,
+    channels: &BTreeMap<String, String>,
+    key: &str,
+    problems: &mut Vec<String>,
+) -> Option<String> {
+    match configured_channel(model, channels, key) {
         Ok(channel) => Some(format!("<#{}>", channel.channel_id)),
         Err(problem) => {
             problems.push(problem);
@@ -471,25 +483,20 @@ fn welcome_banner(
     Ok((banner, attachments))
 }
 
-fn resolve_channel<'a>(model: &'a GuildModel, name: &str) -> Result<&'a ChannelSpec, String> {
-    let expected = normalized_name(name);
-    let candidates = model
-        .channels
-        .values()
-        .filter(|channel| normalized_name(&channel.name) == expected)
-        .collect::<Vec<_>>();
-    match candidates.as_slice() {
-        [] => Err(format!("Kanal `{name}` gibt es auf dem Server nicht")),
-        [channel] => Ok(channel),
-        _ => Err(format!(
-            "Kanal `{name}` ist mehrdeutig: {}",
-            candidates
-                .iter()
-                .map(|channel| format!("{}:{}", channel.channel_id, channel.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+fn configured_channel<'a>(
+    model: &'a GuildModel,
+    channels: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<&'a ChannelSpec, String> {
+    let raw = channels
+        .get(key)
+        .ok_or_else(|| format!("Kanal `{key}` hat unter [channels] keinen Eintrag"))?;
+    let channel_id = raw
+        .parse::<u64>()
+        .map_err(|_| format!("Kanal `{key}`: `{raw}` ist keine gültige Kanal-ID"))?;
+    model.channels.get(&channel_id).ok_or_else(|| {
+        format!("Kanal `{key}`: auf dem Server gibt es keinen Kanal mit der ID {channel_id}")
+    })
 }
 
 #[cfg(test)]
@@ -501,27 +508,33 @@ pub(super) mod tests {
 
     use super::*;
 
-    const CHANNEL_NAMES: &[&str] = &[
-        "🧭willkommen",
-        "🔗deadlock-rang",
-        "🔎mitspieler-suche",
-        "➕Sprachkanal erstellen",
-        "💌deadlock-invite",
-        "🆕Neue Spieler Lane",
-        "💬frag-die-community",
-        "🧩custom-games-chat",
-        "turnier-ankündigungen",
-        "🛠️ich-brauch-einen-coach",
-        "🐍tipps-und-tricks",
-        "🌐allgemein",
-        "🎲off-topic",
-        "📼gameplay-clips",
-        "📢ankündigungen",
-        "📝patchnotes",
-        "🎥deadlock-streamer",
-        "❓server-faq",
-        "🎟️support-ticket",
-        "📜regelwerk",
+    const COMPASS_CHANNELS: &[(u64, &str)] = &[
+        (1_522_460_852_114_948_166, "🧭willkommen"),
+        (1_398_021_105_339_334_666, "🔗deadlock-rang"),
+        (1_376_335_502_919_335_936, "🔎mitspieler-suche"),
+        (1_513_468_587_195_633_674, "➕Sprachkanal erstellen"),
+        (1_464_736_918_951_432_222, "💌deadlock-invite"),
+        (1_470_126_503_252_721_845, "🆕Neue Spieler Lane"),
+        (1_426_220_702_054_355_077, "💬frag-die-community"),
+        (1_412_411_665_713_987_635, "🧩custom-games-chat"),
+        (1_565_496_544_818_372_628, "turnier-ankündigungen"),
+        (1_494_373_349_944_459_355, "🛠️ich-brauch-einen-coach"),
+        (1_545_517_234_837_917_888, "🐍deadlock-tipps-und-tricks"),
+        (1_289_721_245_281_292_291, "🌐allgemein"),
+        (1_327_664_119_649_800_284, "🎲off-topic"),
+        (1_342_057_180_421_165_131, "📼gameplay-clips"),
+        (1_371_952_264_620_806_214, "📢ankündigungen"),
+        (1_326_973_956_825_284_628, "📝patchnotes"),
+        (1_304_169_815_505_637_458, "🎥deadlock-streamer"),
+        (1_491_953_161_747_955_853, "❓server-faq"),
+        (1_459_628_609_705_738_539, "🎟️support-ticket-eröffnen"),
+        (1_315_684_135_175_716_975, "📜regelwerk"),
+    ];
+
+    const SAME_NAMED_CHANNELS: &[(u64, &str)] = &[
+        (1_522_769_149_208_821_881, "🎯mitspieler-suche"),
+        (1_563_950_781_441_384_458, "🔎mitspieler-suche"),
+        (1_420_458_375_426_080_979, "server-faq"),
     ];
 
     pub(in crate::serversync) fn role(
@@ -557,13 +570,13 @@ pub(super) mod tests {
                 1,
             ),
         );
-        for (channel_id, name) in (20..).zip(CHANNEL_NAMES) {
+        for &(channel_id, name) in COMPASS_CHANNELS.iter().chain(SAME_NAMED_CHANNELS) {
             model.channels.insert(
                 channel_id,
                 ChannelSpec {
                     guild_id: 1,
                     channel_id,
-                    name: (*name).to_string(),
+                    name: name.to_string(),
                     kind: ChannelKind::Text,
                     topic: None,
                     position: 0,
@@ -675,8 +688,12 @@ pub(super) mod tests {
         assert_eq!(output.payload.components[0]["components"][0]["type"], 12);
         assert_eq!(component_count(&output.payload.components), 21);
         let json = serde_json::to_string(&output.payload).expect("payload json");
-        for channel_id in 21..20 + CHANNEL_NAMES.len() {
-            assert!(json.contains(&format!("<#{channel_id}>")), "{channel_id}");
+        assert_eq!(output.channel_id, WELCOME_CHANNEL_ID);
+        for (channel_id, name) in &COMPASS_CHANNELS[1..] {
+            assert!(json.contains(&format!("<#{channel_id}>")), "{name}");
+        }
+        for (channel_id, name) in SAME_NAMED_CHANNELS {
+            assert!(!json.contains(&format!("<#{channel_id}>")), "{name}");
         }
         assert!(json.contains(WELCOME_TEAM_CUSTOM_ID));
     }
@@ -704,16 +721,35 @@ pub(super) mod tests {
 
     #[test]
     fn unknown_channel_and_placeholder_stop_the_publish() {
-        let missing = output_with_texts(
-            "[[group]]\ntitle = \"Reden\"\nchannels = [\"allgemein\", \"gibt-es-nicht\"]\n",
+        let channels = output_with_texts(
+            "[[group]]\ntitle = \"Reden\"\nchannels = [\"gibt-es-nicht\", \"allgemein\", \"off-topic\"]\n\
+             [channels]\nallgemein = \"keine-id\"\noff-topic = \"42\"\n",
         )
-        .expect_err("missing channel");
-        assert!(missing.contains("gibt-es-nicht"), "{missing}");
+        .expect_err("broken channels");
+        for problem in [
+            "Kanal `gibt-es-nicht` hat unter [channels] keinen Eintrag",
+            "Kanal `allgemein`: `keine-id` ist keine gültige Kanal-ID",
+            "Kanal `off-topic`: auf dem Server gibt es keinen Kanal mit der ID 42",
+        ] {
+            assert!(channels.contains(problem), "{channels}");
+        }
 
         let placeholder =
             output_with_texts("[[step]]\ntitle = \"Losspielen\"\ntext = \"Beschreibung folgt.\"\n")
                 .expect_err("placeholder");
         assert!(placeholder.contains("Platzhalter"), "{placeholder}");
+    }
+
+    #[test]
+    fn renamed_channel_still_resolves_by_id() {
+        let mut model = base_model();
+        for channel in model.channels.values_mut() {
+            channel.name = "umbenannt".to_string();
+        }
+        let output =
+            build_welcome_publish_output(&model, &shipped_root(), &BTreeMap::new(), None, true)
+                .expect("renamed channels");
+        assert_eq!(output.payload, shipped_output(true).payload);
     }
 
     #[test]

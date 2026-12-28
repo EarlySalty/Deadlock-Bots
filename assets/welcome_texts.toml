@@ -2,7 +2,8 @@
 # Owner-Workflow: Datei editieren, dann POST /serversync/welcome-apply ausführen.
 # Ohne confirm zeigt der Aufruf nur, was sich ändern würde und welche Nachrichten wegfallen.
 # Fehlende Felder fallen auf den Stand zurück, der im Bot eingebaut ist.
-# Kanäle stehen als Name ohne Emoji. In Texten wird {#kanalname} zum anklickbaren Kanal.
+# Kanäle stehen als Kurzname. In Texten wird {#kurzname} zum anklickbaren Kanal.
+# Ein neuer Kanal braucht unter [channels] eine Zeile mit Kurzname und Kanal-ID in Anführungszeichen.
 
 [texts]
 steps_title = "In drei Schritten dabei"
@@ -44,6 +45,27 @@ channels = ["ankündigungen", "patchnotes", "deadlock-streamer"]
 [[group]]
 title = "Hilfe"
 channels = ["server-faq", "support-ticket", "regelwerk"]
+
+[channels]
+deadlock-rang = "1398021105339334666"
+mitspieler-suche = "1376335502919335936"
+sprachkanal-erstellen = "1513468587195633674"
+deadlock-invite = "1464736918951432222"
+neue-spieler-lane = "1470126503252721845"
+frag-die-community = "1426220702054355077"
+custom-games-chat = "1412411665713987635"
+"turnier-ankündigungen" = "1565496544818372628"
+ich-brauch-einen-coach = "1494373349944459355"
+tipps-und-tricks = "1545517234837917888"
+allgemein = "1289721245281292291"
+off-topic = "1327664119649800284"
+gameplay-clips = "1342057180421165131"
+"ankündigungen" = "1371952264620806214"
+patchnotes = "1326973956825284628"
+deadlock-streamer = "1304169815505637458"
+server-faq = "1491953161747955853"
+support-ticket = "1459628609705738539"
+regelwerk = "1315684135175716975"
 
 # Link-Ziele der Buttons. Ein leeres Ziel lässt den Button weg.
 [urls]
