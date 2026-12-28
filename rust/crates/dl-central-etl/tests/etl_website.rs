@@ -5,6 +5,7 @@ use std::{
 };
 
 use chrono::NaiveDate;
+use dl_central_db::TestDb;
 use dl_central_etl::plan::GeneratedColumn;
 use dl_central_etl::{
     build_table_plan, real_unix_seconds_to_datetime, reconcile_total, run, snapshot_db,
@@ -14,7 +15,7 @@ use dl_central_etl::{
     TablePlan, WEBSITE_SOURCE,
 };
 use serde_json::Value;
-use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use sqlx::{PgPool, Row};
 use tempfile::TempDir;
 
 const EXPECTED_WEBSITE_SOURCE: &str = "/home/naniadm/Documents/Website/builds/backend/deadlock.db";
@@ -46,7 +47,8 @@ async fn website_source_snapshot_loads_and_round_trips_real_data() {
         "website table ledger count"
     );
 
-    let pool = test_pool().await;
+    let db = test_pool().await;
+    let pool = db.pool().clone();
     let all_targets = targets_by_source_table(website_ledger)
         .into_values()
         .collect::<BTreeSet<_>>();
@@ -130,17 +132,10 @@ fn website_ledger_set() -> LedgerSet {
     }
 }
 
-async fn test_pool() -> PgPool {
-    let dsn = env::var("CENTRAL_TEST_DSN").expect("CENTRAL_TEST_DSN is set by central_test_db.sh");
-    assert!(
-        !dsn.contains("127.0.0.1:5434") && !dsn.contains("localhost:5434"),
-        "refuse to run ETL tests against the production central DB port"
-    );
-    PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&dsn)
+async fn test_pool() -> TestDb {
+    dl_central_db::testing::test_pool()
         .await
-        .expect("connect central test db")
+        .expect("create migrated test pool")
 }
 
 async fn clean_targets(pool: &PgPool, targets: &BTreeSet<String>) -> Result<(), sqlx::Error> {

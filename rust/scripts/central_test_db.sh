@@ -8,6 +8,18 @@ if [ "$#" -eq 0 ]; then
   exit 64
 fi
 
+if compgen -G '/etc/postgresql/*/*/postgresql.conf' >/dev/null; then
+  if [[ ( "$1" = cargo || "$1" = cargo-slot ) && "${2:-}" = test ]]; then
+    shift 2
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    exec "$HOME/Documents/claude-config/tools/test-db/test-db-run" deadlock_test -- cargo-slot test "$@"
+  fi
+  echo "Auf einem Produktions-Datenbankhost wird keine Wegwerf-Datenbank gestartet." >&2
+  echo "Datenbanktests laufen über: test-db-run <dbname> -- cargo-slot test ..." >&2
+  echo "Benchmarks laufen nur auf einem Host ohne System-Postgres." >&2
+  exit 78
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="timescale/timescaledb:2.17.2-pg16"
 NAME="dl-central-test-postgres-$$"

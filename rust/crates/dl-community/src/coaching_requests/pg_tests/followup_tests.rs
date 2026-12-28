@@ -44,7 +44,7 @@ async fn seed_session(db: &TestDb, id: &str, coach_id: u64, link_sent_at: DateTi
     .expect("seed session");
 }
 
-type DateTime = chrono::DateTime<chrono::Utc>;
+pub(super) type DateTime = chrono::DateTime<chrono::Utc>;
 
 fn enable_takeaway_reminder(port: &MockCoachingPort) {
     port.takeaway_reminder_on
@@ -68,7 +68,7 @@ async fn mark_onboarding_armed(db: &TestDb) {
     .expect("launch step");
 }
 
-async fn onboarding_row(
+pub(super) async fn onboarding_row(
     db: &TestDb,
     coach_id: u64,
 ) -> Option<(Option<DateTime>, Option<String>, Option<DateTime>)> {
@@ -433,4 +433,53 @@ async fn undelivered_takeaway_reminder_leaves_the_marker_empty_and_gives_up() {
     assert_eq!(dm_texts_to(&port, COACH_BROKEN).len(), 5);
     assert_eq!(takeaway_reminder_at(&db, "s-broken").await, None);
     assert!(takeaway_reminder_given_up(&db, "s-broken").await);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unconfirmed_reminders_are_neither_marked_sent_nor_repeated() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    mark_onboarding_armed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A]);
+    coaching.on_coach_role_gained(COACH_A).await;
+    seed_session(&db, "s-open", COACH_B, clock.now()).await;
+    enable_takeaway_reminder(&port);
+    for statement in [
+        "ALTER TABLE coaching.sessions ADD CONSTRAINT refuse_takeaway CHECK (takeaway_reminder_sent_at IS NULL)",
+        "ALTER TABLE coaching.coach_onboarding ADD CONSTRAINT refuse_reminder CHECK (reminder_sent_at IS NULL)",
+    ] {
+        sqlx::query(statement).execute(db.pool()).await.expect(statement);
+    }
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+    for statement in [
+        "ALTER TABLE coaching.sessions DROP CONSTRAINT refuse_takeaway",
+        "ALTER TABLE coaching.coach_onboarding DROP CONSTRAINT refuse_reminder",
+    ] {
+        sqlx::query(statement)
+            .execute(db.pool())
+            .await
+            .expect(statement);
+    }
+    for _ in 0..3 {
+        clock.advance(Duration::hours(6));
+        coaching.run_coaching_tick().await;
+    }
+
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 2);
+    assert_eq!(dm_texts_to(&port, COACH_B).len(), 1);
+    assert_eq!(takeaway_reminder_at(&db, "s-open").await, None);
+    assert!(takeaway_reminder_given_up(&db, "s-open").await);
+    let state: (bool, bool) = sqlx::query_as(
+        "SELECT reminder_sent_at IS NULL, reminder_given_up_at IS NOT NULL \
+         FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+    )
+    .bind(COACH_A.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("onboarding row");
+    assert_eq!(state, (true, true));
 }

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use axum::extract::multipart::MultipartRejection;
 use axum::extract::{Multipart, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 use crate::db::DashboardDbResult;
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 const DEFAULT_DAYS: i64 = 56;
 const IMPORT_FILE_LIMIT: usize = 5 * 1024 * 1024;
@@ -99,7 +100,7 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => Interval::Weekly,
         Some(s) if s == "weekly" => Interval::Weekly,
         Some(s) if s == "daily" => Interval::Daily,
-        _ => return Err(err_text(400, "interval must be weekly or daily")),
+        _ => return Err(invalid_input("interval must be weekly or daily")),
     };
     let today = Utc::now().date_naive();
     let (default_from, default_to) = default_window(interval, today);
@@ -112,7 +113,10 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => default_to,
     };
     if from >= to {
-        return Err(err_text(400, "from must be before to"));
+        return Err(err_text(
+            400,
+            "Das Startdatum muss vor dem Enddatum liegen.",
+        ));
     }
     let guild_id = match params
         .get("guild_id")
@@ -122,7 +126,7 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
         None => None,
         Some(raw) => Some(
             raw.parse::<i64>()
-                .map_err(|_| err_text(400, "guild_id must be an integer"))?,
+                .map_err(|_| invalid_input("guild_id must be an integer"))?,
         ),
     };
     Ok(InsightQuery {
@@ -383,7 +387,7 @@ pub async fn overview(
         Err(resp) => return resp,
     };
     let Some((current, previous)) = current_and_previous(&query, Utc::now().date_naive()) else {
-        return err_text(400, "no completed period in range");
+        return err_text(400, "Im gewählten Zeitraum gibt es noch keine abgeschlossene Woche oder keinen abgeschlossenen Tag.");
     };
     let read: DashboardDbResult<Value> = async {
         let joins_sql = "SELECT COUNT(*)::BIGINT AS value FROM activity.member_events WHERE event_type = 'join' AND ($1::BIGINT IS NULL OR guild_id = $1) AND occurred_at >= $2 AND occurred_at < $3";
@@ -475,7 +479,10 @@ pub async fn overview(
         }
         Err(err) => {
             tracing::error!(%err, "insights overview fehlgeschlagen");
-            err_text(500, "Insights overview unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -583,7 +590,10 @@ pub async fn growth(
         Ok(live) => with_imported(app.pool(), &query, live).await,
         Err(err) => {
             tracing::error!(%err, "insights growth fehlgeschlagen");
-            err_text(500, "Insights growth unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -816,7 +826,10 @@ pub async fn activation(
         Ok(live) => with_imported(app.pool(), &query, json!({ "periods": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights activation fehlgeschlagen");
-            err_text(500, "Insights activation unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -838,7 +851,10 @@ pub async fn retention(
         Ok(live) => with_imported(app.pool(), &query, json!({ "cohorts": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights retention fehlgeschlagen");
-            err_text(500, "Insights retention unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -878,7 +894,10 @@ pub async fn engagement(
         Ok(live) => with_imported(app.pool(), &query, json!({ "periods": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights engagement fehlgeschlagen");
-            err_text(500, "Insights engagement unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -931,7 +950,10 @@ pub async fn audience(
         Ok(live) => with_imported(app.pool(), &query, live).await,
         Err(err) => {
             tracing::error!(%err, "insights audience fehlgeschlagen");
-            err_text(500, "Insights audience unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -996,7 +1018,10 @@ pub async fn top_invites(
         Ok(live) => with_imported(app.pool(), &query, json!({ "top_invites": live })).await,
         Err(err) => {
             tracing::error!(%err, "insights top-invites fehlgeschlagen");
-            err_text(500, "Insights top invites unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -1005,11 +1030,22 @@ pub async fn import(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Response {
     if let Err(resp) = app.guard_mutate(&headers, true).await {
         return resp;
     }
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(rejection) => {
+            tracing::debug!(detail = %rejection.body_text(), "Upload abgelehnt");
+            return import_error_json(
+                rejection.status().as_u16(),
+                "Upload konnte nicht gelesen werden. Bitte erneut versuchen",
+                json!({}),
+            );
+        }
+    };
     let guild_id = match params
         .get("guild_id")
         .map(|s| s.trim())
@@ -1027,22 +1063,27 @@ pub async fn import(
     let mut files = 0usize;
     let mut imported_rows = 0usize;
     let mut results = Vec::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return unreadable_upload(err.status(), &err.body_text(), json!({})),
+        };
         let filename = field.file_name().unwrap_or("upload.csv").to_string();
         let content_type = field.content_type().unwrap_or("").to_string();
         if !is_csv_upload(&content_type, &filename) {
             return import_error_json(
                 415,
-                "Datei ist keine CSV — bitte die Exporte aus dem Discord-Portal unverändert hochladen",
+                "Datei ist keine CSV. Bitte die Exporte aus dem Discord-Portal unverändert hochladen",
                 json!({ "file": filename, "content_type": content_type }),
             );
         }
         let bytes = match field.bytes().await {
             Ok(bytes) => bytes,
-            Err(_) => {
-                return import_error_json(
-                    400,
-                    "Upload konnte nicht gelesen werden — bitte erneut versuchen",
+            Err(err) => {
+                return unreadable_upload(
+                    err.status(),
+                    &err.body_text(),
                     json!({ "file": filename }),
                 )
             }
@@ -1050,7 +1091,7 @@ pub async fn import(
         if bytes.len() > IMPORT_FILE_LIMIT {
             return import_error_json(
                 413,
-                "Datei ist größer als 5 MB — das ist kein Insights-Export",
+                "Datei ist größer als 5 MB. Das ist kein Insights-Export",
                 json!({ "file": filename }),
             );
         }
@@ -1059,18 +1100,14 @@ pub async fn import(
                 Ok(text) => text,
                 Err(_) => return import_error_json(
                     400,
-                    "Datei ist kein UTF-8-Text — bitte den Original-Export unverändert hochladen",
+                    "Datei ist kein UTF-8-Text. Bitte den Original-Export unverändert hochladen",
                     json!({ "file": filename }),
                 ),
             };
         let (kind, file_rows) = match import_csv_text(app.pool(), guild_id, text).await {
             Ok(result) => result,
             Err(err) if err.starts_with("Export-Typ nicht erkannt") => {
-                return import_error_json(
-                    400,
-                    "Export-Typ nicht erkannt — die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann",
-                    json!({ "file": filename, "detail": err }),
-                )
+                return unknown_export_response(filename, text, &err)
             }
             Err(err) if err.contains("leer") => {
                 return import_error_json(400, "CSV ist leer", json!({ "file": filename }))
@@ -1079,7 +1116,7 @@ pub async fn import(
                 tracing::error!(%err, "Insights-Import fehlgeschlagen");
                 return import_error_json(
                     500,
-                    "Import konnte nicht gespeichert werden — Details stehen im Server-Log",
+                    "Import konnte nicht gespeichert werden. Bitte versuche es später erneut.",
                     json!({ "file": filename }),
                 );
             }
@@ -1092,6 +1129,39 @@ pub async fn import(
         return import_error_json(400, "Keine CSV-Dateien im Upload", json!({}));
     }
     ok_json(json!({ "files": files, "rows": imported_rows, "results": results }))
+}
+
+fn unreadable_upload(status: StatusCode, detail: &str, extra: Value) -> Response {
+    if status.is_server_error() {
+        tracing::error!(detail, "Insights-Upload nicht lesbar");
+    } else {
+        tracing::debug!(detail, "Upload abgelehnt");
+    }
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "Die Dateien sind zusammen zu groß. Bitte lade sie einzeln hoch"
+    } else {
+        "Upload konnte nicht gelesen werden. Bitte erneut versuchen"
+    };
+    import_error_json(status.as_u16(), message, extra)
+}
+
+fn unknown_export_response(filename: String, text: &str, detail: &str) -> Response {
+    let headers: Vec<String> = parse_csv(text)
+        .and_then(|rows| rows.into_iter().next())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|header| !header.trim().is_empty())
+        .collect();
+    let message = if headers.is_empty() {
+        "Export-Typ nicht erkannt. Die Datei hat keine Spaltenüberschriften."
+    } else {
+        "Export-Typ nicht erkannt. Die gefundenen Spalten stehen unten, wir ergänzen die Erkennung dann."
+    };
+    import_error_json(
+        400,
+        message,
+        json!({ "file": filename, "headers": headers, "detail": detail }),
+    )
 }
 
 fn import_error_json(status: u16, message: &str, extra: Value) -> Response {
@@ -1400,6 +1470,29 @@ fn parse_csv(input: &str) -> Option<Vec<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unknown_export_answer_lists_the_columns_the_page_shows(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (csv, columns, promise) in [
+            (
+                "alpha,,<b>\n1,2,3\n",
+                json!(["alpha", "<b>"]),
+                "stehen unten",
+            ),
+            ("", json!([]), "keine Spaltenüberschriften"),
+        ] {
+            let response = unknown_export_response("x.csv".to_string(), csv, "unbekannt");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await?;
+            let body: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(body["details"]["headers"], columns);
+            assert!(body["error"]
+                .as_str()
+                .is_some_and(|text| text.contains(promise)));
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "testing")]
     #[tokio::test]

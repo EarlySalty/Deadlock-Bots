@@ -958,6 +958,13 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "brain_build_receipt_followup",
+        "author_id",
+        "bot.brain_build_receipt_followup",
+        "author_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "survey_responses",
         "user_id",
         "bot.survey_responses",

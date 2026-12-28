@@ -50,6 +50,7 @@ const html = `<!doctype html><html lang="de"><meta charset="UTF-8"><meta name="v
     });
     try {
         await page.goto('http://admin-settings.test/#betrieb',{waitUntil:'domcontentloaded',timeout:20000});
+        await page.evaluate(() => window.loadOperatingConfig());
         const discord=page.locator('[data-service="discord"]');const steam=page.locator('[data-service="steam"]');
         await discord.getByText('167 änderbar · 53 geschützt',{exact:true}).waitFor();
         await steam.locator('.settings-count').first().filter({hasText:'änderbar'}).waitFor();

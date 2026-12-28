@@ -21,3 +21,14 @@ pub async fn record<'e>(
     .await?;
     Ok(())
 }
+
+pub async fn remove_reasons<'e>(executor: impl PgExecutor<'e>, clip_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE clip_studio.audit SET detail = detail - 'reason'
+          WHERE target = 'clip:' || $1::bigint AND detail ? 'reason'",
+    )
+    .bind(clip_id)
+    .execute(executor)
+    .await?;
+    Ok(())
+}

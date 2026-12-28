@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
+use super::backend::{
+    BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend, UsageLimit,
+};
+use super::claude_reply::{self, StreamedReply};
 use super::emulation;
 use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
@@ -238,6 +241,20 @@ struct Outcome {
     session_id: Option<String>,
 }
 
+impl Outcome {
+    fn rejected(&self, error: BackendError) -> BackendError {
+        BackendError {
+            stopped: Some(Box::new(StoppedReply {
+                stop_reason: None,
+                model: self.model.clone(),
+                usage: claude_reply::reported(self.usage),
+                request_id: self.session_id.clone(),
+            })),
+            ..error
+        }
+    }
+}
+
 impl ClaudePlanBackend {
     pub fn new(binary: PathBuf, work_dir: PathBuf, line_limit: usize) -> Self {
         let env = PASSED_ENV
@@ -346,11 +363,16 @@ impl ClaudePlanBackend {
             );
             written
         };
-        let (written, outcome) = tokio::join!(
-            feed,
-            last_result(BufReader::new(stdout), self.line_limit, model, observation)
-        );
-        let status = child.wait().await.map_err(|_| unavailable("wait_failed"))?;
+        let read = async {
+            let outcome =
+                last_result(BufReader::new(stdout), self.line_limit, model, observation).await;
+            if outcome.is_err() {
+                let _ = child.start_kill();
+            }
+            outcome
+        };
+        let (written, outcome) = tokio::join!(feed, read);
+        let status = child.wait().await;
         observation.stage("process_exited");
         let outcome = outcome?;
         if written.is_err() && outcome.is_none() {
@@ -358,8 +380,11 @@ impl ClaudePlanBackend {
         }
         match outcome {
             Some(result) => result,
-            None if status.success() => Err(unavailable("no_result")),
-            None => Err(unavailable("exit_failure")),
+            None => Err(unavailable(match status {
+                Ok(status) if status.success() => "no_result",
+                Ok(_) => "exit_failure",
+                Err(_) => "wait_failed",
+            })),
         }
     }
 }
@@ -386,7 +411,8 @@ impl ToolBackend for ClaudePlanBackend {
             &request.tools,
             &request.tool_choice,
             request.output_schema.as_ref(),
-        )?;
+        )
+        .map_err(|error| outcome.rejected(error))?;
         observation.stage("decision_validated");
         observation.completed = true;
         Ok(ToolChatResponse {
@@ -406,6 +432,8 @@ async fn last_result<R: AsyncBufRead + Unpin>(
     observation: &mut CliObservation,
 ) -> Result<Option<Result<Outcome, BackendError>>, BackendError> {
     let mut last = None;
+    let mut rejection = None;
+    let mut streamed = StreamedReply::default();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -415,21 +443,61 @@ async fn last_result<R: AsyncBufRead + Unpin>(
             .await
             .map_err(|_| BackendError::new(FailureKind::Unavailable, "stdout_failed"))?;
         if read == 0 {
-            return Ok(last);
+            let last = last.or_else(|| streamed.cut_reply().map(Err));
+            return Ok(match (last, rejection) {
+                (Some(Ok(outcome)), _) => Some(Ok(outcome)),
+                (Some(Err(error)), _) if error.stopped.is_some() => {
+                    Some(Err(streamed.complete(error)))
+                }
+                (_, Some(limit)) => Some(Err(BackendError::usage_limit(limit))),
+                (last, None) => last,
+            });
         }
         if line.len() > limit {
-            return Err(BackendError::new(
-                FailureKind::InvalidOutput,
-                "oversized_output",
-            ));
+            return Err(streamed.defect("oversized_output"));
         }
         if let Ok(value) = serde_json::from_slice::<Value>(&line) {
             observation.observe(&value);
+            if let Some(info) = rate_limit_info(&value) {
+                rejection = rejected_window(info);
+            }
             if let Some(result) = parse_result(&value, model) {
                 last = Some(result);
             }
+            streamed.observe(&value);
+            if let Some(cut) = streamed.abandoned_cut().filter(|_| last.is_none()) {
+                return Err(cut);
+            }
         }
     }
+}
+
+fn rate_limit_info(line: &Value) -> Option<&Value> {
+    (line.get("type").and_then(Value::as_str) == Some("rate_limit_event"))
+        .then(|| &line["rate_limit_info"])
+}
+
+fn rejected_window(info: &Value) -> Option<UsageLimit> {
+    if info["status"] != "rejected" || info["isUsingOverage"] == true {
+        return None;
+    }
+    let window = info["rateLimitType"]
+        .as_str()
+        .filter(|name| is_identifier(name));
+    let resets_at = window
+        .and_then(|name| info["unifiedWindows"][name]["resetsAt"].as_u64())
+        .or_else(|| info["resetsAt"].as_u64());
+    Some(UsageLimit {
+        window: window.map(str::to_owned),
+        resets_at,
+    })
+}
+
+fn is_identifier(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn mentions_limit(text: &str) -> bool {
@@ -439,80 +507,60 @@ fn mentions_limit(text: &str) -> bool {
         .any(|needle| text.contains(needle))
 }
 
-fn served_model(usage: Option<&Map<String, Value>>, requested: &str) -> Option<String> {
-    let usage = usage?;
-    if usage.contains_key(requested) {
-        return Some(requested.to_owned());
-    }
-    let mut keys = usage.keys();
-    match (keys.next(), keys.next()) {
-        (Some(only), None) => Some(only.clone()),
-        _ => None,
-    }
-}
-
-fn usage(result: &Value) -> Usage {
-    let field = |name: &str| result["usage"][name].as_u64().unwrap_or(0);
-    Usage {
-        input_tokens: field("input_tokens"),
-        output_tokens: field("output_tokens"),
-        cache_creation_input_tokens: field("cache_creation_input_tokens"),
-        cache_read_input_tokens: field("cache_read_input_tokens"),
-    }
+fn mentions_plan_limit(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    !text.contains("not your usage limit")
+        && ["usage limit", "hit your"]
+            .iter()
+            .any(|needle| text.contains(needle))
 }
 
 fn parse_result(line: &Value, requested_model: &str) -> Option<Result<Outcome, BackendError>> {
-    if line.get("type").and_then(Value::as_str) != Some("result") {
+    if line["type"] != "result" {
         return None;
     }
-    let failure = |kind, reason| Some(Err(BackendError::new(kind, reason)));
-    if line.get("is_error").and_then(Value::as_bool) != Some(false) {
-        let status = line.get("api_error_status").and_then(Value::as_u64);
-        let overloaded = status == Some(529)
-            || line
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.to_ascii_lowercase().contains("overloaded"));
-        let limited = status == Some(429)
-            || line
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(mentions_limit);
-        let truncated = line
-            .get("result")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.contains("output token maximum"));
-        return if overloaded {
-            failure(FailureKind::Overloaded, "upstream_overloaded")
-        } else if limited {
-            failure(FailureKind::Limit, "usage_limit")
-        } else if truncated {
-            failure(FailureKind::InvalidOutput, "output_token_maximum")
-        } else {
-            failure(FailureKind::Unavailable, "result_error")
-        };
+    Some(if line["is_error"] == false {
+        parse_reply(line, requested_model)
+    } else {
+        Err(failed_call(line, requested_model))
+    })
+}
+
+fn failed_call(line: &Value, requested_model: &str) -> BackendError {
+    if let Some(error) = claude_reply::error_after_reply(line, requested_model) {
+        return error;
     }
-    if line.get("subtype").and_then(Value::as_str) != Some("success") {
-        return failure(FailureKind::InvalidOutput, "unexpected_subtype");
+    let status = line["api_error_status"].as_u64();
+    let text = line["result"].as_str().unwrap_or_default();
+    if status == Some(529) || text.to_ascii_lowercase().contains("overloaded") {
+        BackendError::new(FailureKind::Overloaded, "upstream_overloaded")
+    } else if mentions_plan_limit(text) {
+        BackendError::usage_limit(UsageLimit::default())
+    } else if status == Some(429) || mentions_limit(text) {
+        BackendError::new(FailureKind::Limit, "rate_limit")
+    } else {
+        claude_reply::error_after_unknown_stop(line, requested_model)
+            .unwrap_or_else(|| BackendError::new(FailureKind::Unavailable, "result_error"))
     }
-    let Some(structured_output) = line.get("structured_output").filter(|v| !v.is_null()) else {
-        return failure(FailureKind::InvalidOutput, "missing_structured_output");
-    };
-    let Some(model) = served_model(
-        line.get("modelUsage").and_then(Value::as_object),
-        requested_model,
-    ) else {
-        return failure(FailureKind::InvalidOutput, "unknown_model");
-    };
-    Some(Ok(Outcome {
+}
+
+fn parse_reply(line: &Value, requested_model: &str) -> Result<Outcome, BackendError> {
+    let unusable = |defect| claude_reply::unusable_reply(line, requested_model, defect);
+    if line["subtype"] != "success" {
+        return Err(unusable("unexpected_subtype"));
+    }
+    let structured_output = line
+        .get("structured_output")
+        .filter(|output| !output.is_null())
+        .ok_or_else(|| unusable("missing_structured_output"))?;
+    let model = claude_reply::served_model(line, requested_model)
+        .ok_or_else(|| unusable("unknown_model"))?;
+    Ok(Outcome {
         model,
         structured_output: structured_output.clone(),
-        usage: usage(line),
-        session_id: line
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }))
+        usage: claude_reply::usage(&line["usage"]),
+        session_id: claude_reply::session_id(line),
+    })
 }
 
 #[cfg(test)]
@@ -606,6 +654,346 @@ mod tests {
         assert!(parse_result(&json!({"type": "assistant"}), MODEL).is_none());
     }
 
+    async fn outcome_of(lines: &[Value]) -> Option<Result<Outcome, BackendError>> {
+        let stream: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        last_result(
+            stream.as_bytes(),
+            1 << 20,
+            MODEL,
+            &mut CliObservation::new(),
+        )
+        .await
+        .expect("stream")
+    }
+
+    fn rate_limit_event(status: &str) -> Value {
+        json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": status, "resetsAt": 1798055400, "rateLimitType": "seven_day",
+            "overageStatus": "rejected", "isUsingOverage": false,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.4, "resetsAt": 1798055400, "status": "allowed"},
+                "seven_day": {"utilization": 1, "resetsAt": 1798340400, "status": status}
+            }
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_rejected_plan_window_carries_its_name_and_reset_time() {
+        let refused = json!({"type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": 429, "result": "You've hit your weekly limit · resets 8:50pm (Europe/Berlin)", "modelUsage": {}});
+        let expected = BackendError::usage_limit(UsageLimit {
+            window: Some("seven_day".into()),
+            resets_at: Some(1798340400),
+        });
+        for lines in [
+            vec![rate_limit_event("rejected"), refused.clone()],
+            vec![rate_limit_event("rejected")],
+        ] {
+            assert_eq!(
+                outcome_of(&lines).await.and_then(Result::err),
+                Some(expected.clone())
+            );
+        }
+        assert_eq!(
+            outcome_of(&[refused]).await.and_then(Result::err),
+            Some(BackendError::usage_limit(UsageLimit::default()))
+        );
+        let served = json!({"type": "result", "subtype": "success", "is_error": false,
+            "structured_output": {"answer": "ok"}, "modelUsage": {MODEL: {}}});
+        assert!(outcome_of(&[rate_limit_event("allowed"), served])
+            .await
+            .is_some_and(|outcome| outcome.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_rate_limit_is_not_reported_as_a_plan_limit() {
+        for text in [
+            "API Error: Server is temporarily limiting requests (not your usage limit)",
+            "API Error: Request rejected (429)",
+        ] {
+            let line = json!({"type": "result", "is_error": true, "api_error_status": 429, "result": text});
+            assert_eq!(
+                outcome_of(&[rate_limit_event("allowed"), line])
+                    .await
+                    .and_then(Result::err),
+                Some(BackendError::new(FailureKind::Limit, "rate_limit")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_structured_output_keeps_stop_reason_model_and_usage() {
+        let line = json!({"type": "result", "subtype": "error_max_structured_output_retries",
+            "is_error": true, "api_error_status": null, "stop_reason": "max_tokens",
+            "session_id": "abc-2", "usage": {"input_tokens": 10, "output_tokens": 20512},
+            "modelUsage": {MODEL: {}}});
+        let error = parse_result(&line, MODEL)
+            .and_then(Result::err)
+            .expect("truncated");
+        assert_eq!(error.kind, FailureKind::InvalidOutput);
+        let reply = error.stopped.expect("stopped reply");
+        assert_eq!(reply.stop_reason, Some("max_tokens"));
+        assert_eq!(reply.model, MODEL);
+        assert_eq!(reply.usage.map(|usage| usage.output_tokens), Some(20512));
+        assert_eq!(reply.request_id.as_deref(), Some("abc-2"));
+    }
+
+    fn billed_result(fields: Value) -> Value {
+        let mut line = json!({"type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": null, "session_id": "abc-3",
+            "usage": {"input_tokens": 40, "output_tokens": 308},
+            "modelUsage": {MODEL: {"inputTokens": 50, "outputTokens": 385}}});
+        for (name, value) in fields.as_object().expect("fields") {
+            line[name] = value.clone();
+        }
+        line
+    }
+
+    #[test]
+    fn every_billed_reply_that_ended_keeps_its_reason_model_and_usage() {
+        for (fields, reason, stop_reason) in [
+            (
+                json!({"stop_reason": "refusal", "result": "API Error: flagged, rate limit guide"}),
+                "refusal",
+                Some("refusal"),
+            ),
+            (
+                json!({"stop_reason": "stop_sequence", "result": "API Error: Claude's response exceeded the 20512 output token maximum."}),
+                "output_token_maximum",
+                Some("max_tokens"),
+            ),
+            (
+                json!({"stop_reason": "stop_sequence", "result": "API Error: The model has reached its context window limit."}),
+                "model_context_window_exceeded",
+                Some("model_context_window_exceeded"),
+            ),
+            (
+                json!({"subtype": "error_max_structured_output_retries", "stop_reason": "tool_use"}),
+                "structured_output_retries",
+                None,
+            ),
+            (
+                json!({"subtype": "error_max_turns", "stop_reason": "tool_use"}),
+                "unexpected_subtype",
+                None,
+            ),
+            (json!({"stop_reason": "new_reason"}), "stop_reason", None),
+            (
+                json!({"is_error": false, "subtype": "new_subtype"}),
+                "unexpected_subtype",
+                None,
+            ),
+            (
+                json!({"is_error": false, "stop_reason": "end_turn"}),
+                "missing_structured_output",
+                None,
+            ),
+            (
+                json!({"is_error": false, "stop_reason": "schema_enforcement_failed"}),
+                "schema_enforcement_failed",
+                Some("schema_enforcement_failed"),
+            ),
+        ] {
+            let error = parse_result(&billed_result(fields), MODEL)
+                .and_then(Result::err)
+                .expect(reason);
+            assert_eq!(error.kind, FailureKind::InvalidOutput, "{reason}");
+            assert_eq!(error.reason, reason);
+            let reply = error.stopped.expect(reason);
+            assert_eq!(reply.stop_reason, stop_reason, "{reason}");
+            assert_eq!(reply.model, MODEL, "{reason}");
+            assert_eq!(
+                reply.usage.map(|usage| usage.output_tokens),
+                Some(385),
+                "{reason}"
+            );
+            assert_eq!(reply.request_id.as_deref(), Some("abc-3"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_transport_failure_stays_transient_even_after_a_started_reply() {
+        for fields in [
+            json!({"stop_reason": "stop_sequence", "result": "API Error: API returned an empty or malformed response (HTTP 200)"}),
+            json!({"stop_reason": "stop_sequence", "api_error_status": 500, "result": "API Error: 500 boom."}),
+            json!({"stop_reason": "refusal", "api_error_status": 500}),
+            json!({"subtype": "error_during_execution", "stop_reason": "tool_use"}),
+            json!({"stop_reason": null}),
+            json!({"stop_reason": "end_turn", "usage": {"input_tokens": 0}, "modelUsage": {}}),
+        ] {
+            assert_eq!(
+                parse_result(&billed_result(fields.clone()), MODEL).and_then(Result::err),
+                Some(BackendError::new(FailureKind::Unavailable, "result_error")),
+                "{fields}"
+            );
+        }
+    }
+
+    fn started() -> Value {
+        json!({"type": "stream_event", "session_id": "abc-4", "event": {"type": "message_start",
+            "message": {"model": MODEL, "usage": {"input_tokens": 10, "output_tokens": 1, "cache_read_input_tokens": 3}}}})
+    }
+
+    fn stopped_for(stop_reason: &str) -> Value {
+        json!({"type": "stream_event", "event": {"type": "message_delta",
+            "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 77}}})
+    }
+
+    fn tool_result(rejected: bool) -> Value {
+        json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "synthetic", "is_error": rejected}]}})
+    }
+
+    async fn ended_early(lines: &[Value]) -> Option<BackendError> {
+        let stream: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        last_result(
+            stream.as_bytes(),
+            1 << 20,
+            MODEL,
+            &mut CliObservation::new(),
+        )
+        .await
+        .err()
+    }
+
+    #[tokio::test]
+    async fn the_first_cut_generation_ends_the_call_with_the_streamed_usage() {
+        let resumed = json!({"type": "user", "message": {"content": [{"type": "text", "text": "Output token limit hit."}]}});
+        for (lines, stop_reason, output_tokens) in [
+            (
+                vec![started(), tool_result(true), stopped_for("max_tokens")],
+                "max_tokens",
+                77,
+            ),
+            (
+                vec![started(), stopped_for("max_tokens"), tool_result(true)],
+                "max_tokens",
+                77,
+            ),
+            (
+                vec![started(), stopped_for("max_tokens"), resumed.clone()],
+                "max_tokens",
+                77,
+            ),
+            (
+                vec![started(), stopped_for("max_tokens"), started()],
+                "max_tokens",
+                77,
+            ),
+            (
+                vec![
+                    started(),
+                    stopped_for("model_context_window_exceeded"),
+                    resumed,
+                ],
+                "model_context_window_exceeded",
+                77,
+            ),
+            (
+                vec![
+                    started(),
+                    stopped_for("tool_use"),
+                    tool_result(true),
+                    started(),
+                    tool_result(true),
+                    stopped_for("max_tokens"),
+                ],
+                "max_tokens",
+                154,
+            ),
+        ] {
+            let error = ended_early(&lines).await.expect("ended early");
+            assert_eq!(error.kind, FailureKind::InvalidOutput);
+            let reply = error.stopped.expect("stopped reply");
+            assert_eq!(reply.stop_reason, Some(stop_reason));
+            assert_eq!(reply.model, MODEL);
+            assert_eq!(
+                reply.usage.map(|usage| usage.output_tokens),
+                Some(output_tokens)
+            );
+            assert_eq!(reply.request_id.as_deref(), Some("abc-4"));
+        }
+        let unfinished = outcome_of(&[started(), stopped_for("max_tokens")]).await;
+        assert!(unfinished
+            .and_then(Result::err)
+            .is_some_and(|error| error.stopped.is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_valid_or_repairable_output_is_not_cut_short() {
+        let served = json!({"type": "result", "subtype": "success", "is_error": false,
+            "stop_reason": "max_tokens", "structured_output": {"answer": "ok"}, "modelUsage": {MODEL: {}}});
+        for lines in [
+            vec![
+                started(),
+                stopped_for("max_tokens"),
+                tool_result(false),
+                served.clone(),
+            ],
+            vec![
+                started(),
+                tool_result(false),
+                stopped_for("max_tokens"),
+                served.clone(),
+            ],
+            vec![
+                started(),
+                stopped_for("tool_use"),
+                tool_result(true),
+                started(),
+                stopped_for("tool_use"),
+                tool_result(false),
+                served,
+            ],
+        ] {
+            assert!(outcome_of(&lines)
+                .await
+                .is_some_and(|outcome| outcome.is_ok()));
+        }
+    }
+
+    #[tokio::test]
+    async fn gaps_in_the_result_line_are_filled_from_the_stream() {
+        let result = json!({"type": "result", "subtype": "success", "is_error": true, "stop_reason": "refusal"});
+        let error = outcome_of(&[started(), stopped_for("refusal"), result.clone()])
+            .await
+            .and_then(Result::err)
+            .expect("refusal");
+        let reply = error.stopped.expect("stopped reply");
+        assert_eq!(reply.model, MODEL);
+        assert_eq!(reply.usage.map(|usage| usage.output_tokens), Some(77));
+        assert_eq!(reply.request_id.as_deref(), Some("abc-4"));
+        let error = outcome_of(&[result])
+            .await
+            .and_then(Result::err)
+            .expect("refusal");
+        let reply = error.stopped.expect("stopped reply");
+        assert_eq!((reply.model.as_str(), reply.usage), ("", None));
+    }
+
+    #[test]
+    fn an_output_the_decision_rejects_keeps_model_usage_and_session() {
+        let outcome = Outcome {
+            model: MODEL.into(),
+            structured_output: json!({}),
+            usage: Usage {
+                output_tokens: 7,
+                ..Usage::default()
+            },
+            session_id: Some("abc-5".into()),
+        };
+        let error = outcome.rejected(BackendError::new(
+            FailureKind::InvalidOutput,
+            "empty_answer",
+        ));
+        assert_eq!(error.reason, "empty_answer");
+        let reply = error.stopped.expect("stopped reply");
+        assert_eq!(reply.model, MODEL);
+        assert_eq!(reply.usage.map(|usage| usage.output_tokens), Some(7));
+        assert_eq!(reply.request_id.as_deref(), Some("abc-5"));
+    }
+
     #[tokio::test]
     async fn fake_cli_answers_through_the_pool_without_inherited_environment() {
         let dir = std::env::temp_dir().join(format!("dl-ai-claude-plan-{}", std::process::id()));
@@ -660,6 +1048,42 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("system-"))
             .count();
         assert_eq!(leftover, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_cut_generation_stops_a_cli_that_keeps_running() {
+        let dir =
+            std::env::temp_dir().join(format!("dl-ai-claude-plan-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}' '{}' '{}'\nexec sleep 60\n",
+                started(),
+                stopped_for("max_tokens"),
+                tool_result(true)
+            ),
+        )
+        .expect("script");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let backend = ClaudePlanBackend::new(script, dir.clone(), 1 << 20);
+        let prompt = emulation::EmulatedPrompt {
+            system: "sys".into(),
+            user: "hi".into(),
+            images: Vec::new(),
+            schema: json!({"type": "object"}),
+        };
+        let begun = Instant::now();
+        let error = backend
+            .run(MODEL, &prompt, 100, &mut CliObservation::new())
+            .await
+            .err()
+            .expect("cut generation");
+        assert!(begun.elapsed().as_secs() < 30);
+        assert_eq!(error.reason, "output_token_maximum");
         let _ = std::fs::remove_dir_all(dir);
     }
 

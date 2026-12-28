@@ -230,16 +230,13 @@ async fn steam_request(save: Option<dl_bridges::steam_operating::WriteRequest>) 
             ))
         }
     };
-    // Bestehende Infisical-Secrets, kein zweiter Token oder Browserzugriff.
     let token = [
         "TWITCH_INTERNAL_API_TOKEN",
         "STEAM_INTERNAL_API_TOKEN",
         "INTERNAL_API_TOKEN",
     ]
     .into_iter()
-    .filter_map(|name| std::env::var(name).ok())
-    .map(|value| value.trim().to_owned())
-    .find(|value| !value.is_empty());
+    .find_map(dl_core::runtime_config::secret_value);
     let client = dl_bridges::steam::SteamBotClient::new(&config.services.steam_api_url, token);
     match client.operating_config_write(save.as_ref()).await {
         Ok(value) => no_store(Json(value).into_response()),
@@ -375,5 +372,91 @@ mod active_tests {
                 .await
                 .is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod steam_token_tests {
+    use super::steam_request;
+    use axum::{http::HeaderMap, routing::get, Router};
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    fn steam_token_comes_from_the_snapshot_not_the_environment() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        std::fs::create_dir(directory.path().join("config")).expect("fixture directory");
+        std::fs::write(
+            directory.path().join("config/infisical.json"),
+            br#"{"secret_values_fd":3,"project_id":"fixture","environment":"fixture","secret_path":"/","socket_path":"/nonexistent","database_secret":"DEADLOCK_CENTRAL_DSN"}"#,
+        )
+        .expect("fixture metadata");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec 3<&0; exec \"$@\"", "private-fifo-test"])
+            .arg(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "operating_config::steam_token_tests::child_steam_token_contract",
+            ])
+            .current_dir(directory.path())
+            .env("TWITCH_INTERNAL_API_TOKEN", "environment-token")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().expect("child process");
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(br#"{"STEAM_INTERNAL_API_TOKEN":"snapshot-token"}"#)
+            .expect("snapshot fixture");
+        let output = child.wait_with_output().expect("child result");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{report}");
+        assert!(report.contains("1 passed"), "{report}");
+    }
+
+    #[tokio::test]
+    #[ignore = "isolated child process with a private snapshot"]
+    async fn child_steam_token_contract() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test port");
+        let address = listener.local_addr().expect("test address");
+        std::fs::write(
+            "config/bot.toml",
+            format!("schema_version = 1\n[services]\nsteam_api_url = \"http://{address}\"\n"),
+        )
+        .expect("fixture config");
+        dl_core::token_snapshot::load(std::path::Path::new("config/bot.toml"))
+            .expect("private snapshot");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/internal/config",
+            get(move |headers: HeaderMap| {
+                let sender = sender.clone();
+                async move {
+                    let token = headers
+                        .get("x-internal-token")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    sender.send(token).expect("test channel");
+                    axum::http::StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("test server");
+        });
+        let response = steam_request(None).await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            receiver.try_recv().expect("request reached the service"),
+            Some("snapshot-token".to_owned())
+        );
+        server.abort();
     }
 }

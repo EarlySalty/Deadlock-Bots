@@ -7,11 +7,11 @@ const COACH_A: u64 = 111;
 const COACH_B: u64 = 222;
 const OPEN_PLAYER: u64 = 901;
 const HANGING_PLAYER: u64 = 902;
-const OPEN_REQUEST: i32 = 30;
+pub(super) const OPEN_REQUEST: i32 = 30;
 const HANGING_REQUEST: i32 = 31;
 const OLD_CARD_MESSAGE: u64 = 7001;
 
-async fn exec(db: &TestDb, sql: &str) {
+pub(super) async fn exec(db: &TestDb, sql: &str) {
     sqlx::query(sql)
         .execute(db.pool())
         .await
@@ -40,7 +40,7 @@ async fn seed_request(db: &TestDb, id: i32, user: u64, status: &str, old_card: O
     .expect("seed request");
 }
 
-async fn seed_legacy_world(db: &TestDb) {
+pub(super) async fn seed_legacy_world(db: &TestDb) {
     exec(
         db,
         r#"INSERT INTO coaching.coaches(id, discord_user_id, display_name, status, created_at, updated_at)
@@ -67,7 +67,7 @@ async fn seed_legacy_world(db: &TestDb) {
     .await;
 }
 
-fn set_role_members(port: &MockCoachingPort, members: &[u64]) {
+pub(super) fn set_role_members(port: &MockCoachingPort, members: &[u64]) {
     let mut ids = port.coach_ids.lock().expect("coach_ids lock");
     ids.clear();
     ids.extend_from_slice(members);
@@ -103,7 +103,7 @@ async fn run_all_steps(coaching: &CoachingRequests) -> Vec<LaunchStepOutcome> {
     outcomes
 }
 
-fn dm_texts_to(port: &MockCoachingPort, user_id: u64) -> Vec<String> {
+pub(super) fn dm_texts_to(port: &MockCoachingPort, user_id: u64) -> Vec<String> {
     port.dm_messages
         .lock()
         .expect("dm_messages lock")
@@ -121,7 +121,7 @@ fn collected(coach: u64, open: usize) -> String {
     )
 }
 
-fn welcome(coach: u64) -> String {
+pub(super) fn welcome(coach: u64) -> String {
     texts::welcome_dm(
         &format!("Coach {coach}"),
         &format!("<#{COACHING_REQUESTS_CHANNEL_ID}>"),
@@ -379,10 +379,6 @@ async fn future_only_activation_blocks_legacy_launch_and_survey() {
         .send_survey("s31", HANGING_PLAYER, "Coach")
         .await
         .expect("suppressed survey");
-    coaching
-        .onboard_new_coach(COACH_A)
-        .await
-        .expect("suppressed onboarding");
     assert!(port.dm_messages.lock().expect("DMs").is_empty());
     assert!(port.dm_embeds.lock().expect("survey DMs").is_empty());
     assert!(port.cards.lock().expect("cards").is_empty());
@@ -464,7 +460,7 @@ async fn run_steps(coaching: &CoachingRequests, steps: &[&str]) {
     }
 }
 
-fn coach_chat_posts_for(port: &MockCoachingPort, user_id: u64) -> usize {
+pub(super) fn coach_chat_posts_for(port: &MockCoachingPort, user_id: u64) -> usize {
     port.posted
         .lock()
         .expect("posted lock")

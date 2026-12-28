@@ -1,6 +1,9 @@
 pub mod fragments;
 mod member;
+pub mod queue;
+pub mod steps;
 mod studio;
+pub use studio::publication_view;
 
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::header::ACCEPT;
@@ -42,12 +45,24 @@ pub fn parse_berlin_input(raw: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-pub fn duration_label(ms: Option<i32>) -> String {
+pub fn duration_label(ms: Option<i32>) -> Option<String> {
     ms.map(|ms| {
         let seconds = ms.max(0) / 1000;
         format!("{}:{:02}", seconds / 60, seconds % 60)
     })
-    .unwrap_or_else(|| "unbekannt".into())
+}
+
+pub fn megabytes(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+pub fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+pub fn version_label(version: &str) -> String {
+    let number = version.strip_prefix("ddc-v").unwrap_or(version);
+    format!("Version {number}")
 }
 
 pub fn path(rest: &str) -> String {
@@ -126,7 +141,7 @@ pub fn empty_state(
     icon_name: &str,
     title: &str,
     text: &str,
-    next: &str,
+    next: impl maud::Render,
 ) -> Markup {
     html! {
         section class="ccs-empty-card" {
@@ -517,6 +532,7 @@ pub fn router(guild_id: u64) -> Router<Shared> {
     let router = page_route(router, "/abstimmung/{publication}", member::vote);
     let router = page_route(router, "/meine-clips", member::mine);
     let router = page_route(router, "/studio", studio::pool);
+    let router = page_route(router, "/studio/clips/{id}", studio::clip);
     let router = page_route(router, "/studio/projekte/{id}", studio::project);
     let router = page_route(router, "/studio/veroeffentlichen/{id}", studio::publish);
     page_route(router, "/studio/einstellungen", studio::settings)

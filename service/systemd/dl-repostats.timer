@@ -3,8 +3,7 @@ Description=Deadlock Repo-Stats alle 2 Stunden sammeln
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=2h
-Persistent=true
+OnCalendar=00/2:57
 
 [Install]
 WantedBy=timers.target

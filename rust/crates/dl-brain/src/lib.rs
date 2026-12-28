@@ -5,14 +5,27 @@ use thiserror::Error;
 pub mod api_ingest;
 pub mod brain_api;
 pub mod dialog;
+mod identity;
 pub mod images;
+pub mod links;
+mod receipt;
+mod request_sent;
+pub mod voice;
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
 };
 pub use brain_contracts::bot_conversation::{
-    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
+    BuildPublicationUpdate, DiscordBuildPublishMode, DiscordBuildPublishOrigin, MAX_CHAT_LINES,
+    MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
+pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
+pub use brain_contracts::discord_task::DiscordMessage;
+
+pub fn build_publish_is_english(question: &str) -> bool {
+    brain_contracts::discord_build_publish::selection(question)
+        .is_some_and(|selection| selection.language == brain_contracts::language::Language::English)
+}
 pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
@@ -20,10 +33,14 @@ pub use brain_contracts::invite::{
     InviteTurnDecision, NoticeTarget,
 };
 pub use dialog::UserDialog;
+pub use identity::{MessagePlace, TextOrigin};
 pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
+pub use receipt::{split_graphics, with_receipt};
+pub use request_sent::{answered_by, mark_identified_request_sent};
+pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
 pub struct DiscordQueryContext {
@@ -33,6 +50,8 @@ pub struct DiscordQueryContext {
     pub images: AttachedImages,
     pub readable_channel_ids: BTreeSet<u64>,
     pub asked_in_channel_id: Option<u64>,
+    pub voiced: bool,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +79,14 @@ pub enum DiscordConversation {
         question: String,
         history: Vec<DialogEntry>,
         readable_channel_ids: BTreeSet<u64>,
+    },
+    PublishBuild {
+        question: String,
+        origin: DiscordBuildPublishOrigin,
+        deadline: tokio::time::Instant,
+    },
+    BuildPublishStatus {
+        origin: DiscordBuildPublishOrigin,
     },
     Faq {
         question: String,
@@ -92,6 +119,7 @@ pub struct DiscordConversationRequest {
     pub guild_id: Option<u64>,
     pub task: DiscordConversation,
     pub images: AttachedImages,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +127,10 @@ pub enum ConversationReply {
     Answered {
         text: String,
         actions: Vec<AnswerAction>,
+    },
+    BuildPublication {
+        text: String,
+        update: BuildPublicationUpdate,
     },
     Silent,
     Delivered {
@@ -124,12 +156,14 @@ impl ConversationReply {
 }
 
 pub const DISCORD_MESSAGE_LIMIT: usize = 2000;
+pub const FAQ_ANSWER_UNITS: usize = 1900;
 pub const BRAIN_NO_ANSWER_TEXT: &str =
     "Dazu habe ich keine belastbare Antwort gefunden. Versuch es gern mit einer genaueren Frage.";
 pub const BRAIN_UNAVAILABLE_TEXT: &str =
     "Ich komme gerade nicht an die Antwort. Frag bitte gleich noch einmal.";
 pub const BRAIN_TIMEOUT_TEXT: &str =
     "Das hat zu lange gedauert, deshalb habe ich abgebrochen. Frag bitte gleich noch einmal.";
+pub const BRAIN_OUTCOME_UNKNOWN_TEXT: &str = "Ich habe gerade keine Antwort bekommen. Frag bitte gleich noch einmal. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
 pub const BRAIN_DAILY_LIMIT_TEXT: &str =
     "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
 pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern.";
@@ -141,9 +175,11 @@ pub enum BrainOutcome {
     DailyLimit,
     OptedOut,
     Answer(String),
+    ActionAnswer { answer: String, receipt: String },
     OutOfDomain,
     NoAnswer,
     BackendError,
+    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,10 +193,20 @@ pub enum BrainError {
     Backend(String),
     #[error("brain withheld after privacy opt-out")]
     Withheld,
+    #[error("brain request outcome unknown")]
+    OutcomeUnknown,
 }
 
 #[async_trait::async_trait]
 pub trait AiAnswerer: Send + Sync {
+    fn voice_active(&self, _channel_id: u64) -> bool {
+        false
+    }
+
+    fn notice(&self, notice: BrainNotice, channel_id: u64) -> &'static str {
+        notice.text(self.voice_active(channel_id))
+    }
+
     async fn converse(
         &self,
         _request: &DiscordConversationRequest,
@@ -300,6 +346,8 @@ pub async fn answer_discord_query_with_read_access(
             images: AttachedImages::default(),
             readable_channel_ids: BTreeSet::new(),
             asked_in_channel_id: None,
+            voiced: false,
+            message: None,
         },
     )
     .await
@@ -341,6 +389,7 @@ pub async fn answer_discord_query_with_history(
     {
         Ok(outcome) => outcome,
         Err(BrainError::Withheld) => BrainOutcome::OptedOut,
+        Err(BrainError::OutcomeUnknown) => BrainOutcome::OutcomeUnknown,
         Err(_) => {
             tracing::warn!("Discord-Brain-Anfrage fehlgeschlagen");
             BrainOutcome::BackendError

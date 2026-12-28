@@ -19,6 +19,8 @@ pub const AGENT_RULES: &[Rule] = &[
     ("GET", "/", Read),
     ("GET", "/admin", Read),
     ("GET", "/insights", Read),
+    ("GET", "/fonts/{name}", Read),
+    ("GET", "/assets/chart-4.4.6.umd.min.js", Read),
     ("GET", "/api/auth/me", Read),
     ("GET", "/auth/discord/login", Blocked(Category::Oauth)),
     ("GET", "/auth/discord/callback", Blocked(Category::Oauth)),
@@ -137,6 +139,7 @@ pub const AGENT_RULES: &[Rule] = &[
         "/api/deadlock/heroes/{hero_id}",
         Blocked(Category::Delete),
     ),
+    ("GET", "/api/clips/overview", Read),
     ("GET", "/api/reaction-roles", Read),
     ("POST", "/api/reaction-roles", Blocked(Category::Roles)),
     (

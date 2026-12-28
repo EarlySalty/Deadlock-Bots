@@ -417,19 +417,18 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=de0b53eea7b6acd2c4c35226b42a879e792f740f#de0b53eea7b6acd2c4c35226b42a879e792f740f"
 dependencies = [
  "brain-contracts",
  "reqwest",
  "serde_json",
  "thiserror 1.0.69",
- "uplink-infisical-transport 0.1.1",
 ]
 
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=de0b53eea7b6acd2c4c35226b42a879e792f740f#de0b53eea7b6acd2c4c35226b42a879e792f740f"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1499,6 +1498,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "dl-central-db",
  "dl-core",
  "hex",
  "hmac",
@@ -1893,7 +1893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "uplink-infisical-transport 0.1.0",
+ "uplink-infisical-transport",
  "zeroize",
 ]
 
@@ -1912,7 +1912,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "uplink-infisical-transport 0.1.0",
+ "uplink-infisical-transport",
  "url",
  "zeroize",
 ]
@@ -7451,14 +7451,6 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "uplink-infisical-transport"
 version = "0.1.0"
-dependencies = [
- "reqwest",
-]
-
-[[package]]
-name = "uplink-infisical-transport"
-version = "0.1.1"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=4d7a725da39ad9ba4d3c30a30ae06be5388355e3#4d7a725da39ad9ba4d3c30a30ae06be5388355e3"
 dependencies = [
  "reqwest",
 ]

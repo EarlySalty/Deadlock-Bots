@@ -199,6 +199,11 @@ impl Studio {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
     }
 
+    pub fn accepts_clips(&self) -> bool {
+        let settings = self.settings();
+        settings.enabled && settings.license_version.is_some() && settings.license_text.is_some()
+    }
+
     pub fn guild_id(&self) -> i64 {
         i64::try_from(self.cfg.guild_id).unwrap_or_default()
     }
@@ -287,6 +292,7 @@ fn public_router(studio: Shared) -> axum::Router {
 pub struct Fail {
     pub status: StatusCode,
     pub message: String,
+    stale: bool,
 }
 
 impl Fail {
@@ -294,7 +300,20 @@ impl Fail {
         Self {
             status,
             message: message.into(),
+            stale: false,
         }
+    }
+
+    fn stale(message: impl Into<String>) -> Self {
+        Self {
+            stale: true,
+            ..Self::new(StatusCode::CONFLICT, message)
+        }
+    }
+
+    pub fn show_current_state(mut self) -> Self {
+        self.stale = true;
+        self
     }
 
     pub fn not_found() -> Self {
@@ -322,8 +341,7 @@ impl From<dl_clip_studio::Error> for Fail {
         use dl_clip_studio::Error as E;
         match error {
             E::NotFound => Self::not_found(),
-            E::Conflict => Self::new(
-                StatusCode::CONFLICT,
+            E::Conflict => Self::stale(
                 "Das wurde gerade schon geändert. Seite neu laden und erneut versuchen.",
             ),
             E::Invalid(reason) => {
@@ -338,6 +356,15 @@ impl From<dl_clip_studio::Error> for Fail {
             E::NoConsent => Self::new(
                 StatusCode::FORBIDDEN,
                 "Ohne gültige Zustimmung kann der Clip nicht verwendet werden.",
+            ),
+            E::OutdatedCut => Self::stale(
+                "In diesem Video steckt ein Clip, der inzwischen gelöscht wurde. Öffne das Projekt wieder, schneide neu und lade dann hoch.",
+            ),
+            E::RecutNeeded => Self::stale(
+                "Ein Clip aus diesem Projekt wurde gelöscht. Lade erst das Schnittpaket neu, schneide das Video ohne diesen Clip und schließe das Projekt dann ab.",
+            ),
+            E::StillPublishable => Self::stale(
+                "Dieses Video kann noch veröffentlicht werden. Verwerfen geht erst, wenn das nicht mehr möglich ist.",
             ),
             E::VotingClosed => Self::new(StatusCode::CONFLICT, "Die Abstimmung ist beendet."),
             E::Unusable(ids) => Self::new(
@@ -366,7 +393,7 @@ impl IntoResponse for Fail {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(json!({ "ok": false, "error": self.message })),
+            Json(json!({ "ok": false, "error": self.message, "stale": self.stale })),
         )
             .into_response()
     }

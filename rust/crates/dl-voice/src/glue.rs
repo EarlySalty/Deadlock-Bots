@@ -1662,9 +1662,9 @@ impl crate::nudge::NudgePort for NudgeGlue {
             .is_some()
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         self.adapter
-            .member_role_ids_or_fetch(guild_id, user_id)
+            .try_member_role_ids_or_fetch(guild_id, user_id)
             .await
     }
 

@@ -24,8 +24,10 @@ const program = [
     slice(dashboard, "    const AGENT_EXIT_URL =", '    function esc(s)').replace(/ {4}function esc\(s\)$/, ''),
     slice(dashboard, '    function renderAuth(info = {}) {', '\n    }\n', false),
     slice(dashboard, 'async function ensureCsrf() {', '\n}\n'),
+    slice(dashboard, 'function importFailure(status, text) {', '\n}\n'),
     slice(dashboard, 'async function uploadCsvs(files) {', '\n}\n'),
     slice(brain, '    async function readAgentError(', '\n    }\n'),
+    slice(brain, '    let retrievalGeneration = ', ';\n'),
     slice(brain, '    async function semanticSearch() {', '\n    }\n'),
     'function startPage() {',
     slice(dashboard, '    ensureAuth().catch(error => {', '\n    });\n'),
@@ -92,6 +94,7 @@ function createPage() {
     const context = {
         console: { error() {} },
         AbortController,
+        AbortSignal,
         FormData: class { append() {} },
         nf: { format: String },
         esc: String,
@@ -102,7 +105,7 @@ function createPage() {
         authLoginLink: login,
         authLogoutLink: logout,
         authAgentExitLink: exit,
-        document: { createElement: () => element(), getElementById: () => importLog },
+        document: { createElement: () => element(), getElementById: () => importLog, addEventListener() {} },
         ui: {
             search: { value: 'Frage', focus() {} },
             status: element(),
@@ -332,15 +335,17 @@ for (const [name, late] of Object.entries(answers)) {
     });
 }
 
-test('Ohne Agenten-Ablehnung bleiben Texte wie bisher und keine Prüfung wird geplant', async () => {
+test('Ohne Agenten-Ablehnung ändert nur eine klare Antwort die Kopfzeile und keine Prüfung wird geplant', async () => {
+    const delivered = ['Startwert', undefined];
+    const signedOut = ['Nicht angemeldet', 'inline-flex'];
     const expected = {
         user200: ['Angemeldet: Test', 'none'],
-        signedOut200: ['Für Änderungen ist eine gültige Discord-Anmeldung nötig.', 'inline-flex'],
-        broken200: ['Unexpected token', 'inline-flex'],
-        plain401: ['Bitte melde dich erneut mit Discord an.', 'inline-flex'],
-        plain500: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
-        plain502: ['Die Anmeldung konnte nicht geprüft werden. Bitte erneut versuchen.', 'inline-flex'],
-        network: ['Failed to fetch', 'inline-flex'],
+        signedOut200: signedOut,
+        plain401: signedOut,
+        broken200: delivered,
+        plain500: delivered,
+        plain502: delivered,
+        network: delivered,
     };
     for (const [name, [text, loginDisplay]] of Object.entries(expected)) {
         const page = createPage();

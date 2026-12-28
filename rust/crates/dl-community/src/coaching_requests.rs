@@ -1008,7 +1008,7 @@ pub trait CoachingPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
     async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String>;
     async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
     async fn member_display_name(&self, guild_id: u64, user_id: u64) -> String;
@@ -1168,12 +1168,18 @@ impl CoachingRequests {
                 .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body.clone())
                 .await
             {
-                Ok(()) => return,
-                Err(err) => tracing::info!(
-                    %err,
-                    message_id,
-                    "Coaching-Panel konnte nicht editiert werden, poste neu"
-                ),
+                Ok(true) => return,
+                Ok(false) => {
+                    tracing::info!(message_id, "Coaching-Panel nicht mehr vorhanden, poste neu")
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        message_id,
+                        "Coaching-Panel konnte nicht editiert werden, kein neues Panel gepostet"
+                    );
+                    return;
+                }
             }
         }
 
@@ -3965,8 +3971,8 @@ mod pg_tests {
             _channel_id: u64,
             _message_id: u64,
             _body: Map<String, Value>,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> Result<bool, String> {
+            Ok(true)
         }
 
         async fn coach_member_ids(&self, _guild_id: u64) -> Result<Vec<u64>, String> {
@@ -6438,5 +6444,6 @@ mod pg_tests {
     mod deadline_tests;
     mod flow_tests;
     mod followup_tests;
+    mod future_only_onboarding_tests;
     mod launch_tests;
 }

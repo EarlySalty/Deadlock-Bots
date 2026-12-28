@@ -6,7 +6,7 @@ use dl_central_db::testing::test_pool;
 // die INSERT-only und ohne Retention waechst. Faellt er aus den Migrationen,
 // merkt das sonst erst die Produktion.
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn discord_audit_log_hat_zeitindex_auf_guild_und_zeitpunkt() {
     let db = test_pool().await.expect("create migrated test pool");
     let pool = db.pool();

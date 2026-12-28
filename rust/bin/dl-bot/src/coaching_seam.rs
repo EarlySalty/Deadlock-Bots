@@ -512,5 +512,133 @@ mod tests {
         );
         assert_eq!(coach_role_gained(&gained(2, vec![COACH_ROLE_ID]), 1), None);
         assert_eq!(coach_role_gained(&gained(1, vec![3]), 1), None);
+        let removed = dl_discord::RoleEvent::Removed {
+            guild_id: 1,
+            user_id: 77,
+            role_ids: vec![COACH_ROLE_ID],
+        };
+        assert_eq!(coach_role_gained(&removed, 1), None);
+    }
+
+    async fn fake_discord(sent: Arc<std::sync::Mutex<Vec<String>>>) -> std::net::SocketAddr {
+        use axum::http::{Method, StatusCode, Uri};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app =
+            axum::Router::new().fallback(move |method: Method, uri: Uri, body: String| { let sent = sent.clone(); async move {
+                let path = uri.path().trim_start_matches("/api/v10").to_string();
+                let body: Value = serde_json::from_str(&body).unwrap_or_default();
+                if method == Method::POST && path == "/users/@me/channels" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "101", "type": 1, "last_message_id": null,
+                            "recipients": [{ "id": "102", "username": "coach", "discriminator": "0", "avatar": null }],
+                        })),
+                    );
+                }
+                if method == Method::POST && path.ends_with("/messages") {
+                    sent.lock().expect("sent lock").push(body["content"].as_str().unwrap_or_default().to_string());
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "9000", "channel_id": "101", "content": body["content"],
+                            "author": { "id": "1", "username": "bot", "discriminator": "0", "avatar": null },
+                            "timestamp": "2026-12-22T12:00:00Z", "edited_timestamp": null,
+                            "tts": false, "mention_everyone": false, "mentions": [],
+                            "mention_roles": [], "attachments": [], "embeds": [],
+                            "pinned": false, "type": 0,
+                        })),
+                    );
+                }
+                if let Some(id) = path.strip_prefix("/guilds/1/members/") {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "user": { "id": id, "username": "coach", "discriminator": "0", "avatar": null },
+                            "nick": format!("Coach{id}"), "roles": [COACH_ROLE_ID.to_string()],
+                            "joined_at": "2026-12-01T12:00:00Z", "deaf": false, "mute": false, "flags": 0,
+                        })),
+                    );
+                }
+                (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({ "message": "Not Found", "code": 0 })),
+                )
+            }});
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn published_coach_role_gain_sends_one_welcome_in_future_only_mode() {
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+        const NEW_COACH: u64 = 888;
+        const LAST_COACH: u64 = 889;
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test pool");
+        dl_central_db::dm_optout::initialize_suppression_keys(&format!("1;1:{}", "11".repeat(32)))
+            .ok();
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("suppression policy");
+        assert!(
+            dl_community::coaching_requests::activate_future_only(db.pool())
+                .await
+                .expect("activate")
+        );
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = dl_discord::DiscordAdapter::local_simulator(fake_discord(sent.clone()).await);
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+        let glue = coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching = CoachingRequests::new(db.pool().clone(), Arc::new(glue), None, 1, None);
+        let dispatcher = dl_discord::Dispatcher::new();
+        let hook = spawn_coach_role_hook(coaching, &dispatcher);
+        let gained = |guild_id, user_id, role_ids| dl_discord::RoleEvent::Gained {
+            guild_id,
+            user_id,
+            role_ids,
+        };
+        dispatcher.publish_role(gained(2, 700, vec![COACH_ROLE_ID]));
+        dispatcher.publish_role(gained(1, 701, vec![3]));
+        dispatcher.publish_role(dl_discord::RoleEvent::Removed {
+            guild_id: 1,
+            user_id: 702,
+            role_ids: vec![COACH_ROLE_ID],
+        });
+        dispatcher.publish_role(gained(1, NEW_COACH, vec![3, COACH_ROLE_ID]));
+        dispatcher.publish_role(gained(1, NEW_COACH, vec![COACH_ROLE_ID]));
+        dispatcher.publish_role(gained(1, LAST_COACH, vec![COACH_ROLE_ID]));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !sent
+                .lock()
+                .expect("sent lock")
+                .iter()
+                .any(|content| content.contains(&LAST_COACH.to_string()))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("welcome for the last gain");
+        hook.abort();
+
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for (content, user_id) in sent.iter().zip([NEW_COACH, LAST_COACH]) {
+            assert!(content.contains(&format!("Coach{user_id}")), "{content}");
+            assert!(content.contains("/coaching/coach/profil"), "{content}");
+        }
     }
 }

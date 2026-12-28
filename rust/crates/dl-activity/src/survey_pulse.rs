@@ -798,7 +798,16 @@ mod tests {
             0,
         )
         .await;
-        seed_user(pool, 5, guild_id, now() - Duration::days(1), false, None, 2).await;
+        seed_user(
+            pool,
+            5,
+            guild_id,
+            now() - Duration::days(1),
+            false,
+            Some(now() - Duration::days(20)),
+            2,
+        )
+        .await;
         seed_user(pool, 6, guild_id, now() - Duration::days(1), false, None, 0).await;
         sqlx::query(
             "INSERT INTO bot.action_outbox(
@@ -1114,6 +1123,7 @@ mod tests {
             .await
             .expect("disposable postgres");
         let pool = db.pool();
+        crate::test_support::load_dm_suppression_keys(pool).await;
         seed_user(pool, 1, 99, now() - Duration::days(1), false, None, 0).await;
         seed_user(pool, 2, 99, now() - Duration::days(1), false, None, 0).await;
         let wave_id: i64 = sqlx::query_scalar(

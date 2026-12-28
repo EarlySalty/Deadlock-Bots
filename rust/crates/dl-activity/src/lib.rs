@@ -18,6 +18,8 @@ pub mod qualified_invite_voice;
 pub mod qualified_invites;
 pub mod stats_cmd;
 pub mod survey_pulse;
+#[cfg(all(test, feature = "testing"))]
+mod test_support;
 pub mod text_stats;
 
 pub use db::{ActivityDbError, ActivityDbResult};

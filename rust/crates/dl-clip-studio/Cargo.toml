@@ -22,7 +22,7 @@ zip.workspace = true
 [dev-dependencies]
 dl-central-db = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 zip.workspace = true
 
 [features]

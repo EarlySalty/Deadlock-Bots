@@ -91,16 +91,6 @@ fn shadow_ticket_message(ticket_channel_id: u64, verdict: &str, candidate: &str)
     )
 }
 
-fn truncate_utf16(text: &str, max_units: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .take_while(|character| {
-            used += character.len_utf16();
-            used <= max_units
-        })
-        .collect()
-}
-
 /// Embed + „Frage stellen"-Button des FAQ-Panels (Port von `_build_panel_embed`
 /// + `FAQPanelView`).
 fn panel_body() -> serde_json::Map<String, serde_json::Value> {
@@ -696,6 +686,7 @@ pub trait FaqPort: Send + Sync {
         user_id: u64,
     ) -> bool;
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
     async fn user_name(&self, user_id: u64) -> String;
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String>;
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
@@ -711,7 +702,7 @@ pub trait FaqPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
     /// Löscht eine Nachricht (Aufräumen eines Duplikat-Panels).
     async fn delete_panel(&self, channel_id: u64, message_id: u64);
 }
@@ -778,13 +769,19 @@ impl TicketOpening {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FaqTurn<'a> {
+    guild_id: u64,
+    channel_id: u64,
+    message_id: Option<u64>,
+    images: &'a dl_brain::AttachedImages,
+    deadline: tokio::time::Instant,
+}
+
 struct FaqAsk<'a> {
     question: &'a str,
     user_id: u64,
-    channel_id: u64,
-    guild_id: u64,
-    images: &'a dl_brain::AttachedImages,
-    deadline: tokio::time::Instant,
+    turn: FaqTurn<'a>,
 }
 
 pub struct FaqChat {
@@ -827,10 +824,14 @@ impl FaqChat {
         let FaqAsk {
             question,
             user_id,
-            channel_id,
-            guild_id,
-            images,
-            deadline,
+            turn:
+                FaqTurn {
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    images,
+                    deadline,
+                },
         } = ask;
         let readable_channel_ids = self.port.readable_channel_ids(guild_id, user_id).await;
         let request = dl_brain::DiscordConversationRequest {
@@ -843,26 +844,45 @@ impl FaqChat {
                 readable_channel_ids,
             },
             images: images.clone(),
+            message: message_id.map(|message_id| {
+                dl_brain::MessagePlace {
+                    guild_id: Some(guild_id),
+                    channel_id,
+                    message_id,
+                }
+                .asked_by(
+                    self.port.author_is_admin(Some(guild_id), user_id),
+                    dl_brain::TextOrigin::AuthorOnly,
+                )
+            }),
         };
-        let reply = if tokio::time::Instant::now() >= deadline {
-            None
-        } else {
-            tokio::time::timeout_at(deadline, self.brain.converse(&request))
-                .await
-                .ok()
-        };
+        let reply = dl_brain::answered_by(
+            deadline,
+            self.brain.converse(&request),
+            Err(dl_brain::BrainError::OutcomeUnknown),
+        )
+        .await;
+        let notice = |kind| self.brain.notice(kind, channel_id).to_owned();
         let (text, decision) = match reply {
             Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
                 if !text.trim().is_empty() =>
             {
-                (truncate_utf16(text.trim(), 1900), "answered")
+                (
+                    dl_brain::links::truncate_utf16(text.trim(), dl_brain::FAQ_ANSWER_UNITS)
+                        .to_owned(),
+                    "answered",
+                )
             }
-            Some(Ok(_)) => (dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(), "no_answer"),
+            Some(Ok(_)) => (notice(dl_brain::BrainNotice::NoAnswer), "no_answer"),
             Some(Err(dl_brain::BrainError::Withheld)) => {
                 (dl_brain::BRAIN_OPTED_OUT_TEXT.to_owned(), "opted_out")
             }
-            Some(Err(_)) => (dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(), "unavailable"),
-            None => (dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(), "timeout"),
+            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
+                notice(dl_brain::BrainNotice::OutcomeUnknown),
+                "outcome_unknown",
+            ),
+            Some(Err(_)) => (notice(dl_brain::BrainNotice::Unavailable), "unavailable"),
+            None => (notice(dl_brain::BrainNotice::Timeout), "timeout"),
         };
         tracing::info!(decision, "FAQ: Brain-Antwortentscheidung");
         text
@@ -887,7 +907,7 @@ impl FaqChat {
         {
             Ok(dl_brain::BrainOutcome::Answer(text)) => KnowledgeLookup::Answer(KnowledgeAnswer {
                 answerable: true,
-                answer: Some(truncate_utf16(&text, 1900)),
+                answer: Some(dl_brain::links::truncate_utf16(&text, 1900).to_owned()),
                 sources: Vec::new(),
             }),
             Ok(_) => KnowledgeLookup::Unanswerable,
@@ -1014,13 +1034,17 @@ impl FaqChat {
         let body = panel_body();
         let stored = self.panel_message_id().await;
         if let Some(message_id) = stored {
-            if self
+            match self
                 .port
                 .edit_rich(PANEL_CHANNEL_ID, message_id, body.clone())
                 .await
-                .is_ok()
             {
-                return;
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, message_id, "FAQ-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
+                    return;
+                }
             }
         }
         match self.port.post_rich(PANEL_CHANNEL_ID, body).await {
@@ -1089,12 +1113,14 @@ impl FaqChat {
     async fn answer_statefully(
         &self,
         session_id: &str,
-        channel_id: u64,
-        guild_id: u64,
         question: &str,
-        images: &dl_brain::AttachedImages,
-        deadline: tokio::time::Instant,
+        turn: FaqTurn<'_>,
     ) -> Result<FaqMessageWrite, FaqAnswerDeliveryError> {
+        let FaqTurn {
+            channel_id,
+            deadline,
+            ..
+        } = turn;
         let _stateful_turn = tokio::time::timeout_at(deadline, acquire_stateful_support_turn())
             .await
             .ok();
@@ -1107,57 +1133,26 @@ impl FaqChat {
                 FaqAsk {
                     question,
                     user_id: u64::try_from(user_id).map_err(|_| sqlx::Error::RowNotFound)?,
-                    channel_id,
-                    guild_id,
-                    images,
-                    deadline,
+                    turn,
                 },
                 dialog,
             )
             .await;
-        let mut tx = self.store.pool.begin().await?;
-        match faq_turn_writable(&mut tx, session_id, user_id).await? {
-            FaqMessageWrite::Stored => {}
-            FaqMessageWrite::Inactive => return Ok(FaqMessageWrite::Inactive),
-            FaqMessageWrite::PrivacyBlocked
-            | FaqMessageWrite::Missing
-            | FaqMessageWrite::SentUnstored => {
-                drop(tx);
-                let _ = tokio::time::timeout(
-                    FAQ_DISCORD_IO_TIMEOUT,
-                    self.port.send_message(channel_id, &answer, None),
-                )
-                .await;
-                return Ok(FaqMessageWrite::SentUnstored);
-            }
-        }
-        for (role, content) in [("user", question), ("assistant", answer.as_str())] {
-            let inserted = sqlx::query(
-                "INSERT INTO bot.faq_chat_messages(session_id, role, content)
-                 VALUES($1, $2, $3)",
+        let stored = self
+            .stored_turn(session_id, user_id, question, &answer)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, channel_id, "FAQ: Antwort wird ohne Speicherung gesendet");
+                None
+            });
+        let Some(tx) = stored else {
+            let _ = tokio::time::timeout(
+                FAQ_DISCORD_IO_TIMEOUT,
+                self.port.send_message(channel_id, &answer, None),
             )
-            .bind(session_id)
-            .bind(role)
-            .bind(content)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if inserted != 1 {
-                return Ok(FaqMessageWrite::Inactive);
-            }
-        }
-        let updated = sqlx::query(
-            "UPDATE bot.faq_chat_sessions
-                SET last_activity_at = now()
-              WHERE session_id = $1 AND status = 'active'",
-        )
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if updated != 1 {
-            return Ok(FaqMessageWrite::Inactive);
-        }
+            .await;
+            return Ok(FaqMessageWrite::SentUnstored);
+        };
         let message_id = match tokio::time::timeout(
             FAQ_DISCORD_IO_TIMEOUT,
             self.port.send_message(channel_id, &answer, None),
@@ -1181,6 +1176,40 @@ impl FaqChat {
             return Err(FaqAnswerDeliveryError::CleanupUncertain(err.to_string()));
         }
         Ok(FaqMessageWrite::Stored)
+    }
+
+    async fn stored_turn(
+        &self,
+        session_id: &str,
+        user_id: i64,
+        question: &str,
+        answer: &str,
+    ) -> CommunityDbResult<Option<Transaction<'_, Postgres>>> {
+        let mut tx = self.store.pool.begin().await?;
+        if faq_turn_writable(&mut tx, session_id, user_id).await? != FaqMessageWrite::Stored {
+            return Ok(None);
+        }
+        for (role, content) in [("user", question), ("assistant", answer)] {
+            sqlx::query(
+                "INSERT INTO bot.faq_chat_messages(session_id, role, content)
+                 VALUES($1, $2, $3)",
+            )
+            .bind(session_id)
+            .bind(role)
+            .bind(content)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let updated = sqlx::query(
+            "UPDATE bot.faq_chat_sessions
+                SET last_activity_at = now()
+              WHERE session_id = $1 AND status = 'active'",
+        )
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        Ok((updated == 1).then_some(tx))
     }
 
     async fn faq_dialog(
@@ -1290,14 +1319,14 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        author_name: &str,
+        _author_name: &str,
         content: &str,
     ) -> bool {
         self.handle_chat_message_with_images(
             guild_id,
             channel_id,
             author_id,
-            author_name,
+            None,
             content,
             &dl_brain::AttachedImages::default(),
         )
@@ -1309,7 +1338,7 @@ impl FaqChat {
         guild_id: u64,
         channel_id: u64,
         author_id: u64,
-        _author_name: &str,
+        message_id: Option<u64>,
         content: &str,
         images: &dl_brain::AttachedImages,
     ) -> bool {
@@ -1321,7 +1350,14 @@ impl FaqChat {
         } else {
             content
         };
-        self.handle_chat_message_inner(guild_id, channel_id, author_id, content, images, deadline)
+        let turn = FaqTurn {
+            guild_id,
+            channel_id,
+            message_id,
+            images,
+            deadline,
+        };
+        self.handle_chat_message_inner(turn, author_id, content)
             .await
     }
 
@@ -1341,13 +1377,16 @@ impl FaqChat {
 
     async fn handle_chat_message_inner(
         self: &Arc<Self>,
-        guild_id: u64,
-        channel_id: u64,
+        turn: FaqTurn<'_>,
         author_id: u64,
         content: &str,
-        images: &dl_brain::AttachedImages,
-        deadline: tokio::time::Instant,
     ) -> bool {
+        let FaqTurn {
+            guild_id,
+            channel_id,
+            images,
+            ..
+        } = turn;
         let (session_id, owner_id) = match self
             .store
             .active_session_in_channel_checked(channel_id)
@@ -1373,10 +1412,7 @@ impl FaqChat {
                             FaqAsk {
                                 question: &question,
                                 user_id: author_id,
-                                channel_id,
-                                guild_id,
-                                images,
-                                deadline,
+                                turn,
                             },
                             Vec::new(),
                         )
@@ -1422,17 +1458,7 @@ impl FaqChat {
             return true;
         };
         let question = question.as_str();
-        match self
-            .answer_statefully(
-                &session_id,
-                channel_id,
-                guild_id,
-                question,
-                images,
-                deadline,
-            )
-            .await
-        {
+        match self.answer_statefully(&session_id, question, turn).await {
             Ok(FaqMessageWrite::Stored) => {}
             Ok(FaqMessageWrite::PrivacyBlocked | FaqMessageWrite::Missing) => {
                 let stateless_answer = self
@@ -1440,10 +1466,7 @@ impl FaqChat {
                         FaqAsk {
                             question,
                             user_id: author_id,
-                            channel_id,
-                            guild_id,
-                            images,
-                            deadline,
+                            turn,
                         },
                         Vec::new(),
                     )
@@ -1488,7 +1511,7 @@ impl FaqChat {
                     event.guild_id.unwrap_or_default(),
                     event.channel_id,
                     event.author_id,
-                    &event.author_display_name,
+                    Some(event.message_id),
                     &event.content,
                     &dl_brain::AttachedImages::new(
                         event.channel_id,
@@ -2510,11 +2533,14 @@ mod tests {
                 .expect("FAQ-Session"));
             faq.answer_statefully(
                 &session_id,
-                100,
-                1,
                 "Wie funktioniert Parry?",
-                &Default::default(),
-                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                FaqTurn {
+                    guild_id: 1,
+                    channel_id: 100,
+                    message_id: Some(77),
+                    images: &Default::default(),
+                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                },
             )
             .await
             .expect("FAQ-Antwort");
@@ -2568,11 +2594,14 @@ mod tests {
         assert_eq!(
             faq.answer_statefully(
                 "own",
-                100,
-                1,
                 "Wie mache ich das?",
-                &Default::default(),
-                tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                FaqTurn {
+                    guild_id: 1,
+                    channel_id: 100,
+                    message_id: Some(77),
+                    images: &Default::default(),
+                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                },
             )
             .await
             .expect("Zustandsbehaftete FAQ-Antwort"),
@@ -2606,15 +2635,20 @@ mod tests {
             brain.clone(),
             TEST_ANSWER_TIMEOUT,
         );
-        for (user_id, channel_id) in [(42, 100), (42, 101), (99, 100)] {
+        for (user_id, channel_id, message_id) in
+            [(42, 100, Some(77)), (42, 101, None), (99, 100, Some(78))]
+        {
             faq.lookup_bound(
                 FaqAsk {
                     question: "Was steht in <#7>?",
                     user_id,
-                    channel_id,
-                    guild_id: 1,
-                    images: &Default::default(),
-                    deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                    turn: FaqTurn {
+                        guild_id: 1,
+                        channel_id,
+                        message_id,
+                        images: &Default::default(),
+                        deadline: tokio::time::Instant::now() + TEST_ANSWER_TIMEOUT,
+                    },
                 },
                 Vec::new(),
             )
@@ -2634,6 +2668,22 @@ mod tests {
             })
             .collect();
         assert_eq!(sets, vec![BTreeSet::from([7, 8]); 3]);
+        let messages: Vec<_> = brain
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.message)
+            .collect();
+        let sent = |message_id, author_is_admin| {
+            Some(dl_brain::DiscordMessage {
+                guild_id: Some(1),
+                channel_id: 100,
+                message_id,
+                author_is_admin,
+            })
+        };
+        assert_eq!(messages, vec![sent(77, true), None, sent(78, false)]);
     }
 
     #[test]
@@ -2981,6 +3031,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FaqPort for MockPanelPort {
+        fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+            guild_id == Some(1) && user_id == 42
+        }
+
         async fn create_faq_channel(
             &self,
             guild_id: u64,
@@ -3069,9 +3123,9 @@ mod tests {
             _c: u64,
             _m: u64,
             _b: serde_json::Map<String, serde_json::Value>,
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             *self.edits.lock().unwrap() += 1;
-            Ok(())
+            Ok(true)
         }
         async fn delete_panel(&self, _c: u64, message_id: u64) {
             self.deleted.lock().unwrap().push(message_id);
@@ -3954,10 +4008,15 @@ mod tests {
 
     #[cfg(feature = "testing")]
     #[tokio::test]
-    async fn bestehender_faq_chat_meldet_speicherfehler_sichtbar_und_fail_closed() {
+    async fn faq_antwort_bleibt_bei_speicherfehler_erhalten() {
         let db = db_with_kv().await;
         let port = panel_port();
-        let faq = FaqChat::new(db.pool().clone(), port.clone());
+        let faq = shared_faq(
+            db.pool().clone(),
+            port.clone(),
+            ScriptedBrain::always("Build „Lane Haze“ für Haze: Build-ID 4711"),
+            None,
+        );
         assert!(faq
             .store
             .create_session("s1".into(), 42, "Nani".into(), 100, 1)
@@ -3973,11 +4032,82 @@ mod tests {
 
         assert!(faq.handle_chat_message(1, 100, 42, "Nani", "Frage").await);
 
-        assert_eq!(port.sent.lock().unwrap().len(), 1);
-        let text = &port.sent.lock().unwrap()[0].1;
-        assert!(text.contains("technisch fehlgeschlagen"));
-        assert!(text.contains("nicht zuverlässig sagen"));
-        assert!(text.contains("<#1459628609705738539>"));
+        assert_eq!(
+            *port.sent.lock().unwrap(),
+            vec![(100, "Build „Lane Haze“ für Haze: Build-ID 4711".to_string())]
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn faq_answer_survives_a_chat_closed_while_brain_answers() {
+        let db = db_with_kv().await;
+        let port = panel_port();
+        let brain = ScriptedBrain::always("Build-ID 4711");
+        let (started, release) = brain.gate_first_call();
+        let faq = shared_faq(db.pool().clone(), port.clone(), brain, None);
+        assert!(faq
+            .store
+            .create_session("s1".into(), 42, "Nani".into(), 100, 1)
+            .await
+            .expect("session"));
+        let chat = faq.clone();
+        let answer =
+            tokio::spawn(
+                async move { chat.handle_chat_message(1, 100, 42, "Nani", "Frage").await },
+            );
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("Brain gefragt");
+        assert!(faq.store.close_session("s1").await.expect("close"));
+        release.notify_one();
+        assert!(answer.await.expect("answer task"));
+        assert_eq!(
+            *port.sent.lock().unwrap(),
+            vec![(100, "Build-ID 4711".to_string())]
+        );
+        let stored = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM bot.faq_chat_messages WHERE session_id = 's1'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("messages");
+        assert_eq!(stored, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_faq_answer_never_invites_a_blind_repeat() {
+        for (message_id, scripted, expected) in [
+            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                Some(77),
+                Some(dl_brain::BrainError::OutcomeUnknown),
+                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+            ),
+        ] {
+            let hanging = scripted.is_none();
+            let brain = ScriptedBrain::replying(scripted.map(Err).into_iter().collect());
+            let _gate = hanging.then(|| brain.gate_first_call());
+            let faq = FaqChat::brain_only(lazy_pool(), ticket_port(), brain, TEST_ANSWER_TIMEOUT);
+            let text = faq
+                .lookup_bound(
+                    FaqAsk {
+                        question: "Veröffentliche mein Build",
+                        user_id: 42,
+                        turn: FaqTurn {
+                            guild_id: 1,
+                            channel_id: 100,
+                            message_id,
+                            images: &Default::default(),
+                            deadline: tokio::time::Instant::now() + Duration::from_millis(200),
+                        },
+                    },
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(text, expected);
+        }
     }
 
     #[cfg(feature = "testing")]

@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime};
 
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,7 @@ use crate::web::{err_text, DashboardApp};
 
 const MAX_NODES: usize = 1500;
 const MAX_LINKS: usize = 6000;
-const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
 const KNOWLEDGE_RETRIEVAL_URL: &str = "http://127.0.0.1:8896/public/v1/retrieve";
 const MAX_RETRIEVAL_BYTES: usize = 128 * 1024;
 
@@ -76,7 +77,7 @@ fn hex_digest_valid(value: &str, size: usize) -> bool {
     value.len() == size && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-async fn read_game_status(path: &Path) -> Result<GameSnapshot, ()> {
+async fn read_game_status(path: &Path) -> Result<GameSnapshot, String> {
     let status: GameSnapshot = read_status_json(path).await?;
     if status.schema_version != 1
         || !hex_digest_valid(&status.generation, 64)
@@ -99,7 +100,10 @@ async fn read_game_status(path: &Path) -> Result<GameSnapshot, ()> {
                 })
         })
     {
-        return Err(());
+        return Err(format!(
+            "{}: Spielstand verletzt den Vertrag",
+            path.display()
+        ));
     }
     Ok(status)
 }
@@ -151,23 +155,27 @@ pub async fn knowledge_status(State(app): State<DashboardApp>, headers: HeaderMa
     }
     match load_knowledge_status(&app).await {
         Ok(status) => private_response(axum::Json(status).into_response()),
-        Err(()) => private_response(err_text(
-            503,
-            "Noch kein belegter Wissensprüfstand verfügbar.",
-        )),
+        Err(cause) => {
+            tracing::error!(%cause, "Wissensprüfstand nicht lesbar");
+            private_response(err_text(
+                503,
+                "Noch kein belegter Wissensprüfstand verfügbar.",
+            ))
+        }
     }
 }
 
-async fn load_knowledge_status(app: &DashboardApp) -> Result<KnowledgeStatus, ()> {
-    let repo = app.repo_root().ok_or(())?;
+async fn load_knowledge_status(app: &DashboardApp) -> Result<KnowledgeStatus, String> {
+    let repo = app.repo_root().ok_or("Kein Repository-Pfad gesetzt")?;
     let config = tokio::fs::read(repo.join("assets/visual-brain.json"))
         .await
-        .map_err(|_| ())?;
-    let config: Config = serde_json::from_slice(&config).map_err(|_| ())?;
+        .map_err(|error| format!("assets/visual-brain.json: {error}"))?;
+    let config: Config = serde_json::from_slice(&config)
+        .map_err(|error| format!("assets/visual-brain.json: {error}"))?;
     let path = config
         .knowledge_status_path
         .filter(|path| path.is_absolute())
-        .ok_or(())?;
+        .ok_or("knowledge_status_path fehlt oder ist nicht absolut")?;
     let mut status = read_knowledge_status(&path).await?;
     if let Some(path) = config.game_status_path.filter(|path| path.is_absolute()) {
         status.game_snapshot = read_game_status(&path).await.ok();
@@ -175,25 +183,31 @@ async fn load_knowledge_status(app: &DashboardApp) -> Result<KnowledgeStatus, ()
     Ok(status)
 }
 
-async fn read_status_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ()> {
-    let file = tokio::fs::File::open(path).await.map_err(|_| ())?;
+async fn read_status_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let failed = |cause: String| format!("{}: {cause}", path.display());
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| failed(error.to_string()))?;
     let mut bytes = Vec::new();
     file.take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .await
-        .map_err(|_| ())?;
+        .map_err(|error| failed(error.to_string()))?;
     if bytes.len() > 1024 * 1024 {
-        return Err(());
+        return Err(failed("größer als 1 MiB".to_string()));
     }
-    serde_json::from_slice(&bytes).map_err(|_| ())
+    serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string()))
 }
 
-async fn read_knowledge_status(path: &Path) -> Result<KnowledgeStatus, ()> {
+async fn read_knowledge_status(path: &Path) -> Result<KnowledgeStatus, String> {
     let status: KnowledgeStatus = read_status_json(path).await?;
     if status.schema_version != 1
         || chrono::DateTime::parse_from_rfc3339(&status.generated_at).is_err()
     {
-        return Err(());
+        return Err(format!(
+            "{}: Schema-Version oder Zeitstempel ungültig",
+            path.display()
+        ));
     }
     Ok(status)
 }
@@ -247,26 +261,34 @@ mod knowledge_status_tests {
     }
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 #[derive(Default, Deserialize)]
 struct Metadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     doc_group: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     stand: String,
 }
 
 #[derive(Deserialize)]
 struct RawNode {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     source_location: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     metadata: Metadata,
 }
 
@@ -274,9 +296,9 @@ struct RawNode {
 struct Link {
     source: String,
     target: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     relation: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     confidence: String,
 }
 
@@ -323,31 +345,54 @@ struct Stamp {
 struct Cached {
     stamp: Stamp,
     loaded_at: Instant,
-    value: Result<Bytes, &'static str>,
+    value: Result<Bytes, GraphError>,
+}
+
+#[derive(Clone, Debug)]
+struct GraphError {
+    message: &'static str,
+    cause: String,
+}
+
+impl From<&'static str> for GraphError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            cause: message.to_string(),
+        }
+    }
+}
+
+fn graph_failure<E: std::fmt::Display>(message: &'static str) -> impl FnOnce(E) -> GraphError {
+    move |error| GraphError {
+        message,
+        cause: error.to_string(),
+    }
 }
 
 static GRAPH_CACHE: OnceLock<Arc<Mutex<Option<Cached>>>> = OnceLock::new();
 
 async fn site_root(app: &DashboardApp) -> Result<PathBuf, Response> {
     let Some(repo) = app.repo_root() else {
+        tracing::error!("Wissenskarte ohne Repository-Pfad");
         return Err(err_text(503, "Wissenskarte ist noch nicht eingerichtet."));
     };
     let bytes = tokio::fs::read(repo.join("assets/visual-brain.json"))
         .await
         .map_err(|error| {
-            tracing::warn!(kind = ?error.kind(), "Wissenskarten-Konfiguration nicht lesbar");
+            tracing::error!(%error, "Wissenskarten-Konfiguration nicht lesbar");
             err_text(503, "Wissenskarte ist noch nicht eingerichtet.")
         })?;
-    match serde_json::from_slice::<Config>(&bytes) {
-        Ok(config) if config.site_root.is_absolute() => Ok(config.site_root),
-        _ => {
-            tracing::warn!("Wissenskarten-Konfiguration ungültig");
-            Err(err_text(
-                503,
-                "Die Konfiguration der Wissenskarte ist ungültig.",
-            ))
-        }
-    }
+    let cause = match serde_json::from_slice::<Config>(&bytes) {
+        Ok(config) if config.site_root.is_absolute() => return Ok(config.site_root),
+        Ok(_) => "site_root ist nicht absolut".to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!(%cause, "Wissenskarten-Konfiguration ungültig");
+    Err(err_text(
+        503,
+        "Die Konfiguration der Wissenskarte ist ungültig.",
+    ))
 }
 
 fn private_response(mut response: Response) -> Response {
@@ -424,11 +469,21 @@ fn retrieval_response_valid(value: &RetrievalResponse) -> bool {
 pub(crate) async fn retrieve(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
-    Json(request): Json<RetrievalRequest>,
+    request: Result<Json<RetrievalRequest>, JsonRejection>,
 ) -> Response {
     if let Err(response) = app.guard_full(&headers).await {
         return private_response(response);
     }
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            tracing::debug!(detail = %rejection.body_text(), "Eingabe abgelehnt");
+            return private_response(err_text(
+                rejection.status().as_u16(),
+                "Eine Eingabe ist ungültig oder zu lang. Bitte prüfe die Suchfrage.",
+            ));
+        }
+    };
     let question = request.question.trim();
     if question.is_empty() || question.chars().count() > 4000 {
         return private_response(err_text(400, "Die Suche benötigt 1 bis 4000 Zeichen."));
@@ -439,11 +494,12 @@ pub(crate) async fn retrieve(
         .build()
     {
         Ok(client) => client,
-        Err(_) => {
+        Err(error) => {
+            tracing::error!(%error, "Client der Wissenssuche nicht baubar");
             return private_response(err_text(
                 503,
                 "Die Wissenssuche ist gerade nicht verfügbar.",
-            ))
+            ));
         }
     };
     let upstream = match client
@@ -456,14 +512,14 @@ pub(crate) async fn retrieve(
     {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
-            tracing::warn!(status = %response.status(), "Wissenssuche lieferte einen Fehlerstatus");
+            tracing::error!(status = %response.status(), "Wissenssuche lieferte einen Fehlerstatus");
             return private_response(err_text(
                 503,
                 "Die Wissenssuche ist gerade nicht verfügbar.",
             ));
         }
         Err(error) => {
-            tracing::warn!(kind = ?error.status(), "Wissenssuche nicht erreichbar");
+            tracing::error!(?error, "Wissenssuche nicht erreichbar");
             return private_response(err_text(
                 503,
                 "Die Wissenssuche ist gerade nicht verfügbar.",
@@ -472,23 +528,39 @@ pub(crate) async fn retrieve(
     };
     let bytes = match upstream.bytes().await {
         Ok(bytes) if bytes.len() <= MAX_RETRIEVAL_BYTES => bytes,
-        _ => {
-            return private_response(err_text(
-                503,
-                "Die Wissenssuche lieferte keine gültige Antwort.",
-            ))
+        Ok(bytes) => {
+            tracing::error!(bytes = bytes.len(), "Antwort der Wissenssuche ist zu groß");
+            return invalid_retrieval_response();
+        }
+        Err(error) => {
+            tracing::error!(?error, "Antwort der Wissenssuche nicht lesbar");
+            return invalid_retrieval_response();
         }
     };
     let value = match serde_json::from_slice::<RetrievalResponse>(&bytes) {
         Ok(value) if retrieval_response_valid(&value) => value,
-        _ => {
-            return private_response(err_text(
-                503,
-                "Die Wissenssuche lieferte keine gültige Antwort.",
-            ))
+        Ok(_) => {
+            tracing::error!("Antwort der Wissenssuche verletzt den Vertrag");
+            return invalid_retrieval_response();
+        }
+        Err(error) => {
+            tracing::error!(
+                kind = ?error.classify(),
+                line = error.line(),
+                column = error.column(),
+                "Antwort der Wissenssuche ist kein gültiges JSON"
+            );
+            return invalid_retrieval_response();
         }
     };
     private_response(Json(value).into_response())
+}
+
+fn invalid_retrieval_response() -> Response {
+    private_response(err_text(
+        503,
+        "Die Wissenssuche lieferte keine gültige Antwort.",
+    ))
 }
 
 pub async fn graph(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
@@ -508,7 +580,10 @@ pub async fn graph(State(app): State<DashboardApp>, headers: HeaderMap) -> Respo
             )
                 .into_response(),
         ),
-        Err(message) => private_response(err_text(503, message)),
+        Err(error) => {
+            tracing::error!(cause = %error.cause, "Wissenskarte nicht auslieferbar");
+            private_response(err_text(503, error.message))
+        }
     }
 }
 
@@ -525,7 +600,7 @@ pub async fn library(State(app): State<DashboardApp>, request: Request) -> Respo
         .await
     {
         Ok(response) => private_response(response.map(Body::new)),
-        Err(_) => private_response(err_text(503, "Graphanzeige ist nicht verfügbar.")),
+        Err(never) => match never {},
     }
 }
 
@@ -542,12 +617,12 @@ pub async fn ui(State(app): State<DashboardApp>, headers: HeaderMap) -> Response
     )
 }
 
-async fn cached_graph(path: PathBuf) -> Result<Bytes, &'static str> {
-    let metadata = tokio::fs::metadata(&path)
-        .await
-        .map_err(|_| "Die Wissenskarte wurde noch nicht bereitgestellt.")?;
+async fn cached_graph(path: PathBuf) -> Result<Bytes, GraphError> {
+    let metadata = tokio::fs::metadata(&path).await.map_err(graph_failure(
+        "Die Wissenskarte wurde noch nicht bereitgestellt.",
+    ))?;
     if metadata.len() > MAX_SOURCE_BYTES {
-        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.");
+        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.".into());
     }
     let stamp = Stamp {
         path,
@@ -578,27 +653,39 @@ async fn cached_graph(path: PathBuf) -> Result<Bytes, &'static str> {
         value
     })
     .await
-    .map_err(|_| "Die Wissenskarte konnte nicht aufbereitet werden.")?
+    .map_err(graph_failure(
+        "Die Wissenskarte konnte nicht aufbereitet werden.",
+    ))?
 }
 
-fn load_graph(path: &Path, modified: SystemTime) -> Result<Bytes, &'static str> {
-    let file =
-        std::fs::File::open(path).map_err(|_| "Die Wissenskarte konnte nicht geöffnet werden.")?;
+fn load_graph(path: &Path, modified: SystemTime) -> Result<Bytes, GraphError> {
+    let file = std::fs::File::open(path).map_err(graph_failure(
+        "Die Wissenskarte konnte nicht geöffnet werden.",
+    ))?;
     if file
         .metadata()
-        .map_err(|_| "Wissenskarten-Datei nicht lesbar.")?
+        .map_err(graph_failure("Wissenskarten-Datei nicht lesbar."))?
         .len()
         > MAX_SOURCE_BYTES
     {
-        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.");
+        return Err("Die Wissenskarte ist zu groß und muss neu aufbereitet werden.".into());
     }
     let reader = std::io::BufReader::with_capacity(1024 * 1024, file.take(MAX_SOURCE_BYTES + 1));
-    let raw: RawGraph = serde_json::from_reader(reader)
-        .map_err(|_| "Die Wissenskarte ist beschädigt und muss neu erstellt werden.")?;
+    let raw: RawGraph = serde_json::from_reader(reader).map_err(|error| GraphError {
+        message: "Die Wissenskarte ist beschädigt und muss neu erstellt werden.",
+        cause: format!(
+            "{:?} in Zeile {}, Spalte {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ),
+    })?;
     let graph = reduce_graph(raw, modified)?;
     serde_json::to_vec(&graph)
         .map(Bytes::from)
-        .map_err(|_| "Die Wissenskarte konnte nicht aufbereitet werden.")
+        .map_err(graph_failure(
+            "Die Wissenskarte konnte nicht aufbereitet werden.",
+        ))
 }
 
 struct Selection {
@@ -840,6 +927,51 @@ mod tests {
                 .evidence_links,
             1600
         );
+    }
+
+    fn load_value(value: &serde_json::Value) -> Result<Bytes, GraphError> {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let path = dir.path().join("graph.json");
+        std::fs::write(&path, value.to_string()).expect("fixture graph");
+        load_graph(&path, SystemTime::UNIX_EPOCH)
+    }
+
+    #[test]
+    fn null_in_der_graphdatei_zaehlt_wie_ein_fehlendes_feld() {
+        let with_null = json!({
+            "nodes": [
+                {"id":"doc", "metadata":{"kind":"corpus", "doc_group":null, "stand":null}},
+                {"id":"code", "label":null, "source_file":null, "source_location":null, "metadata":null},
+                {"id":"neighbor", "metadata":{"kind":null}}
+            ],
+            "links": [
+                {"source":"doc", "target":"code", "relation":"documents", "confidence":null},
+                {"source":"code", "target":"neighbor", "relation":null}
+            ]
+        });
+        let without = json!({
+            "nodes": [
+                {"id":"doc", "metadata":{"kind":"corpus"}},
+                {"id":"code"},
+                {"id":"neighbor"}
+            ],
+            "links": [
+                {"source":"doc", "target":"code", "relation":"documents"},
+                {"source":"code", "target":"neighbor"}
+            ]
+        });
+        assert_eq!(
+            load_value(&with_null).expect("null fields"),
+            load_value(&without).expect("absent fields")
+        );
+        for pointer in ["/nodes/1/id", "/links/0/source", "/links/0/target"] {
+            let mut broken = without.clone();
+            *broken.pointer_mut(pointer).expect("fixture field") = serde_json::Value::Null;
+            assert!(
+                load_value(&broken).is_err(),
+                "{pointer} muss Pflicht bleiben"
+            );
+        }
     }
 
     #[tokio::test]

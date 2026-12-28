@@ -2827,28 +2827,22 @@ async fn ungueltiger_code_laut_steam_wird_vergessen() {
 }
 
 #[tokio::test]
-async fn ja_ohne_offene_bitte_antwortet_nur_mit_text() {
-    let lounge = setup();
-    lounge.decide(vec![has_access(Some("Schön, dann viel Spaß!"))]);
-    lounge
-        .post(message(1, NOW, "hab Deadlock schon, danke"), NOW)
-        .await;
-    assert_eq!(updates(&lounge.brain), vec![InviteLoungeUpdate::Reply {}]);
-    assert_eq!(lounge.store.state().await.request, None);
-
-    let lounge = setup();
-    lounge.decide(vec![has_access(None)]);
-    lounge
-        .post(message(1, NOW, "hab Deadlock schon, danke"), NOW)
-        .await;
-    assert!(notices(&lounge.brain).is_empty());
-    assert_eq!(
-        lounge.store.state().await,
-        LoungeState {
-            last_seen: 1,
-            ..Default::default()
-        }
-    );
+async fn schliessen_ohne_offene_bitte_wird_verworfen() {
+    for text in [Some("Schön, dann viel Spaß!"), None] {
+        let lounge = setup();
+        lounge.decide(vec![has_access(text)]);
+        lounge
+            .post(message(1, NOW, "hab Deadlock schon, danke"), NOW)
+            .await;
+        assert!(notices(&lounge.brain).is_empty());
+        assert_eq!(
+            lounge.store.state().await,
+            LoungeState {
+                last_seen: 1,
+                ..Default::default()
+            }
+        );
+    }
 }
 
 #[test]

@@ -15,20 +15,24 @@
         retrievalResults: byId('brain-map-retrieval-results'),
     };
     const relationLabels = {documents: 'belegt', shared_evidence: 'gemeinsamer Beleg', calls: 'ruft auf', contains: 'enthält', defines: 'definiert', imports: 'importiert', imports_from: 'importiert aus', uses: 'nutzt', references: 'verweist auf', depends_on: 'hängt ab von', rationale_for: 'begründet', method: 'Methode'};
+    const dateFormat = new Intl.DateTimeFormat('de-DE', {day: 'numeric', month: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit'});
+    const formatDate = value => dateFormat.format(new Date(value));
+    const displayStand = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().map(Number).join('.') : /^\d{4}-\d{2}-\d{2}T/.test(value) ? formatDate(value) : value;
     let graph = null;
     let nodes = new Map();
     let neighbors = new Map();
     let network = null;
+    let drawPending = false;
     let selected = null;
     let pageSize = 60;
     let loading = false;
     let libraryPromise = null;
-    let statusController = null;
     let statusGeneration = 0;
+    let retrievalGeneration = 0;
     let mapMode = 'knowledge';
     let view = {type: 'overview'};
     let topics = new Map();
-    const topicNames = {'discord-server': 'Discord & Concierge', 'deadlock-helden': 'Deadlock · Helden', 'twitch-bot': 'Twitch', wissensbasis: 'Wissensbasis', dokus: 'Interne Dokumentation', 'patchnotes-bot': 'Patchnotes', 'steam-bot': 'Steam', 'index.html': 'Überblick', turniere: 'Turniere', website: 'Website'};
+    const topicNames = {'discord-server': 'Discord & Concierge', 'deadlock-helden': 'Deadlock · Helden', 'twitch-bot': 'Twitch', wissensbasis: 'Wissensbasis', dokus: 'Interne Dokumentation', 'patchnotes-bot': 'Patchnotes', 'steam-bot': 'Steam', 'index.html': 'Überblick', turniere: 'Turniere', website: 'Website', quellen: 'Quellen', 'deadlock-patches': 'Deadlock · Patches', internal: 'Intern · Allgemein', 'internal/betrieb': 'Intern · Betrieb', 'internal/deadlock-bots': 'Intern · Discord-Bot', 'internal/deadlock-brain': 'Intern · Deadlock Brain', 'internal/deadlock-steam-bot': 'Intern · Steam-Bot', 'internal/deadlock-turniere': 'Intern · Turniere', 'internal/deadlock-twitch-bot': 'Intern · Twitch-Bot', 'internal/patchnotes-bot': 'Intern · Patchnotes', 'internal/website': 'Intern · Website'};
 
     function topicKey(node) {
         return node.kind === 'document' ? 'docs:' + (node.group || 'Dokumente') : 'code:' + (node.source_file.match(/rust\/(?:crates|bin)\/([^/]+)/)?.[1] || node.source_file.split('/')[0] || 'Weitere Quellen');
@@ -36,7 +40,15 @@
 
     function topicName(key) {
         const value = key.slice(key.indexOf(':') + 1);
-        return key.startsWith('docs:') ? (topicNames[value] || value) : value.split('/').slice(-2).join('/');
+        return key.startsWith('docs:') ? (topicNames[value] || value.replace(/^internal\//, 'Intern · ')) : value.split('/').slice(-2).join('/');
+    }
+
+    function counted(count, one, many) {
+        return count + ' ' + (count === 1 ? one : many);
+    }
+
+    function groupName(node) {
+        return node.group && node.kind === 'document' ? topicName('docs:' + node.group) : node.group;
     }
 
     function defaultFilter() {
@@ -122,7 +134,7 @@
         const codeOption = ui.filter.querySelector('option[value="code"]');
         const allOption = ui.filter.querySelector('option[value="all"]');
         if (codeOption) codeOption.disabled = mode === 'knowledge';
-        if (allOption) allOption.textContent = mode === 'knowledge' ? 'Gesamtes Wissen' : 'Gesamter Graph';
+        if (allOption) allOption.textContent = mode === 'knowledge' ? 'Gesamtes Wissen' : 'Alle Bereiche';
         ui.knowledgeMode.setAttribute('aria-pressed', String(mode === 'knowledge'));
         ui.systemMode.setAttribute('aria-pressed', String(mode === 'system'));
         showResults();
@@ -158,14 +170,14 @@
         if (libraryPromise) return libraryPromise;
         libraryPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            const timer = setTimeout(() => { script.remove(); reject(new Error('Die Graphanzeige lädt zu lange. Bitte erneut versuchen.')); }, 15000);
+            const timer = setTimeout(() => { script.remove(); reject(new Error('Die Graphanzeige lädt zu lange. Bitte erneut versuchen.')); }, PART_LIMIT_MS);
             script.src = '/api/brain/graph-library.js';
             script.onload = () => { clearTimeout(timer); window.vis?.Network ? resolve() : reject(new Error('Die Graphanzeige ist nicht verfügbar.')); };
             script.onerror = async () => {
                 clearTimeout(timer);
                 script.remove();
                 try {
-                    const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin'});
+                    const probe = await fetch('/api/brain/graph-library.js', {credentials: 'same-origin', signal: window.readSignal()});
                     const rejection = await readAgentError(probe, '/api/brain/graph-library.js', () => load(true));
                     if (rejection) {
                         reject(rejection);
@@ -182,7 +194,7 @@
 
     function matches(node) {
         const query = ui.search.value.trim().toLocaleLowerCase('de');
-        const text = [node.label, node.source_file, node.source_location, node.group].join(' ').toLocaleLowerCase('de');
+        const text = [node.label, node.source_file, node.source_location, node.group, groupName(node)].join(' ').toLocaleLowerCase('de');
         if (mapMode === 'knowledge' && !isKnowledgeNode(node)) return false;
         if (query && !text.includes(query)) return false;
         if (view.type === 'topic' && topicKey(node) !== view.key) return false;
@@ -201,7 +213,7 @@
     function showResults() {
         if (!graph) return;
         const matchesList = graph.nodes.filter(matches).sort((a, b) => (a.kind === 'document' ? 0 : 1) - (b.kind === 'document' ? 0 : 1) || a.label.localeCompare(b.label, 'de'));
-        ui.count.textContent = matchesList.length + (matchesList.length === 1 ? ' Treffer' : ' Treffer');
+        ui.count.textContent = matchesList.length + ' Treffer';
         ui.results.replaceChildren();
         for (const node of matchesList.slice(0, pageSize)) {
             const button = document.createElement('button');
@@ -211,7 +223,7 @@
             const name = document.createElement('span');
             name.textContent = node.label || node.id;
             const hint = document.createElement('small');
-            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (node.group || 'Dokument') : 'Code · ' + node.source_file;
+            hint.textContent = node.kind === 'document' ? (node.source_file.startsWith('public/') ? 'Öffentliche Quelle · ' : 'Interne Dokumentation · ') + (groupName(node) || 'Dokument') : 'Code · ' + node.source_file;
             button.append(name, hint);
             button.addEventListener('click', () => { view = {type: 'node'}; ui.search.value = ''; ui.filter.value = defaultFilter(); select(node.id); showResults(); });
             ui.results.append(button);
@@ -228,11 +240,12 @@
             ui.status.textContent = 'Gib zuerst eine Suchfrage ein.';
             return;
         }
+        const generation = ++retrievalGeneration;
         ui.semanticSearch.disabled = true;
         ui.retrievalResults.hidden = false;
         ui.retrievalResults.replaceChildren();
         const loading = document.createElement('p');
-        loading.textContent = 'Hybrid Retrieval durchsucht BM25, Vektorsuche und Reranking …';
+        loading.textContent = 'Das Wissen wird durchsucht …';
         ui.retrievalResults.append(loading);
         ui.layout.classList.add('brain-results-open');
         const controller = new AbortController();
@@ -249,10 +262,12 @@
                 const rejection = await readAgentError(response, 'POST /api/brain/retrieve');
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('POST /api/brain/retrieve', response.status);
-                throw new Error('Die hybride Wissenssuche ist gerade nicht verfügbar.');
+                const reason = [400, 409, 413, 422].includes(response.status) ? await window.rejectionReason?.(response) : '';
+                throw Object.assign(new Error(reason || 'Die Wissenssuche ist gerade nicht verfügbar. Bitte später erneut versuchen.'), {rejected: Boolean(reason)});
             }
             const data = await response.json();
             window.clearAgentRejection?.('POST /api/brain/retrieve');
+            if (generation !== retrievalGeneration) return;
             if (!Array.isArray(data.evidence) || !['ready', 'no_evidence'].includes(data.status)) {
                 throw new Error('Die Wissenssuche hat eine ungültige Antwort geliefert.');
             }
@@ -261,7 +276,7 @@
                 const empty = document.createElement('p');
                 empty.textContent = 'Nicht gefunden. Im freigegebenen Wissensstand gibt es keinen belegten Treffer.';
                 ui.retrievalResults.append(empty);
-                ui.status.textContent = 'Hybrid Retrieval: kein belegter Treffer.';
+                ui.status.textContent = 'Kein belegter Treffer.';
                 return;
             }
             for (const item of data.evidence) {
@@ -271,31 +286,109 @@
                 const title = document.createElement('strong');
                 title.textContent = item.source.title;
                 const meta = document.createElement('small');
-                meta.textContent = item.source.path + (item.observed_at ? ' · Stand ' + item.observed_at : '');
+                meta.textContent = item.observed_at ? 'Stand ' + displayStand(item.observed_at) : '';
                 const body = document.createElement('p');
                 body.textContent = item.text;
                 article.append(title, meta, body);
                 ui.retrievalResults.append(article);
             }
-            ui.status.textContent = data.evidence.length + ' belegte Passage' + (data.evidence.length === 1 ? '' : 'n') + ' aus dem Hybrid Retrieval.';
+            ui.status.textContent = data.evidence.length + ' belegte Textstelle' + (data.evidence.length === 1 ? '' : 'n') + ' gefunden.';
         } catch (error) {
+            if (generation !== retrievalGeneration) return;
             ui.retrievalResults.replaceChildren();
             const failed = document.createElement('p');
             failed.textContent = error.name === 'AbortError'
-                ? 'Die hybride Wissenssuche hat ihr Zeitbudget überschritten.'
-                : error.message;
+                ? 'Die Wissenssuche hat zu lange gedauert. Bitte erneut versuchen.'
+                : failureText(error);
             ui.retrievalResults.append(failed);
-            ui.status.textContent = error && error.isAgentRejection ? error.message : 'Hybrid Retrieval nicht verfügbar.';
+            ui.status.textContent = error && error.isAgentRejection ? error.message : error && error.rejected ? 'Suche abgelehnt.' : 'Wissenssuche nicht verfügbar.';
         } finally {
             clearTimeout(timer);
-            ui.semanticSearch.disabled = false;
+            if (generation === retrievalGeneration) ui.semanticSearch.disabled = false;
         }
     }
 
     function draw() { renderMap(); }
 
+    function freeMapArea() {
+        const canvas = ui.canvas.getBoundingClientRect();
+        const gap = 14;
+        const covering = selector => [...ui.layout.querySelectorAll(selector)]
+            .map(element => element.getBoundingClientRect())
+            .filter(rect => rect.width && rect.height);
+        const full = {left: gap, right: canvas.width - gap, top: gap, bottom: canvas.height - gap};
+        const left = Math.max(full.left, ...covering('.brain-map-results-panel').map(rect => rect.right - canvas.left + gap));
+        const right = Math.min(full.right, ...covering('.brain-map-detail').map(rect => rect.left - canvas.left - gap));
+        const top = Math.max(full.top, ...covering('.brain-map-toolbar').map(rect => rect.bottom - canvas.top + gap));
+        const bottom = Math.min(full.bottom, ...covering('.brain-map-scope, .brain-map-topic-picker').map(rect => rect.top - canvas.top - gap));
+        return {
+            ...(right - left >= 200 ? {left, right} : {left: full.left, right: full.right}),
+            ...(bottom - top >= 160 ? {top, bottom} : {top: full.top, bottom: full.bottom})
+        };
+    }
+
+    function mapBounds() {
+        network.redraw();
+        const boxes = network.body.data.nodes.getIds().map(id => network.getBoundingBox(id)).filter(Boolean);
+        return boxes.length ? {
+            left: Math.min(...boxes.map(box => box.left)),
+            right: Math.max(...boxes.map(box => box.right)),
+            top: Math.min(...boxes.map(box => box.top)),
+            bottom: Math.max(...boxes.map(box => box.bottom))
+        } : null;
+    }
+
+    function placeMap(point, pixel, scale, animation = false) {
+        network.moveTo({
+            position: {
+                x: point.x - (pixel.x - ui.canvas.clientWidth / 2) / scale,
+                y: point.y - (pixel.y - ui.canvas.clientHeight / 2) / scale
+            },
+            scale,
+            animation
+        });
+    }
+
+    function areaCenter(area) {
+        return {x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2};
+    }
+
+    function fitMap(animation = false) {
+        const bounds = network && mapBounds();
+        if (!bounds) return;
+        const area = freeMapArea();
+        const scale = Math.min(1,
+            (area.right - area.left) / Math.max(1, bounds.right - bounds.left),
+            (area.bottom - area.top) / Math.max(1, bounds.bottom - bounds.top));
+        placeMap(areaCenter(bounds), areaCenter(area), scale, animation);
+    }
+
+    function showMapStart() {
+        const bounds = mapBounds();
+        if (!bounds) return;
+        const area = freeMapArea();
+        const width = ui.canvas.clientWidth;
+        const scale = width < 600
+            ? Math.max(.7, Math.min(1, width / 280))
+            : Math.min(.85, (area.right - area.left) / Math.max(1, bounds.right - bounds.left));
+        placeMap({x: areaCenter(bounds).x, y: bounds.top}, {x: areaCenter(area).x, y: area.top}, scale);
+    }
+
+    function zoomMap(factor) {
+        if (!network) return;
+        const pixel = areaCenter(freeMapArea());
+        const scale = network.getScale();
+        const position = network.getViewPosition();
+        placeMap({
+            x: position.x + (pixel.x - ui.canvas.clientWidth / 2) / scale,
+            y: position.y + (pixel.y - ui.canvas.clientHeight / 2) / scale
+        }, pixel, scale * factor);
+    }
+
     function renderMap() {
         if (!graph || !window.vis?.Network) return;
+        drawPending = !document.querySelector('.tab-panel[data-tab="brain"].active');
+        if (drawPending) return;
         let entries = [];
         let edges = [];
         const sourceGroups = new Map();
@@ -303,7 +396,7 @@
         const searching = Boolean(ui.search.value.trim()) || ui.filter.value !== expectedFilter;
         const overviewMode = view.type === 'overview' && !searching;
         const knowledgeMode = mapMode === 'knowledge';
-        byId('brain-map-fit').textContent = window.innerWidth <= 720 ? 'Lesbare Größe' : 'Einpassen';
+        byId('brain-map-fit').textContent = window.innerWidth <= 720 ? 'Lesbar' : 'Einpassen';
         ui.layout.classList.toggle('brain-overview', view.type !== 'node' || searching);
         ui.layout.classList.toggle('brain-results-open', searching || view.type === 'topic');
         byId('brain-map-detail').hidden = view.type !== 'node' || searching;
@@ -315,9 +408,9 @@
                 label: topicName(id),
                 kind: id.startsWith('docs:') ? 'document' : 'code',
                 member_count: members.length,
-                subtitle: members.length + (id.startsWith('docs:')
-                    ? (members.length === 1 ? ' Dokument' : ' Dokumente')
-                    : ' technische Knoten')
+                subtitle: id.startsWith('docs:')
+                    ? counted(members.length, 'Dokument', 'Dokumente')
+                    : counted(members.length, 'technischer Knoten', 'technische Knoten')
             }));
             if (!knowledgeMode) {
                 const aggregate = new Map();
@@ -342,7 +435,7 @@
                 ? 'Wähle ein Wissensgebiet oder suche direkt nach einem Thema.'
                 : 'Wähle einen Bereich, um technische Belege und Abhängigkeiten zu erkunden.';
             ui.scope.textContent = knowledgeMode
-                ? 'Die Startansicht bündelt Wissensdokumente nach Thema. Technische Knoten erscheinen erst in der Technikansicht.'
+                ? 'Die Dokumente sind nach Thema gebündelt. Code erscheint nur in der Technikansicht.'
                 : 'Die Technikansicht zeigt Dokumente, Codebereiche und die vorhandenen Belegbeziehungen.';
         } else {
             let ids;
@@ -378,19 +471,19 @@
                     relation: edge.relation,
                     color: '#7d776d'
                 }));
-                ui.scope.textContent = entries.length + ' Wissensknoten · ' + edges.length + ' abgeleitete Beziehungen. Eine gestrichelte Linie bedeutet, dass Dokumente mindestens denselben technischen Beleg referenzieren.';
+                ui.scope.textContent = counted(entries.length, 'Dokument', 'Dokumente') + ' · ' + counted(edges.length, 'Verbindung', 'Verbindungen') + '. Eine gestrichelte Linie heißt: Beide Dokumente stützen sich auf denselben Code.';
             } else {
                 edges = graph.links
                     .filter(edge => ids.has(edge.source) && ids.has(edge.target))
                     .map(edge => ({
                         from: edge.source,
                         to: edge.target,
-                        label: relationLabels[edge.relation] || edge.relation,
+                        label: relationLabels[edge.relation] || window.unknownLabel('Andere Verbindung', edge.relation),
                         dashes: edge.confidence === 'INFERRED',
                         relation: edge.relation,
-                        color: edge.relation === 'documents' ? '#C5A059' : '#6c675e'
+                        color: edge.relation === 'documents' ? '#cfa85c' : '#6c675e'
                     }));
-                ui.scope.textContent = entries.length + ' Knoten · ' + edges.length + ' Beziehungen. Gestrichelte Linien sind abgeleitet.';
+                ui.scope.textContent = counted(entries.length, 'Eintrag', 'Einträge') + ' · ' + counted(edges.length, 'Verbindung', 'Verbindungen') + '. Gestrichelte Linien sind abgeleitet.';
             }
         }
 
@@ -440,10 +533,10 @@
                 ...[...sourceGroups.values()].map(group => ({
                     ...group,
                     member_count: group.members.length,
-                    subtitle: group.members.length + ' Knoten · ' + group.internal + ' interne Beziehungen'
+                    subtitle: counted(group.members.length, 'Knoten', 'Knoten') + ' · ' + counted(group.internal, 'interne Beziehung', 'interne Beziehungen')
                 }))
             ];
-            ui.scope.textContent = originals.length + ' Knoten in dieser Nachbarschaft. Knoten derselben Quelldatei sind gebündelt und lassen sich aufklappen.';
+            ui.scope.textContent = counted(originals.length, 'Eintrag', 'Einträge') + ' in der Umgebung. Einträge aus derselben Datei sind gebündelt und lassen sich aufklappen.';
         }
 
         entries.sort((a, b) =>
@@ -482,19 +575,19 @@
                     size,
                     ...(usePhysics ? {} : position(entry, index)),
                     color: {
-                        background: knowledge ? '#C5A059' : '#3f3c37',
-                        border: entry.id === selected ? '#F1D9A6' : knowledge ? '#D6B676' : '#7d776d',
-                        highlight: {background: knowledge ? '#E6C78F' : '#57524b', border: '#ffffff'},
-                        hover: {background: knowledge ? '#D6B676' : '#4d4942', border: '#E8CFA0'}
+                        background: knowledge ? '#cfa85c' : '#3f3c37',
+                        border: entry.id === selected ? '#e0bc73' : knowledge ? '#e0bc73' : '#7d776d',
+                        highlight: {background: knowledge ? '#e0bc73' : '#57524b', border: '#ffffff'},
+                        hover: {background: knowledge ? '#e0bc73' : '#4d4942', border: '#e0bc73'}
                     },
                     borderWidth: entry.id === selected ? 3 : 1.5,
                     font: {
-                        color: '#f2eee6',
+                        color: '#f2ece1',
                         size: cluster ? 15 : 13,
                         face: 'system-ui',
                         vadjust: -6,
                         strokeWidth: 5,
-                        strokeColor: '#0d0d0d'
+                        strokeColor: '#0e0d0b'
                     },
                     shadow: {enabled: true, color: '#00000080', size: 10, x: 0, y: 4}
                 };
@@ -506,9 +599,9 @@
                 width: edge.width || 1,
                 font: {
                     size: 10,
-                    color: '#9d968a',
+                    color: '#9e9689',
                     strokeWidth: 4,
-                    strokeColor: '#0d0d0d',
+                    strokeColor: '#0e0d0b',
                     align: 'horizontal'
                 },
                 smooth: {enabled: true, type: 'continuous', roundness: .16}
@@ -537,7 +630,7 @@
         if (usePhysics) {
             network.once('stabilizationIterationsDone', () => {
                 network?.setOptions({physics: false});
-                network?.fit({animation: {duration: 220, easingFunction: 'easeInOutQuad'}});
+                fitMap({duration: 220, easingFunction: 'easeInOutQuad'});
             });
         }
         network.on('click', params => {
@@ -558,16 +651,9 @@
         });
         if (!usePhysics) {
             if ((overviewMode || entries.length <= 6) && ui.canvas.clientWidth > 600) {
-                network.fit({animation: false});
+                fitMap();
             } else {
-                const scale = ui.canvas.clientWidth < 600
-                    ? Math.max(.7, Math.min(1, ui.canvas.clientWidth / 280))
-                    : .85;
-                network.moveTo({
-                    position: {x: 0, y: ui.canvas.clientHeight / (2 * scale) - 90},
-                    scale,
-                    animation: false
-                });
+                showMapStart();
             }
         }
 
@@ -622,8 +708,8 @@
                     ? 'Öffentliche Wissensquelle'
                     : 'Interne Dokumentation')
                 : 'Technischer Beleg',
-            node.group,
-            node.stand ? 'Stand: ' + node.stand : ''
+            groupName(node),
+            node.stand ? 'Stand: ' + displayStand(node.stand) : ''
         ].filter(Boolean).join(' · ');
         ui.source.value = [node.source_file, node.source_location].filter(Boolean).join(':');
 
@@ -636,19 +722,19 @@
             if (incident.length) {
                 ui.evidence.textContent = incident.length + (incident.length === 1 ? ' Wissensdokument teilt' : ' Wissensdokumente teilen')
                     + ' mindestens einen technischen Beleg mit dieser Quelle. '
-                    + evidenceCount + ' direkte technische Belege sind in der Technikansicht nachvollziehbar.';
+                    + counted(evidenceCount, 'direkter technischer Beleg ist', 'direkte technische Belege sind') + ' in der Technikansicht nachvollziehbar.';
             } else if (evidenceCount) {
-                ui.evidence.textContent = evidenceCount + ' technische Belege sind vorhanden. In diesem Ausschnitt ergibt sich daraus noch keine Verbindung zu einem weiteren Wissensdokument.';
+                ui.evidence.textContent = counted(evidenceCount, 'technischer Beleg ist', 'technische Belege sind') + ' vorhanden. In diesem Ausschnitt ergibt sich daraus noch keine Verbindung zu einem weiteren Wissensdokument.';
             } else {
                 ui.evidence.textContent = 'Für dieses Dokument ist in der aktuellen Karte noch kein technischer Beleg hinterlegt.';
             }
         } else if (knowledge) {
             const documents = rawIncident.filter(link => link.relation === 'documents' && link.source === id);
             ui.evidence.textContent = documents.length
-                ? documents.length + ' direkte technische Belege sind mit diesem Dokument verknüpft.'
+                ? counted(documents.length, 'direkter technischer Beleg ist', 'direkte technische Belege sind') + ' mit diesem Dokument verknüpft.'
                 : 'Für dieses Dokument ist in der aktuellen Karte noch kein technischer Beleg hinterlegt.';
         } else {
-            ui.evidence.textContent = 'Dieser Knoten gehört zur technischen Belegebene. Abgeleitete Beziehungen sind gestrichelt dargestellt.';
+            ui.evidence.textContent = 'Dieser Eintrag stammt aus dem Code. Abgeleitete Verbindungen sind gestrichelt.';
         }
 
         ui.links.replaceChildren();
@@ -666,7 +752,7 @@
                 button.textContent = '↔ Gemeinsamer technischer Beleg: ' + (target.label || target.id);
             } else {
                 const direction = link.source === id ? '→' : '←';
-                button.textContent = direction + ' ' + (relationLabels[link.relation] || link.relation || 'Verbindung') + ': '
+                button.textContent = direction + ' ' + (relationLabels[link.relation] || window.unknownLabel('Andere Verbindung', link.relation)) + ': '
                     + (target.label || target.id) + (link.confidence === 'INFERRED' ? ' (abgeleitet)' : '');
             }
             button.addEventListener('click', () => {
@@ -682,91 +768,115 @@
         if (!incident.length) {
             const empty = document.createElement('p');
             empty.textContent = mapMode === 'knowledge'
-                ? 'In der aktuellen Wissenslandschaft sind noch keine verwandten Dokumente über gemeinsame Belege verknüpft.'
-                : 'In dieser Karte sind noch keine Verbindungen für den Knoten hinterlegt.';
+                ? 'Noch keine verwandten Dokumente mit gemeinsamen Belegen.'
+                : 'Für diesen Eintrag sind noch keine Verbindungen hinterlegt.';
             ui.links.append(empty);
         }
         ui.status.textContent = 'Ausgewählt: ' + (node.label || node.id) + '.';
         draw();
     }
 
+    function failureText(error) {
+        if (error && error.name === 'TypeError') return 'Keine Verbindung zum Server. Bitte versuche es erneut.';
+        if (error && error.name === 'SyntaxError') return 'Die Antwort des Servers war nicht lesbar. Bitte versuche es erneut.';
+        return error.message;
+    }
+
     function renderGameStatus(snapshot) {
         const summary=byId('brain-game-summary'), sources=byId('brain-game-sources');
         sources.replaceChildren();
-        if(!snapshot) { summary.textContent='Kein bestätigter Spielquellenstand verfügbar. Community- und Spielwissen haben getrennte Quellenstände.'; return; }
-        const date=value=>value?new Date(value).toLocaleString('de-DE'):'nicht belegt';
-        summary.textContent=snapshot.entries+' Wissenseinträge. Darstellung erstellt: '+date(snapshot.rendered_at)+'. Das ist kein neuer Abruf der Spielquellen und keine Bestätigung des heutigen Spielstands.';
+        if(!snapshot) { summary.textContent='Kein bestätigter Stand der Spielquellen verfügbar.'; return; }
+        const date=value=>value?formatDate(value):'nicht belegt';
+        summary.textContent=snapshot.entries+' Wissenseinträge. Übersicht erstellt: '+date(snapshot.rendered_at)+'. Die Spielquellen wurden dabei nicht neu abgerufen.';
         for(const [name,source] of Object.entries(snapshot.provenance)) {
             const item=document.createElement('p');
-            const revisions=Object.entries(source.revisions).map(([sha,at])=>date(at)+' · Revision '+sha.slice(0,12)).join('; ') || 'Quellrevision nicht belegt';
-            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':name;
-            item.textContent=label+': '+source.entries+' Einträge. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
+            const revisions=Object.values(source.revisions).map(date).join('; ') || 'nicht belegt';
+            const label=name==='deadlock_data'?'Spieldaten':name==='deadlock_wiki'?'Spiel-Wiki':window.unknownLabel('Weitere Quelle', name);
+            item.textContent=label+': '+counted(source.entries,'Eintrag','Einträge')+'. Quellstand: '+revisions+'. Zuletzt abgerufen: '+date(source.latest_fetched_at)+'.';sources.append(item);
         }
+    }
+
+    function failedAnswer(message, status) {
+        return Object.assign(new Error(message), {status});
     }
 
     async function loadKnowledgeStatus() {
         const generation=++statusGeneration;
-        statusController?.abort();
         const summary=byId('brain-knowledge-summary'), stamp=byId('brain-knowledge-stamp');
         const repositories=byId('brain-knowledge-repositories'), gaps=byId('brain-knowledge-gaps');
-        summary.textContent='Prüfstand wird geladen …';stamp.textContent='';repositories.replaceChildren();gaps.replaceChildren();
-        byId('brain-game-summary').textContent='Quellenstand wird geladen …';byId('brain-game-sources').replaceChildren();
-        const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),10000);
-        statusController=controller;
         try {
-            const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:controller.signal});
+            const response=await fetch('/api/brain/knowledge-status',{credentials:'same-origin',signal:window.readSignal()});
             if (!response.ok) {
                 const rejection = await readAgentError(response, '/api/brain/knowledge-status', () => loadKnowledgeStatus());
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('/api/brain/knowledge-status', response.status);
-                throw new Error('unavailable');
+                throw failedAnswer('unavailable', response.status);
             }
             const status=await response.json();
             window.clearAgentRejection?.('/api/brain/knowledge-status');
             if(generation!==statusGeneration) return;
             if(status.schema_version!==1 || !status.totals || !Array.isArray(status.repositories) || !Array.isArray(status.gaps)) throw new Error('invalid');
             const totals=status.totals;
+            repositories.replaceChildren();gaps.replaceChildren();
             renderGameStatus(status.game_snapshot);
             summary.textContent=totals.public_documents+' öffentliche Dokumente · '+totals.verified_documents+' sachlich geprüft · '+totals.pending_review+' noch zu prüfen · '+totals.excluded_documents+' ausgeschlossen.';
             const generated=new Date(status.generated_at);
-            stamp.textContent='Statuslauf: '+generated.toLocaleString('de-DE')+'. Zuletzt bestätigter Indexstand: '+(status.active_snapshot || 'nicht belegt')+'. Der Statuslauf ist keine neue fachliche Prüfung.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
+            stamp.textContent='Stand: '+formatDate(generated)+'. Die Inhalte wurden dabei nicht neu geprüft.'+(status.refresh_status==='failed'?' Der letzte Aktualisierungslauf ist fehlgeschlagen; die Angaben beziehen sich auf den vorhandenen Stand.':'');
             for(const repo of status.repositories) {
                 const section=document.createElement('section');
                 const title=document.createElement('h5');title.textContent=repo.label;
                 const text=document.createElement('p');
-                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Quellenrevision: '+repo.revision+'. Letzte belegte Fachprüfung: '+(repo.last_verified_at ? new Date(repo.last_verified_at).toLocaleString('de-DE') : 'noch keine')+'.';
+                text.textContent=repo.public_documents+' öffentlich · '+repo.verified_documents+' geprüft · '+repo.pending_review+' offen. Zuletzt inhaltlich geprüft: '+(repo.last_verified_at ? formatDate(repo.last_verified_at) : 'noch nie')+'.';
                 section.append(title,text);repositories.append(section);
             }
             for(const gap of status.gaps) {
                 const item=document.createElement('li');
-                item.textContent=gap.title+': '+gap.reason+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
+                item.textContent=gap.title+': '+(/^[a-z0-9]*[_.:][a-z0-9_.:-]*$/.test(gap.reason)?window.unknownLabel('Grund ohne Klartext', gap.reason):gap.reason)+' ('+(gap.status==='excluded'?'ausgeschlossen':'noch zu prüfen')+').';gaps.append(item);
             }
-            if(!status.gaps.length) { const item=document.createElement('li');item.textContent='In diesem Statuslauf sind keine einzelnen Lücken aufgeführt. Das ist keine Zusage vollständigen Wissens.';gaps.append(item); }
-        } catch (error) { if(generation!==statusGeneration) return; renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Noch kein belegter Wissensprüfstand verfügbar.';stamp.textContent='Die Wissenskarte darunter bleibt eine separate Systemübersicht. Daraus lässt sich kein aktueller fachlicher Prüfstand ableiten.';} }
-        finally {clearTimeout(timer);}
+            if(!status.gaps.length) { const item=document.createElement('li');item.textContent='Keine Lücken gemeldet. Unbekannte Lücken sind trotzdem möglich.';gaps.append(item); }
+            keptStands.set('brain-knowledge', formatClock());
+        } catch (error) {
+            if(generation!==statusGeneration) return;
+            const hint=keptStandHint('brain-knowledge', error);
+            if(hint) { stamp.textContent=hint; return; }
+            keptStands.delete('brain-knowledge');
+            renderGameStatus(null);repositories.replaceChildren();gaps.replaceChildren();if(error && error.isAgentRejection){summary.textContent=error.message;stamp.textContent='';}else{summary.textContent='Der Prüfstand des Wissens konnte nicht geladen werden.';stamp.textContent='Die Wissenskarte wird unabhängig davon geladen.';}
+        }
     }
 
-    async function load(force = false) {
-        if (loading || (graph && !force)) return;
+    let loadRun = null;
+
+    function load(force = false) {
+        if (loading || (graph && !force)) return loadRun;
+        loadRun = loadMap();
+        return loadRun;
+    }
+
+    function clearMapTexts() {
+        for (const part of [ui.results, ui.count, ui.title, ui.meta, ui.source, ui.evidence, ui.links, byId('brain-map-topics')]) part.replaceChildren();
+    }
+
+    async function loadMap() {
         loading = true;
-        void loadKnowledgeStatus();
-        ui.error.hidden = true;
-        ui.status.textContent = 'Wissenskarte wird geladen …';
+        const knowledge = loadKnowledgeStatus();
+        if (graph) ui.error.hidden = true;
+        if (!graph) ui.status.textContent = '';
         byId('brain-map-reload').disabled = true;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30000);
+        const signal = window.readSignal();
+        loadLibrary().catch(() => {});
         try {
-            const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal: controller.signal});
+            const response = await fetch('/api/brain/graph', {credentials: 'same-origin', signal});
             if (!response.ok) {
                 const rejection = await readAgentError(response, '/api/brain/graph', () => load(true));
                 if (rejection) throw rejection;
                 window.settleAgentRejection?.('/api/brain/graph', response.status);
-                throw new Error(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.');
+                throw failedAnswer(response.status === 401 ? 'Bitte melde dich erneut an, um die Wissenskarte zu öffnen.' : response.status === 403 ? 'Die Wissenskarte ist nur mit vollem Admin-Zugriff verfügbar.' : 'Die Wissenskarte ist gerade nicht verfügbar. Bitte später erneut laden.', response.status);
             }
             const data = await response.json();
             window.clearAgentRejection?.('/api/brain/graph');
-            if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw new Error('Die Wissenskarte enthält noch keine Dokumente.');
+            if (!Array.isArray(data.nodes) || !Array.isArray(data.links) || !data.nodes.length) throw failedAnswer('Die Wissenskarte enthält noch keine Dokumente.', response.status);
             graph = data;
+            ui.error.hidden = true;
             topics = new Map();
             for (const node of data.nodes) { const key = topicKey(node); if (!topics.has(key)) topics.set(key, []); topics.get(key).push(node); }
             nodes = new Map(data.nodes.map(node => [node.id, node]));
@@ -776,28 +886,37 @@
                 neighbors.get(link.source).push(link);
                 if (link.source !== link.target) neighbors.get(link.target).push(link);
             }
-            const stamp = new Date(data.generated_at).toLocaleString('de-DE');
-            ui.summary.textContent = data.corpus_nodes + ' kartierte Dokumente · ' + data.nodes.length + ' Knoten · ' + data.links.length + ' Verbindungen. Ausschnitt: Wissensbasis, belegte Code-Bezüge und deren direkte Nachbarn. ' + data.unlinked_documents + ' Dokumente haben in der Ausgangskarte noch keine Code-Belege. Erzeugt: ' + stamp + '. Das Erzeugungsdatum bestätigt keine sachliche Prüfung der Inhalte.' + (data.omitted_nodes || data.omitted_links ? ' Die Größe ist begrenzt; ' + data.omitted_nodes + ' weitere Nachbarn und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
+            const stamp = formatDate(data.generated_at);
+            ui.summary.textContent = data.corpus_nodes + ' Dokumente · ' + data.nodes.length + ' Einträge · ' + data.links.length + ' Verbindungen. ' + counted(data.unlinked_documents, 'Dokument hat', 'Dokumente haben') + ' noch keine Belege im Code. Karte erstellt: ' + stamp + '.' + (data.omitted_nodes || data.omitted_links ? ' Die Karte ist gekürzt: ' + data.omitted_nodes + ' weitere Einträge und ' + data.omitted_links + ' Verbindungen sind ausgeblendet.' : '');
             ui.layout.hidden = false;
             showResults();
             const initial = data.nodes.find(node => node.id === selected) || data.nodes.find(node => node.kind === 'document' && /concierge/.test(node.source_file) && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document' && (neighbors.get(node.id)?.length || 0) > 0) || data.nodes.find(node => node.kind === 'document') || data.nodes[0];
             if (view.type === 'node') select(initial.id); else selected = null;
             showResults();
+            keptStands.set('brain-map', formatClock());
             try { await loadLibrary(); window.clearAgentRejection?.('/api/brain/graph-library.js'); const current = nodes.get(selected) || initial; draw(current, neighbors.get(current.id) || []); }
             catch (error) { ui.error.textContent = error.message + ' Suche und Verbindungsliste bleiben bedienbar.'; ui.error.hidden = false; }
         } catch (error) {
+            const hint = graph ? keptStandHint('brain-map', error) : '';
+            if (hint) {
+                ui.error.textContent = hint;
+                ui.error.hidden = false;
+                return;
+            }
+            keptStands.delete('brain-map');
+            clearMapTexts();
             graph = null;
             ui.summary.textContent = 'Kein aktueller Kartenstand verfügbar.';
             network?.destroy();
             network = null;
             ui.layout.hidden = true;
             ui.status.textContent = '';
-            ui.error.textContent = error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : error.message;
+            ui.error.textContent = error.name === 'TimeoutError' || error.name === 'AbortError' ? 'Das Laden dauert zu lange. Bitte versuche es erneut.' : failureText(error);
             ui.error.hidden = false;
         } finally {
-            clearTimeout(timer);
             loading = false;
             byId('brain-map-reload').disabled = false;
+            await knowledge;
         }
     }
 
@@ -827,9 +946,9 @@
     ui.knowledgeMode.addEventListener('click', () => setMapMode('knowledge'));
     ui.systemMode.addEventListener('click', () => setMapMode('system'));
     ui.detailClose.addEventListener('click', overview);
-    byId('brain-map-fit').addEventListener('click', () => { if(window.innerWidth<=720) renderMap(); else network?.fit({animation:false}); });
-    byId('brain-map-zoom-in').addEventListener('click', () => network?.moveTo({scale:network.getScale()*1.3,animation:false}));
-    byId('brain-map-zoom-out').addEventListener('click', () => network?.moveTo({scale:network.getScale()/1.3,animation:false}));
+    byId('brain-map-fit').addEventListener('click', () => { if(window.innerWidth<=720) renderMap(); else fitMap(); });
+    byId('brain-map-zoom-in').addEventListener('click', () => zoomMap(1.3));
+    byId('brain-map-zoom-out').addEventListener('click', () => zoomMap(1 / 1.3));
     document.addEventListener('keydown', event => {
         const typing = event.target instanceof HTMLElement && event.target.matches('input, textarea, select, [contenteditable="true"]');
         if (event.key === '/' && !typing && document.querySelector('.tab-panel[data-tab="brain"].active')) {
@@ -846,7 +965,13 @@
     });
     let resizeTimer;
     window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer=setTimeout(renderMap,120); });
-    setMapMode('knowledge');
-    window.loadVisualBrain = load;
-    if (document.querySelector('.tab-panel[data-tab="brain"].active')) load();
+    let prepared = false;
+    window.loadVisualBrain = force => {
+        if (!prepared) {
+            prepared = true;
+            setMapMode('knowledge');
+        }
+        return load(force);
+    };
+    window.drawVisualBrain = () => { if (drawPending) renderMap(); };
 })();

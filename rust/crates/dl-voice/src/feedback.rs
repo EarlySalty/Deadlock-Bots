@@ -25,6 +25,10 @@ pub const FORWARD_USER_ID: u64 = 662995601738170389;
 pub const START_CUSTOM_ID: &str = "voice_feedback:start";
 pub const MODAL_CUSTOM_ID: &str = "voice_feedback:modal";
 pub const RESPONSE_WINDOW_SECONDS: i64 = 72 * 3600;
+pub const FEEDBACK_CLOSED_TEXT: &str =
+    "Diese Feedback-Anfrage ist nicht mehr offen — trotzdem danke!";
+pub const FEEDBACK_SAVE_FAILED_TEXT: &str =
+    "Das hat gerade nicht geklappt. Bitte klick den Button gleich noch einmal.";
 pub const FEEDBACK_BUTTON_LABEL: &str = "Feedback ausfüllen";
 pub const FEEDBACK_ALREADY_RESPONDED_TEXT: &str =
     "Du hast mir dazu schon geantwortet, alles gut. Danke dir!";
@@ -230,7 +234,12 @@ impl VoiceFeedback {
         request_type: &str,
     ) {
         let mut names: Vec<String> = Vec::new();
-        for co_id in co_player_ids.iter().take(MAX_NAMES + 5) {
+        for co_id in self
+            .visible_users(co_player_ids)
+            .await
+            .iter()
+            .take(MAX_NAMES + 5)
+        {
             if let Some(name) = self.port.display_name(guild_id, *co_id).await {
                 names.push(name);
             }
@@ -252,7 +261,7 @@ impl VoiceFeedback {
         // Request anlegen.
         let (channel_name_owned, request_type_owned, co_text_owned) =
             (channel_name.to_string(), request_type.to_string(), co_text);
-        let request_id = self
+        let inserted = self
             .insert_feedback_request(
                 user_id,
                 guild_id,
@@ -262,9 +271,15 @@ impl VoiceFeedback {
                 seconds,
                 request_type_owned,
             )
-            .await
-            .ok();
-        let Some(request_id) = request_id else { return };
+            .await;
+        let request_id = match inserted {
+            Ok(Some(request_id)) => request_id,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "VoiceFeedback: Anfrage speichern fehlgeschlagen");
+                return;
+            }
+        };
 
         let (status, message_id) = self.port.send_feedback_dm(user_id, text).await;
         let prompt_message_id = message_id
@@ -288,6 +303,24 @@ impl VoiceFeedback {
         .await;
     }
 
+    async fn visible_users(&self, user_ids: &[u64]) -> Vec<u64> {
+        let ids: Vec<i64> = user_ids
+            .iter()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .collect();
+        match dl_central_db::hidden_privacy_users(&self.pool, &ids).await {
+            Ok(hidden) => ids
+                .into_iter()
+                .filter(|id| !hidden.contains(id))
+                .filter_map(|id| u64::try_from(id).ok())
+                .collect(),
+            Err(err) => {
+                tracing::warn!(%err, "VoiceFeedback: Privacy-Status der Mitspieler nicht lesbar");
+                Vec::new()
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn insert_feedback_request(
         &self,
@@ -298,11 +331,15 @@ impl VoiceFeedback {
         co_player_names: String,
         duration_seconds: i64,
         request_type: String,
-    ) -> VoiceDbResult<i64> {
+    ) -> VoiceDbResult<Option<i64>> {
         let user_id = u64_to_i64("voice_feedback_requests.user_id", user_id)?;
         let guild_id = u64_to_i64("voice_feedback_requests.guild_id", guild_id)?;
         let channel_id = u64_to_i64("voice_feedback_requests.channel_id", channel_id)?;
         let mut tx = self.pool.begin().await?;
+        if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user_id).await? {
+            tx.commit().await?;
+            return Ok(None);
+        }
         lock_feedback_request_ids(&mut tx).await?;
         let id = next_feedback_request_id(&mut tx).await?;
         sqlx::query!(
@@ -325,7 +362,7 @@ impl VoiceFeedback {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(id)
+        Ok(Some(id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,21 +478,32 @@ impl VoiceFeedback {
         let message_id = event.message_id;
         let content_for_db = content.clone();
         let stored = async {
-            insert_feedback_response(
+            if !insert_feedback_response(
                 &self.pool,
                 request_id,
                 user_id,
                 Some(message_id),
                 content_for_db,
             )
-            .await?;
-            update_feedback_request_status(&self.pool, request_id, "responded").await?;
-            Ok::<(), VoiceDbError>(())
+            .await?
+            {
+                return Ok(false);
+            }
+            if let Err(err) =
+                update_feedback_request_status(&self.pool, request_id, "responded").await
+            {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Status setzen fehlgeschlagen");
+            }
+            Ok::<bool, VoiceDbError>(true)
         }
         .await;
-        if let Err(err) = stored {
-            tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Freitext-Antwort speichern fehlgeschlagen");
-            return None;
+        match stored {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Freitext-Antwort speichern fehlgeschlagen");
+                return None;
+            }
         }
 
         let duration_min = if row.duration_seconds > 0 {
@@ -581,12 +629,16 @@ async fn insert_feedback_response(
     user_id: u64,
     message_id: Option<u64>,
     content: String,
-) -> VoiceDbResult<()> {
+) -> VoiceDbResult<bool> {
     let user_id = u64_to_i64("voice_feedback_responses.user_id", user_id)?;
     let message_id = message_id
         .map(|id| u64_to_i64("voice_feedback_responses.message_id", id))
         .transpose()?;
     let mut tx = pool.begin().await?;
+    if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, user_id).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
     lock_feedback_response_ids(&mut tx).await?;
     let id = next_feedback_response_id(&mut tx).await?;
     sqlx::query!(
@@ -605,7 +657,7 @@ async fn insert_feedback_response(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn update_feedback_request_status(
@@ -704,16 +756,15 @@ impl InteractionHandler for FeedbackHandler {
         if interaction.custom_id == START_CUSTOM_ID {
             // Neuester gesendeter Request des klickenden Users
             let user_id = interaction.user_id;
-            let request: Option<(i64, i64, String)> = self
-                .feedback
-                .latest_request_for_button(user_id)
-                .await
-                .ok()
-                .flatten();
+            let request = match self.feedback.latest_request_for_button(user_id).await {
+                Ok(request) => request,
+                Err(err) => {
+                    tracing::warn!(%err, user_id, "VoiceFeedback: Anfrage nicht lesbar");
+                    return BridgeReply::ephemeral_text(FEEDBACK_SAVE_FAILED_TEXT);
+                }
+            };
             let Some((request_id, sent_at_ts, status)) = request else {
-                return BridgeReply::ephemeral_text(
-                    "Diese Feedback-Anfrage ist nicht mehr offen — trotzdem danke!",
-                );
+                return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT);
             };
             if status == "responded" {
                 return BridgeReply::ephemeral_text(FEEDBACK_ALREADY_RESPONDED_TEXT);
@@ -723,9 +774,7 @@ impl InteractionHandler for FeedbackHandler {
                 return BridgeReply::ephemeral_text(FEEDBACK_WINDOW_EXPIRED_TEXT);
             }
             if !matches!(status.as_str(), "sent" | "pending") {
-                return BridgeReply::ephemeral_text(
-                    "Diese Feedback-Anfrage ist nicht mehr offen — trotzdem danke!",
-                );
+                return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT);
             }
             return BridgeReply {
                 modal: Some(feedback_modal(request_id)),
@@ -761,19 +810,34 @@ impl InteractionHandler for FeedbackHandler {
         let combined = answers.join("\n");
         let user_id = interaction.user_id;
         let combined_clone = combined.clone();
-        let _ = async {
-            insert_feedback_response(
+        let stored = async {
+            if !insert_feedback_response(
                 &self.feedback.pool,
                 request_id,
                 user_id,
                 None,
                 combined_clone,
             )
-            .await?;
-            update_feedback_request_status(&self.feedback.pool, request_id, "responded").await?;
-            Ok::<(), VoiceDbError>(())
+            .await?
+            {
+                return Ok(false);
+            }
+            if let Err(err) =
+                update_feedback_request_status(&self.feedback.pool, request_id, "responded").await
+            {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Status setzen fehlgeschlagen");
+            }
+            Ok::<bool, VoiceDbError>(true)
         }
         .await;
+        match stored {
+            Ok(true) => {}
+            Ok(false) => return BridgeReply::ephemeral_text(FEEDBACK_CLOSED_TEXT),
+            Err(err) => {
+                tracing::warn!(%err, request_id, user_id, "VoiceFeedback: Modal-Antwort speichern fehlgeschlagen");
+                return BridgeReply::ephemeral_text(FEEDBACK_SAVE_FAILED_TEXT);
+            }
+        }
 
         let request_meta: Option<FeedbackRequestResponse> =
             self.feedback.request_by_id(request_id).await.ok().flatten();
@@ -974,6 +1038,69 @@ mod tests {
             author_created_at: 0,
             author_joined_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn opt_out_schreibt_weder_anfrage_noch_antwort() {
+        let (_dir, feedback, port) = setup().await;
+        sqlx::query("INSERT INTO core.user_privacy (user_id, opted_out) VALUES (100, TRUE)")
+            .execute(&feedback.pool)
+            .await
+            .expect("opt out");
+        feedback
+            .on_session_end(1, 100, 10, "Lane 1".into(), vec![200], 600, true)
+            .await;
+        insert_feedback_response(&feedback.pool, 1, 100, None, "text".into())
+            .await
+            .expect("skip");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM activity.voice_feedback_requests WHERE user_id = 100) \
+             + (SELECT COUNT(*) FROM activity.voice_feedback_responses WHERE user_id = 100)",
+        )
+        .fetch_one(&feedback.pool)
+        .await
+        .expect("count");
+        assert_eq!(rows, 0);
+        assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn unlesbarer_privacy_status_schreibt_keine_anfrage() {
+        let (_dir, feedback, port) = setup().await;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_weg")
+            .execute(&feedback.pool)
+            .await
+            .expect("rename");
+        feedback
+            .on_session_end(1, 100, 10, "Lane 1".into(), vec![200], 600, true)
+            .await;
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM activity.voice_feedback_requests")
+            .fetch_one(&feedback.pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0);
+        assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn speicherfehler_im_modal_meldet_nicht_geschlossen() {
+        let (_dir, feedback, port) = setup().await;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_weg")
+            .execute(&feedback.pool)
+            .await
+            .expect("rename");
+        let handler = FeedbackHandler {
+            feedback: feedback.clone(),
+        };
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("{MODAL_CUSTOM_ID}:1"),
+                user_id: 100,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(reply.content.as_deref(), Some(FEEDBACK_SAVE_FAILED_TEXT));
+        assert!(port.forwards.lock().expect("lock").is_empty());
     }
 
     #[tokio::test]

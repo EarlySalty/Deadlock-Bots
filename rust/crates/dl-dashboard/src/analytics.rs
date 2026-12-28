@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::db::{i64_to_i32, DashboardDbResult};
 use crate::names::{discord_id_json, display_name_or_default, resolve_with_history, search_users};
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 // ── Parameter-Helfer (Fehlertexte wortgleich) ───────────────────────────────
 
@@ -24,10 +24,9 @@ fn parse_limit(params: &HashMap<String, String>, default: i64, max: i64) -> Resu
         None | Some("") => Ok(default),
         Some(raw) => match raw.parse::<i64>() {
             Ok(n) if n > 0 => Ok(n.min(max)),
-            _ => Err(err_text(
-                400,
-                &format!("limit must be a positive integer (max {max})"),
-            )),
+            _ => Err(invalid_input(&format!(
+                "limit must be a positive integer (max {max})"
+            ))),
         },
     }
 }
@@ -40,7 +39,7 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
         Some(raw) => raw
             .parse::<i64>()
             .map(|v| (v != 0).then_some(v))
-            .map_err(|_| err_text(400, "guild_id must be an integer")),
+            .map_err(|_| invalid_input("guild_id must be an integer")),
     }
 }
 
@@ -168,7 +167,10 @@ pub async fn member_events(
         Ok(payload) => ok_json(payload),
         Err(err) => {
             tracing::error!(%err, "member_events fehlgeschlagen");
-            err_text(500, "Member events unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -261,7 +263,10 @@ pub async fn message_activity(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "message_activity fehlgeschlagen");
-            return err_text(500, "Message activity unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -442,7 +447,10 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
         Ok(payload) => ok_json(payload),
         Err(err) => {
             tracing::error!(%err, "leave_surveys fehlgeschlagen");
-            err_text(500, "Failed to load leave surveys data")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -753,23 +761,11 @@ pub async fn voice_history(
             }
         };
     }
-    let days = match parse_capped(
-        &params,
-        "range",
-        14,
-        90,
-        "range must be a positive integer (days, max 90)",
-    ) {
+    let days = match parse_capped(&params, "range", 14, 90, "Zeitraum: 1 bis 90 Tage.") {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let top_limit = match parse_capped(
-        &params,
-        "top",
-        10,
-        50,
-        "top must be a positive integer (max 50)",
-    ) {
+    let top_limit = match parse_capped(&params, "top", 10, 50, "Anzahl der Plätze: 1 bis 50.") {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -778,7 +774,7 @@ pub async fn voice_history(
         "sessions",
         12,
         50,
-        "sessions must be a positive integer (max 50)",
+        "Anzahl der Sitzungen: 1 bis 50.",
     ) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -789,7 +785,7 @@ pub async fn voice_history(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "hour".to_string());
     if !matches!(mode.as_str(), "hour" | "day" | "week" | "month") {
-        return err_text(400, "mode must be one of hour, day, week, month");
+        return invalid_input("mode must be one of hour, day, week, month");
     }
     let user_id = match parse_user_filter(&params) {
         Ok(value) => value,
@@ -866,9 +862,7 @@ pub async fn voice_history(
                 SELECT CASE
                         WHEN $1 = 'hour' THEN to_char(utc_started, 'HH24')
                         WHEN $1 = 'day' THEN EXTRACT(DOW FROM utc_started)::INT::TEXT
-                        WHEN $1 = 'week' THEN to_char(utc_started, 'YYYY-') ||
-                            lpad(((EXTRACT(DOY FROM utc_started)::INT - 1 -
-                                ((8 - EXTRACT(ISODOW FROM date_trunc('year', utc_started))::INT) % 7) + 7) / 7)::TEXT, 2, '0')
+                        WHEN $1 = 'week' THEN to_char(utc_started, 'IYYY-IW')
                         ELSE to_char(utc_started, 'YYYY-MM')
                        END AS bucket,
                        duration_seconds,
@@ -1008,7 +1002,10 @@ pub async fn voice_history(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "voice_history fehlgeschlagen");
-            return err_text(500, "Voice history unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -1108,7 +1105,7 @@ pub async fn voice_history(
                 .ok()
                 .and_then(|id| name_map.get(&id).cloned())
                 .or_else(|| t.display_name.clone().filter(|name| !name.is_empty()))
-                .unwrap_or_else(|| format!("User {}", t.user_id));
+                .unwrap_or_else(|| format!("Mitglied {}", t.user_id));
             json!({
                 "user_id": discord_id_json(t.user_id),
                 "display_name": name,
@@ -1123,7 +1120,7 @@ pub async fn voice_history(
     let user_field = user_id.filter(|v| *v != 0).map(|uid| {
         let name = u64::try_from(uid)
             .map(|u| display_name_or_default(&name_map, u))
-            .unwrap_or_else(|_| format!("User {uid}"));
+            .unwrap_or_else(|_| format!("Mitglied {uid}"));
         json!({ "user_id": discord_id_json(uid), "display_name": name })
     });
 
@@ -1171,7 +1168,7 @@ pub async fn voice_history(
                         .map(|co| {
                             let name = u64::try_from(*co)
                                 .map(|c| display_name_or_default(&co_names, c))
-                                .unwrap_or_else(|_| format!("User {co}"));
+                                .unwrap_or_else(|_| format!("Mitglied {co}"));
                             json!({ "user_id": discord_id_json(*co), "display_name": name })
                         })
                         .collect();
@@ -1199,7 +1196,7 @@ pub async fn voice_history(
                 .or(u.lifetime_last_session.clone());
             let display = u64::try_from(uid)
                 .map(|u2| display_name_or_default(&name_map, u2))
-                .unwrap_or_else(|_| format!("User {uid}"));
+                .unwrap_or_else(|_| format!("Mitglied {uid}"));
             let summary = json!({
                 "user_id": discord_id_json(uid),
                 "display_name": display,
@@ -1328,7 +1325,10 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "user_retention fehlgeschlagen");
-            return err_text(500, "Failed to load user retention data");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 
@@ -1449,7 +1449,10 @@ pub async fn voice_stats(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "voice_stats fehlgeschlagen");
-            return err_text(500, "Voice stats unavailable");
+            return err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            );
         }
     };
 

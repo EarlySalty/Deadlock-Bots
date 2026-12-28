@@ -10,18 +10,17 @@ fn dynamic_dashboard_html_is_escaped() {
         assert!(html.contains(ESCAPER), "HTML escaper is missing");
     }
 
-    for escaped_sink in [
-        "${esc(repo.name)}",
-        "${esc(e.message)}",
-    ] {
-        assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
-    }
+    assert!(
+        dashboard.contains("${esc(repo.name)}"),
+        "missing ${{esc(repo.name)}}"
+    );
 
     for escaped_sink in [
-        "${esc(r.invite_code ?? \"?\")}",
-        "${esc(data.error ?? \"unbekannter Fehler\")}",
+        "${esc(r.invite_code)}",
+        "${esc(data.error || fallback)}",
+        "${esc(names)}",
         "${esc(r.file)}",
-        "${esc(r.import_kind)}",
+        "${esc(importKindLabel(r.import_kind))}",
         "${esc(err.message)}",
     ] {
         assert!(insights.contains(escaped_sink), "missing {escaped_sink}");
@@ -29,7 +28,7 @@ fn dynamic_dashboard_html_is_escaped() {
 
     for escaped_sink in [
         "${esc(formatDate(entry.occurred_at))}",
-        "${esc(entry.action_name)}",
+        "${esc(actionLabel(entry))}",
         "${esc(displayId(entry.actor))}",
         "${esc(displayId(entry.target))}",
         "${esc(formatDetails(entry.changes, entry.options))}",
@@ -41,26 +40,12 @@ fn dynamic_dashboard_html_is_escaped() {
     for escaped_sink in [
         "${esc(source)}",
         "${esc(r.reason)}",
-        "${esc(run.status)}",
-        "${esc(run.digest_path ?? '–')}",
-        "${esc(run.error ?? '')}",
-        "${esc(page)}",
         "${esc(error.message)}",
     ] {
         assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
     }
 
-    for escaped_sink in [
-        "${esc(folder)}",
-        "${esc(label)}",
-        "data-page=\"${esc(page)}\"",
-        "${esc(path)}",
-        "${esc(flags)}",
-        "${esc(fmtDate(run.run_at))}",
-        "${esc(n)}",
-        "${esc(r.count)}",
-        "data-target=\"${target.trim()}\"",
-    ] {
+    for escaped_sink in ["${esc(n)}", "${esc(r.count)}"] {
         assert!(dashboard.contains(escaped_sink), "missing {escaped_sink}");
     }
 

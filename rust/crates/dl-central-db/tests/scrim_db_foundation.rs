@@ -13,7 +13,7 @@ const STATUS_CONSISTENCY_VERSION: i64 = 2026072701;
 type ExistingResultRefRow = (i64, String, bool, String, bool, i32, bool, bool);
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() {
     let db = test_pool().await.expect("create migrated test pool");
     let pool = db.pool();
@@ -370,7 +370,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn match_result_ref_fetch_and_validation_statuses_stay_consistent() {
     let db = test_pool().await.expect("create migrated test pool");
     let pool = db.pool();
@@ -428,7 +428,7 @@ async fn match_result_ref_fetch_and_validation_statuses_stay_consistent() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn status_consistency_migration_repairs_existing_inconsistent_result_refs() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)
@@ -513,7 +513,7 @@ async fn status_consistency_migration_repairs_existing_inconsistent_result_refs(
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_privacy_registry_classifies_new_user_id_display_name_and_json_fields() {
     let db = test_pool().await.expect("create migrated test pool");
     assert_privacy_registry_covers_new_user_id_display_name_and_json_fields(db.pool()).await;
@@ -521,7 +521,7 @@ async fn scrim_privacy_registry_classifies_new_user_id_display_name_and_json_fie
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_runtime_control_concurrent_transitions_serialize() {
     let db = test_pool().await.expect("create migrated test pool");
     let pool = db.pool().clone();
@@ -563,7 +563,7 @@ async fn scrim_runtime_control_concurrent_transitions_serialize() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_foundation_upgrades_real_2407_schema_without_identity_cutover() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)
@@ -638,7 +638,7 @@ async fn scrim_foundation_upgrades_real_2407_schema_without_identity_cutover() {
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_foundation_updates_existing_result_refs_before_inserting_missing_refs() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)
@@ -735,7 +735,7 @@ async fn scrim_foundation_updates_existing_result_refs_before_inserting_missing_
 }
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
 async fn scrim_foundation_aborts_cross_match_steam_result_conflicts() {
     let admin_dsn = test_dsn();
     let admin = connect_pool(&admin_dsn)
@@ -6068,8 +6068,7 @@ fn database_error_code<T>(result: &Result<T, sqlx::Error>) -> Option<String> {
 }
 
 fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN must be set for ignored DB tests; do not silently skip")
+    dl_central_db::testing::test_dsn().expect("bestätigte Wegwerf-DB")
 }
 
 fn fresh_db_name(label: &str) -> String {

@@ -271,6 +271,7 @@ impl PassiveHelpResponder {
                 event.channel_id,
                 event.image_attachment_urls.clone(),
             ),
+            message: None,
         };
         let result = tokio::time::timeout_at(deadline, self.brain.converse(&request)).await;
         let text = match result {

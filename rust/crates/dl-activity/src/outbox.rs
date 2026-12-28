@@ -469,6 +469,7 @@ mod tests {
             .await
             .expect("disposable postgres");
         let pool = db.pool();
+        crate::test_support::load_dm_suppression_keys(pool).await;
         seed_eligible_user(pool, 1, 99).await;
         seed_eligible_user(pool, 2, 99).await;
         seed_eligible_user(pool, 3, 99).await;

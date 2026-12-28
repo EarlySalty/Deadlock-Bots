@@ -106,6 +106,7 @@ pub mod failure_code {
     pub const POST_STALE: &str = "post_stale";
     pub const JOB_TOO_OLD: &str = "job_too_old";
     pub const TOO_MANY_ATTEMPTS: &str = "too_many_attempts";
+    pub const DISCARDED: &str = "discarded";
 }
 
 pub mod outbox_kind {
@@ -177,6 +178,7 @@ pub struct Clip {
     pub external_id: Option<String>,
     pub creator_discord_id: Option<i64>,
     pub broadcaster_id: Option<String>,
+    pub title: Option<String>,
     pub credit_name: String,
     pub credit_hidden: bool,
     pub profile_url: Option<String>,
@@ -268,8 +270,21 @@ pub struct MediaFacts {
 #[derive(Debug, Clone, Default)]
 pub struct PoolFilter {
     pub state: Option<ClipState>,
+    pub hide_waiting: bool,
     pub source_kind: Option<SourceKind>,
     pub before_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct PoolCounts {
+    pub total: i64,
+    pub waiting: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    Automatic(String),
+    Team(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -303,6 +318,7 @@ pub struct ProjectItem {
     pub note: Option<String>,
     pub consent_active: bool,
     pub usable: bool,
+    pub has_media: bool,
 }
 
 impl ProjectItem {

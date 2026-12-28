@@ -1,5 +1,7 @@
 //! Dashboard-CRUD für generische Reaction-Rollen.
 
+use std::collections::HashMap;
+
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -10,7 +12,8 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::db::{utc_to_unix, DashboardDbError, DashboardDbResult};
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::names::discord_id_json;
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
     obj.get(k1).or_else(|| obj.get(k2))
@@ -18,10 +21,9 @@ fn get2<'a>(obj: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
 
 fn sqlite_positive_u64(value: u64, field: &str) -> Result<u64, Response> {
     if value == 0 || value > i64::MAX as u64 {
-        return Err(err_text(
-            400,
-            &format!("{field} must be u64 between 1 and i64::MAX"),
-        ));
+        return Err(invalid_input(&format!(
+            "{field} must be u64 between 1 and i64::MAX"
+        )));
     }
     Ok(value)
 }
@@ -30,12 +32,12 @@ fn parse_u64(raw: Option<&Value>, field: &str) -> Result<u64, Response> {
     let value = match raw {
         Some(Value::Number(n)) => n
             .as_u64()
-            .ok_or_else(|| err_text(400, &format!("{field} must be u64")))?,
+            .ok_or_else(|| invalid_input(&format!("{field} must be u64")))?,
         Some(Value::String(s)) => s
             .trim()
             .parse::<u64>()
-            .map_err(|_| err_text(400, &format!("{field} must be u64")))?,
-        _ => return Err(err_text(400, &format!("{field} must be u64"))),
+            .map_err(|_| invalid_input(&format!("{field} must be u64")))?,
+        _ => return Err(invalid_input(&format!("{field} must be u64"))),
     };
     sqlite_positive_u64(value, field)
 }
@@ -51,7 +53,7 @@ fn parse_optional_id(raw: Option<&Value>, field: &str) -> Result<Option<i64>, Re
 fn parse_path_id(raw: &str, field: &str) -> Result<i64, Response> {
     raw.trim()
         .parse::<u64>()
-        .map_err(|_| err_text(400, &format!("{field} must be u64")))
+        .map_err(|_| invalid_input(&format!("{field} must be u64")))
         .and_then(|value| sqlite_positive_u64(value, field))
         .map(|value| value as i64)
 }
@@ -63,14 +65,14 @@ fn parse_bool(raw: Option<&Value>, default: bool, field: &str) -> Result<bool, R
         Some(Value::Number(n)) => match n.as_i64() {
             Some(0) => Ok(false),
             Some(1) => Ok(true),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(true),
             "false" | "0" | "no" | "off" => Ok(false),
-            _ => Err(err_text(400, &format!("{field} must be boolean"))),
+            _ => Err(invalid_input(&format!("{field} must be boolean"))),
         },
-        Some(_) => Err(err_text(400, &format!("{field} must be boolean"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be boolean"))),
     }
 }
 
@@ -78,7 +80,7 @@ fn optional_string(raw: Option<&Value>, field: &str) -> Result<Option<String>, R
     match raw {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.to_string())),
-        Some(_) => Err(err_text(400, &format!("{field} must be string"))),
+        Some(_) => Err(invalid_input(&format!("{field} must be string"))),
     }
 }
 
@@ -105,7 +107,7 @@ fn parse_payload(payload: &Value) -> Result<ReactionRolePayload, Response> {
     let message_id = parse_u64(get2(payload, "message_id", "messageId"), "message_id")?;
     let emoji = canonical_emoji_input(payload.get("emoji").and_then(Value::as_str).unwrap_or(""));
     if emoji.is_empty() {
-        return Err(err_text(400, "emoji is required"));
+        return Err(err_text(400, "Bitte gib ein Emoji ein."));
     }
     let role_id = parse_u64(get2(payload, "role_id", "roleId"), "role_id")?;
     Ok(ReactionRolePayload {
@@ -149,11 +151,11 @@ struct MappingRow {
 fn mapping_json(row: MappingRow) -> Value {
     json!({
         "id": row.id,
-        "guild_id": row.guild_id,
-        "source_channel_id": row.source_channel_id,
-        "message_id": row.message_id,
+        "guild_id": discord_id_json(row.guild_id),
+        "source_channel_id": discord_id_json(row.source_channel_id),
+        "message_id": discord_id_json(row.message_id),
         "emoji": row.emoji,
-        "role_id": row.role_id,
+        "role_id": discord_id_json(row.role_id),
         "dm_enabled": row.dm_enabled,
         "dm_text": row.dm_text,
         "remove_on_unreact": row.remove_on_unreact,
@@ -301,10 +303,61 @@ fn is_unique_violation(err: &DashboardDbError) -> bool {
     }
 }
 
+#[derive(Default)]
+struct DiscordNames {
+    channels: HashMap<i64, String>,
+    roles: HashMap<i64, String>,
+}
+
+async fn load_names(pool: &PgPool) -> DashboardDbResult<DiscordNames> {
+    let channels = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT ON (c.channel_id) c.channel_id, c.name
+           FROM server_config.live_snapshot_channels c
+           JOIN bot.reaction_role_mappings m
+             ON m.source_channel_id = c.channel_id AND m.guild_id = c.guild_id
+          ORDER BY c.channel_id, c.captured_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let roles = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT ON (r.role_id) r.role_id, r.name
+           FROM server_config.live_snapshot_roles r
+           JOIN bot.reaction_role_mappings m
+             ON m.role_id = r.role_id AND m.guild_id = r.guild_id
+          ORDER BY r.role_id, r.captured_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(DiscordNames {
+        channels: channels.into_iter().collect(),
+        roles: roles.into_iter().collect(),
+    })
+}
+
+async fn names_or_empty(pool: &PgPool) -> DiscordNames {
+    load_names(pool).await.unwrap_or_else(|err| {
+        tracing::warn!(%err, "Reaction-Roles: Namen nicht ladbar, Kanal- und Rollennamen fehlen in der Ansicht");
+        DiscordNames::default()
+    })
+}
+
+fn add_names(mapping: &mut Value, channel_id: i64, role_id: i64, names: &DiscordNames) {
+    mapping["source_channel_name"] = json!(names.channels.get(&channel_id));
+    mapping["role_name"] = json!(names.roles.get(&role_id));
+}
+
+fn named_mapping_json(row: MappingRow, names: &DiscordNames) -> Value {
+    let (channel_id, role_id) = (row.source_channel_id, row.role_id);
+    let mut mapping = mapping_json(row);
+    add_names(&mut mapping, channel_id, role_id, names);
+    mapping
+}
+
 pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
+    let names = names_or_empty(app.pool()).await;
     let result = sqlx::query!(
         r#"
         SELECT id, guild_id, source_channel_id, message_id, emoji, role_id,
@@ -321,21 +374,24 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
     .map(|rows| {
         rows.into_iter()
             .map(|row| {
-                mapping_json(MappingRow {
-                    id: row.id,
-                    guild_id: row.guild_id,
-                    source_channel_id: row.source_channel_id,
-                    message_id: row.message_id,
-                    emoji: row.emoji,
-                    role_id: row.role_id,
-                    dm_enabled: row.dm_enabled,
-                    dm_text: row.dm_text,
-                    remove_on_unreact: row.remove_on_unreact,
-                    backfill_pending: row.backfill_pending,
-                    active: row.active,
-                    created_at: Some(row.created_at),
-                    updated_at: Some(row.updated_at),
-                })
+                named_mapping_json(
+                    MappingRow {
+                        id: row.id,
+                        guild_id: row.guild_id,
+                        source_channel_id: row.source_channel_id,
+                        message_id: row.message_id,
+                        emoji: row.emoji,
+                        role_id: row.role_id,
+                        dm_enabled: row.dm_enabled,
+                        dm_text: row.dm_text,
+                        remove_on_unreact: row.remove_on_unreact,
+                        backfill_pending: row.backfill_pending,
+                        active: row.active,
+                        created_at: Some(row.created_at),
+                        updated_at: Some(row.updated_at),
+                    },
+                    &names,
+                )
             })
             .collect::<Vec<_>>()
     });
@@ -343,7 +399,10 @@ pub async fn reaction_roles(State(app): State<DashboardApp>, headers: HeaderMap)
         Ok(mappings) => ok_json(json!(mappings)),
         Err(err) => {
             tracing::error!(%err, "Reaction-Roles laden fehlgeschlagen");
-            err_text(500, "Reaction roles unavailable")
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -359,17 +418,24 @@ pub async fn reaction_role_upsert(
     };
     let raw = match serde_json::from_slice::<Value>(&body) {
         Ok(value) if value.is_object() => value,
-        _ => return err_text(400, "Invalid JSON body"),
+        _ => return invalid_input("Invalid JSON body"),
     };
     let payload = match parse_payload(&raw) {
         Ok(payload) => payload,
         Err(resp) => return resp,
     };
     let ts = chrono::Utc::now();
+    let (channel_id, role_id) = (payload.source_channel_id as i64, payload.role_id as i64);
     let result = save_mapping(app.pool(), payload, ts).await;
 
     match result {
-        Ok(Some(mapping)) => {
+        Ok(Some(mut mapping)) => {
+            add_names(
+                &mut mapping,
+                channel_id,
+                role_id,
+                &names_or_empty(app.pool()).await,
+            );
             tracing::info!(
                 target: "audit",
                 action = "reaction_role.upsert",
@@ -380,13 +446,20 @@ pub async fn reaction_role_upsert(
             );
             ok_json(json!({ "mapping": mapping }))
         }
-        Ok(None) => err_text(404, "Reaction role mapping not found"),
-        Err(err) if is_unique_violation(&err) => {
-            err_text(409, "Reaction role mapping already exists")
-        }
+        Ok(None) => err_text(
+            404,
+            "Diese Reaktionsrolle gibt es nicht mehr. Bitte lade die Seite neu.",
+        ),
+        Err(err) if is_unique_violation(&err) => err_text(
+            409,
+            "Für dieses Emoji gibt es an der Nachricht schon eine Reaktionsrolle.",
+        ),
         Err(err) => {
             tracing::error!(%err, "Reaction-Role-Upsert fehlgeschlagen");
-            err_text(500, "Saving reaction role failed")
+            err_text(
+                500,
+                "Speichern fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -442,7 +515,10 @@ pub async fn reaction_role_delete(
         }
         Err(err) => {
             tracing::error!(%err, "Reaction-Role-Löschen fehlgeschlagen");
-            err_text(500, "Delete reaction role failed")
+            err_text(
+                500,
+                "Löschen fehlgeschlagen. Bitte versuche es später erneut.",
+            )
         }
     }
 }
@@ -549,7 +625,7 @@ mod tests {
             .await?
             .expect("updated mapping");
         assert_eq!(updated["id"].as_i64(), Some(saved_id));
-        assert_eq!(updated["role_id"].as_u64(), Some(777));
+        assert_eq!(updated["role_id"].as_str(), Some("777"));
         Ok(())
     }
 
@@ -570,7 +646,42 @@ mod tests {
             .expect_err("unique conflict");
 
         assert!(is_unique_violation(&err));
-        assert_eq!(first["message_id"].as_u64(), Some(100));
+        assert_eq!(first["message_id"].as_str(), Some("100"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn mapping_keeps_discord_ids_exact_and_adds_names() {
+        let row = MappingRow {
+            id: 7,
+            guild_id: 1289721245281292289,
+            source_channel_id: 1371952264620806215,
+            message_id: 1420000000000000003,
+            emoji: "✅".to_string(),
+            role_id: 1520849762851618817,
+            dm_enabled: false,
+            dm_text: None,
+            remove_on_unreact: true,
+            backfill_pending: false,
+            active: true,
+            created_at: None,
+            updated_at: None,
+        };
+        let names = DiscordNames {
+            channels: HashMap::new(),
+            roles: HashMap::from([(1520849762851618817, "Coach".to_string())]),
+        };
+        let mapping = named_mapping_json(row, &names);
+        assert_eq!(mapping["guild_id"], "1289721245281292289");
+        assert_eq!(mapping["source_channel_id"], "1371952264620806215");
+        assert_eq!(mapping["message_id"], "1420000000000000003");
+        assert_eq!(mapping["role_id"], "1520849762851618817");
+        assert_eq!(mapping["role_name"], "Coach");
+        assert!(mapping["source_channel_name"].is_null());
     }
 }

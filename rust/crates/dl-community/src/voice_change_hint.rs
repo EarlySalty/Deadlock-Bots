@@ -166,6 +166,7 @@ impl VoiceChangeHintResponder {
                 message: event.content.clone(),
             },
             images: dl_brain::AttachedImages::default(),
+            message: None,
         };
         let text = match self.brain.converse(&request).await {
             Ok(reply) => {

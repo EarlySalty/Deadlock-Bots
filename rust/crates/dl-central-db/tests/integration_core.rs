@@ -1,15 +1,11 @@
-use dl_central_db::{connect_pool, upsert_user};
-
-fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN must be set for ignored DB tests; do not silently skip")
-}
+use dl_central_db::test_pool;
+use dl_central_db::upsert_user;
 
 #[tokio::test]
-#[ignore = "requires CENTRAL_TEST_DSN; run via test script/CI"]
+#[ignore = "needs test-db-run"]
 async fn core_users_join_to_verified_steam_links_by_discord_id() {
-    let dsn = test_dsn();
-    let pool = connect_pool(&dsn).await.expect("connect test database");
+    let db = test_pool().await.expect("create migrated test pool");
+    let pool = db.pool().clone();
 
     let linked_discord_id = 42_i64;
     let unlinked_discord_id = 43_i64;

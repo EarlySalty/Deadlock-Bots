@@ -19,8 +19,7 @@ struct ColumnInfo {
 }
 
 fn test_dsn() -> String {
-    std::env::var("CENTRAL_TEST_DSN")
-        .expect("CENTRAL_TEST_DSN muss fuer ignored DB-Tests gesetzt sein; kein stilles Skippen")
+    dl_central_db::testing::test_dsn().expect("bestätigte Wegwerf-DB")
 }
 
 fn fresh_db_name() -> String {
@@ -3030,9 +3029,42 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "is_steam_friend",
             "friend_bot_account_id",
             "unlink_reason",
-            "refriend_attempted_at"
+            "refriend_attempted_at",
+            "deadlock_rank_match_id",
+            "deadlock_rank_match_started_at",
+            "deadlock_rank_reused"
         ]
     );
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_match_id",
+        "bigint",
+        "int8",
+        "YES",
+        None,
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_match_started_at",
+        "timestamp with time zone",
+        "timestamptz",
+        "YES",
+        None,
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_reused",
+        "boolean",
+        "bool",
+        "NO",
+        Some("false"),
+    )
+    .await;
     assert_eq!(
         primary_key_columns(&pool, "steam_links").await,
         vec!["discord_id", "steam_id"]

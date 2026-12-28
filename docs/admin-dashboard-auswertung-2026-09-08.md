@@ -125,11 +125,9 @@ Ergebnissen. Gemessen mit `EXPLAIN (ANALYZE, BUFFERS)` auf Live-Daten.
 Regressionen decken große Snowflakes, ungültige Personenfilter, historische
 Namenssuche ohne Gateway, wörtliche Suche ohne SQL-Wildcards, doppelte
 Voice-Logs, Zeitfenstergrenzen, getrennte Server/Kanäle und die Priorität
-aktueller Mitgliedschaft vor dem Zeilenlimit ab. DB-Tests verwenden einen
-expliziten Unix-Socket mit Peer-Authentifizierung und eine eindeutig benannte
-Wegwerf-Datenbank samt Cleanup; Konfiguration unter
-`rust/crates/dl-dashboard/tests/postgres.json`, keine Test-Secrets oder
-ENV-Konfiguration.
+aktueller Mitgliedschaft vor dem Zeilenlimit ab. DB-Tests legen über
+`dl_central_db::testing::test_pool` eine eindeutig benannte Wegwerf-Datenbank
+samt Cleanup an, auf dem Server aus der Testumgebung.
 
 Prüfstand nach dem Umbau: `cargo check` und `cargo clippy -- -D warnings`
 für `dl-dashboard --all-targets --features testing` erfolgreich; geänderte

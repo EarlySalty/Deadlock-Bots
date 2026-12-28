@@ -30,11 +30,14 @@ use crate::auth::{self, InternalReject};
 use crate::authority::{decide_access, BrokerMemberLookup, MemberLookup};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
+use crate::error_page::{ErrorPage, COMMUNITY_URL};
 use crate::names::{BrokerNameResolver, NameResolver};
 use crate::oauth::{
     extract_steam_connection_ids, extract_twitch_connection, DiscordUser, OAuthClient,
 };
 use crate::oauth_state::{NewOAuthState, OAuthStateStore};
+use crate::operating_config::no_store;
+use crate::page_data::{self, PageRights};
 use crate::session::{NewSession, SessionStore};
 use crate::{now_unix, now_unix_f64};
 
@@ -43,6 +46,7 @@ pub const SESSION_COOKIE: &str = "master_dash_session";
 const DEFAULT_SCOPE: &str = "identify guilds.members.read";
 const OWN_LOGIN_STATE_TTL: f64 = 21_600.0; // 6 h, wie der OAuth-State
 const ADMIN_LOGIN_URL: &str = "/auth/discord/login";
+const ADMIN_STATE_PREFIX: &str = "admin.";
 /// Scope des Twitch-Verknuepfungs-Flows (Button "Twitch verknüpfen").
 pub const TWITCH_LINK_SCOPE: &str = "identify connections";
 /// `requesting_service` und Flow-Typ des Twitch-Verknuepfungs-Flows.
@@ -50,8 +54,8 @@ pub const TWITCH_LINK_SERVICE: &str = "twitch-link";
 pub const TWITCH_LINK_FLOW_TYPE: &str = "delegated:twitch-link";
 /// Oeffentliche Abschlussseite nach dem Discord-Callback.
 pub const TWITCH_LINK_DONE_PATH: &str = "/twitch-verknuepfen/fertig";
-const AUTH_MISCONFIGURED_MESSAGE: &str = "Dashboard Auth ist nicht korrekt konfiguriert. \
-Discord OAuth Client-ID/Secret fehlen im Windows-Tresor (DeadlockBot).";
+const AUTH_MISCONFIGURED_MESSAGE: &str =
+    "Die Anmeldung ist auf diesem Server gerade nicht eingerichtet.";
 
 // ── App-Zustand ─────────────────────────────────────────────────────────────
 
@@ -76,8 +80,8 @@ struct Inner {
     login_states: Mutex<HashMap<String, LoginState>>,
     /// Per-IP-Zeitstempel für die Callback-Ratenbegrenzung.
     rate: Mutex<HashMap<String, Vec<f64>>>,
-    /// 30-Sekunden-Cache der öffentlichen Guild-Stats (Wert, Zeitpunkt).
-    guild_stats_cache: Mutex<Option<(Value, f64)>>,
+    broker_http: Option<reqwest::Client>,
+    guild_stats_cache: Mutex<HashMap<Option<i64>, (Value, f64)>>,
     /// Laufstatus des asynchronen `dl-repostats`-Collectors.
     repo_refresh: Arc<tokio::sync::Mutex<crate::repo_activity::RepoRefreshState>>,
     agent_rejections: crate::agent_access::RejectionAggregator,
@@ -163,7 +167,8 @@ impl DashboardApp {
                 lagebild_enabled,
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
-                guild_stats_cache: Mutex::new(None),
+                broker_http: crate::public::broker_client(),
+                guild_stats_cache: Mutex::new(HashMap::new()),
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),
@@ -238,26 +243,25 @@ impl DashboardApp {
         &self.cfg().broker_base
     }
 
-    /// Frischer (≤30 s) Guild-Stats-Cache-Wert, sonst `None`.
-    pub(crate) fn guild_stats_cached(&self, now: f64) -> Option<Value> {
-        let guard = self
-            .inner
-            .guild_stats_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some((value, ts)) if now - *ts < 30.0 => Some(value.clone()),
-            _ => None,
-        }
+    pub(crate) fn broker_http(&self) -> Option<&reqwest::Client> {
+        self.inner.broker_http.as_ref()
     }
 
-    pub(crate) fn set_guild_stats_cache(&self, value: Value, now: f64) {
-        let mut guard = self
-            .inner
+    pub(crate) fn guild_stats_known(&self, guild: Option<i64>) -> Option<(Value, f64)> {
+        self.inner
             .guild_stats_cache
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *guard = Some((value, now));
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&guild)
+            .cloned()
+    }
+
+    pub(crate) fn set_guild_stats_cache(&self, guild: Option<i64>, value: Value, now: f64) {
+        self.inner
+            .guild_stats_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(guild, (value, now));
     }
 
     /// Auth-Gate für lesende `/api`-Routen: ohne erzwungene Auth offen, sonst
@@ -275,7 +279,7 @@ impl DashboardApp {
         if self.session_from_headers(headers).await?.is_some() {
             Ok(())
         } else {
-            Err(err_text(401, "Authentication required"))
+            Err(err_text(401, "Bitte melde dich mit Discord an."))
         }
     }
 
@@ -290,8 +294,8 @@ impl DashboardApp {
         }
         match self.session_from_headers(headers).await? {
             Some(session) if session.has_full_access() => Ok(()),
-            Some(_) => Err(err_text(403, "Full dashboard access required")),
-            None => Err(err_text(401, "Authentication required")),
+            Some(_) => Err(err_text(403, "Dafür fehlt dir die Berechtigung.")),
+            None => Err(err_text(401, "Bitte melde dich mit Discord an.")),
         }
     }
 
@@ -308,16 +312,22 @@ impl DashboardApp {
             return Err(auth_misconfigured_response());
         }
         let Some(session) = self.session_from_headers(headers).await? else {
-            return Err(err_text(401, "Authentication required"));
+            return Err(err_text(401, "Bitte melde dich mit Discord an."));
         };
         if !self.allowed_origin(headers) {
-            return Err(err_text(403, "Origin validation failed"));
+            return Err(err_text(
+                403,
+                "Die Anfrage kam von einer fremden Seite und wurde abgelehnt.",
+            ));
         }
         if !check_csrf(headers, &session) {
-            return Err(err_text(403, "CSRF validation failed"));
+            return Err(err_text(
+                403,
+                "Deine Sitzung ist abgelaufen. Bitte lade die Seite neu.",
+            ));
         }
         if require_full && !session.has_full_access() {
-            return Err(err_text(403, "Full dashboard access required"));
+            return Err(err_text(403, "Dafür fehlt dir die Berechtigung."));
         }
         Ok(session)
     }
@@ -371,7 +381,10 @@ impl DashboardApp {
                 Ok(None) => {}
                 Err(error) => {
                     tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-                    return Err(err_text(500, "Session persistence failed"));
+                    return Err(err_text(
+                        500,
+                        "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+                    ));
                 }
             }
         }
@@ -399,6 +412,11 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/", get(index))
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
+        .route("/fonts/{name}", get(crate::fonts::serve))
+        .route(
+            "/assets/chart-4.4.6.umd.min.js",
+            get(crate::vendor::chart_library),
+        )
         .route("/api/auth/me", get(auth_me))
         .route("/auth/discord/login", get(login))
         .route("/auth/discord/callback", get(own_callback))
@@ -516,6 +534,7 @@ pub fn router(app: DashboardApp) -> Router {
             "/api/deadlock/heroes/{hero_id}",
             axum::routing::delete(crate::deadlock::deadlock_delete_hero),
         )
+        .route("/api/clips/overview", get(crate::clips::overview))
         .route(
             "/api/reaction-roles",
             get(crate::reaction_roles::reaction_roles)
@@ -649,11 +668,11 @@ async fn gate_scrim_mutation(
         return next.run(request).await;
     }
     // Dieser Check ist nur ein schneller Vorfilter; die Absicherung liegt in der Schreibtransaktion.
-    if dl_central_db::scrim_runtime::require_local_scrim_write(app.pool(), &route, method.as_str())
-        .await
-        .is_err()
+    if let Err(error) =
+        dl_central_db::scrim_runtime::require_local_scrim_write(app.pool(), &route, method.as_str())
+            .await
     {
-        return err_text(503, crate::scrims::SCRIM_RUNTIME_DENIED_MESSAGE);
+        return crate::scrims::scrim_runtime_refusal(&error);
     }
     next.run(request).await
 }
@@ -698,7 +717,7 @@ async fn security_headers(
 
 /// Escaping wie Pythons `html.escape(quote=True)` — für in HTML eingesetzte
 /// Werte (hier das Nutzer-Label, das aus der Session stammt).
-fn html_escape_attr(s: &str) -> String {
+pub(crate) fn html_escape_attr(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -720,50 +739,130 @@ async fn load_static_html(app: &DashboardApp, name: &str) -> Option<String> {
         .ok()
 }
 
-/// Setzt die drei Auth-Platzhalter in eine SPA-Datei ein (Nutzer-Label
-/// HTML-escaped; `next` steuert das Login-Ziel) und liefert die HTML-Antwort.
-fn render_spa(html: String, display_name: &str, login_next: &str) -> Response {
-    let login_url = format!("/auth/discord/login?next={login_next}");
-    let rendered = html
-        .replace("{{AUTH_USER_LABEL}}", &html_escape_attr(display_name))
-        .replace("{{DISCORD_LOGIN_URL}}", &login_url)
-        .replace("{{AUTH_LOGOUT_URL}}", "/auth/logout");
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        rendered,
-    )
-        .into_response()
+enum Viewer {
+    Agent(String),
+    Member { name: String, full: bool },
+    Anonymous,
 }
 
-/// `/` und `/admin` — liefert die Dashboard-SPA mit eingesetzten Auth-Platzhaltern
+impl Viewer {
+    fn label(&self) -> String {
+        match self {
+            Self::Agent(name) => format!("Agenten-Sitzung: {}", known_name(name)),
+            Self::Member { name, .. } => format!("Angemeldet: {}", known_name(name)),
+            Self::Anonymous => "Nicht angemeldet".to_string(),
+        }
+    }
+
+    fn rights(&self) -> PageRights {
+        let full = match self {
+            Self::Agent(_) => true,
+            Self::Member { full, .. } => *full,
+            Self::Anonymous => false,
+        };
+        PageRights { read: true, full }
+    }
+
+    fn link_display(&self) -> [&'static str; 3] {
+        match self {
+            Self::Anonymous => ["inline-flex", "none", "none"],
+            Self::Member { .. } => ["none", "inline-flex", "none"],
+            Self::Agent(_) => ["none", "none", "inline-flex"],
+        }
+    }
+}
+
+fn known_name(name: &str) -> &str {
+    if name.is_empty() {
+        "Unbekannt"
+    } else {
+        name
+    }
+}
+
+fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let found = values
+            .iter()
+            .find(|(placeholder, _)| rest[start..].starts_with(placeholder));
+        let (end, skip, value) = match found {
+            Some((placeholder, value)) => (start, placeholder.len(), *value),
+            None => (start + 1, 0, ""),
+        };
+        filled.push_str(&rest[..end]);
+        filled.push_str(value);
+        rest = &rest[end + skip..];
+    }
+    filled.push_str(rest);
+    filled
+}
+
+fn render_spa(template: &str, viewer: &Viewer, page_data: &Value) -> Response {
+    let label = html_escape_attr(&viewer.label());
+    let data = page_data::script_json(page_data);
+    let [login, logout, agent_exit] = viewer.link_display();
+    let rendered = fill_placeholders(
+        template,
+        &[
+            ("{{AUTH_USER_LABEL}}", &label),
+            ("{{DISCORD_LOGIN_URL}}", "/auth/discord/login?next=%2Fadmin"),
+            ("{{AUTH_LOGOUT_URL}}", "/auth/logout"),
+            ("{{AUTH_LOGIN_DISPLAY}}", login),
+            ("{{AUTH_LOGOUT_DISPLAY}}", logout),
+            ("{{AUTH_AGENT_EXIT_DISPLAY}}", agent_exit),
+            ("{{PAGE_DATA}}", &data),
+        ],
+    );
+    no_store(
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            rendered,
+        )
+            .into_response(),
+    )
+}
+
+/// `/` und `/admin` — liefert die Dashboard-SPA mit Anmeldestand und Startdaten
 /// (Port von `_handle_index`). Bei erzwungener Auth ohne Session → Discord-Login.
 async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     if let Some(agent) = agent_access::current() {
-        return spa(&app, &agent.identity.display_name).await;
+        return spa(&app, Viewer::Agent(agent.identity.display_name.clone())).await;
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page("/admin");
     }
-    let session = match app.session_from_headers(&headers).await {
-        Ok(session) => session,
-        Err(resp) => return resp,
+    let Ok(session) = app.session_from_headers(&headers).await else {
+        return session_check_failed_page("/admin");
     };
     if app.cfg().auth_enforced() && session.is_none() {
         return redirect("/auth/discord/login?next=%2Fadmin", None);
     }
-    let display_name = session
-        .as_ref()
-        .map(|s| s.display_name.clone())
-        .unwrap_or_else(|| "Nicht angemeldet".to_string());
-    spa(&app, &display_name).await
+    let viewer = match session {
+        Some(session) => Viewer::Member {
+            full: session.has_full_access(),
+            name: session.display_name,
+        },
+        None => Viewer::Anonymous,
+    };
+    spa(&app, viewer).await
 }
 
-async fn spa(app: &DashboardApp, display_name: &str) -> Response {
+async fn spa(app: &DashboardApp, viewer: Viewer) -> Response {
     let Some(html) = load_static_html(app, "dashboard.html").await else {
-        return err_text(500, "dashboard.html nicht ladbar");
+        return ErrorPage {
+            status: 500,
+            heading: "Dashboard nicht geladen",
+            message: "Das Dashboard konnte nicht geladen werden.",
+            way_label: "Erneut versuchen",
+            way_href: "/admin",
+        }
+        .into_response();
     };
-    render_spa(html, display_name, "%2Fadmin")
+    let data = page_data::load(app, viewer.rights()).await;
+    render_spa(&html, &viewer, &data)
 }
 
 /// Alte Insights-Adresse: gleiche Auth wie bisher, anschließend gemeinsame Shell.
@@ -772,11 +871,10 @@ async fn insights_page(State(app): State<DashboardApp>, headers: HeaderMap) -> R
         return redirect("/admin#insights", None);
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page("/insights");
     }
-    let session = match app.session_from_headers(&headers).await {
-        Ok(session) => session,
-        Err(resp) => return resp,
+    let Ok(session) = app.session_from_headers(&headers).await else {
+        return session_check_failed_page("/insights");
     };
     if app.cfg().auth_enforced() && session.is_none() {
         return redirect("/auth/discord/login?next=%2Finsights", None);
@@ -804,13 +902,13 @@ async fn auth_me(State(app): State<DashboardApp>, headers: HeaderMap) -> Respons
             "authenticated": true,
             "mode": "discord",
             "user": {
-                "id": session.user_id,
+                "id": session.user_id.to_string(),
                 "display_name": session.display_name,
                 "username": session.username,
             },
             "csrf_token": session.csrf_token,
         })),
-        Ok(None) => err_text(401, "Authentication required"),
+        Ok(None) => err_text(401, "Bitte melde dich mit Discord an."),
         Err(resp) => resp,
     }
 }
@@ -821,7 +919,7 @@ fn agent_me(agent: &AgentSession) -> Response {
         "authenticated": true,
         "mode": "agent",
         "user": {
-            "id": agent.discord_user_id(),
+            "id": agent.discord_user_id().to_string(),
             "display_name": agent.identity.display_name,
             "username": agent.identity.twitch_login,
         },
@@ -834,24 +932,26 @@ async fn login(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now = now_unix_f64();
+    let requested_next = params.get("next").map(String::as_str).unwrap_or("");
     if !app.rate_ok(&peer.ip().to_string(), 10, 60.0, now) {
-        return err_text(
-            429,
-            "Zu viele Login-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return ErrorPage {
+            status: 429,
+            heading: "Kurz warten",
+            message: "Zu viele Anmeldeversuche. Bitte versuche es in einer Minute erneut.",
+            way_label: "Erneut anmelden",
+            way_href: &login_href(app.cfg(), requested_next),
+        }
+        .into_response();
     }
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return misconfigured_page(&login_href(app.cfg(), requested_next));
     }
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
     }
-    let next_path = public_dashboard_redirect_url(
-        app.cfg(),
-        params.get("next").map(String::as_str).unwrap_or(""),
-    );
+    let next_path = public_dashboard_redirect_url(app.cfg(), requested_next);
     let redirect_uri = app.cfg().discord_redirect_uri.clone();
-    let state = crate::token::session_token();
+    let state = format!("{ADMIN_STATE_PREFIX}{}", crate::token::session_token());
     {
         let mut states = app.login_states();
         prune_login_states(&mut states, now);
@@ -879,18 +979,16 @@ async fn callback(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now_f = now_unix_f64();
+    let state = params.get("state").map(|s| s.trim()).unwrap_or("");
+    let admin = state.starts_with(ADMIN_STATE_PREFIX);
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now_f) {
-        return err_text(
-            429,
-            "Zu viele OAuth-Callback-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return callback_page(app.cfg(), admin, CallbackFailure::TooMany);
     }
     if !app.cfg().discord_oauth_configured() {
-        return auth_misconfigured_response();
+        return callback_page(app.cfg(), admin, CallbackFailure::Misconfigured);
     }
-    let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() {
-        return err_text(400, "Fehlender OAuth state.");
+        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
     }
     let now = now_unix();
     let state_data = match app.inner.states.validate(state, now).await {
@@ -900,19 +998,22 @@ async fn callback(
             if app.login_states().contains_key(state) {
                 return own_login_complete(&app, state, &params, &headers).await;
             }
-            return err_text(400, "OAuth state ungültig oder abgelaufen.");
+            return callback_page(app.cfg(), admin, CallbackFailure::Expired);
         }
-        Err(_) => return err_text(500, "OAuth state lookup failed."),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return callback_page(app.cfg(), admin, CallbackFailure::Store);
+        }
     };
     if state_data.provider.trim().to_lowercase() != "discord" {
-        return err_text(400, "OAuth state provider mismatch.");
+        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
     }
 
     let is_delegated = state_data.flow_type.starts_with("delegated:");
     if !is_delegated {
         match app.inner.states.consume(state, now).await {
             Ok(true) => {}
-            _ => return err_text(400, "OAuth state ungültig oder bereits verwendet."),
+            _ => return callback_page(app.cfg(), admin, CallbackFailure::Expired),
         }
     }
 
@@ -986,10 +1087,7 @@ async fn own_callback(
 ) -> Response {
     let now = now_unix_f64();
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now) {
-        return err_text(
-            429,
-            "Zu viele OAuth-Callback-Anfragen. Bitte in einer Minute erneut.",
-        );
+        return callback_page(app.cfg(), true, CallbackFailure::TooMany);
     }
     let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     own_login_complete(&app, state, &params, &headers).await
@@ -1004,18 +1102,25 @@ async fn own_login_complete(
     headers: &HeaderMap,
 ) -> Response {
     if app.cfg().auth_misconfigured() {
-        return auth_misconfigured_response();
+        return callback_page(app.cfg(), true, CallbackFailure::Misconfigured);
     }
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
     }
     let error = params.get("error").map(|s| s.trim()).unwrap_or("");
     if !error.is_empty() {
-        return err_text(401, &format!("Discord OAuth Fehler: {error}"));
+        tracing::warn!(%error, "Discord OAuth abgelehnt");
+        return sign_in_page(
+            app.cfg(),
+            401,
+            "Anmeldung abgebrochen",
+            "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen. \
+             Du bist nicht angemeldet.",
+        );
     }
     let code = params.get("code").map(|s| s.trim()).unwrap_or("");
     if state.is_empty() || code.is_empty() {
-        return err_text(400, "Fehlender OAuth state/code.");
+        return callback_page(app.cfg(), true, CallbackFailure::Expired);
     }
     let now = now_unix_f64();
     let login_state = {
@@ -1024,7 +1129,7 @@ async fn own_login_complete(
         states.remove(state)
     };
     let Some(login_state) = login_state else {
-        return err_text(400, "OAuth state ungültig oder abgelaufen.");
+        return callback_page(app.cfg(), true, CallbackFailure::Expired);
     };
 
     let token = app
@@ -1033,13 +1138,18 @@ async fn own_login_complete(
         .exchange_code(code, &login_state.redirect_uri)
         .await;
     let Some(token) = token.filter(|t| !t.access_token.trim().is_empty()) else {
-        return err_text(401, "OAuth Austausch fehlgeschlagen.");
+        return sign_in_page(
+            app.cfg(),
+            401,
+            "Anmeldung fehlgeschlagen",
+            "Die Anmeldung über Discord hat nicht geklappt. Bitte versuche es erneut.",
+        );
     };
     let Some(user) = app.inner.oauth.fetch_user(&token.access_token).await else {
-        return err_text(401, "Discord-User konnte nicht geladen werden.");
+        return profile_failed_page(app.cfg());
     };
     let Some(user_id) = user.id_u64() else {
-        return err_text(401, "Ungültige Discord-User-ID.");
+        return profile_failed_page(app.cfg());
     };
 
     let info = app
@@ -1055,10 +1165,12 @@ async fn own_login_complete(
             reason = outcome.reason,
             "AUDIT dashboard login denied"
         );
-        return err_text(
+        return sign_in_page(
+            app.cfg(),
             403,
+            "Kein Zugriff",
             "Kein Zugriff auf das Admin-Dashboard. Benötigt: Administrator-Recht, \
-             Moderator-Rolle oder die Rolle \"DC Admin Dashboard\".",
+             Moderator-Rolle oder die Rolle „DC Admin Dashboard“.",
         );
     };
 
@@ -1080,7 +1192,7 @@ async fn own_login_complete(
         Ok(session_id) => session_id,
         Err(error) => {
             tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-            return err_text(500, "Session persistence failed");
+            return callback_page(app.cfg(), true, CallbackFailure::Store);
         }
     };
     let cookie = build_session_cookie(
@@ -1098,8 +1210,17 @@ async fn own_login_complete(
 async fn logout(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
     for session_id in read_cookies(&headers, SESSION_COOKIE) {
         if let Err(error) = app.inner.sessions.remove(&session_id).await {
-            tracing::warn!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
-            return err_text(500, "Session persistence failed");
+            tracing::error!(%error, "Persistierte Admin-Session konnte nicht gelöscht werden");
+            return ErrorPage {
+                status: 500,
+                heading: "Abmelden hat nicht geklappt",
+                message: "Du bist noch angemeldet. Bitte melde dich noch einmal ab. \
+                          Auf einem gemeinsam genutzten Gerät schließe den Browser erst, \
+                          wenn das geklappt hat.",
+                way_label: "Erneut abmelden",
+                way_href: "/auth/logout",
+            }
+            .into_response();
         }
     }
     let target = if app.cfg().auth_enforced() {
@@ -1127,7 +1248,7 @@ async fn initiate(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -1175,7 +1296,8 @@ async fn initiate(
             now_unix(),
         )
         .await;
-    if created.is_err() {
+    if let Err(error) = created {
+        tracing::error!(%error, "OAuth-State nicht anlegbar");
         return err_json(500, "state_create_failed");
     }
 
@@ -1193,7 +1315,7 @@ async fn consume_result(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -1207,7 +1329,10 @@ async fn consume_result(
     let state_data = match app.inner.states.validate(&state_id, now).await {
         Ok(Some(data)) => data,
         Ok(None) => return err_json(404, "state_not_found_or_expired"),
-        Err(_) => return err_json(500, "state_lookup_failed"),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return err_json(500, "state_lookup_failed");
+        }
     };
 
     let metadata = state_data
@@ -1230,7 +1355,10 @@ async fn consume_result(
     match app.inner.states.consume(&state_id, now).await {
         Ok(true) => {}
         Ok(false) => return err_json(409, "state_already_consumed"),
-        Err(_) => return err_json(500, "state_consume_failed"),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht verbrauchbar");
+            return err_json(500, "state_consume_failed");
+        }
     }
 
     let token_obj = oauth_result.get("token").and_then(Value::as_object);
@@ -1240,14 +1368,13 @@ async fn consume_result(
         .unwrap_or("")
         .trim()
         .to_string();
-    let user: Option<DiscordUser> = oauth_result
+    let user = oauth_result
         .get("user")
         .cloned()
-        .and_then(|v| serde_json::from_value(v).ok());
-    let Some(user) = user else {
-        return err_json(502, "invalid_discord_user");
-    };
-    let Some(user_id) = user.id_u64() else {
+        .and_then(|v| serde_json::from_value::<DiscordUser>(v).ok())
+        .and_then(|user| user.id_u64().map(|user_id| (user, user_id)));
+    let Some((user, user_id)) = user else {
+        tracing::error!("Gespeichertes OAuth-Ergebnis ohne gültigen Discord-Nutzer");
         return err_json(502, "invalid_discord_user");
     };
 
@@ -1524,9 +1651,10 @@ async fn twitch_link_initiate(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let Some(redirect_after) = twitch_link_done_url(app.cfg()) else {
+        tracing::error!("Ziel nach der Twitch-Verknüpfung ist nicht erlaubt");
         return err_json(503, "twitch_link_redirect_not_allowed");
     };
     let state = crate::token::session_token();
@@ -1550,7 +1678,8 @@ async fn twitch_link_initiate(
             now_unix(),
         )
         .await;
-    if created.is_err() {
+    if let Err(error) = created {
+        tracing::error!(%error, "OAuth-State nicht anlegbar");
         return err_json(500, "state_create_failed");
     }
     let authorize_url = app
@@ -1704,6 +1833,7 @@ async fn twitch_link_done(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now_unix_f64()) {
+        tracing::error!("Twitch-Abschlussseite wegen zu vieler Aufrufe abgelehnt");
         return twitch_link_page_response(TwitchLinkPage::Failed);
     }
     let state_id = params.get("state_id").map(|s| s.trim()).unwrap_or("");
@@ -1714,7 +1844,10 @@ async fn twitch_link_done(
     let state_data = match app.inner.states.validate(state_id, now).await {
         Ok(Some(data)) if data.flow_type == TWITCH_LINK_FLOW_TYPE => data,
         Ok(_) => return twitch_link_page_response(TwitchLinkPage::Expired),
-        Err(_) => return twitch_link_page_response(TwitchLinkPage::Failed),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht lesbar");
+            return twitch_link_page_response(TwitchLinkPage::Failed);
+        }
     };
     let Some(oauth_result) = state_data
         .metadata
@@ -1728,7 +1861,10 @@ async fn twitch_link_done(
     match app.inner.states.consume(state_id, now).await {
         Ok(true) => {}
         Ok(false) => return twitch_link_page_response(TwitchLinkPage::Expired),
-        Err(_) => return twitch_link_page_response(TwitchLinkPage::Failed),
+        Err(error) => {
+            tracing::error!(%error, "OAuth-State nicht verbrauchbar");
+            return twitch_link_page_response(TwitchLinkPage::Failed);
+        }
     }
     let page = if oauth_result.get("status").and_then(Value::as_str) == Some("error") {
         if oauth_result.get("error").and_then(Value::as_str) == Some("access_denied") {
@@ -1747,6 +1883,15 @@ async fn twitch_link_done(
             .and_then(Value::as_str);
         TwitchLinkPage::from_outcome_code(code, login)
     };
+    if page == TwitchLinkPage::Failed {
+        let oauth_error = oauth_result.get("error").and_then(Value::as_str);
+        let outcome = oauth_result.get("twitch_link").and_then(Value::as_str);
+        tracing::error!(
+            ?oauth_error,
+            ?outcome,
+            "Twitch-Verknüpfung ist fehlgeschlagen"
+        );
+    }
     let steam = oauth_result
         .get("steam_hint")
         .and_then(Value::as_str)
@@ -1783,7 +1928,7 @@ async fn twitch_authorize_url(
 
 fn authorize_url_impl(app: &DashboardApp, body: &Bytes) -> Response {
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(body) {
         Ok(v) => v,
@@ -1827,7 +1972,7 @@ async fn twitch_session(
 
 async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(body) {
         Ok(v) => v,
@@ -1847,6 +1992,7 @@ async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
         return err_json(502, "discord_user_lookup_failed");
     };
     let Some(user_id) = user.id_u64() else {
+        tracing::error!("Discord-Profil ohne gültige Nutzer-ID");
         return err_json(502, "invalid_discord_user_id");
     };
     let discord_roles = lookup_role_strings(app, guild_id, user_id).await;
@@ -1868,7 +2014,7 @@ async fn steam_link_session(
         return resp;
     }
     if !app.cfg().discord_oauth_configured() {
-        return err_json(503, "discord_oauth_not_configured");
+        return oauth_not_configured();
     }
     let payload = match parse_obj(&body) {
         Ok(v) => v,
@@ -1890,6 +2036,7 @@ async fn steam_link_session(
         return err_json(502, "discord_connections_lookup_failed");
     };
     let Some(user_id) = user.id_u64() else {
+        tracing::error!("Discord-Profil ohne gültige Nutzer-ID");
         return err_json(502, "invalid_discord_user_id");
     };
     ok_json(json!({
@@ -2057,7 +2204,7 @@ async fn coaching_no_show_ban(
         })),
         Ok(None) => ok_json(json!({ "banned": false })),
         Err(err) => {
-            tracing::warn!(%err, "Coaching No-Show-Ban-Lookup fehlgeschlagen");
+            tracing::error!(%err, "Coaching No-Show-Ban-Lookup fehlgeschlagen");
             err_json(500, "ban_lookup_failed")
         }
     }
@@ -2106,11 +2253,125 @@ pub(crate) fn guard_twitch(
 }
 
 fn reject(rejection: InternalReject) -> Response {
+    if rejection.status() >= 500 {
+        tracing::error!(cause = rejection.message(), "Interne Route abgelehnt");
+    }
     err_text(rejection.status(), rejection.message())
 }
 
+fn oauth_not_configured() -> Response {
+    tracing::error!("Discord-OAuth ist nicht eingerichtet");
+    err_json(503, "discord_oauth_not_configured")
+}
+
+fn log_auth_misconfigured() {
+    tracing::error!("Anmeldung ist erzwungen, aber nicht eingerichtet");
+}
+
 fn auth_misconfigured_response() -> Response {
+    log_auth_misconfigured();
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
+}
+
+fn misconfigured_page(retry_href: &str) -> Response {
+    log_auth_misconfigured();
+    ErrorPage {
+        status: 503,
+        heading: "Anmeldung nicht eingerichtet",
+        message: AUTH_MISCONFIGURED_MESSAGE,
+        way_label: "Erneut versuchen",
+        way_href: retry_href,
+    }
+    .into_response()
+}
+
+fn session_check_failed_page(retry_href: &str) -> Response {
+    ErrorPage {
+        status: 500,
+        heading: "Anmeldung nicht geprüft",
+        message: "Deine Anmeldung konnte gerade nicht geprüft werden.",
+        way_label: "Erneut versuchen",
+        way_href: retry_href,
+    }
+    .into_response()
+}
+
+fn login_href(cfg: &DashboardConfig, next: &str) -> String {
+    let next = next.trim();
+    let path = if next.is_empty() {
+        ADMIN_LOGIN_URL.to_string()
+    } else {
+        let encoded: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+        format!("{ADMIN_LOGIN_URL}?next={encoded}")
+    };
+    public_dashboard_redirect_url(cfg, &path)
+}
+
+fn sign_in_page(cfg: &DashboardConfig, status: u16, heading: &str, message: &str) -> Response {
+    ErrorPage {
+        status,
+        heading,
+        message,
+        way_label: "Erneut anmelden",
+        way_href: &login_href(cfg, ""),
+    }
+    .into_response()
+}
+
+fn profile_failed_page(cfg: &DashboardConfig) -> Response {
+    sign_in_page(
+        cfg,
+        401,
+        "Anmeldung fehlgeschlagen",
+        "Dein Discord-Profil konnte nicht geladen werden. Bitte melde dich erneut an.",
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CallbackFailure {
+    TooMany,
+    Misconfigured,
+    Expired,
+    Store,
+}
+
+fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -> Response {
+    let (status, heading, message) = match failure {
+        CallbackFailure::TooMany => (
+            429,
+            "Kurz warten",
+            "Zu viele Anmeldeversuche. Bitte versuche es in einer Minute erneut.",
+        ),
+        CallbackFailure::Misconfigured => {
+            log_auth_misconfigured();
+            (
+                503,
+                "Anmeldung nicht eingerichtet",
+                AUTH_MISCONFIGURED_MESSAGE,
+            )
+        }
+        CallbackFailure::Expired => (
+            400,
+            "Anmeldung abgelaufen",
+            "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
+        ),
+        CallbackFailure::Store => (
+            500,
+            "Anmeldung fehlgeschlagen",
+            "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
+        ),
+    };
+    if admin {
+        return sign_in_page(cfg, status, heading, message);
+    }
+    ErrorPage {
+        status,
+        heading,
+        message,
+        way_label: "Zur Community-Seite",
+        way_href: COMMUNITY_URL,
+    }
+    .into_response()
 }
 
 // ── OAuth-Ergebnis persistieren ─────────────────────────────────────────────
@@ -2182,6 +2443,11 @@ pub(crate) fn err_json(status: u16, code: &str) -> Response {
         Json(json!({ "error": code })),
     )
         .into_response()
+}
+
+pub(crate) fn invalid_input(detail: &str) -> Response {
+    tracing::debug!(detail, "Eingabe abgelehnt");
+    err_text(400, "Eine Eingabe ist ungültig. Bitte prüfe das Formular.")
 }
 
 pub(crate) fn err_text(status: u16, msg: &str) -> Response {
@@ -2356,9 +2622,17 @@ fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     if let Some(cookie) = set_cookie {
         builder = builder.header(header::SET_COOKIE, cookie);
     }
-    builder
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    builder.body(Body::empty()).unwrap_or_else(|error| {
+        tracing::error!(%error, "Weiterleitung nicht baubar");
+        ErrorPage {
+            status: 500,
+            heading: "Weiterleitung fehlgeschlagen",
+            message: "Die Weiterleitung hat nicht geklappt. Bitte versuche es erneut.",
+            way_label: "Zur Community-Seite",
+            way_href: COMMUNITY_URL,
+        }
+        .into_response()
+    })
 }
 
 /// Delegierte Flows hängen `?state_id=<state>` an, damit der aufrufende Dienst
@@ -2468,8 +2742,31 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let me: Value = serde_json::from_str(&body).expect("json");
         assert_eq!(me["mode"], "agent");
-        assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID);
+        assert_eq!(me["user"]["id"], STUB_DISCORD_USER_ID.to_string());
         assert!(me.get("csrf_token").is_none());
+
+        let (status, headers, html) =
+            send(&router, agent_request("GET", "/admin", VALID_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers[header::CACHE_CONTROL]
+            .to_str()
+            .expect("header")
+            .contains("no-store"));
+        assert_eq!(part_names(&page_data_of(&html)), ALL_PARTS);
+        assert!(html.contains("class=\"auth-user\">Agenten-Sitzung: "));
+        for path in [
+            "/api/server-stats",
+            "/api/clips/overview",
+            "/api/scrims",
+            "/api/scrims/match-requests/defaults",
+            "/api/scrim-runtime-control",
+            "/api/brain/overview",
+        ] {
+            assert!(
+                AGENT_RULES.contains(&("GET", path, Access::Read)),
+                "{path} is delivered inside /admin"
+            );
+        }
 
         for path in [
             "/api/server-stats",
@@ -2483,6 +2780,7 @@ mod tests {
             "/api/insights/overview",
             "/api/deadlock/config",
             "/api/deadlock/heroes",
+            "/api/clips/overview",
             "/api/reaction-roles",
             "/api/scrim-runtime-control",
             "/api/scrims",
@@ -2501,6 +2799,35 @@ mod tests {
     ) -> (tempfile::TempDir, dl_central_db::TestDb, Router) {
         let (dir, db, app) = test_app(cfg).await;
         (dir, db, router(app))
+    }
+
+    #[tokio::test]
+    async fn patch_notes_fehler_bleibt_fest_und_ungecacht() {
+        let cfg = DashboardConfig::from_lookup(|_| None);
+        let (_dir, db, router) = test_router(cfg).await;
+        db.pool().close().await;
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/public/patch-notes")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("json"),
+            json!({ "error": "Die Patchnotes konnten nicht geladen werden." })
+        );
     }
 
     fn headers_with(name: &str, value: &str) -> HeaderMap {
@@ -3111,10 +3438,487 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
+        let way = assert_error_page(response, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert!(way.0.contains(AUTH_MISCONFIGURED_MESSAGE));
+        assert_eq!(way.1, "/admin");
+    }
+
+    async fn assert_error_page(response: Response, status: StatusCode) -> (String, String) {
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let html = body_string(response).await;
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(!html.contains("Discord-User"));
+        let way = html
+            .split("<a class=\"way\" href=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("way on")
+            .to_string();
+        (html, way)
+    }
+
+    async fn get_page(app: &Router, uri: &str) -> Response {
+        app.clone()
+            .oneshot(loopback_get(uri))
             .await
-            .expect("body");
-        assert_eq!(&body[..], AUTH_MISCONFIGURED_MESSAGE.as_bytes());
+            .expect("response")
+    }
+
+    #[tokio::test]
+    async fn browser_routes_answer_errors_with_a_designed_page() {
+        let (_dir, _db, unconfigured) = test_router(DashboardConfig::from_lookup(|_| None)).await;
+        for uri in [
+            "/",
+            "/admin",
+            "/insights",
+            "/auth/discord/login",
+            "/auth/discord/callback?state=x&code=y",
+            "/callback/discord?state=x&code=y",
+        ] {
+            assert_error_page(
+                get_page(&unconfigured, uri).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+            )
+            .await;
+        }
+
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_router(twitch_link_cfg(&api)).await;
+        for uri in [
+            "/auth/discord/callback?error=access_denied&state=admin.x",
+            "/callback/discord?state=admin.weg&code=y",
+            "/auth/discord/callback?state=admin.weg&code=y",
+        ] {
+            let response = get_page(&app, uri).await;
+            let status = response.status();
+            assert!(status.is_client_error(), "{uri}: {status}");
+            let (_, way) = assert_error_page(response, status).await;
+            assert!(way.ends_with("/auth/discord/login"), "{uri}: {way}");
+        }
+
+        let (_, way) = assert_error_page(
+            get_page(&app, "/callback/discord?state=fremd&code=y").await,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(way, COMMUNITY_URL);
+
+        let login = "/auth/discord/login?next=%2Fadmin%3Fa%3D%22%3E%3Cscript%3E";
+        for _ in 0..10 {
+            get_page(&app, login).await;
+        }
+        let (html, way) =
+            assert_error_page(get_page(&app, login).await, StatusCode::TOO_MANY_REQUESTS).await;
+        assert!(!html.contains("<script>"));
+        assert!(
+            way.contains("next=%2Fadmin%3Fa%3D%22%3E%3Cscript%3E"),
+            "{way}"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_failure_says_the_person_is_still_signed_in() {
+        let (_dir, db, app) = test_router(twitch_link_cfg("http://127.0.0.1:9")).await;
+        db.pool().close().await;
+        let mut request = loopback_get("/auth/logout");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_static("master_dash_session=abc"),
+        );
+        let response = app.oneshot(request).await.expect("response");
+        let (html, way) = assert_error_page(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(html.contains("Du bist noch angemeldet."));
+        assert_eq!(way, "/auth/logout");
+    }
+
+    #[tokio::test]
+    async fn session_store_failure_on_the_dashboard_offers_a_retry() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = app
+            .inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id: 42,
+                    username: "admin".to_string(),
+                    display_name: "Admin".to_string(),
+                    reason: "test".to_string(),
+                    access_level: AccessLevel::Full,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session");
+        db.pool().close().await;
+        let app = router(app);
+        for (uri, retry) in [("/admin", "/admin"), ("/insights", "/insights")] {
+            let mut request = loopback_get(uri);
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+            );
+            let response = app.clone().oneshot(request).await.expect("response");
+            let (_, way) = assert_error_page(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert_eq!(way, retry);
+        }
+    }
+
+    fn page_data_of(html: &str) -> Value {
+        let block = html
+            .split("<script type=\"application/json\" id=\"page-data\">")
+            .nth(1)
+            .expect("data block")
+            .split("</script>")
+            .next()
+            .expect("closed data block");
+        serde_json::from_str(block).expect("data block is JSON")
+    }
+
+    fn assert_header(html: &str, label: &str, displays: [&str; 3]) {
+        assert!(
+            html.contains(&format!("class=\"auth-user\">{label}</span>")),
+            "{label}"
+        );
+        for (link, display) in [
+            "auth-login-link",
+            "auth-logout-link",
+            "auth-agent-exit-link",
+        ]
+        .into_iter()
+        .zip(displays)
+        {
+            let tag = html
+                .split(&format!("<a id=\"{link}\""))
+                .nth(1)
+                .expect(link)
+                .split('>')
+                .next()
+                .expect(link);
+            assert!(
+                tag.contains(&format!("style=\"display:{display}\"")),
+                "{link}: {tag}"
+            );
+        }
+    }
+
+    fn part_names(data: &Value) -> Vec<&str> {
+        let mut names: Vec<&str> = data
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    const ALL_PARTS: [&str; 6] = [
+        "brain",
+        "clips",
+        "scrim_defaults",
+        "scrim_runtime",
+        "scrims",
+        "server_stats",
+    ];
+
+    async fn dashboard_session(app: &DashboardApp, name: &str, level: AccessLevel) -> String {
+        app.inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id: 42,
+                    username: "admin".to_string(),
+                    display_name: name.to_string(),
+                    reason: "test".to_string(),
+                    access_level: level,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session")
+    }
+
+    async fn dashboard_page(router: &Router, session_id: &str) -> (HeaderMap, String) {
+        let mut request = loopback_get("/admin");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+        );
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        (headers, body_string(response).await)
+    }
+
+    #[tokio::test]
+    async fn page_data_and_names_cannot_leave_their_place_in_the_html() {
+        let hostile = "</script><img src=x>\"'&\u{2028}\u{2029}{{AUTH_LOGOUT_URL}}{{PAGE_DATA}}";
+        let template = include_str!("../../../../service/static/dashboard.html");
+        let data = json!({"scrims": {"teams": [{"name": hostile}]}});
+        for (viewer, label, displays) in [
+            (
+                Viewer::Member {
+                    name: hostile.to_string(),
+                    full: true,
+                },
+                format!("Angemeldet: {}", html_escape_attr(hostile)),
+                ["none", "inline-flex", "none"],
+            ),
+            (
+                Viewer::Agent("Prüfer".to_string()),
+                "Agenten-Sitzung: Prüfer".to_string(),
+                ["none", "none", "inline-flex"],
+            ),
+            (
+                Viewer::Anonymous,
+                "Nicht angemeldet".to_string(),
+                ["inline-flex", "none", "none"],
+            ),
+        ] {
+            let filled = fill_placeholders(
+                template,
+                &[("{{AUTH_USER_LABEL}}", &html_escape_attr(&viewer.label()))],
+            );
+            assert!(filled.contains(&format!("class=\"auth-user\">{label}</span>")));
+            let response = render_spa(template, &viewer, &data);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            let html = body_string(response).await;
+            assert_header(&html, &label, displays);
+            assert_eq!(page_data_of(&html), data);
+            let block = page_data::script_json(&data);
+            assert!(!block.contains(['<', '>', '&', '\u{2028}', '\u{2029}']));
+            assert!(html.contains(&block));
+            assert!(html.contains("href=\"/auth/discord/login?next=%2Fadmin\""));
+            assert!(html.contains("href=\"/auth/logout\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_page_carries_the_parts_the_viewer_may_read() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let full = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let limited = dashboard_session(&app, "Turnier", AccessLevel::TurnierOnly).await;
+        let router = router(app);
+
+        let (headers, html) = dashboard_page(&router, &full).await;
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_header(&html, "Angemeldet: Admin", ["none", "inline-flex", "none"]);
+        assert!(!html.contains("{{AUTH_"));
+        let data = page_data_of(&html);
+        assert_eq!(part_names(&data), ALL_PARTS);
+        assert_eq!(
+            data["clips"],
+            json!({"waiting": 0, "ready": 0, "open_projects": 0, "failed_tasks": 0})
+        );
+        for (part, path) in [
+            ("server_stats", "/api/server-stats"),
+            ("clips", "/api/clips/overview"),
+            ("scrims", "/api/scrims"),
+            ("scrim_defaults", "/api/scrims/match-requests/defaults"),
+            ("scrim_runtime", "/api/scrim-runtime-control"),
+        ] {
+            let mut request = loopback_get(path);
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={full}")).expect("cookie"),
+            );
+            let response = router.clone().oneshot(request).await.expect("response");
+            let mut body: Value =
+                serde_json::from_str(&body_string(response).await).expect("api json");
+            let mut delivered = data[part].clone();
+            for value in [&mut body, &mut delivered] {
+                if let Some(block) = value
+                    .get_mut("suggested_block")
+                    .and_then(Value::as_object_mut)
+                {
+                    block.remove("deadline_at");
+                }
+            }
+            assert_eq!(delivered, body, "{part}");
+        }
+
+        let (_, html) = dashboard_page(&router, &limited).await;
+        assert_eq!(part_names(&page_data_of(&html)), ["server_stats"]);
+    }
+
+    async fn server_stats_body(router: &Router, session_id: &str) -> Value {
+        let mut request = loopback_get("/api/server-stats");
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+        );
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_string(response).await).expect("json")
+    }
+
+    #[tokio::test]
+    async fn the_page_answer_never_calls_the_broker() {
+        let broker = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("broker");
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.broker_base = format!("http://{}", broker.local_addr().expect("address"));
+        let (_dir, _db, app) = test_app(cfg).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        let started = std::time::Instant::now();
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let data = page_data_of(&html);
+        assert!(data["server_stats"]["member_events"].is_object());
+        assert!(data["server_stats"]["member_sources_30d"]
+            .get("public_links")
+            .is_none());
+        let called = tokio::time::timeout(std::time::Duration::from_millis(300), broker.accept());
+        assert!(called.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_server_link_comes_from_memory_and_survives_a_failed_refresh() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app.clone());
+
+        let body = server_stats_body(&router, &session_id).await;
+        assert!(body["member_sources_30d"].get("public_links").is_none());
+
+        let broker_answer =
+            json!({"found": true, "guild_id": "1", "name": "DDC", "vanity_url_code": "ddc"});
+        app.set_guild_stats_cache(None, broker_answer, 0.0);
+        let body = server_stats_body(&router, &session_id).await;
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        for stats in [&body, &page_data_of(&html)["server_stats"]] {
+            assert_eq!(
+                stats["member_sources_30d"]["public_links"][0]["url"],
+                "https://discord.gg/ddc"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_vanity_code_is_a_known_empty_link_list() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("broker");
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.broker_base = format!("http://{}", listener.local_addr().expect("address"));
+        let broker = Router::new().route(
+            "/internal/master/v1/discord/guild-stats",
+            axum::routing::get(|| async {
+                axum::Json(json!({"found": true, "guild_id": "1", "vanity_url_code": null}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, broker).await });
+        let (_dir, _db, app) = test_app(cfg).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        let body = server_stats_body(&router, &session_id).await;
+        assert_eq!(body["member_sources_30d"]["public_links"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_chart_library_is_served_from_our_own_host() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let response = router(app)
+            .oneshot(loopback_get("/assets/chart-4.4.6.umd.min.js"))
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=604800"
+        );
+        assert_eq!(
+            body_string(response).await,
+            include_str!("../../../../service/static/vendor/chart-4.4.6.umd.min.js")
+        );
+    }
+
+    #[test]
+    fn no_route_sits_behind_a_prefix_the_proxy_answers_itself() {
+        const PROXY_BLOCKED: [&str; 10] = [
+            "/@fs",
+            "/actuator",
+            "/cgi-bin",
+            "/console",
+            "/etc",
+            "/jenkins",
+            "/proc",
+            "/solr",
+            "/vendor",
+            "/wp-includes",
+        ];
+
+        for (_, path, _) in crate::agent_rules::AGENT_RULES {
+            let segment = path.split('/').nth(1).unwrap_or_default();
+            assert!(
+                !PROXY_BLOCKED.contains(&format!("/{segment}").as_str()),
+                "{path} is answered by the proxy and never reaches the service"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_hanging_part_is_left_out_of_the_page() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+
+        for (part, schema, table) in [
+            ("server_stats", "activity", "member_events"),
+            ("clips", "clip_studio", "outbox"),
+            ("scrims", "scrim", "participants"),
+            ("scrim_defaults", "scrim", "slot_presets"),
+            ("scrim_runtime", "scrim", "runtime_control"),
+            ("brain", "bot", "brain_reports"),
+        ] {
+            sqlx::query(&format!("ALTER TABLE {schema}.{table} RENAME TO gone"))
+                .execute(db.pool())
+                .await
+                .expect("rename");
+            let (_, html) = dashboard_page(&router, &session_id).await;
+            let expected: Vec<&str> = ALL_PARTS.into_iter().filter(|name| *name != part).collect();
+            assert_eq!(part_names(&page_data_of(&html)), expected, "{part}");
+            sqlx::query(&format!("ALTER TABLE {schema}.gone RENAME TO {table}"))
+                .execute(db.pool())
+                .await
+                .expect("restore");
+        }
+
+        let mut lock = db.pool().begin().await.expect("transaction");
+        sqlx::query("LOCK TABLE clip_studio.outbox IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .expect("lock");
+        let started = std::time::Instant::now();
+        let (_, html) = dashboard_page(&router, &session_id).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        assert_eq!(
+            part_names(&page_data_of(&html)),
+            [
+                "brain",
+                "scrim_defaults",
+                "scrim_runtime",
+                "scrims",
+                "server_stats"
+            ]
+        );
+        lock.rollback().await.expect("rollback");
     }
 
     #[tokio::test]
@@ -3449,7 +4253,7 @@ mod visual_brain_route_tests {
 
     #[tokio::test]
     async fn wissenskarte_prueft_jede_route_vor_dem_dateizugriff() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("Testverzeichnis");
         let mut cfg = DashboardConfig::from_lookup(|key| match key {
             "DISCORD_OAUTH_CLIENT_ID" => Some("test-id".into()),
             "DISCORD_OAUTH_CLIENT_SECRET" => Some("test-secret".into()),
@@ -3458,7 +4262,7 @@ mod visual_brain_route_tests {
         cfg.data_dir = dir.path().join("data");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgresql://localhost/unused_test_database")
-            .unwrap();
+            .expect("Testpool");
         let sessions = SessionStore::new(3600);
         let mut cookies = Vec::new();
         for access_level in [AccessLevel::TurnierOnly, AccessLevel::Full] {
@@ -3475,7 +4279,7 @@ mod visual_brain_route_tests {
                         now_unix_f64(),
                     )
                     .await
-                    .unwrap(),
+                    .expect("Testsitzung"),
             );
         }
         let app = DashboardApp {
@@ -3497,7 +4301,8 @@ mod visual_brain_route_tests {
                 lagebild_enabled: true,
                 login_states: Mutex::new(HashMap::new()),
                 rate: Mutex::new(HashMap::new()),
-                guild_stats_cache: Mutex::new(None),
+                broker_http: crate::public::broker_client(),
+                guild_stats_cache: Mutex::new(HashMap::new()),
                 repo_refresh: Arc::new(tokio::sync::Mutex::new(
                     crate::repo_activity::RepoRefreshState::default(),
                 )),
@@ -3532,9 +4337,9 @@ mod visual_brain_route_tests {
                 }
                 let response = routes
                     .clone()
-                    .oneshot(request.body(Body::empty()).unwrap())
+                    .oneshot(request.body(Body::empty()).expect("Testrequest"))
                     .await
-                    .unwrap();
+                    .expect("Testantwort");
                 assert_eq!(response.status().as_u16(), expected, "{path}");
                 assert_eq!(
                     response.headers()[header::CACHE_CONTROL],

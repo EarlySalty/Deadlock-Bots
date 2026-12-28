@@ -135,22 +135,8 @@ impl CoachingRequests {
 
     async fn send_takeaway_reminder_once(&self, due: &TakeawayDue) -> Result<Attempt, String> {
         let now = self.now();
-        let marked = sqlx::query(
-            r#"
-            UPDATE coaching.sessions
-               SET takeaway_reminder_sent_at = $1
-             WHERE id = $2 AND takeaway_reminder_sent_at IS NULL
-            "#,
-        )
-        .bind(now)
-        .bind(&due.session_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
-        if marked == 0 {
-            return Ok(Attempt::Done);
-        }
+        self.claim_effect(EFFECT_TAKEAWAY_REMINDER, &due.session_id, now)
+            .await?;
         let player = self
             .port
             .member_display_name(self.guild_id, due.player_id)
@@ -160,32 +146,33 @@ impl CoachingRequests {
             .send_dm_with_fallback(due.coach_id, CoachingDmIntent::Regular, body)
             .await
         {
-            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
-                self.unmark_takeaway_reminder(&due.session_id, now).await?;
-                Ok(Attempt::Permanent)
+            Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => Ok(Attempt::Permanent),
+            Ok(_) => {
+                self.confirm_takeaway_reminder(&due.session_id, now).await?;
+                Ok(Attempt::Done)
             }
-            Ok(_) => Ok(Attempt::Done),
             Err(err) => {
-                self.unmark_takeaway_reminder(&due.session_id, now).await?;
+                self.release_effect(EFFECT_TAKEAWAY_REMINDER, &due.session_id, now)
+                    .await?;
                 Err(err)
             }
         }
     }
 
-    async fn unmark_takeaway_reminder(
+    async fn confirm_takeaway_reminder(
         &self,
         session_id: &str,
-        marked_at: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
     ) -> Result<(), String> {
         sqlx::query(
             r#"
             UPDATE coaching.sessions
-               SET takeaway_reminder_sent_at = NULL
-             WHERE id = $1 AND takeaway_reminder_sent_at = $2
+               SET takeaway_reminder_sent_at = $2
+             WHERE id = $1
             "#,
         )
         .bind(session_id)
-        .bind(marked_at)
+        .bind(sent_at)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -203,10 +190,17 @@ impl CoachingRequests {
     }
 
     pub(super) async fn onboard_new_coach(&self, user_id: u64) -> Result<(), String> {
-        if user_id == OWNER_EXCLUDE_ID
-            || self.port.future_only_delivery_required()
-            || future_only_active(&self.pool).await?
-        {
+        if user_id == OWNER_EXCLUDE_ID {
+            return Ok(());
+        }
+        if future_only_active(&self.pool).await? {
+            return self.onboard_after_launch_anchor(user_id).await;
+        }
+        if self.port.future_only_delivery_required() {
+            tracing::warn!(
+                user_id,
+                "Coach-Onboarding übersprungen: Future-only-Marker fehlt"
+            );
             return Ok(());
         }
         let armed = self.launch_step_done(ONBOARDING_SEED_STEP).await?;
@@ -217,6 +211,27 @@ impl CoachingRequests {
         if !armed || self.held_before_launch(user_id).await? {
             return Ok(());
         }
+        self.send_welcome(user_id).await
+    }
+
+    async fn onboard_after_launch_anchor(&self, user_id: u64) -> Result<(), String> {
+        let gained_at = self.now();
+        let after_anchor: bool = sqlx::query_scalar(&format!(
+            "SELECT COALESCE({}, FALSE)",
+            after_launch_sql("$1::timestamptz")
+        ))
+        .bind(gained_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if !after_anchor {
+            tracing::warn!(
+                user_id,
+                "Coach-Onboarding übersprungen: Rollenvergabe liegt vor dem Launch-Anker"
+            );
+            return Ok(());
+        }
+        self.ensure_onboarding_row(user_id, gained_at).await?;
         self.send_welcome(user_id).await
     }
 
@@ -271,7 +286,7 @@ impl CoachingRequests {
         let marked = sqlx::query(
             r#"
             UPDATE coaching.coach_onboarding
-               SET welcome_sent_at = $1, welcome_channel = 'dm'
+               SET welcome_sent_at = $1, welcome_channel = 'sending'
              WHERE coach_discord_id = $2 AND welcome_sent_at IS NULL
             "#,
         )
@@ -282,7 +297,7 @@ impl CoachingRequests {
         .map_err(db_err)?
         .rows_affected();
         if marked == 0 {
-            return Ok(());
+            return self.report_unconfirmed_welcome(user_id).await;
         }
         let name = self.coach_name(user_id).await;
         let body = text_body(
@@ -290,29 +305,55 @@ impl CoachingRequests {
             None,
         );
         let outcome = self
-            .send_dm_with_fallback(user_id, CoachingDmIntent::Regular, body)
+            .port
+            .send_dm_message(user_id, CoachingDmIntent::Regular, body)
             .await;
-        let update = match outcome {
-            Ok(DmOutcome::Sent) => None,
-            Ok(DmOutcome::Closed) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'mention' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+        match outcome {
+            Ok(DmOutcome::Suppressed) => tracing::warn!(
+                user_id,
+                "Coach-Begrüßung nicht zugestellt: Empfängerpolitik sperrt die DM"
             ),
-            Ok(DmOutcome::OptedOut) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+            Ok(DmOutcome::Closed) => tracing::warn!(
+                user_id,
+                "Coach-Begrüßung nicht zugestellt: DMs des Coaches sind geschlossen"
             ),
-            Ok(DmOutcome::Suppressed) | Err(_) => Some(
-                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
-            ),
-        };
-        if let Some(update) = update {
-            sqlx::query(update)
-                .bind(user_id.to_string())
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+            _ => {}
         }
+        let update = match outcome {
+            Ok(DmOutcome::Sent) => {
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'dm' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+            Ok(DmOutcome::OptedOut) => {
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+            Ok(DmOutcome::Closed | DmOutcome::Suppressed) | Err(_) => {
+                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
+            }
+        };
+        sqlx::query(update)
+            .bind(user_id.to_string())
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         outcome.map(|_| ())
+    }
+
+    async fn report_unconfirmed_welcome(&self, user_id: u64) -> Result<(), String> {
+        let unconfirmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM coaching.coach_onboarding WHERE coach_discord_id = $1 AND welcome_channel = 'sending')",
+        )
+        .bind(user_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if unconfirmed {
+            tracing::warn!(
+                user_id,
+                "Coach-Begrüßung nicht erneut gesendet: Zustellung eines früheren Versuchs ist unbestätigt"
+            );
+        }
+        Ok(())
     }
 
     async fn known_coaches(&self) -> Result<std::collections::HashSet<u64>, String> {
@@ -418,11 +459,13 @@ impl CoachingRequests {
 
     async fn send_onboarding_reminder(&self, user_id: u64) -> Result<(), String> {
         let now = self.now();
-        let marked = sqlx::query(
+        let claimed = sqlx::query(
             r#"
             UPDATE coaching.coach_onboarding
-               SET reminder_sent_at = $1
-             WHERE coach_discord_id = $2 AND reminder_sent_at IS NULL
+               SET reminder_given_up_at = $1, reminder_last_attempt_at = $1
+             WHERE coach_discord_id = $2
+               AND reminder_sent_at IS NULL
+               AND reminder_given_up_at IS NULL
             "#,
         )
         .bind(now)
@@ -431,7 +474,7 @@ impl CoachingRequests {
         .await
         .map_err(db_err)?
         .rows_affected();
-        if marked == 0 {
+        if claimed == 0 {
             return Ok(());
         }
         let name = self.coach_name(user_id).await;
@@ -444,7 +487,7 @@ impl CoachingRequests {
                 self.record_onboarding_reminder_failure(user_id, now, true)
                     .await
             }
-            Ok(_) => Ok(()),
+            Ok(_) => self.confirm_onboarding_reminder(user_id, now).await,
             Err(err) => {
                 self.record_onboarding_reminder_failure(user_id, now, false)
                     .await?;
@@ -453,27 +496,45 @@ impl CoachingRequests {
         }
     }
 
+    async fn confirm_onboarding_reminder(
+        &self,
+        user_id: u64,
+        claimed_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            r#"
+            UPDATE coaching.coach_onboarding
+               SET reminder_sent_at = $2, reminder_given_up_at = NULL
+             WHERE coach_discord_id = $1 AND reminder_given_up_at = $2
+            "#,
+        )
+        .bind(user_id.to_string())
+        .bind(claimed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn record_onboarding_reminder_failure(
         &self,
         user_id: u64,
-        marked_at: DateTime<Utc>,
+        claimed_at: DateTime<Utc>,
         permanent: bool,
     ) -> Result<(), String> {
         sqlx::query(
             r#"
             UPDATE coaching.coach_onboarding
-               SET reminder_sent_at = NULL,
-                   reminder_attempts = reminder_attempts + 1,
-                   reminder_last_attempt_at = $2,
+               SET reminder_attempts = reminder_attempts + 1,
                    reminder_given_up_at = CASE
                        WHEN $3 OR reminder_attempts + 1 >= $4 THEN $2
                        ELSE NULL
                    END
-             WHERE coach_discord_id = $1 AND reminder_sent_at = $2
+             WHERE coach_discord_id = $1 AND reminder_given_up_at = $2
             "#,
         )
         .bind(user_id.to_string())
-        .bind(marked_at)
+        .bind(claimed_at)
         .bind(permanent)
         .bind(MAX_ONBOARDING_REMINDER_ATTEMPTS)
         .execute(&self.pool)

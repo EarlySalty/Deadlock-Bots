@@ -211,16 +211,17 @@ async fn sync_once(
             params.push(("before", before.clone()));
         }
         let logs: RawAuditLogPage = adapter
-            .http
-            .fire(
-                Request::new(
-                    Route::GuildAuditLogs {
-                        guild_id: GuildId::new(guild_id),
-                    },
-                    LightMethod::Get,
+            .rest(|http| {
+                http.fire(
+                    Request::new(
+                        Route::GuildAuditLogs {
+                            guild_id: GuildId::new(guild_id),
+                        },
+                        LightMethod::Get,
+                    )
+                    .params(Some(params)),
                 )
-                .params(Some(params)),
-            )
+            })
             .await
             .map_err(Box::new)?;
         upsert_users_best_effort(logs.users, |user| async move {

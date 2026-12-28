@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clips: Ablauf und Entwurf</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:var(--font-sans);color:var(--foreground);font-size:15px;line-height:1.5}
+h2{font-size:18px;line-height:1.3;margin:0 0 4px;text-wrap:balance}
+h3{font-size:15px;line-height:1.35;margin:0}
+p{margin:0}
+.sub{color:var(--muted-foreground);font-size:14px}
+section{margin-bottom:32px}
+section:last-child{margin-bottom:0}
+.flow{list-style:none;margin:12px 0 0;padding:0;display:grid;grid-template-columns:repeat(5,1fr);gap:12px}
+.flow li{border-top:3px solid var(--success);padding-top:8px;font-size:14px}
+.flow li.off{border-top-style:dashed;border-top-color:var(--destructive)}
+.flow b{display:block}
+.flow span{color:var(--muted-foreground);font-size:13px}
+.box{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-top:12px}
+.head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin-bottom:12px}
+.clip{display:grid;grid-template-columns:3fr 2fr;gap:16px}
+.player{aspect-ratio:16/9;border-radius:calc(var(--radius) - 2px);background:color-mix(in srgb,var(--foreground) 12%,transparent);display:grid;place-items:center;color:var(--foreground);font-size:14px}
+.side{display:flex;flex-direction:column;gap:8px}
+.acts{display:flex;gap:8px;margin-top:auto}
+.btn{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:calc(var(--radius) - 2px);border:1px solid color-mix(in srgb,var(--foreground) 45%,transparent);display:inline-flex;align-items:center;justify-content:center;background:transparent;color:var(--foreground)}
+.main{background:var(--primary);border-color:var(--primary);color:var(--primary-foreground)}
+.acts .btn{flex:1}
+.row{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 16px;padding:12px 0;border-top:1px solid var(--border)}
+.row:last-child{padding-bottom:0}
+.row>div{flex:1 1 260px}
+.nums{display:flex;flex-wrap:wrap;gap:8px 24px;margin:0 0 16px;padding:0}
+.nums div{display:flex;gap:6px}
+.nums dt{order:2;color:var(--muted-foreground)}
+.nums dd{margin:0;font-weight:700;font-variant-numeric:tabular-nums}
+@media(max-width:560px){
+.flow{grid-template-columns:1fr;gap:8px}
+.flow li{border-top:0;padding:0}
+.flow li::before{content:"Läuft";font-size:13px;font-weight:600;color:var(--success);float:right}
+.flow li.off::before{content:"Fehlt";color:var(--destructive)}
+.clip{grid-template-columns:1fr;gap:12px}
+.row .btn{width:100%}
+}
+</style>
+</head>
+<body>
+<section>
+<h2>So läuft es heute</h2>
+<p class="sub">Seit dem 10.12.2026 online, bisher 0 Clips. Veröffentlichen und Abstimmen fehlen noch.</p>
+<ol class="flow">
+<li><b>Einreichen</b><span>Website, per Link oder Datei</span></li>
+<li><b>Prüfen</b><span>Automatisch, dann entscheidet das Team</span></li>
+<li><b>Schneiden</b><span>Clips sortieren, Paket laden, extern schneiden</span></li>
+<li class="off"><b>Veröffentlichen</b><span>Upload zu YouTube</span></li>
+<li class="off"><b>Abstimmen</b><span>7 Tage, dann Top 3 in Discord</span></li>
+</ol>
+</section>
+
+<section>
+<h2>Entwurf: Startseite im Studio</h2>
+<p class="sub">Beispieldaten. Farben und Schriften des heutigen Studios bleiben.</p>
+<div class="box">
+<div class="head"><h3>3 Clips warten auf dich</h3><span class="sub">Ältester seit gestern</span></div>
+<div class="clip">
+<div class="player">Clip abspielen, 0:42</div>
+<div class="side">
+<h3>Haze allein gegen vier am Mid-Boss</h3>
+<p class="sub">Von Beispielmitglied, 21.12.2026<br>Twitch-Link, alle Prüfungen bestanden</p>
+<div class="acts"><span class="btn main">Freigeben</span><span class="btn">Ablehnen …</span></div>
+</div>
+</div>
+</div>
+<div class="box">
+<div class="row" style="border-top:0;padding-top:0"><div><h3>Highlights Dezember</h3><p class="sub">8 Clips, 5:10 Minuten. Nächster Schritt: Schnittpaket laden.</p></div><span class="btn">Projekt öffnen</span></div>
+<div class="row"><div><h3>1 Clip konnte nicht geladen werden</h3><p class="sub">Der Link ist nicht mehr erreichbar.</p></div><span class="btn">Ansehen</span></div>
+<div class="row"><div><h3>Alle Clips</h3><p class="sub">Archiv mit Suche und Filtern</p></div><span class="btn">Archiv öffnen</span></div>
+</div>
+</section>
+
+<section>
+<h2>Dieselbe Seite ohne Clips</h2>
+<p class="sub">Das würdest du heute sehen.</p>
+<div class="box">
+<div class="row" style="border-top:0;padding:0"><div><h3>Noch keine Clips eingereicht</h3><p class="sub">Teile die Einreichungsseite, damit die ersten Clips ankommen.</p></div><span class="btn main">Link kopieren</span></div>
+</div>
+</section>
+
+<section>
+<h2>Neu im Admin-Dashboard: Clips</h2>
+<p class="sub">Beispieldaten. Heute kommen Clips dort gar nicht vor.</p>
+<div class="box">
+<dl class="nums"><div><dt>warten</dt><dd>3</dd></div><div><dt>bereit</dt><dd>8</dd></div><div><dt>Projekt offen</dt><dd>1</dd></div><div><dt>Fehler</dt><dd>1</dd></div></dl>
+<span class="btn main">Studio öffnen</span>
+</div>
+</section>
+</body>
+</html>

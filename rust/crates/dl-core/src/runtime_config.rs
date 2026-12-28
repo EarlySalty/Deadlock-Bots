@@ -46,9 +46,12 @@ pub const BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
 pub const BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
+pub const BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=15_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
+pub const DISCORD_UPLOAD_TIMEOUT_MS: u64 = 300_000;
 const _: () =
     assert!(DISCORD_CALL_TIMEOUT_MS < *SUPPORTER_SYNC_INTERVAL_SECONDS_RANGE.start() * 1_000);
 
@@ -389,12 +392,17 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
+    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
     brain_notice_dm_timeout_ms: u64,
     brain_privacy_check_timeout_ms: u64,
     brain_daily_admission_timeout_ms: u64,
+    brain_followup_check_timeout_ms: u64,
+    brain_voice: bool,
+    brain_voice_channels: Vec<u64>,
+    brain_serious_channels: Vec<u64>,
 });
 
 section!(ClipStudioOptions {
@@ -594,6 +602,10 @@ impl RuntimeConfig {
                 .ai
                 .brain_daily_admission_timeout_ms
                 .is_some_and(|ms| !BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_followup_check_timeout_ms
+                .is_some_and(|ms| !BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -826,11 +838,21 @@ impl RuntimeConfig {
             &self.community.concierge_test_users,
             &self.moderation.scan_channel_ids,
             &self.ai.brain_channels,
+            &self.ai.brain_voice_channels,
+            &self.ai.brain_serious_channels,
         ]
         .into_iter()
         .flatten()
         {
             if list.iter().any(|id| !DISCORD_ID_RANGE.contains(id)) {
+                return Err(invalid());
+            }
+        }
+        if let (Some(voiced), Some(serious)) = (
+            &self.ai.brain_voice_channels,
+            &self.ai.brain_serious_channels,
+        ) {
+            if voiced.iter().any(|id| serious.contains(id)) {
                 return Err(invalid());
             }
         }
@@ -966,6 +988,7 @@ impl BotConfig {
                 "VERBINDER_KRITIK" => Some(UseCase::VerbinderKritik),
                 "AI_ONBOARDING" => Some(UseCase::AiOnboarding),
                 "BRAIN_ANTWORT" => Some(UseCase::BrainAntwort),
+                "BRAIN_FOLLOWUP_ADDRESSEE" => Some(UseCase::BrainFollowupAddressee),
                 "COACHING_ANFRAGE" => Some(UseCase::CoachingAnfrage),
                 "MODERATION_TEXT" => Some(UseCase::ModerationText),
                 "MODERATION_VERIFY" => Some(UseCase::ModerationVerify),
@@ -1175,12 +1198,21 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
+        assert_eq!(
+            super::AiOptions::default().brain_discord_build_publish_enabled,
+            None
+        );
+        assert_eq!(
+            config.runtime.ai.brain_discord_build_publish_enabled,
+            Some(true)
+        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
+            "runtime.ai.brain_discord_build_publish_enabled",
             "runtime.ai.brain_retrieval_url",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
@@ -1539,6 +1571,10 @@ mod supporter_bound_tests {
                 "brain_daily_admission_timeout_ms",
                 BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE,
             ),
+            (
+                "brain_followup_check_timeout_ms",
+                BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE,
+            ),
         ] {
             assert!(ai(&format!("{key}={}", range.start())), "{key}");
             assert!(ai(&format!("{key}={}", range.end())), "{key}");
@@ -1577,5 +1613,25 @@ mod supporter_bound_tests {
         assert!(parse("coaching_takeaway_reminder_enabled=true"));
         assert!(parse("coaching_takeaway_reminder_enabled=false"));
         assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));
+    }
+
+    #[test]
+    fn brain_followup_addressee_use_case_is_exposed_via_runtime_value() {
+        let config = BotConfig::parse(
+            "schema_version = 1\n[llm.use_cases.brain_followup_addressee]\nmax_output_tokens = 64\ntemperature = 0.0\nrequest_timeout_seconds = 5\n",
+        )
+        .expect("BrainFollowupAddressee config");
+        assert_eq!(
+            config.runtime_value("DL_LLM_MAX_OUTPUT_TOKENS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("64".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_TEMPERATURE_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("0".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_REQUEST_TIMEOUT_SECONDS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("5".into())
+        );
     }
 }

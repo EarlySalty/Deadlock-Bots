@@ -8,7 +8,6 @@
 //! die rückwirkende Neu-Klassifikation ist ein eigener Lauf.
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -19,7 +18,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::db::DashboardDbResult;
-use crate::web::{err_text, ok_json, DashboardApp};
+use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 const WEBSITE_SLUGS: [&str; 6] = [
     "landing",
@@ -60,7 +59,7 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
         Some(raw) => raw
             .parse::<i64>()
             .map(|v| (v != 0).then_some(v))
-            .map_err(|_| err_text(400, "guild_id must be an integer")),
+            .map_err(|_| invalid_input("guild_id must be an integer")),
     }
 }
 
@@ -106,7 +105,17 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    crate::public::fresh_guild_stats(&app, guild).await;
+    match load_server_stats(&app, guild).await {
+        Ok(data) => ok_json(data),
+        Err(resp) => resp,
+    }
+}
 
+pub(crate) async fn load_server_stats(
+    app: &DashboardApp,
+    guild: Option<i64>,
+) -> Result<Value, Response> {
     // ── Top-Level-Aggregate ────────────────────────────────────────────────
     let aggregates: DashboardDbResult<Value> = async {
         let mut member_events = Map::new();
@@ -185,7 +194,10 @@ pub async fn server_stats(
         Ok(v) => v,
         Err(err) => {
             tracing::error!(%err, "server_stats Aggregate fehlgeschlagen");
-            return err_text(500, "Server stats unavailable");
+            return Err(err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            ));
         }
     };
 
@@ -195,16 +207,17 @@ pub async fn server_stats(
         Ok(d) => build_member_sources(d),
         Err(err) => {
             tracing::error!(%err, "server_stats Quellen fehlgeschlagen");
-            return err_text(500, "Server stats unavailable");
+            return Err(err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            ));
         }
     };
-    // Vanity-Links über die guild-stats-Broker-Bridge (statt Bot-Cache).
-    let public_links = fetch_public_links(&app, guild).await;
-    if let Value::Object(ref mut m) = source {
-        m.insert("public_links".into(), json!(public_links));
+    if let (Value::Object(map), Some(links)) = (&mut source, known_public_links(app, guild)) {
+        map.insert("public_links".into(), json!(links));
     }
     payload["member_sources_30d"] = source;
-    ok_json(payload)
+    Ok(payload)
 }
 
 async fn load_source_data(pool: &PgPool, guild: Option<i64>) -> DashboardDbResult<SourceData> {
@@ -362,7 +375,7 @@ fn build_member_sources(data: SourceData) -> Value {
     );
     public_groups.entry_or(
         "other",
-        || json!({ "kind": "other", "label": "Public (Sonstige)", "count": 0 }),
+        || json!({ "kind": "other", "label": "Sonstige öffentliche Beitritte", "count": 0 }),
     );
     let mut website_groups = Groups::default();
     let mut twitch_groups = Groups::default();
@@ -395,7 +408,7 @@ fn build_member_sources(data: SourceData) -> Value {
                     let e = public_groups.entry_or(&key, || {
                         json!({
                             "kind": "vanity",
-                            "label": code2.as_deref().map(|c| format!("discord.gg/{c}")).unwrap_or_else(|| "Vanity-Link".to_string()),
+                            "label": code2.as_deref().map(|c| format!("discord.gg/{c}")).unwrap_or_else(|| "Server-Link".to_string()),
                             "invite_code": code2,
                             "invite_url": url2,
                             "count": 0,
@@ -412,7 +425,12 @@ fn build_member_sources(data: SourceData) -> Value {
                     .and_then(|c| data.website_lookup.get(&c.to_lowercase()))
                     .cloned()
                     .unwrap_or_else(|| "landing".to_string());
-                let label = website_subpage_label(&slug).to_string();
+                let label = if slug == "landing" {
+                    "Startseite"
+                } else {
+                    website_subpage_label(&slug)
+                }
+                .to_string();
                 let (code2, url2, slug2, label2) =
                     (code.clone(), url.clone(), slug.clone(), label.clone());
                 let e = website_groups.entry_or(&slug, || {
@@ -433,7 +451,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 let label = c
                     .twitch_login
                     .clone()
-                    .or_else(|| code.as_ref().map(|c| format!("Invite {c}")))
+                    .or_else(|| code.as_ref().map(|c| format!("Einladung {c}")))
                     .unwrap_or_else(|| "Unbekannt".to_string());
                 let (login2, code2, url2) = (c.twitch_login.clone(), code.clone(), url.clone());
                 let e = twitch_groups.entry_or(&key, || {
@@ -451,7 +469,7 @@ fn build_member_sources(data: SourceData) -> Value {
                 let known = code
                     .as_deref()
                     .filter(|c| c.eq_ignore_ascii_case("xmnqmbuz7z"))
-                    .map(|_| "In-Game (Build Publisher)".to_string());
+                    .map(|_| "Im Spiel (Build-Publisher)".to_string());
                 let (key, label) = if let Some(k) = known {
                     (
                         format!("known:{}", code.as_deref().unwrap_or("").to_lowercase()),
@@ -461,7 +479,7 @@ fn build_member_sources(data: SourceData) -> Value {
                     (
                         format!("id:{id}"),
                         if inviter_name.is_empty() {
-                            format!("User {id}")
+                            format!("Mitglied {id}")
                         } else {
                             inviter_name.clone()
                         },
@@ -474,14 +492,14 @@ fn build_member_sources(data: SourceData) -> Value {
                 } else if let Some(cd) = &code {
                     (
                         format!("code:{}", cd.to_lowercase()),
-                        format!("Invite {cd}"),
+                        format!("Einladung {cd}"),
                     )
                 } else {
-                    ("other".to_string(), "Sonstige Invite-Links".to_string())
+                    ("other".to_string(), "Sonstige Einladungslinks".to_string())
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = personal_groups.entry_or(&key, || {
-                    json!({ "label": label, "inviter_id": inviter_id, "invite_code": code2, "invite_url": url2, "count": 0 })
+                    json!({ "label": label, "inviter_id": inviter_id.map(crate::names::discord_id_json), "invite_code": code2, "invite_url": url2, "count": 0 })
                 });
                 Groups::bump(e);
                 fill_invite(e, &code, &url);
@@ -504,11 +522,11 @@ fn build_member_sources(data: SourceData) -> Value {
                         inviter_name.clone(),
                     )
                 } else {
-                    ("bot_other".to_string(), "Bot Invite".to_string())
+                    ("bot_other".to_string(), "Bot-Einladung".to_string())
                 };
                 let (code2, url2) = (code.clone(), url.clone());
                 let e = bot_invite_groups.entry_or(&key, || {
-                    json!({ "label": label, "inviter_id": inviter_id, "invite_code": code2, "invite_url": url2, "count": 0 })
+                    json!({ "label": label, "inviter_id": inviter_id.map(crate::names::discord_id_json), "invite_code": code2, "invite_url": url2, "count": 0 })
                 });
                 Groups::bump(e);
             }
@@ -522,9 +540,9 @@ fn build_member_sources(data: SourceData) -> Value {
                 c.label.clone()
             };
             recent.push(json!({
-                "user_id": row.user_id,
+                "user_id": crate::names::discord_id_json(row.user_id),
                 "display_name": row.display_name.clone().filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("User {}", row.user_id)),
+                    .unwrap_or_else(|| format!("Mitglied {}", row.user_id)),
                 "timestamp": row.timestamp,
                 "bucket": bucket,
                 "label": label,
@@ -537,6 +555,7 @@ fn build_member_sources(data: SourceData) -> Value {
 
     let count = |b: &str| *bucket_counts.get(b).unwrap_or(&0);
     let known_joins = count("public")
+        + count("vanity")
         + count("website")
         + count("twitch")
         + count("personal")
@@ -575,13 +594,13 @@ fn build_member_sources(data: SourceData) -> Value {
         "known_joins": known_joins,
         "unknown_joins": count("unknown"),
         "bucket_counts": {
-            "public": count("public"), "website": count("website"), "twitch": count("twitch"),
+            "public": count("public"), "vanity": count("vanity"), "website": count("website"), "twitch": count("twitch"),
             "personal": count("personal"), "bot_invite": count("bot_invite"),
             "pretracking": count("pretracking"), "unknown": count("unknown"),
         },
         "bucket_labels": {
-            "public": "Public", "website": "Website", "twitch": "Twitch",
-            "personal": "Persönlich", "bot_invite": "Bot Invites",
+            "public": "Server entdecken", "vanity": "Server-Link", "website": "Website", "twitch": "Twitch",
+            "personal": "Persönlich", "bot_invite": "Bot-Einladungen",
             "pretracking": "Vor Tracking", "unknown": "Unbekannt",
         },
         "public_breakdown": public_breakdown,
@@ -628,46 +647,23 @@ fn sort_by_count(mut entries: Vec<Value>, label_key: &str) -> Vec<Value> {
     entries
 }
 
-/// Vanity-Link der Gilde über die guild-stats-Broker-Bridge (statt Bot-Cache).
-async fn fetch_public_links(app: &DashboardApp, guild: Option<i64>) -> Vec<Value> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let mut url = format!(
-        "{}/internal/master/v1/discord/guild-stats",
-        app.broker_base().trim_end_matches('/')
-    );
-    if let Some(g) = guild {
-        url.push_str(&format!("?guild_id={g}"));
-    }
-    let Ok(resp) = client.get(&url).send().await else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(data) = resp.json::<Value>().await else {
-        return Vec::new();
-    };
+fn known_public_links(app: &DashboardApp, guild: Option<i64>) -> Option<Vec<Value>> {
+    let (data, _) = app.guild_stats_known(guild)?;
     let code = data
         .get("vanity_url_code")
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty());
-    match code {
+    Some(match code {
         Some(code) => vec![json!({
             "guild_id": data.get("guild_id").and_then(Value::as_str),
             "guild_name": data.get("name"),
             "type": "vanity",
-            "label": "Vanity-Link",
+            "label": "Server-Link",
             "code": code,
             "url": format!("https://discord.gg/{code}"),
         })],
         None => Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]

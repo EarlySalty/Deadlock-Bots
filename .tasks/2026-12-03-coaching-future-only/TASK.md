@@ -1,5 +1,7 @@
 # Coaching: future-only rollout (2026-12-03)
 
+**Superseded in part on 2026-12-22:** a new gain of the coach role at or after the launch anchor sends the welcome DM once, also in future-only mode. Existing role holders, reminders, takeaways and legacy launch steps stay silent as described below. See `.tasks/2026-12-22-coach-onboarding-future-only/TASK.md`.
+
 ## Goal and acceptance
 
 Activate the repaired coaching bot for requests and sessions created at or after an explicit launch anchor. No automatic messages to pre-launch requests or sessions, no collected or welcome DMs, no migration of old sessions, no takeaway reminders at launch. A single coach-chat announcement is a draft for the owner, not a send operation.

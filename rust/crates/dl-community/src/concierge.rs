@@ -175,7 +175,7 @@ pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
     "Dein globales Stopp konnte gerade nicht zuverlässig gespeichert werden, und wir wissen nicht sicher, ob davon schon etwas angekommen ist. Versuch es bitte gleich nochmal. Klappt es weiterhin nicht, meld dich in <#1459628609705738539>, dann kümmert sich ein Mensch darum.";
 pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt, also bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief und interne Patenposts, bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Ich speichere nichts Neues zu dir, und das Brain beantwortet dir keine Fragen mehr, bis du `/datenschutz-optin` nutzt.";
 pub const FORGET_PERSIST_ERROR_TEXT: &str = "Wir konnten die Löschung gerade nicht bestätigen. Ob deine Daten noch da sind oder schon weg, lässt sich im Moment nicht sicher sagen. Probier es bitte nochmal, und wenn es dabei bleibt, öffne ein Ticket in <#1459628609705738539>.";
-pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf.";
+pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
 pub const PATE_CLAIM_FALLBACK_LINE: &str = "Wer Zeit und Lust hat, drückt auf Übernehmen.";
 pub const PATE_CLAIM_BUTTON_LABEL: &str = "Ich übernehme";
 pub const PATE_ROLE_RESERVED_TEXT: &str = "Der Knopf ist für unsere Paten reserviert. Wenn du selbst Pate werden willst, meld dich bei den Mods, wir freuen uns über jeden.";
@@ -1577,6 +1577,7 @@ enum SteckbriefPostOutcome {
 
 #[async_trait]
 pub trait ConciergePort: Send + Sync {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
     async fn send_dm_v2(&self, user_id: u64, body: Map<String, Value>) -> ConciergeDmDelivery;
     async fn send_privacy_notice_dm(
@@ -5019,7 +5020,11 @@ impl Concierge {
                         CONCIERGE_DISCORD_IO_TIMEOUT,
                         self.port.send_channel_v2(
                             channel_id,
-                            v2_body(dl_brain::BRAIN_DAILY_LIMIT_TEXT, Vec::new()),
+                            v2_body(
+                                self.brain
+                                    .notice(dl_brain::BrainNotice::DailyLimit, channel_id),
+                                Vec::new(),
+                            ),
                         ),
                     )
                     .await;
@@ -5436,6 +5441,20 @@ impl Concierge {
             .await
     }
 
+    fn member_message(&self, binding: &AnswerBinding<'_>) -> Option<dl_brain::DiscordMessage> {
+        binding.feedback.map(|feedback| {
+            dl_brain::MessagePlace {
+                guild_id: binding.guild_id,
+                channel_id: binding.channel_id,
+                message_id: feedback.message_id,
+            }
+            .asked_by(
+                self.port.author_is_admin(binding.guild_id, binding.user_id),
+                dl_brain::TextOrigin::AuthorOnly,
+            )
+        })
+    }
+
     async fn answer_bound_decision(
         &self,
         binding: AnswerBinding<'_>,
@@ -5454,15 +5473,13 @@ impl Concierge {
                 readable_channel_ids,
             },
             images: binding.images.clone(),
+            message: self.member_message(&binding),
         };
-        let request = async {
-            if tokio::time::Instant::now() >= binding.deadline {
-                return None;
-            }
-            tokio::time::timeout_at(binding.deadline, self.brain.converse(&conversation))
-                .await
-                .ok()
-        };
+        let request = dl_brain::answered_by(
+            binding.deadline,
+            self.brain.converse(&conversation),
+            Err(dl_brain::BrainError::OutcomeUnknown),
+        );
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -5478,6 +5495,7 @@ impl Concierge {
             mark_feedback_failed(binding.feedback);
         }
         let withheld = matches!(result, Some(Err(dl_brain::BrainError::Withheld)));
+        let notice = |kind| self.brain.notice(kind, binding.channel_id).to_owned();
         let (text, actions, hit, outcome) = match result {
             Some(Ok(dl_brain::ConversationReply::Answered { text, actions, .. }))
                 if !text.trim().is_empty() =>
@@ -5485,7 +5503,7 @@ impl Concierge {
                 (text, actions, true, ConciergeAnswerOutcome::Answered)
             }
             Some(Ok(_)) => (
-                dl_brain::BRAIN_NO_ANSWER_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::NoAnswer),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::NoAnswer,
@@ -5496,14 +5514,20 @@ impl Concierge {
                 false,
                 ConciergeAnswerOutcome::PrivacyStateless,
             ),
+            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
+                notice(dl_brain::BrainNotice::OutcomeUnknown),
+                Vec::new(),
+                false,
+                ConciergeAnswerOutcome::Error,
+            ),
             Some(Err(_)) => (
-                dl_brain::BRAIN_UNAVAILABLE_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::Unavailable),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::Error,
             ),
             None => (
-                dl_brain::BRAIN_TIMEOUT_TEXT.to_owned(),
+                notice(dl_brain::BrainNotice::Timeout),
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::Timeout,
@@ -7911,7 +7935,10 @@ impl InteractionHandler for ConciergeHandler {
                     )
                     .await;
                 let lobby_fill = self.concierge.config.router_lobby_fill_enabled;
-                v2_reply(tour_body_for(lobby_fill), &tour_fallback_text_for(lobby_fill))
+                v2_reply(
+                    tour_body_for(lobby_fill),
+                    &tour_fallback_text_for(lobby_fill),
+                )
             }
             community::TWITCH_LINK_CUSTOM_ID => {
                 let url = self
@@ -7927,9 +7954,9 @@ impl InteractionHandler for ConciergeHandler {
                 let (text, buttons) = community::twitch_link_reply(url.as_deref());
                 v2_reply(v2_body(text, buttons), text)
             }
-            "concierge:play" => {
-                text_reply(play_text_for(self.concierge.config.router_lobby_fill_enabled))
-            }
+            "concierge:play" => text_reply(play_text_for(
+                self.concierge.config.router_lobby_fill_enabled,
+            )),
             "concierge:later" => text_reply(LATER_TEXT),
             "concierge:steckbrief:draft" => {
                 match self
@@ -8531,6 +8558,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_member_messages_carry_their_identity() {
+        for (guild_id, user_id, message_id, admin) in [
+            (None, 42, Some(77), false),
+            (None, 4711, Some(78), true),
+            (Some(1), 4711, Some(79), true),
+            (Some(1), 42, None, false),
+        ] {
+            let brain = ScriptedBrain::answering("Antwort");
+            let concierge = Concierge::brain_only(
+                lazy_pool(),
+                mock_port(),
+                test_config(true, &[]),
+                brain.clone(),
+            );
+            let feedback = message_id.map(BrainFeedback::new);
+            concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id,
+                        channel_id: 10,
+                        guild_id,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(
+                brain.requests.lock().unwrap()[0].message,
+                message_id.map(|message_id| dl_brain::DiscordMessage {
+                    guild_id,
+                    channel_id: 10,
+                    message_id,
+                    author_is_admin: admin,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_concierge_answer_never_invites_a_blind_repeat() {
+        for (message_id, scripted, expected) in [
+            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                Some(77),
+                Some(dl_brain::BrainError::OutcomeUnknown),
+                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+            ),
+        ] {
+            let hanging = scripted.is_none();
+            let brain = ScriptedBrain::replying(scripted.map(Err).into_iter().collect());
+            let _gate = hanging.then(|| brain.gate_first_call());
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), test_config(true, &[]), brain);
+            let feedback = message_id.map(BrainFeedback::new);
+            let decision = concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id: 42,
+                        channel_id: 10,
+                        guild_id: None,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_millis(200),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(decision.answer.reply, expected);
+            assert!(!decision.knowledge_hit);
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_receipt_reaches_the_concierge_message_unchanged() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("Concierge-Testdatenbank");
+        let receipt = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier: https://example.invalid/t @everyone\nSie ist aktiv und erscheint im Twitch-Chat.";
+        let text = format!("{}\n\n{receipt}", "ä".repeat(3600));
+        let port = mock_port();
+        let brain = ScriptedBrain::always(&text);
+        let concierge = Concierge::brain_only(
+            db.pool().clone(),
+            port.clone(),
+            test_config(true, &[]),
+            brain.clone(),
+        );
+        assert!(
+            concierge
+                .handle_user_message_locked(
+                    10,
+                    None,
+                    42,
+                    "Speicher die Ankündigung",
+                    Some(77),
+                    &dl_brain::AttachedImages::default(),
+                )
+                .await
+        );
+        assert_eq!(
+            brain.requests.lock().unwrap()[0]
+                .message
+                .map(|message| message.message_id),
+            Some(77)
+        );
+        let sent = port.sent_channel_v2.lock().expect("Nachrichtenrecorder");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_v2_content(&sent[0]), text);
+        assert_eq!(sent[0]["allowed_mentions"]["parse"], json!([]));
+    }
+
+    #[tokio::test]
     async fn every_binding_carries_the_askers_readable_channels() {
         for (guild_id, expected) in [
             (None, BTreeSet::from([7, 8])),
@@ -8852,6 +8999,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConciergePort for MockConciergePort {
+        fn author_is_admin(&self, _: Option<u64>, user_id: u64) -> bool {
+            user_id == 4711
+        }
+
         async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
             self.readable_channels.lock().unwrap().clone()
         }
@@ -10091,12 +10242,8 @@ mod tests {
         for enabled in [false, true] {
             let mut config = test_config(true, &[]);
             config.router_lobby_fill_enabled = enabled;
-            let concierge = Concierge::brain_only(
-                lazy_pool(),
-                mock_port(),
-                config,
-                ScriptedBrain::failing(),
-            );
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), config, ScriptedBrain::failing());
             let reply = ConciergeHandler { concierge }
                 .handle(BridgeInteraction {
                     custom_id: "concierge:play".to_string(),
@@ -11475,6 +11622,14 @@ mod tests {
     }
 
     #[test]
+    fn texts_after_an_uncertain_answer_ask_to_look_first() {
+        let look_first = "Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
+        for text in [ANSWER_UNCERTAIN_TEXT, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT] {
+            assert!(text.ends_with(look_first), "{text}");
+        }
+    }
+
+    #[test]
     fn optout_reply_text_bestaetigt_nur_bei_persistenz() {
         // Fail-closed: die Erfolgsbestätigung liegt ausschließlich im Ok-Zweig, der Fehlerfall
         // liefert die ehrliche Fehlermeldung.
@@ -12270,7 +12425,7 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(
             sent_v2_content(&sent[1]),
-            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf."
+            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat."
         );
     }
 

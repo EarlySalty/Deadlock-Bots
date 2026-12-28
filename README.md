@@ -17,15 +17,15 @@ Units are user units of the host user (`systemctl --user`, unit files under `~/.
 | `dl-repostats.timer` | `dl-repostats` | Repository statistics |
 | `dl-verbinder.timer`, `dl-verbinder-summary.timer`, `dl-verbinder-auswertung.timer` | `dl-verbinder` | Verbinder reporting |
 
-Local listeners on `127.0.0.1` are set in `~/.config/deadlock-bots/web.toml` (keys `dashboard_port`, `public_stats_port`, `master_broker_port`, `tierlist_public_port`, `changelog_port`) and the MCP connector port in the bot config. Caddy on the public host proxies the public routes to these ports; the routes are defined in `~/repos/Caddy/hosts/v50671/Caddyfile`, not in this repo.
+Local listeners on `127.0.0.1` are set under `[services]` in `~/.config/deadlock-bots/bot.toml` (keys `dashboard_port`, `public_stats_port`, `master_broker_port`, `tierlist_public_port`, `changelog_port`) and the MCP connector port under `[runtime.start]` (`mcp_port`) in the same file. Caddy on the public host proxies the public routes to these ports; the routes are defined in `~/repos/Caddy/hosts/v50671/Caddyfile`, not in this repo.
 
-Configuration lives in `~/.config/deadlock-bots/*.toml` (`bot.toml`, `web.toml`, `dl-ai-gateway.toml`). Example files are in `config/`. Secrets come from Infisical through the launcher; there are no `.env` files.
+Configuration lives in `~/.config/deadlock-bots/*.toml`. `dl-bot` and `dl-web` are started with `bot.toml` (`service/systemd/deadlock-bot-rust.service.d/20-release.conf:5`, `service/systemd/deadlock-web-rust.service.d/20-release.conf:5`), `dl-ai-gateway` with `dl-ai-gateway.toml` (`service/systemd/dl-ai-gateway.service:10`). The `agent-dash` CLI reads `web.toml` unless `--config` is given (`rust/bin/dl-web/src/bin/agent-dash.rs:49`). Example files are in `config/`. Secrets come from Infisical through the launcher; there are no `.env` files.
 
 ## Build
 
 ```bash
 cd rust
-cargo build --release --bin dl-bot --bin dl-web --bin dl-ai-gateway
+cargo build --release --bin dl-bot --bin dl-web --bin dl-ai-gateway --bin agent-dash
 ```
 
 Follow `/home/nathanael/Documents/claude-config/machines/v50671/RUST-BUILDS.md` for the shared sccache, slot and artifact rules. Do not start competing release builds.
