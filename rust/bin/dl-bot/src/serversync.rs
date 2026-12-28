@@ -3444,11 +3444,6 @@ impl ServerSyncOps for ServerSyncService {
             )));
         }
 
-        let live = self.fetch_live_guild_model_bounded().await?;
-        let live_onboarding = self.fetch_native_onboarding_config().await?;
-        ensure_live_onboarding_unchanged(&preview.live_at_preview, &live_onboarding)?;
-        validate_onboarding_references(&live, &preview.config)
-            .map_err(ServerSyncError::bad_request)?;
         let unsent = unsent_ping_problems(&preview.config);
         if !unsent.is_empty() {
             return Err(ServerSyncError::bad_request(format!(
@@ -3456,6 +3451,12 @@ impl ServerSyncOps for ServerSyncService {
                 unsent.join("\n- ")
             )));
         }
+
+        let live = self.fetch_live_guild_model_bounded().await?;
+        let live_onboarding = self.fetch_native_onboarding_config().await?;
+        ensure_live_onboarding_unchanged(&preview.live_at_preview, &live_onboarding)?;
+        validate_onboarding_references(&live, &preview.config)
+            .map_err(ServerSyncError::bad_request)?;
 
         if !confirm {
             let details = json!({
@@ -10397,6 +10398,39 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert!(err
             .to_string()
             .contains("keine Native-Onboarding-Zielconfig"));
+    }
+
+    #[tokio::test]
+    async fn onboarding_apply_refuses_a_ping_nothing_sends() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let live = rank_live_onboarding_config();
+        let config = build_welle2b_onboarding_config(&live, &onboarding_model())
+            .expect("build")
+            .config;
+        let diff = onboarding_diff(GUILD_ID, &live, &config).expect("diff");
+        let preview = persist_onboarding_preview(db.pool(), None, &diff, "test", None)
+            .await
+            .expect("preview");
+        let service = ServerSyncService::new_for_test(
+            db.pool().clone(),
+            "http://127.0.0.1:1".to_string(),
+            std::env::temp_dir(),
+        );
+
+        let refused = service
+            .onboarding_apply(preview.preview_id, preview.diff_hash, true, None)
+            .await
+            .expect_err("apply must be refused");
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            refused
+                .to_string()
+                .contains("Antwort `Streams` verspricht einen Ping"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

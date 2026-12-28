@@ -15,7 +15,7 @@ Search: every `description` in `INTENT_ANSWERS` and `INTEREST_ANSWERS` that star
 
 `CUSTOM_GAME_PING_EXCEPTION_ROLE_IDS` in `dl-server-as-code/src/rules.rs` is a channel permission exception, not a sender. If someone pings Custom Games by hand, the owner has to say so; then the marker comes off.
 
-The mark is the field `ping_without_sender` in the answer table. The builder adds one blocker per marked answer, the preview still renders all answers, and `onboarding_apply` checks the same rule again for a stored preview. No text changed and no sender built.
+The mark is the field `ping_without_sender` in the answer table. The builder adds one blocker per marked answer, the preview still renders all answers, and `onboarding_apply` checks the same rule again for a stored preview, before any Discord request (test `onboarding_apply_refuses_a_ping_nothing_sends`). No text changed and no sender built.
 
 Silent drop of extra roles and channels (`Answer::covers`): the builder now adds a warning that names the dropped role and channel IDs, like the other drop warnings. Ranks are not affected, the rank question is copied unchanged.
 
@@ -27,7 +27,7 @@ Search: every caller of `rename_channel`, `enqueue_or_direct` and `set_lane_temp
 |---|---|
 | `lane_clicks.rs` lane rename | fixed, "Name wird geändert" |
 | `interface.rs` `tv_rename_modal` | fixed, same reply |
-| `interface.rs` 4 preset replies after `set_lane_template` | fixed, they say the name follows |
+| `interface.rs` 4 preset replies after `set_lane_template` | fixed, they no longer name the channel name: `set_lane_template` skips the rename for a lane with a live status suffix |
 | `interface.rs` limit change through `set_lane_template` | exempt, the limit is set at once and the reply names only the limit |
 | `engine.rs` template, mode, refresh and claim renames | exempt, background work without a user text of their own |
 | `glue.rs` port implementations of `rename_channel` | exempt, no user text |
@@ -44,7 +44,7 @@ Search: texts in the lane panel, `lane_clicks.rs`, `voice_ux_publish.rs` and the
 | lane panel, moderation section | fixed, the wording from the brief |
 | lane panel, owner section | fixed, ownership passes automatically to the longest connected member |
 | router guide, owner sentence | fixed, same rule |
-| router guide, buttons sentence | fixed, a ban counts for all lanes of the owner |
+| router guide, buttons sentence | fixed, a ban counts for all lanes of the owner; the dashes in that constant are replaced. The guide is only sent as an ephemeral reply |
 | lane panel footer "Für den Owner", free view, button labels | exempt, true |
 | `interface.rs` not-owner reply and ban dialog | exempt, true |
 | router guide "Nur der Owner kann" and "Owner übernehmen" sentences | exempt, they leave out moderators and the claim conditions but state nothing wrong |
@@ -76,7 +76,7 @@ A timed-out post: the lane leaves the waiting list before the post, so the tick 
 
 Open: if a timed-out post did arrive at Discord, "Mein Kanal" can create a second panel in that lane, and the first one stays until the lane is deleted.
 
-Related lows: `post_waiting` leaves waiting lanes alone until the restore succeeded; a failed read of open searches is logged with the lane ID.
+Related lows: `post_waiting` leaves waiting lanes alone until the restore succeeded ("Mein Kanal" posts through `post`, which already refuses without a restore); a failed read of open searches is logged with the lane ID.
 
 ## E. A test that asserts nothing
 

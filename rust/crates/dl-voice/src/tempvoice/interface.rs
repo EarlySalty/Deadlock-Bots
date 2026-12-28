@@ -1557,7 +1557,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Das Limit ist gesetzt, der Name folgt gleich. Der Mindest-Rang wurde nicht übernommen. {err}"
+                            "Das Limit ist gesetzt, der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2076,7 +2076,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Das Limit aus dem Preset ist gesetzt, der Name folgt gleich. Der Mindest-Rang wurde nicht übernommen. {err}"
+                            "Das Limit aus dem Preset ist gesetzt, der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2087,11 +2087,11 @@ impl InteractionHandler for PanelHandler {
                 };
                 if let Err(err) = result {
                     return BridgeReply::ephemeral_text(format!(
-                        "Das Limit aus dem Preset ist gesetzt, der Name folgt gleich. {err}"
+                        "Das Limit aus dem Preset ist gesetzt. {err}"
                     ));
                 }
                 BridgeReply::ephemeral_text(format!(
-                    "Preset **{name}** angewendet (Limit {limit}, Region {region}). Der Kanalname folgt gleich."
+                    "Preset **{name}** angewendet (Limit {limit}, Region {region})."
                 ))
             }
 
