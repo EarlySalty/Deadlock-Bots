@@ -1244,20 +1244,6 @@ fn reply_question(own: &str, referenced: &str, max_len: usize) -> String {
     format!("{prefix}{}{suffix}", truncate_chars(referenced, budget))
 }
 
-fn logged<T, E: std::fmt::Display>(
-    result: Result<T, E>,
-    action: &'static str,
-    target_id: u64,
-) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(err) => {
-            tracing::warn!(%err, action, target_id, "Aktion fehlgeschlagen");
-            None
-        }
-    }
-}
-
 async fn fetch_message(
     adapter: &DiscordAdapter,
     channel_id: u64,
@@ -1267,18 +1253,14 @@ async fn fetch_message(
     let channel = ChannelId::new(channel_id);
     let message = MessageId::new(message_id);
     match deadline {
-        Some(limit) => logged(
-            adapter
-                .rest_until(limit, |http| channel.message(http, message))
-                .await,
-            "Nachricht lesen",
-            message_id,
-        ),
-        None => logged(
-            adapter.rest(|http| channel.message(http, message)).await,
-            "Nachricht lesen",
-            message_id,
-        ),
+        Some(limit) => adapter
+            .rest_until(limit, |http| channel.message(http, message))
+            .await
+            .ok(),
+        None => adapter
+            .rest(|http| channel.message(http, message))
+            .await
+            .ok(),
     }
 }
 
@@ -1290,18 +1272,14 @@ async fn fetch_messages(
 ) -> Option<Vec<Message>> {
     let channel = ChannelId::new(channel_id);
     match deadline {
-        Some(limit) => logged(
-            adapter
-                .rest_until(limit, |http| channel.messages(http, request))
-                .await,
-            "Verlauf lesen",
-            channel_id,
-        ),
-        None => logged(
-            adapter.rest(|http| channel.messages(http, request)).await,
-            "Verlauf lesen",
-            channel_id,
-        ),
+        Some(limit) => adapter
+            .rest_until(limit, |http| channel.messages(http, request))
+            .await
+            .ok(),
+        None => adapter
+            .rest(|http| channel.messages(http, request))
+            .await
+            .ok(),
     }
 }
 
@@ -2181,12 +2159,7 @@ impl BrainHandler {
             return;
         }
         if feedback {
-            let reacted = logged(
-                replies.reaction(event, "👀", true).await,
-                "Startreaktion setzen",
-                event.message_id,
-            )
-            .is_some();
+            let reacted = replies.reaction(event, "👀", true).await.is_ok();
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -2249,14 +2222,7 @@ impl BrainHandler {
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
-                if let Err(err) = replies.reaction(event, "👀", false).await {
-                    tracing::warn!(
-                        %err,
-                        channel_id = event.channel_id,
-                        message_id = event.message_id,
-                        "Brain-Reaktion konnte nicht entfernt werden"
-                    );
-                }
+                let _ = replies.reaction(event, "👀", false).await;
             }
             self.send_privacy_notice(event, replies, english).await;
             return;
@@ -2304,23 +2270,9 @@ impl BrainHandler {
                     "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
-                    if let Err(err) = replies.reaction(event, "👀", false).await {
-                        tracing::warn!(
-                            %err,
-                            channel_id = event.channel_id,
-                            message_id = event.message_id,
-                            "Brain-Reaktion konnte nicht entfernt werden"
-                        );
-                    }
+                    let _ = replies.reaction(event, "👀", false).await;
                     if failed {
-                        if let Err(err) = replies.reaction(event, "❌", true).await {
-                            tracing::warn!(
-                                %err,
-                                channel_id = event.channel_id,
-                                message_id = event.message_id,
-                                "Brain-Fehlerreaktion konnte nicht gesetzt werden"
-                            );
-                        }
+                        let _ = replies.reaction(event, "❌", true).await;
                     }
                 }
                 self.clear_guide_pending(event, proactive).await;
@@ -2424,23 +2376,9 @@ impl BrainHandler {
             failed = true;
         }
         if feedback {
-            if let Err(err) = replies.reaction(event, "👀", false).await {
-                tracing::warn!(
-                    %err,
-                    channel_id = event.channel_id,
-                    message_id = event.message_id,
-                    "Brain-Reaktion konnte nicht entfernt werden"
-                );
-            }
+            let _ = replies.reaction(event, "👀", false).await;
             if failed {
-                if let Err(err) = replies.reaction(event, "❌", true).await {
-                    tracing::warn!(
-                        %err,
-                        channel_id = event.channel_id,
-                        message_id = event.message_id,
-                        "Brain-Fehlerreaktion konnte nicht gesetzt werden"
-                    );
-                }
+                let _ = replies.reaction(event, "❌", true).await;
             }
             tracing::info!(
                 message_id = event.message_id,
@@ -2916,58 +2854,46 @@ fn spawn_brain_command_with_replies(
 #[async_trait::async_trait]
 impl dl_moderation::ModPort for ModGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.delete_message(
-                        ChannelId::new(channel_id),
-                        MessageId::new(message_id),
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Nachricht löschen",
-            message_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64) -> bool {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.edit_member(
-                        GuildId::new(guild_id),
-                        UserId::new(user_id),
-                        &body,
-                        Some("AI-Moderation: Timeout"),
-                    )
-                })
-                .await,
-            "Timeout setzen",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some("AI-Moderation: Timeout"),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.ban_user(
-                        GuildId::new(guild_id),
-                        UserId::new(user_id),
-                        1,
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Bann setzen",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn post_review(
@@ -2997,38 +2923,19 @@ impl dl_moderation::ModPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
-        match self
-            .adapter
+        self.adapter
             .send_raw_public(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
-        {
-            Ok(message_id) => Some(message_id),
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    channel_id = dl_moderation::MOD_REVIEW_CHANNEL_ID,
-                    case_id,
-                    "Moderationsvorschlag konnte nicht gesendet werden"
-                );
-                None
-            }
-        }
+            .ok()
     }
 
     async fn post_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        let _ = self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
-            .await
-        {
-            tracing::warn!(
-                %err,
-                channel_id = dl_moderation::LOG_CHANNEL_ID,
-                "Moderations-Log konnte nicht gesendet werden"
-            );
-        }
+            .await;
     }
 
     async fn post_case_log(
@@ -3041,22 +2948,11 @@ impl dl_moderation::ModPort for ModGlue {
         apply_case_attachment_rendering(&mut embed, &case.attachments);
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        let log_message_id = match self
+        let log_message_id = self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
-        {
-            Ok(message_id) => Some(message_id),
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    channel_id = dl_moderation::LOG_CHANNEL_ID,
-                    case_id,
-                    "Moderations-Fall-Log konnte nicht gesendet werden"
-                );
-                None
-            }
-        };
+            .ok();
 
         let original = safe_message_text(&case.content, DISCORD_MESSAGE_SAFE_LIMIT);
         let mut content_message = format!(">>> {original}");
@@ -3066,18 +2962,10 @@ impl dl_moderation::ModPort for ModGlue {
         let mut original_body = serde_json::Map::new();
         original_body.insert("content".into(), json!(content_message));
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        if let Err(err) = self
+        let _ = self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &original_body)
-            .await
-        {
-            tracing::warn!(
-                %err,
-                channel_id = dl_moderation::LOG_CHANNEL_ID,
-                case_id,
-                "Originalnachricht im Moderations-Log konnte nicht gesendet werden"
-            );
-        }
+            .await;
         log_message_id
     }
 
@@ -3094,20 +2982,16 @@ impl dl_moderation::ModPort for ModGlue {
     }
 
     async fn add_mod_tag(&self, user_id: u64, tag: &str, reason: &str) -> bool {
-        logged(
-            self.tags
-                .add_mod_tag(
-                    user_id,
-                    tag,
-                    AUTO_RAGEBAITER_TAG_SET_BY,
-                    Some(reason.to_string()),
-                    None,
-                )
-                .await,
-            "Moderationsmarke speichern",
-            user_id,
-        )
-        .is_some()
+        self.tags
+            .add_mod_tag(
+                user_id,
+                tag,
+                AUTO_RAGEBAITER_TAG_SET_BY,
+                Some(reason.to_string()),
+                None,
+            )
+            .await
+            .is_ok()
     }
 
     async fn fetch_context_lines(
@@ -3197,20 +3081,16 @@ impl dl_moderation::ModPort for ModGlue {
 #[async_trait::async_trait]
 impl dl_moderation::moderation_system::ModerationPort for ModGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.delete_message(
-                        ChannelId::new(channel_id),
-                        MessageId::new(message_id),
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Nachricht löschen",
-            message_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool {
@@ -3226,14 +3106,10 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 "users": [user_id.to_string()],
             }),
         );
-        logged(
-            self.adapter
-                .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
-                .await,
-            "Moderationshinweis senden",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
+            .await
+            .is_ok()
     }
 
     async fn mirror_evidence_images(
@@ -3343,39 +3219,31 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
     ) -> bool {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.edit_member(
-                        GuildId::new(guild_id),
-                        UserId::new(user_id),
-                        &body,
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Timeout setzen",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.ban_user(
-                        GuildId::new(guild_id),
-                        UserId::new(user_id),
-                        1,
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Bann setzen",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
@@ -3396,34 +3264,26 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
 
     async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
         let body = json!({ "communication_disabled_until": null });
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.edit_member(
-                        GuildId::new(guild_id),
-                        UserId::new(user_id),
-                        &body,
-                        Some(reason),
-                    )
-                })
-                .await,
-            "Timeout aufheben",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
+            .await
+            .is_ok()
     }
 
     async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
-                })
-                .await,
-            "Bann aufheben",
-            user_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+            })
+            .await
+            .is_ok()
     }
 
     async fn post_moderation_case(
@@ -3468,21 +3328,17 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
     ) -> bool {
         let mut body = serde_json::Map::new();
         body.insert("components".into(), components);
-        logged(
-            self.adapter
-                .rest(|http| {
-                    http.edit_message(
-                        ChannelId::new(channel_id),
-                        MessageId::new(message_id),
-                        &body,
-                        Vec::new(),
-                    )
-                })
-                .await,
-            "Fallkarte aktualisieren",
-            message_id,
-        )
-        .is_some()
+        self.adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
+            .await
+            .is_ok()
     }
 }
 
@@ -4300,17 +4156,10 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
     async fn post_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        let _ = self
             .adapter
             .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
-            .await
-        {
-            tracing::warn!(
-                %err,
-                channel_id = dl_community::leave_survey::LOGS_CHANNEL_ID,
-                "Leave-Survey-Log konnte nicht gesendet werden"
-            );
-        }
+            .await;
     }
 
     async fn display_name(&self, guild_id: u64, user_id: u64) -> Option<String> {
@@ -4499,7 +4348,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
     }
 
     async fn delete_panel(&self, channel_id: u64, message_id: u64) {
-        if let Err(err) = self
+        let _ = self
             .adapter
             .rest(|http| {
                 http.delete_message(
@@ -4508,15 +4357,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
                     Some("FAQ: Duplikat-Panel aufräumen"),
                 )
             })
-            .await
-        {
-            tracing::warn!(
-                %err,
-                channel_id,
-                message_id,
-                "FAQ-Duplikat-Panel konnte nicht gelöscht werden"
-            );
-        }
+            .await;
     }
 }
 
@@ -5696,23 +5537,17 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
             .unwrap_or(false)
     }
 
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String> {
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
-        self.adapter
-            .send_raw_public(channel_id, &body)
-            .await
-            .map(|_| ())
+        let _ = self.adapter.send_raw_public(channel_id, &body).await;
     }
 
-    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
+    async fn post_text(&self, channel_id: u64, content: &str) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        self.adapter
-            .send_raw_public(channel_id, &body)
-            .await
-            .map(|_| ())
+        let _ = self.adapter.send_raw_public(channel_id, &body).await;
     }
 }
 
@@ -6408,13 +6243,11 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
     }
 
     async fn fetch_user_name(&self, user_id: u64) -> Option<String> {
-        let user = logged(
-            self.adapter
-                .rest(|http| http.get_user(UserId::new(user_id)))
-                .await,
-            "Nutzername lesen",
-            user_id,
-        )?;
+        let user = self
+            .adapter
+            .rest(|http| http.get_user(UserId::new(user_id)))
+            .await
+            .ok()?;
         // Discord-Präzedenz: global_name vor Username (wie resolve_user).
         Some(
             user.global_name
@@ -6465,17 +6298,10 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
     async fn send_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        let _ = self
             .adapter
             .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
-            .await
-        {
-            tracing::warn!(
-                %err,
-                channel_id = dl_community::retention::LOG_CHANNEL_ID,
-                "Retention-Log konnte nicht gesendet werden"
-            );
-        }
+            .await;
     }
 }
 
