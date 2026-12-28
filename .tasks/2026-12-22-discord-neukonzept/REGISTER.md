@@ -53,3 +53,9 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 - Integrator sweep over `origin/main...HEAD` with the same search patterns: no further member. "Custom Games" was marked by the fixer and unmarked after a live check: the role is mentionable and was pinged by members, newest 2026-12-12.
 - Migration `20261229120000_steam_links_link_origin.sql` comes from the Steam branch `account-link/no-friend-request-2` (f6385e0) and has to be applied before that bot is deployed. Nullable column, no reader in this repository.
 - Package 3b finished, branch `discord-neukonzept/account-link` 6ef2ee353, one conflict in `lfg_panel.rs`; merged after this gate.
+
+## 2026-12-29 00:30, gate round 2 start
+
+- Merged origin/main `4cd54c1db` (32 commits, no conflict, no new migration). Main brought its own client timeout for the history request, so the duplicate in `glue.rs` was removed (`b24ed14b3`).
+- Tests on `b24ed14b3`: dl-central-db, dl-voice, dl-bot, 1223 passed, 0 failed, 47 ignored. Clippy on the same crates exit 0 with four exceptions (`double_must_use`, `items_after_test_module`, `result_large_err`, `needless_range_loop`); the four `result_large_err` functions in `tempvoice/interface.rs` have the same signatures on main.
+- Steam branch: gate round 1 BLOCK (9 blocking). Fresh fixer (Sonnet 5.6, high) runs on `BRIEF-gate-fix-1.md` in the Steam worktree.
