@@ -33,3 +33,4 @@
 - Banner plates are generated with the image tool of the local Codex CLI from a generic style prompt; logo and lettering (Cinzel, OFL) are set on top by script.
 - Voice panel package (2026-12-28): one switch in `config/bot.toml`, off until the owner says yes; lanes that already exist get no automatic panel but a button "Mein Kanal"; a click on a panel acts on the channel of that panel; the surplus second message in sprachkanal-verwalten is only reported.
 - Account linking (2026-12-28): the Steam bot stores where a link came from, so a voluntary link stays without a friend request, and the privacy sentence on the linking page is corrected to match.
+- Rank gate off (2026-12-28): the lane presets show and offer no rank any more. Stored ranks stay untouched, and everything returns with the switch.
