@@ -15,7 +15,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
+use super::backend::{
+    output_token_limit, BackendError, CallTarget, FailureKind, ToolBackend,
+    ANTIGRAVITY_MAX_OUTPUT_TOKENS,
+};
 use super::config::ConfigError;
 use super::emulation;
 use super::types::{ToolChatRequest, ToolChatResponse, Usage};
@@ -26,8 +29,6 @@ const FIXED_ENV: [(&str, &str); 2] = [
     ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
 const OUTPUT_TOKENS_ENV: &str = "AGY_CLI_MODEL_MAX_OUTPUT_TOKENS";
-const MIN_THINKING_TOKENS: u32 = 8_192;
-const MAX_OUTPUT_TOKENS: u32 = 65_536;
 const TOKEN_FILE: &str = "antigravity-oauth-token";
 const TOKEN_MARGIN: TimeDelta = TimeDelta::minutes(5);
 const ANSWER_STEPS: [&str; 3] = ["user_input", "agent_response", "finish"];
@@ -448,12 +449,8 @@ fn spawn_group(command: &mut Command) -> std::io::Result<(Child, ProcessGroup)> 
     Ok((child, group))
 }
 
-fn output_token_limit(max_tokens: u32) -> Option<u32> {
-    (max_tokens > 0).then(|| {
-        max_tokens
-            .saturating_add(max_tokens.max(MIN_THINKING_TOKENS))
-            .min(MAX_OUTPUT_TOKENS)
-    })
+fn sent_output_tokens(max_tokens: u32) -> Option<u32> {
+    output_token_limit(max_tokens, 0, ANTIGRAVITY_MAX_OUTPUT_TOKENS)
 }
 
 async fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
@@ -594,7 +591,7 @@ impl AntigravityPlanBackend {
 
     fn command(&self, target: &CallTarget, sandbox: &CallSandbox, schema: &str) -> Command {
         let mut command = self.cli(&sandbox.home);
-        if let Some(limit) = output_token_limit(target.max_tokens) {
+        if let Some(limit) = sent_output_tokens(target.max_tokens) {
             command.env(OUTPUT_TOKENS_ENV, limit.to_string());
         }
         command.args([
@@ -728,6 +725,10 @@ impl ToolBackend for AntigravityPlanBackend {
 
     fn supports_images(&self) -> bool {
         false
+    }
+
+    fn sent_max_tokens(&self, target: &CallTarget) -> Option<u32> {
+        sent_output_tokens(target.max_tokens)
     }
 
     async fn complete(
@@ -1534,13 +1535,36 @@ wait
 
     #[test]
     fn output_tokens_leave_room_for_thinking() {
+        let fixture = Fixture::new(PROBE, &[]);
+        let backend = fixture.backend(None);
+        let sandbox = CallSandbox {
+            root: fixture.root.join("sandbox"),
+            home: fixture.root.join("sandbox/home"),
+            work: fixture.root.join("sandbox/work"),
+        };
         for (asked, limit) in [
             (0, None),
             (100, Some(8_292)),
+            (1_216, Some(9_408)),
             (16_384, Some(32_768)),
+            (40_000, Some(65_536)),
             (u32::MAX, Some(65_536)),
         ] {
-            assert_eq!(output_token_limit(asked), limit);
+            let call = CallTarget {
+                max_tokens: asked,
+                ..target(None)
+            };
+            assert_eq!(sent_output_tokens(asked), limit, "{asked}");
+            assert_eq!(backend.sent_max_tokens(&call), limit, "{asked}");
+            let command = backend.command(&call, &sandbox, "{}");
+            let env_value = command
+                .as_std()
+                .get_envs()
+                .find_map(|(name, value)| (name == OUTPUT_TOKENS_ENV).then_some(value))
+                .flatten()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned);
+            assert_eq!(env_value, limit.map(|value| value.to_string()), "{asked}");
         }
     }
 

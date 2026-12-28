@@ -71,6 +71,11 @@ const FRIEND_CODE_MODAL_CUSTOM_ID: &str = dl_discord::STEAM_FRIEND_CODE_MODAL_CU
 const FRIEND_CODE_SUBMIT_CUSTOM_ID: &str = "steam_link_panel:friend_code:submit";
 pub const STEAM_PANEL_KV_NS: &str = "steam_link_panel";
 pub const STEAM_PANEL_KV_KEY: &str = "panel_ref";
+pub const RANG_GUIDE_OWNED_CHANNEL_ID: u64 = 1_398_021_105_339_334_666;
+
+fn steam_panel_write_blocked(channel_id: u64) -> bool {
+    channel_id == RANG_GUIDE_OWNED_CHANNEL_ID
+}
 pub const BRD09_STEAM_PANEL_POSTED_MSG: &str = "✅ Steam-Panel gepostet.";
 pub const BRD09_STEAM_PANEL_MESSAGE_ID_OPTION_DESC: &str =
     "ID einer bestehenden Message, die editiert werden soll (optional)";
@@ -94,6 +99,7 @@ const MSG_STEAM_REJECTED: &str =
 const MSG_STEAM_UNKNOWN: &str = "Ob die Aktion geklappt hat, ist nicht bekannt. Der Steam-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den aktuellen Stand, bevor du es noch einmal versuchst.";
 const MSG_STEAM_PANEL_CONTENT_FAILED: &str = "Der Inhalt für das Panel konnte gerade nicht geladen werden. Es wurde kein Panel gepostet oder geändert. Bitte versuch es gleich noch einmal.";
 const MSG_STEAM_PANEL_REF_LOAD_FAILED: &str = "Die gespeicherte Panel-Referenz konnte gerade nicht geladen werden. Es wurde kein neues Panel gepostet. Bitte versuch es gleich noch einmal.";
+const MSG_STEAM_PANEL_GUIDE_CHANNEL: &str = "In diesem Channel steht der Rang-Guide. Hier wird kein Steam-Panel gepostet oder geändert. Bitte nutz dafür einen anderen Channel.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SteamEventOutcome {
@@ -707,6 +713,15 @@ struct PublishPanel {
 #[async_trait::async_trait]
 impl InteractionHandler for PublishPanel {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
+        let target_channel_id = interaction
+            .options
+            .get("channel")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .unwrap_or(interaction.channel_id);
+        if steam_panel_write_blocked(target_channel_id) {
+            return BridgeReply::ephemeral_text(MSG_STEAM_PANEL_GUIDE_CHANNEL);
+        }
         let result = match fetch_panel_result(
             &self.client,
             self.wire_name,
@@ -721,12 +736,6 @@ impl InteractionHandler for PublishPanel {
             }
             other => return render(other),
         };
-        let target_channel_id = interaction
-            .options
-            .get("channel")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .unwrap_or(interaction.channel_id);
         let explicit_message_id = interaction
             .options
             .get("message_id")
@@ -1024,6 +1033,14 @@ pub fn spawn_panel_restore(
                 return;
             }
         };
+        if steam_panel_write_blocked(panel_ref.channel_id) {
+            tracing::info!(
+                channel_id = panel_ref.channel_id,
+                message_id = panel_ref.message_id,
+                "Steam-Panel-Restore übersprungen: Kanal gehört dem Rang-Guide (rang-guide-owned-channel-skip)"
+            );
+            return;
+        }
         let SteamEventOutcome::Ok(result) =
             fetch_panel_result(&client, "publish_steam_panel", 0, 0).await
         else {
@@ -1585,6 +1602,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn publish_panel_laesst_den_rang_guide_kanal_unberuehrt() {
+        let (url, received, server) =
+            mock_steam_bot(json!({ "reply_embed": { "title": "Steam" } })).await;
+        let handler = PublishPanel {
+            client: SteamBotClient::new(url, None),
+            wire_name: "publish_steam_panel",
+            panel_buttons: steam_panel_components(),
+            confirmation: BRD09_STEAM_PANEL_POSTED_MSG,
+            panel_store: None,
+        };
+        for message_id in [None, Some("555")] {
+            let mut itx = BridgeInteraction {
+                channel_id: RANG_GUIDE_OWNED_CHANNEL_ID,
+                ..interaction("")
+            };
+            if let Some(id) = message_id {
+                itx.options.insert("message_id".to_string(), json!(id));
+            }
+            let reply = handler.handle(itx).await;
+            assert!(reply.channel_message.is_none(), "{message_id:?}");
+            assert!(reply.ephemeral, "{message_id:?}");
+            assert_eq!(
+                reply.content.as_deref(),
+                Some(MSG_STEAM_PANEL_GUIDE_CHANNEL),
+                "{message_id:?}"
+            );
+        }
+        assert!(received.lock().expect("lock").is_empty());
+        server.abort();
+    }
+
     #[test]
     fn admin_command_reply_never_stays_empty() {
         for empty in [
@@ -1614,6 +1663,12 @@ mod tests {
         assert!(should_clear_panel_ref_after_restore_status(Some(404)));
         assert!(!should_clear_panel_ref_after_restore_status(Some(403)));
         assert!(!should_clear_panel_ref_after_restore_status(None));
+    }
+
+    #[test]
+    fn panel_restore_ueberspringt_rang_guide_kanal() {
+        assert!(steam_panel_write_blocked(RANG_GUIDE_OWNED_CHANNEL_ID));
+        assert!(!steam_panel_write_blocked(9));
     }
 
     #[tokio::test]

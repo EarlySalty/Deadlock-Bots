@@ -70,7 +70,6 @@ regelwerk = "1315684135175716975"
 # Link-Ziele der Buttons. Ein leeres Ziel lässt den Button weg.
 [urls]
 website = "https://deutsche-deadlock-community.de"
-twitch_earlysalty = "https://www.twitch.tv/earlysalty"
 twitch_dach_lock = "https://www.twitch.tv/dach_lock"
 youtube = "https://www.youtube.com/@earlysalty"
 streamer = "https://deutsche-deadlock-community.de/streamer"
@@ -78,7 +77,6 @@ streamer = "https://deutsche-deadlock-community.de/streamer"
 # Beschriftungen der Buttons.
 [buttons]
 website = "Website"
-twitch_earlysalty = "Twitch: EarlySalty"
 twitch_dach_lock = "Twitch: dach_lock"
 youtube = "YouTube: Dach Lock"
 streamer = "Streamer-Programm"

@@ -59,3 +59,4 @@ deadlock-rang, server-faq, server-support (`*-apply`), Regelwerk (`regelwerk-app
 - `welcome_apply`, `regelwerk-apply` and voice-ux still delete surplus messages (not part of this package).
 - FAQ click answers come from compile constants, not from the TOML.
 - The FAQ apply tests use a body without channel links: the publishability check loads the guild model from the real Discord API, which tests cannot fake.
+- Merge with main: main extended the rang guide cleanup of old Steam panel posts (it deletes them). This branch keeps the brief rule: the apply keeps main's detection and only reports them; `cleanup_rang_guide_legacy_messages` is gone. Old posts in deadlock-rang must be removed by hand.

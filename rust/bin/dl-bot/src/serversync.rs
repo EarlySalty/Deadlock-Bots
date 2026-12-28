@@ -2462,6 +2462,9 @@ impl ServerSyncService {
                         author_id,
                         flags: message.flags,
                         has_embeds: !message.embeds.is_empty(),
+                        has_v2_marker: rang_guide_publish::has_rang_guide_v2_marker(
+                            &message.components,
+                        ),
                         custom_ids,
                     };
                     if rang_guide_publish::is_legacy_rank_guide_cleanup_candidate(
@@ -4185,6 +4188,9 @@ impl ServerSyncOps for ServerSyncService {
         )
         .map_err(ServerSyncError::bad_request)?;
         output.legacy_cleanup_candidates = legacy_scan.candidates;
+        output
+            .legacy_cleanup_candidates
+            .retain(|candidate| Some(candidate.message_id) != plan.target);
         if legacy_scan.truncated {
             output.warnings.push(format!(
                 "Rang-Guide: Der Legacy-Scan endete nach {HISTORY_SCAN_MAX_PAGES} Seiten, ältere Legacy-Nachrichten sind nicht geprüft."
@@ -11554,6 +11560,44 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
         (1..=count)
             .map(|id| fake_discord_message(id, 42, 0, Vec::new(), Vec::new()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn rang_guide_legacy_scan_meldet_altbestand_ohne_reparierte_karte() {
+        let flag = rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG;
+        let components = vec![json!({
+            "type": 1,
+            "components": [{"type": 2, "custom_id": rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID}],
+        })];
+        let history = vec![
+            fake_discord_message(8100, 42, flag, components.clone(), Vec::new()),
+            fake_discord_message(8201, 42, flag, components.clone(), Vec::new()),
+            fake_discord_message(8300, 43, flag, components.clone(), Vec::new()),
+            fake_discord_message(
+                8400,
+                42,
+                flag,
+                vec![
+                    components[0].clone(),
+                    json!({"type": 10, "id": rang_guide_publish::RANG_GUIDE_MARKER_COMPONENT_IDS[0]}),
+                ],
+                Vec::new(),
+            ),
+        ];
+        let fake = spawn_fake_discord(42, history, Vec::new()).await;
+        let service = service_without_database(fake.base_url.clone());
+        let candidates = service
+            .fetch_rang_guide_legacy_cleanup_candidates(42)
+            .await
+            .expect("legacy scan")
+            .candidates;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.message_id)
+                .collect::<Vec<_>>(),
+            vec![8100, 8201]
+        );
     }
 
     #[tokio::test]
