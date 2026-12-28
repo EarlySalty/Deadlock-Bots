@@ -758,7 +758,7 @@ fn spawn_container() -> Value {
         vec![
             text_display(
                 VOICE_UX_COMPONENT_ID_SPAWN_TEXT,
-                "**Lane erstellen**\nRanked = verifizierter Rang".to_string(),
+                "**Lane erstellen**".to_string(),
             ),
             action_row(
                 VOICE_UX_COMPONENT_ID_SPAWN_ACTION_ROW,
@@ -767,8 +767,6 @@ fn spawn_container() -> Value {
                     .map(|mode| {
                         emoji_button(
                             mode.label,
-                            // Einheitlich grau (Owner-Wunsch): der Modus-Akzent
-                            // kommt vom Emoji, nicht von der Button-Farbe.
                             2,
                             &format!("router_spawn_{}", mode.id),
                             mode.emoji,
@@ -778,7 +776,7 @@ fn spawn_container() -> Value {
             ),
             text_display(
                 VOICE_UX_COMPONENT_ID_SPAWN_HINT,
-                "-# <:dl_ranked:1522518271306366996> Ranked nur mit verifiziertem Rang".to_string(),
+                "-# <:dl_ranked:1522518271306366996> Ranked ist offen für alle.".to_string(),
             ),
         ],
     )
