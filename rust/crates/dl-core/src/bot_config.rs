@@ -438,7 +438,10 @@ impl Default for TwitchInvitesConfig {
     }
 }
 
-const RETIRED_KEYS: &[&[&str]] = &[&["runtime", "community", "lane_pairing"]];
+const RETIRED_KEYS: &[&[&str]] = &[
+    &["runtime", "community", "lane_pairing"],
+    &["runtime", "ai", "brain_retrieval_url"],
+];
 
 pub(crate) fn strip_retired_keys(document: &mut toml_edit::DocumentMut) -> bool {
     let mut removed = false;
@@ -779,6 +782,12 @@ mod tests {
             let config = BotConfig::parse(text).expect("retired key tolerated");
             assert_eq!(config.runtime.community.concierge_proactive, Some(true));
         }
+        let config = BotConfig::parse(
+            "schema_version = 1\n[runtime.ai]\nbrain_retrieval_url = 'http://127.0.0.1:12345'\nbrain_command_enabled = false\n",
+        )
+        .expect("retired key tolerated");
+        assert_eq!(config.runtime.ai.brain_command_enabled, Some(false));
+        rejected("schema_version = 1\n[runtime.ai]\nbrain_retrieval_url_x = 'x'\n");
         rejected("schema_version = 1\n[runtime.community]\nlane_pairing_x = false\n");
         rejected("schema_version = 1\n[runtime.start]\nlane_pairing = false\n");
     }

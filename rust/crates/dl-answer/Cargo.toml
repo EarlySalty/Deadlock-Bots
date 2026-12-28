@@ -16,8 +16,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
-reqwest.workspace = true
-zeroize = "1"
 
 [lints]
 workspace = true
