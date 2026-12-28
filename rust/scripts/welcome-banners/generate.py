@@ -13,6 +13,7 @@ TEXT_WIDTH = 720
 LOGO_X = 1105
 LOGO_WIDTH = 222
 LOGO_TINT = (0.84, 0.76, 0.62)
+FIELD_LIFT = (34, 24, 15)
 GOLD = [
     (0, (250, 222, 160)),
     (0.42, (222, 172, 92)),
@@ -35,6 +36,13 @@ BANNERS = {
     "rang-guide-schritt-1": ("SCHRITT 1", "STEAM ANMELDEN"),
     "rang-guide-hilfe": ("HILFE", "WENN'S MAL HAKT"),
 }
+
+
+def lift_field(image):
+    pixels = np.asarray(image, float).copy()
+    lift = np.array(FIELD_LIFT, float)
+    pixels[..., :3] = lift + pixels[..., :3] * (1 - lift / 255)
+    return Image.fromarray(pixels.round().astype("uint8"), "RGBA")
 
 
 def load_font(size, weight):
@@ -104,7 +112,7 @@ def add_title(image, small, large):
 
 
 def render(name):
-    image = Image.open(HERE / "base.png").convert("RGBA")
+    image = lift_field(Image.open(HERE / "base.png").convert("RGBA"))
     add_logo(image)
     add_title(image, *BANNERS[name])
     visible = image.getchannel("A").point(lambda v: 255 * (v > 25)).getbbox()

@@ -2,6 +2,23 @@ use async_trait::async_trait;
 
 use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
+pub const MIN_THINKING_TOKENS: u32 = 8_192;
+pub const CLAUDE_MAX_OUTPUT_TOKENS: u32 = 128_000;
+pub const ANTIGRAVITY_MAX_OUTPUT_TOKENS: u32 = 65_536;
+
+pub fn output_token_limit(
+    max_tokens: u32,
+    extra_tokens: u32,
+    max_output_tokens: u32,
+) -> Option<u32> {
+    (max_tokens > 0).then(|| {
+        max_tokens
+            .saturating_add(max_tokens.max(MIN_THINKING_TOKENS))
+            .saturating_add(extra_tokens)
+            .min(max_output_tokens)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
     Limit,
@@ -147,5 +164,9 @@ pub trait ToolBackend: Send + Sync {
 
     fn supports_images(&self) -> bool {
         true
+    }
+
+    fn sent_max_tokens(&self, target: &CallTarget) -> Option<u32> {
+        Some(target.max_tokens)
     }
 }

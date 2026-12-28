@@ -76,7 +76,6 @@ struct WelcomeGroup {
 #[serde(deny_unknown_fields)]
 struct WelcomeUrls {
     website: String,
-    twitch_earlysalty: String,
     twitch_dach_lock: String,
     youtube: String,
     streamer: String,
@@ -86,7 +85,6 @@ struct WelcomeUrls {
 #[serde(deny_unknown_fields)]
 struct WelcomeButtons {
     website: String,
-    twitch_earlysalty: String,
     twitch_dach_lock: String,
     youtube: String,
     streamer: String,
@@ -394,7 +392,6 @@ fn compass_components(
 fn link_rows(urls: &WelcomeUrls, labels: &WelcomeButtons) -> Vec<Value> {
     let channels = [
         (&labels.website, &urls.website),
-        (&labels.twitch_earlysalty, &urls.twitch_earlysalty),
         (&labels.twitch_dach_lock, &urls.twitch_dach_lock),
         (&labels.youtube, &urls.youtube),
     ]
@@ -686,7 +683,7 @@ pub(super) mod tests {
         assert_eq!(output.payload.attachments.len(), 1);
         assert_eq!(output.payload.components.len(), 1);
         assert_eq!(output.payload.components[0]["components"][0]["type"], 12);
-        assert_eq!(component_count(&output.payload.components), 21);
+        assert_eq!(component_count(&output.payload.components), 20);
         let json = serde_json::to_string(&output.payload).expect("payload json");
         assert_eq!(output.channel_id, WELCOME_CHANNEL_ID);
         for (channel_id, name) in &COMPASS_CHANNELS[1..] {
@@ -705,7 +702,6 @@ pub(super) mod tests {
             shipped,
             [
                 "Website",
-                "Twitch: EarlySalty",
                 "Twitch: dach_lock",
                 "YouTube: Dach Lock",
                 "Streamer-Programm",

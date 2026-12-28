@@ -15,3 +15,12 @@ Not changed: the gap between posting and storing the message ID (gate LOW 8) and
 
 - `test-db-run deadlock_test -- cargo-slot test --no-fail-fast -p dl-voice -p dl-bot`: exit 0, 1120 passed, 0 failed.
 - The first workspace clippy run (state before the fixes) ended with exit 101 in the build script of `libopus_sys`: `gmake: invalid --jobserver-auth string 'fifo:...'`. That is the make version on the build host, not this code.
+
+## Compass without the owner's Twitch button, gate round 1 (2026-12-28)
+
+| Class | Pattern | Members | State |
+|---|---|---|---|
+| A test pins a total derived from the shipped compass | `component_count`, `assert_eq!(... len()/count())` in `welcome_publish.rs`; readers of `welcome_texts.toml` in `rust/` | 1 (`shipped_assets_build_one_v2_message_with_every_target`) | fixed, 21 to 20 |
+| Remaining mentions of the removed field | `twitch_earlysalty`, `Twitch: EarlySalty` in `rust`, `assets`, `docs` | 0 | nothing left |
+
+`payload.components.len()` and `attachments.len()` stay 1: one container, one banner.
