@@ -1584,7 +1584,11 @@ impl InteractionHandler for PanelHandler {
                 .await
             {
                 Ok(()) => self.prefs_open_reply(&interaction).await,
-                Err(err) => failed_reply(err, &interaction, TV_SAVE_FAILED),
+                Err(err) => failed_reply(
+                    err,
+                    &interaction,
+                    "Deine Voreinstellung konnte gerade nicht gelöscht werden. Versuch es bitte gleich nochmal.",
+                ),
             },
             "tv_prefs_apply_lane" => {
                 let lane = match self.owned_lane_of(&interaction).await {
@@ -1877,7 +1881,6 @@ impl InteractionHandler for PanelHandler {
                     );
                 }
                 if let Some(lane) = owned_lane {
-                    // Die serverweite Suche darf niemanden aus einem anderen Call trennen.
                     if let Err(err) = engine
                         .port
                         .disconnect_member_from_lane(
@@ -1891,7 +1894,7 @@ impl InteractionHandler for PanelHandler {
                         return failed_reply(
                             err,
                             &interaction,
-                            "Der Bann ist gesetzt, die Person sitzt aber noch in der Lane. Wirf sie bitte zusätzlich mit Kick raus.",
+                            "Der Bann ist gesetzt. Falls die Person noch in deinem Sprachkanal ist, wirf sie bitte zusätzlich mit Kick raus.",
                         );
                     }
                 }
@@ -2184,7 +2187,7 @@ impl InteractionHandler for PanelHandler {
                 };
                 if let Err(err) = result {
                     return BridgeReply::ephemeral_text(format!(
-                        "Das Preset ist bis auf den Sprachfilter übernommen. {err}"
+                        "Name und Limit aus dem Preset sind übernommen. {err}"
                     ));
                 }
                 BridgeReply::ephemeral_text(format!(
