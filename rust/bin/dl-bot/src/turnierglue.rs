@@ -24,7 +24,8 @@ const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const WRITE_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob das gespeichert wurde. Bitte prüf die Karte, bevor du es noch einmal versuchst. Sie kann noch den alten Stand zeigen.";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_SECS: u64 = 10;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_SECS);
 const PREFIX: &str = "turnier-proposal:";
 
 #[derive(Debug, PartialEq)]
