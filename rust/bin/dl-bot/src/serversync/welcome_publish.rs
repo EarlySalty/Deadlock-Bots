@@ -683,7 +683,7 @@ pub(super) mod tests {
         assert_eq!(output.payload.attachments.len(), 1);
         assert_eq!(output.payload.components.len(), 1);
         assert_eq!(output.payload.components[0]["components"][0]["type"], 12);
-        assert_eq!(component_count(&output.payload.components), 21);
+        assert_eq!(component_count(&output.payload.components), 20);
         let json = serde_json::to_string(&output.payload).expect("payload json");
         assert_eq!(output.channel_id, WELCOME_CHANNEL_ID);
         for (channel_id, name) in &COMPASS_CHANNELS[1..] {
