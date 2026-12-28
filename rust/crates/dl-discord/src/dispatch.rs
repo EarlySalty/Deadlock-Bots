@@ -587,6 +587,15 @@ async fn respond(
         }
     };
 
+    if immediate_defer == ImmediateDefer::Public
+        && (reply.ephemeral || reply.channel_message.is_some())
+        && !clear_public_placeholder(adapter, token).await
+        && reply.channel_message.is_none()
+    {
+        send_private_reply_unavailable(adapter, token).await;
+        return;
+    }
+
     if let Some(channel_message) = &reply.channel_message {
         let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
         if let ChannelPanelOutcome::Sent(message_id) = outcome {
@@ -619,12 +628,46 @@ async fn respond(
             tracing::warn!(%err, "Followup fehlgeschlagen");
             if !is_call_timeout(&err) {
                 if let Some(fallback) = &reply.fallback {
-                    if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                    if immediate_defer == ImmediateDefer::Public
+                        && !reply.ephemeral
+                        && fallback.ephemeral
+                        && !clear_public_placeholder(adapter, token).await
+                    {
+                        send_private_reply_unavailable(adapter, token).await;
+                    } else if let Err(fallback_err) =
+                        create_followup(adapter, token, fallback).await
+                    {
                         tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
                     }
                 }
             }
         }
+    }
+}
+
+const PRIVATE_REPLY_UNAVAILABLE_TEXT: &str =
+    "Die Antwort konnte gerade nicht privat zugestellt werden. Bitte versuch es gleich noch einmal.";
+
+async fn clear_public_placeholder(adapter: &DiscordAdapter, token: &str) -> bool {
+    match adapter
+        .rest(|http| http.delete_original_interaction_response(token))
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(%err, "Öffentlicher Platzhalter konnte nicht entfernt werden");
+            false
+        }
+    }
+}
+
+async fn send_private_reply_unavailable(adapter: &DiscordAdapter, token: &str) {
+    let notice = BridgeReply {
+        content: Some(PRIVATE_REPLY_UNAVAILABLE_TEXT.to_string()),
+        ..BridgeReply::default()
+    };
+    if let Err(err) = create_followup(adapter, token, &notice).await {
+        tracing::warn!(%err, "Hinweis auf nicht zugestellte private Antwort fehlgeschlagen");
     }
 }
 
@@ -1354,11 +1397,23 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct RecordedDiscordRequest {
+        method: String,
         path: String,
         body: Value,
     }
 
     async fn spawn_recording_discord_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<RecordedDiscordRequest>>>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_recording_discord_server_with_delete("204 No Content").await
+    }
+
+    async fn spawn_recording_discord_server_with_delete(
+        delete_status: &'static str,
+    ) -> (
         std::net::SocketAddr,
         Arc<std::sync::Mutex<Vec<RecordedDiscordRequest>>>,
         Arc<tokio::sync::Notify>,
@@ -1398,12 +1453,13 @@ mod tests {
                         }
                     };
                     let header_text = String::from_utf8_lossy(&buf[..header_end]);
-                    let path = header_text
+                    let mut request_line = header_text
                         .lines()
                         .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or_default()
-                        .to_string();
+                        .split_whitespace();
+                    let method = request_line.next().unwrap_or_default().to_string();
+                    let path = request_line.next().unwrap_or_default().to_string();
                     let content_length = header_text
                         .lines()
                         .find_map(|line| {
@@ -1428,12 +1484,17 @@ mod tests {
                         .lock()
                         .expect("recorded lock")
                         .push(RecordedDiscordRequest {
+                            method: method.clone(),
                             path: path.clone(),
                             body,
                         });
                     notify.notify_waiters();
 
-                    let response = if path.contains("/callback") {
+                    let response = if method == "DELETE" {
+                        format!(
+                            "HTTP/1.1 {delete_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.contains("/callback") {
                         "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     } else {
@@ -1769,6 +1830,67 @@ mod tests {
         assert_eq!(calls[1].body["content"], "Sichtbar");
         assert!(calls[1].body.get("flags").is_none());
         server.abort();
+    }
+
+    async fn dispatch_private_reply_after_public_defer(
+        delete_status: &'static str,
+        reply: BridgeReply,
+    ) -> Vec<(String, Value)> {
+        let (addr, recorded, _notify, server) =
+            spawn_recording_discord_server_with_delete(delete_status).await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let release = Arc::new(tokio::sync::Notify::new());
+        release.notify_one();
+        let mut router = InteractionRouter::new();
+        router.on_command_with_defer(
+            "slow_public",
+            crate::interactions::CommandSpec {
+                definition: json!({ "name": "slow_public", "description": "test" }),
+            },
+            ImmediateDefer::Public,
+            Arc::new(GatedReplyHandler { release, reply }),
+        );
+        let router = Arc::new(router);
+        dispatch(&adapter, &router, &test_command_interaction("slow_public")).await;
+        server.abort();
+        let calls = recorded.lock().expect("lock");
+        calls
+            .iter()
+            .map(|call| (call.method.clone(), call.body.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn private_reply_after_public_defer_replaces_the_public_placeholder() {
+        let calls = dispatch_private_reply_after_public_defer(
+            "204 No Content",
+            BridgeReply::ephemeral_text("Geheim"),
+        )
+        .await;
+
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["POST", "DELETE", "POST"]);
+        assert!(calls[0].1.get("data").is_none());
+        assert_eq!(calls[2].1["content"], "Geheim");
+        assert_eq!(calls[2].1["flags"], EPHEMERAL_FLAG);
+    }
+
+    #[tokio::test]
+    async fn private_reply_is_never_written_into_a_remaining_public_placeholder() {
+        let calls = dispatch_private_reply_after_public_defer(
+            "403 Forbidden",
+            BridgeReply::ephemeral_text("Geheim"),
+        )
+        .await;
+
+        assert_eq!(
+            calls.last().expect("notice").1["content"],
+            PRIVATE_REPLY_UNAVAILABLE_TEXT
+        );
+        assert!(calls.iter().all(|(_, body)| body["content"] != "Geheim"));
     }
 
     #[tokio::test]

@@ -92,6 +92,7 @@ const MSG_STEAM_UNAUTHORIZED: &str =
 const MSG_STEAM_REJECTED: &str =
     "Die Anfrage wurde vom Steam-Bot abgelehnt. Es wurde nichts geändert.";
 const MSG_STEAM_UNKNOWN: &str = "Ob die Aktion geklappt hat, ist nicht bekannt. Der Steam-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den aktuellen Stand, bevor du es noch einmal versuchst.";
+const MSG_STEAM_PANEL_CONTENT_FAILED: &str = "Der Inhalt für das Panel konnte gerade nicht geladen werden. Es wurde kein Panel gepostet oder geändert. Bitte versuch es gleich noch einmal.";
 const MSG_STEAM_PANEL_REF_LOAD_FAILED: &str = "Die gespeicherte Panel-Referenz konnte gerade nicht geladen werden. Es wurde kein neues Panel gepostet. Bitte versuch es gleich noch einmal.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -365,11 +366,12 @@ fn render(outcome: SteamEventOutcome) -> BridgeReply {
     let content = result
         .get("reply_text")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
     let embeds = result
         .get("reply_embed")
         .and_then(Value::as_object)
+        .filter(|embed| !embed.is_empty())
         .map(|embed| vec![Value::Object(embed.clone())])
         .unwrap_or_default();
     let components = build_components(&result);
@@ -405,6 +407,33 @@ fn render(outcome: SteamEventOutcome) -> BridgeReply {
         ephemeral,
         ..BridgeReply::default()
     }
+}
+
+fn admin_command_reply(outcome: &SteamEventOutcome) -> (Option<String>, Vec<Value>) {
+    let failure = match outcome {
+        SteamEventOutcome::Unreachable { .. } => MSG_STEAM_UNREACHABLE,
+        SteamEventOutcome::Unauthorized => MSG_STEAM_UNAUTHORIZED,
+        SteamEventOutcome::Rejected { .. } => MSG_STEAM_REJECTED,
+        SteamEventOutcome::Unknown { .. } => MSG_STEAM_UNKNOWN,
+        SteamEventOutcome::Ok(result) => {
+            let content = result
+                .get("reply_text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string);
+            let embeds: Vec<Value> = result
+                .get("reply_embed")
+                .and_then(Value::as_object)
+                .filter(|embed| !embed.is_empty())
+                .map(|embed| vec![Value::Object(embed.clone())])
+                .unwrap_or_default();
+            if content.is_some() || !embeds.is_empty() {
+                return (content, embeds);
+            }
+            MSG_STEAM_UNKNOWN
+        }
+    };
+    (Some(failure.to_string()), Vec::new())
 }
 
 /// link_button + buttons → eine Action-Row (Discord-API-Format).
@@ -687,6 +716,9 @@ impl InteractionHandler for PublishPanel {
         .await
         {
             SteamEventOutcome::Ok(result) => result,
+            SteamEventOutcome::Unknown { .. } => {
+                return BridgeReply::ephemeral_text(MSG_STEAM_PANEL_CONTENT_FAILED);
+            }
             other => return render(other),
         };
         let target_channel_id = interaction
@@ -734,15 +766,16 @@ impl InteractionHandler for PublishPanel {
         let content = result
             .get("reply_text")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         let embeds = result
             .get("reply_embed")
             .and_then(Value::as_object)
+            .filter(|embed| !embed.is_empty())
             .map(|e| vec![Value::Object(e.clone())])
             .unwrap_or_default();
         if content.is_none() && embeds.is_empty() {
-            return BridgeReply::ephemeral_text(MSG_STEAM_UNKNOWN);
+            return BridgeReply::ephemeral_text(MSG_STEAM_PANEL_CONTENT_FAILED);
         }
         BridgeReply {
             channel_message: Some(ChannelMessage {
@@ -1109,30 +1142,7 @@ pub fn spawn_admin_command_listener(
             let result = client
                 .post_event_outcome("admin_command", data, DEFAULT_TIMEOUT)
                 .await;
-            let (content, embeds) = match &result {
-                SteamEventOutcome::Unreachable { .. } => {
-                    (Some(MSG_STEAM_UNREACHABLE.to_string()), vec![])
-                }
-                SteamEventOutcome::Unauthorized => {
-                    (Some(MSG_STEAM_UNAUTHORIZED.to_string()), vec![])
-                }
-                SteamEventOutcome::Rejected { .. } => {
-                    (Some(MSG_STEAM_REJECTED.to_string()), vec![])
-                }
-                SteamEventOutcome::Unknown { .. } => (Some(MSG_STEAM_UNKNOWN.to_string()), vec![]),
-                SteamEventOutcome::Ok(result) => (
-                    result
-                        .get("reply_text")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    result
-                        .get("reply_embed")
-                        .and_then(Value::as_object)
-                        .map(|e| vec![Value::Object(e.clone())])
-                        .unwrap_or_default(),
-                ),
-            };
+            let (content, embeds) = admin_command_reply(&result);
             if let Err(err) = sender
                 .send_to_channel(event.channel_id, content.as_deref(), &embeds)
                 .await
@@ -1550,6 +1560,57 @@ mod tests {
         assert_eq!(panel.edit_message_id, Some(555));
         assert!(panel.response_message_hook.is_some());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn panel_without_content_says_nothing_was_posted() {
+        for body in [
+            json!({}),
+            json!({ "reply_text": " ", "reply_embed": {} }),
+            Value::String("kein Objekt".to_string()),
+        ] {
+            let (url, _received, server) = mock_steam_bot(body.clone()).await;
+            let handler = PublishPanel {
+                client: SteamBotClient::new(url, None),
+                wire_name: "publish_steam_panel",
+                panel_buttons: steam_panel_components(),
+                confirmation: BRD09_STEAM_PANEL_POSTED_MSG,
+                panel_store: None,
+            };
+            let reply = handler.handle(interaction("")).await;
+            assert!(reply.channel_message.is_none(), "{body}");
+            assert!(reply.ephemeral, "{body}");
+            assert_eq!(
+                reply.content.as_deref(),
+                Some(MSG_STEAM_PANEL_CONTENT_FAILED),
+                "{body}"
+            );
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn admin_command_reply_never_stays_empty() {
+        for empty in [
+            json!({}),
+            json!({ "reply_text": "" }),
+            json!({ "reply_text": " ", "reply_embed": {} }),
+        ] {
+            assert_eq!(
+                admin_command_reply(&SteamEventOutcome::Ok(empty)),
+                (Some(MSG_STEAM_UNKNOWN.to_string()), Vec::new())
+            );
+        }
+        assert_eq!(
+            admin_command_reply(&SteamEventOutcome::Ok(json!({ "reply_text": "läuft" }))),
+            (Some("läuft".to_string()), Vec::new())
+        );
+        assert_eq!(
+            admin_command_reply(&SteamEventOutcome::Ok(
+                json!({ "reply_embed": { "title": "Status" } })
+            )),
+            (None, vec![json!({ "title": "Status" })])
+        );
     }
 
     #[test]
