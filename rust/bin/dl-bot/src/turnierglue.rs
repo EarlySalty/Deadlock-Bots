@@ -351,6 +351,7 @@ pub struct TurnierProposalService {
     model: String,
     revision_lock: tokio::sync::Mutex<()>,
     drafts: Arc<ActionGuardState<i64, ()>>,
+    publishes: Arc<ActionGuardState<i64, ()>>,
     unlinked_cards: tokio::sync::Mutex<HashMap<i64, PostedCard>>,
 }
 
@@ -374,6 +375,7 @@ impl TurnierProposalService {
             model,
             revision_lock: tokio::sync::Mutex::new(()),
             drafts: ActionGuardState::new(),
+            publishes: ActionGuardState::new(),
             unlinked_cards: tokio::sync::Mutex::default(),
         }
     }
@@ -382,6 +384,9 @@ impl TurnierProposalService {
         if channel_id != PROPOSAL_CHANNEL_ID {
             return Err("Turniervorschläge dürfen nur in den Mod-Kanal".to_string());
         }
+        let ActionClaim::Acquired(_guard) = self.publishes.try_claim(proposal_id) else {
+            return Err("Die Vorschlagskarte wird gerade schon veröffentlicht.".to_string());
+        };
         let proposal = self.client.get(proposal_id).await?;
         if let Some(message_id) = proposal
             .proposal
@@ -1017,11 +1022,17 @@ async fn publish_proposal(
             Json(json!({"error": "Interne Authentifizierung fehlt"})),
         ));
     }
-    match state
-        .service
-        .publish(request.proposal_id, request.channel_id)
-        .await
-    {
+    let publishing = tokio::spawn(async move {
+        state
+            .service
+            .publish(request.proposal_id, request.channel_id)
+            .await
+    });
+    let published = publishing.await.unwrap_or_else(|error| {
+        tracing::error!(%error, "Veröffentlichung der Vorschlagskarte abgebrochen");
+        Err(WRITE_OUTCOME_UNKNOWN.to_string())
+    });
+    match published {
         Ok(message_id) => Ok(Json(json!({
             "ok": true,
             "proposal_id": request.proposal_id,
@@ -1350,6 +1361,37 @@ mod tests {
         ProposalHandler {
             service: Arc::new(service),
         }
+    }
+
+    #[tokio::test]
+    async fn publishing_survives_a_caller_that_hangs_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local test listener");
+        let address = listener.local_addr().expect("local test address");
+        let service = handler_for(format!("http://{address}")).service;
+        let mut headers = HeaderMap::new();
+        headers.insert(INTERNAL_TOKEN_HEADER, "secret".parse().expect("header"));
+        let call = publish_proposal(
+            State(PublisherState {
+                service: service.clone(),
+                token: "secret".to_string(),
+            }),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))),
+            headers,
+            Json(PublishRequest {
+                proposal_id: 42,
+                channel_id: PROPOSAL_CHANNEL_ID,
+            }),
+        );
+        let hung_up = tokio::time::timeout(Duration::from_millis(200), call).await;
+        assert!(hung_up.is_err());
+        assert!(matches!(
+            service.publishes.try_claim(42),
+            ActionClaim::AlreadyInFlight
+        ));
+        assert!(service.publish(42, PROPOSAL_CHANNEL_ID).await.is_err());
+        drop(listener);
     }
 
     fn proposal_answer(tournament_id: Option<i64>) -> String {
