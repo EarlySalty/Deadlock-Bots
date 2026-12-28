@@ -1,209 +1,90 @@
-# Welcome-Hub-Texte fuer /serversync/welcome-apply.
-# Owner-Workflow: Datei editieren, dann POST /serversync/welcome-apply ausfuehren.
-# Fehlende Felder fallen auf Compile-Defaults zurueck.
+# Texte, Links und Kanäle der Willkommensnachricht für /serversync/welcome-apply.
+# Owner-Workflow: Datei editieren, dann POST /serversync/welcome-apply ausführen.
+# Ohne confirm zeigt der Aufruf nur, was sich ändern würde und welche Nachrichten wegfallen.
+# Fehlende Felder fallen auf den Stand zurück, der im Bot eingebaut ist.
+# Kanäle stehen als Kurzname. In Texten wird {#kurzname} zum anklickbaren Kanal.
+# Ein neuer Kanal braucht unter [channels] eine Zeile mit Kurzname und Kanal-ID in Anführungszeichen.
 
-# Titel der einzelnen Welcome-Sektionen.
-[titles]
-hero = "Willkommen"
-navigation = "Kanal-Navigation"
-team = "Community-Team"
-socials = "Links & Socials"
-quickstart = "Schnellstart"
-paten = "Paten"
-
-# Fliesstexte und Fallback-Texte in den Welcome-Nachrichten.
 [texts]
-hero_intro = "Willkommen bei der Deutschen Deadlock Community, Deutschlands Anlaufstelle für alles rund um Deadlock. Hier findest du Mitspieler, kostenloses Coaching, Turniere und eine Community, die das Spiel genauso ernst oder locker nimmt wie du. Dieser Kanal zeigt dir, wo was ist."
-empty_navigation = "Die Navigation wird gerade neu aufgebaut. Schau gleich nochmal rein."
-navigation_intro = "Alle Bereiche des Servers im Überblick. Ein Klick auf den Kanal bringt dich direkt hin."
-default_channel_description = "Beschreibung folgt."
-empty_team_role_members = "aktuell unbesetzt"
-socials_intro = "Die Community gibt es auch außerhalb von Discord:"
-quickstart_intro = "Die drei wichtigsten Klicks für den Start:"
-paten_intro = "Ein Pate ist jemand aus der Community, der dir den Einstieg leicht macht. Er zeigt dir den Server, beantwortet deine Fragen und dreht mit dir die ersten Runden. Wenn der Concierge aktiv ist, kannst du ihn beim Start oder per DM nach einem Paten fragen."
+steps_title = "In drei Schritten dabei"
 
-# Bot-Block am Ende der Team-Sektion.
-[team]
-bot_group_title = "🤖 Server-Management"
-bot_description = "unser Bot: verwaltet Rollen, Voice-Lanes, Onboarding, Coaching und diesen Hub."
+# Die Schritte ganz oben, in dieser Reihenfolge.
+[[step]]
+title = "1. Account verknüpfen (freiwillig)"
+text = "In {#deadlock-rang} verbindest du deinen Steam-Account. So können wir einschätzen, zu wem du gut passt."
 
-# Link-Ziele der Social-Buttons.
+[[step]]
+title = "2. Mitspieler finden"
+text = "Schreib in {#mitspieler-suche}, was du spielen willst."
+
+[[step]]
+title = "3. Losspielen"
+text = "Geh in {#sprachkanal-erstellen}. Dein eigener Kanal öffnet sich."
+
+# Die Ziele darunter. Jeder Kanal muss für normale Mitglieder sichtbar sein.
+[[group]]
+title = "Neu im Spiel"
+channels = ["deadlock-invite", "neue-spieler-lane", "frag-die-community"]
+
+[[group]]
+title = "Spielen"
+channels = ["custom-games-chat", "turnier-ankündigungen"]
+
+[[group]]
+title = "Besser werden"
+channels = ["ich-brauch-einen-coach", "tipps-und-tricks"]
+
+[[group]]
+title = "Reden"
+channels = ["allgemein", "off-topic", "gameplay-clips"]
+
+[[group]]
+title = "Neuigkeiten"
+channels = ["ankündigungen", "patchnotes", "deadlock-streamer"]
+
+[[group]]
+title = "Hilfe"
+channels = ["server-faq", "support-ticket", "regelwerk"]
+
+[channels]
+deadlock-rang = "1398021105339334666"
+mitspieler-suche = "1376335502919335936"
+sprachkanal-erstellen = "1513468587195633674"
+deadlock-invite = "1464736918951432222"
+neue-spieler-lane = "1470126503252721845"
+frag-die-community = "1426220702054355077"
+custom-games-chat = "1412411665713987635"
+"turnier-ankündigungen" = "1565496544818372628"
+ich-brauch-einen-coach = "1494373349944459355"
+tipps-und-tricks = "1545517234837917888"
+allgemein = "1289721245281292291"
+off-topic = "1327664119649800284"
+gameplay-clips = "1342057180421165131"
+"ankündigungen" = "1371952264620806214"
+patchnotes = "1326973956825284628"
+deadlock-streamer = "1304169815505637458"
+server-faq = "1491953161747955853"
+support-ticket = "1459628609705738539"
+regelwerk = "1315684135175716975"
+
+# Link-Ziele der Buttons. Ein leeres Ziel lässt den Button weg.
 [urls]
 website = "https://deutsche-deadlock-community.de"
-twitch = "https://www.twitch.tv/earlysalty"
-coaching = "https://deutsche-deadlock-community.de/coaching"
+twitch_dach_lock = "https://www.twitch.tv/dach_lock"
+youtube = "https://www.youtube.com/@earlysalty"
 streamer = "https://deutsche-deadlock-community.de/streamer"
-server_invite = "https://discord.gg/deutsche-deadlock-community-1289721245281292288"
 
-# Button-Beschriftungen fuer Socials und Schnellstart.
+# Beschriftungen der Buttons.
 [buttons]
 website = "Website"
-twitch = "Twitch"
-coaching = "Coaching"
-streamer = "🎥 Streamer werden"
-server_invite = "Einladungslink"
-rules = "📜 Regelwerk lesen"
-rank = "🔗 Rang verknüpfen"
-support = "🎫 Support"
+twitch_dach_lock = "Twitch: dach_lock"
+youtube = "YouTube: Dach Lock"
+streamer = "Streamer-Programm"
+team = "Team"
 
-# Kanalbeschreibungen fuer die Navigation.
-# Sobald mindestens ein [[channel]]-Eintrag vorhanden ist, ersetzt diese Liste die Compile-Defaults vollstaendig.
-[[channel]]
-key = "regelwerk"
-description = "Die Regeln des Servers. Einmal lesen, dann weißt du Bescheid."
-
-[[channel]]
-key = "willkommen"
-description = "Du bist hier: der Überblick über den ganzen Server."
-
-[[channel]]
-key = "deadlock-rang"
-description = "Steam verknüpfen und deine Rang-Rolle automatisch bekommen."
-
-[[channel]]
-key = "server-support"
-description = "Server unterstützen: Boosts, Spenden und Extras."
-
-[[channel]]
-key = "ankündigungen"
-description = "Alles Wichtige aus der Community, kompakt."
-
-[[channel]]
-key = "patchnotes"
-description = "Deadlock-Patchnotes, aufbereitet auf Deutsch."
-
-[[channel]]
-key = "dev-updates"
-description = "Was sich an unseren Bots und der Website tut."
-
-[[channel]]
-key = "streamer-updates"
-description = "Wer aus der Community gerade live ist."
-
-[[channel]]
-key = "deadlock-streamer"
-description = "Unsere Twitch-Streamer: Live-Alerts und Highlights."
-
-[[channel]]
-key = "allgemein"
-description = "Der Hauptchat für alles rund um Deadlock."
-
-[[channel]]
-key = "off-topic"
-description = "Alles, was nichts mit Deadlock zu tun hat."
-
-[[channel]]
-key = "frag-die-community"
-description = "Deine Frage, die Antworten der Community."
-
-[[channel]]
-key = "memes"
-description = "Memes rein, Niveau egal, Hauptsache lustig."
-
-[[channel]]
-key = "leaks"
-description = "Leaks und Datamining-Fundstücke zu Deadlock."
-
-[[channel]]
-key = "kreativ-ecke"
-description = "Alles Selbstgemachte: Art, Edits, Mods, Movement-Clips."
-
-[[channel]]
-key = "gameplay-clips"
-description = "Deine besten (und schlimmsten) Momente."
-
-[[channel]]
-key = "yt-videos"
-description = "Videos aus der Community und rund um Deadlock."
-
-[[channel]]
-key = "feedback-kanal"
-description = "Ideen und Verbesserungsvorschläge für den Server."
-
-[[channel]]
-key = "bot-spam"
-description = "Bot-Befehle testen, ohne die Chats vollzumüllen."
-
-[[channel]]
-key = "mitspieler-suche"
-description = "Finde Mitspieler für Ranked, Casual oder einfach eine Runde."
-
-[[channel]]
-key = "game-guides-und-tipps"
-description = "Guides, Tricks und Wissenswertes rund ums Spiel."
-
-[[channel]]
-key = "custom-games-chat"
-description = "Organisation rund um Custom Games und Events."
-
-[[channel]]
-key = "rank-ups"
-description = "Automatische Glückwünsche bei Rang-Aufstiegen."
-
-[[channel]]
-key = "scrim-planung"
-description = "Scrim-Termine und Team-Aufstellungen, pro Scrim ein Thread."
-
-[[channel]]
-key = "code-of-conduct"
-description = "Die Spielregeln fürs Coaching-Programm."
-
-[[channel]]
-key = "ich-brauch-einen-coach"
-description = "Hier meldest du dich für kostenloses Coaching an."
-
-[[channel]]
-key = "coaching-chat"
-description = "Austausch zwischen Coaches und Coachees."
-
-[[channel]]
-key = "erfahrungsberichte"
-description = "Was andere aus ihrem Coaching mitgenommen haben."
-
-[[channel]]
-key = "sprachkanal-verwalten"
-description = "Deine eigene Lane per Klick verwalten."
-
-[[channel]]
-key = "sprach-kanal-verwalten"
-description = "Deine eigene Lane per Klick verwalten."
-
-[[channel]]
-key = "anleitung"
-description = "Kurzanleitung für die Ranked-Lanes."
-
-[[channel]]
-key = "lane-eröffnen"
-description = "Beitreten, und deine eigene Lane öffnet sich automatisch."
-
-[[channel]]
-key = "ranked-competitiv-lane-öffnen"
-description = "Beitreten, und deine Ranked-Lane öffnet sich automatisch."
-
-[[channel]]
-key = "street-brawl-lanes"
-description = "Beitreten, und deine Street-Brawl-Lane öffnet sich automatisch."
-
-[[channel]]
-key = "deadlock-router"
-description = "Der Einstieg in alle Voice-Lanes."
-
-[[channel]]
-key = "neue-spieler-lane"
-description = "Voice für alle, die gerade erst anfangen."
-
-[[channel]]
-key = "off-topic-voice"
-description = "Quatschen abseits von Deadlock."
-
-[[channel]]
-key = "sammelpunkt"
-description = "Treffpunkt vor Custom Games."
-
-[[channel]]
-key = "caster-channel"
-description = "Voice für Caster bei Custom Games und Turnieren."
-
-[[channel]]
-key = "afk"
-description = "Kurz weg? Hier parkt dich der Server."
+# Antwort auf den Team-Button. Die Mitglieder kommen live aus den Rollen.
+[team]
+title = "Community-Team"
+empty_role_members = "aktuell unbesetzt"
+bot_group_title = "🤖 Server-Management"
+bot_description = "unser Bot: verwaltet Rollen, Sprachkanäle, Onboarding und Coaching."

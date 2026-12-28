@@ -12,6 +12,7 @@
 
 pub mod adapter;
 pub mod audit_log;
+pub mod components_v2;
 mod core_user_sync;
 pub mod dispatch;
 pub mod dispatcher;

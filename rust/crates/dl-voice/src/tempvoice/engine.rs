@@ -20,6 +20,8 @@ use crate::voice_pair_guard::VoicePairOperationLock;
 mod reconcile;
 use reconcile::RECONCILE_INTERVAL_SECONDS;
 pub const VERIFIED_ROLE_ID: u64 = 1419608095533043774;
+const LURKER_ADD_FAILED_REPLY: &str =
+    "Du konntest gerade nicht als Lurker eingetragen werden. Versuch es bitte gleich nochmal.";
 pub const MIN_RANK_DISABLED_REPLY: &str = "Mindest-Rang ist hier deaktiviert.";
 pub const TEMPVOICE_ONE_CATEGORY_ID: u64 = 1289721245281292290;
 pub const LEGACY_RANKED_CATEGORY_ID: u64 = 1412804540994162789;
@@ -1450,9 +1452,7 @@ impl TempVoiceEngine {
         owner_id: u64,
         region: &str,
     ) -> Result<(), String> {
-        self.apply_region_to_lane(channel_id, region)
-            .await
-            .map_err(|err| format!("Sprachfilter konnte nicht gesetzt werden: {err}"))?;
+        self.apply_region_to_lane(channel_id, region).await?;
         self.store
             .set_region_pref(owner_id, region)
             .await
@@ -1468,6 +1468,11 @@ impl TempVoiceEngine {
         self.port
             .set_role_connect(channel_id, ENGLISH_ONLY_ROLE_ID, connect)
             .await
+            .map_err(|err| {
+                tracing::warn!(%err, channel_id, "TempVoice: Sprachfilter fehlgeschlagen");
+                "Der Sprachfilter konnte nicht gesetzt werden. Versuch es bitte gleich nochmal."
+                    .to_string()
+            })
     }
 
     /// (base_name, category_id) der Lane — fürs Interface.
@@ -1848,7 +1853,12 @@ impl TempVoiceEngine {
                 )
                 .await
             {
-                return (false, format!("Konnte Rolle nicht entfernen: {err}"));
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht entfernt");
+                return (
+                    false,
+                    "Dein Lurker-Status konnte gerade nicht beendet werden. Versuch es bitte gleich nochmal."
+                        .to_string(),
+                );
             }
             let _ = self
                 .port
@@ -1871,16 +1881,13 @@ impl TempVoiceEngine {
 
         // Lurker hinzufügen: DB zuerst (Rollback bei Rollen-Fehler), Nick, Limit+1
         let original_nick = self.port.member_nick(guild_id, user_id).await;
-        if self
+        if let Err(err) = self
             .store
             .add_lurker(guild_id, channel_id, user_id, original_nick)
             .await
-            .is_err()
         {
-            return (
-                false,
-                "Datenbankfehler beim Hinzufügen des Lurker-Status.".to_string(),
-            );
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gespeichert");
+            return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
         if let Err(err) = self
             .port
@@ -1888,7 +1895,8 @@ impl TempVoiceEngine {
             .await
         {
             let _ = self.store.remove_lurker(channel_id, user_id).await;
-            return (false, format!("Konnte Rolle nicht vergeben: {err}"));
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht vergeben");
+            return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
         let _ = self
             .port
@@ -1986,7 +1994,11 @@ impl TempVoiceEngine {
         self.port
             .apply_role_connect_batch(guild_id, channel_id, &allowed_role_ids, &clear_role_ids)
             .await
-            .map_err(|err| format!("Rang-Rechte konnten nicht aktualisiert werden: {err}"))?;
+            .map_err(|err| {
+                tracing::warn!(%err, channel_id, "TempVoice: Mindest-Rang fehlgeschlagen");
+                "Der Mindest-Rang konnte nicht gesetzt werden. Versuch es bitte gleich nochmal."
+                    .to_string()
+            })?;
 
         {
             let mut state = self.state.lock().await;
@@ -2106,7 +2118,11 @@ impl TempVoiceEngine {
             )
             .await
         {
-            return Some(format!("Fehler beim Verschieben: {err}"));
+            tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus-Wechsel fehlgeschlagen");
+            return Some(
+                "Der Modus konnte gerade nicht gewechselt werden. Versuch es bitte gleich nochmal."
+                    .to_string(),
+            );
         }
         if matches!(new_mode, "ranked" | "casual" | "street_brawl") {
             let source_staging_id =
@@ -2437,12 +2453,18 @@ pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::ta
         wait_for_cache_ready(&mut gateway_events, purge_engine.config.guild_id_hint).await;
         purge_rehydrated.notified().await;
         purge_engine.purge_empty_lanes().await;
+        let mut lifted_rank_gates = HashSet::new();
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(RECONCILE_INTERVAL_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = interval.tick() => purge_engine.reconcile_lanes().await,
+                _ = interval.tick() => {
+                    purge_engine.reconcile_lanes().await;
+                    if !super::RANK_GATE_ENABLED {
+                        purge_engine.lift_rank_gates(&mut lifted_rank_gates).await;
+                    }
+                }
                 event = gateway_events.recv() => match event {
                     Ok(event) => purge_engine.reconcile_gateway(event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {

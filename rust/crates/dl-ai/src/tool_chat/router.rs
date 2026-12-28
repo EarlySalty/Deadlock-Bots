@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::backend::{BackendError, CallTarget, FailureKind, ToolBackend};
 use super::config::Target;
-use super::types::{ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
+use super::types::{StopReason, ToolChatRequest, ToolChatResponse, ToolChoice, Usage};
 
 pub const SHUTDOWN_CLOSE_BUDGET: Duration = Duration::from_millis(3500);
 const LEDGER_FINISH_BUDGET: Duration = Duration::from_secs(2);
@@ -397,6 +397,13 @@ impl SlotRouter {
         };
         let backend_ms = backend_started.elapsed().as_millis();
         drop(permit);
+        log_max_tokens_stop(
+            slot,
+            target,
+            &call,
+            handle.backend.sent_max_tokens(&call),
+            &result,
+        );
         let ledger_finish_started = Instant::now();
         if let Some(entry) = entry {
             let outcome = match &result {
@@ -437,6 +444,49 @@ impl SlotRouter {
             "AI_GATEWAY_ATTEMPT_TIMING"
         );
         result
+    }
+}
+
+fn log_max_tokens_stop(
+    slot: &str,
+    target: &Target,
+    call: &CallTarget,
+    sent_max_tokens: Option<u32>,
+    result: &Result<ToolChatResponse, BackendError>,
+) {
+    let truncated = match result {
+        Ok(response) if response.stop_reason == StopReason::MaxTokens => {
+            let model = if response.model.is_empty() {
+                target.model.as_str()
+            } else {
+                response.model.as_str()
+            };
+            Some((model, response.usage.map(|usage| usage.output_tokens)))
+        }
+        Err(error) => error
+            .stopped
+            .as_ref()
+            .filter(|reply| reply.stop_reason == Some("max_tokens"))
+            .map(|reply| {
+                let model = if reply.model.is_empty() {
+                    target.model.as_str()
+                } else {
+                    reply.model.as_str()
+                };
+                (model, reply.usage.map(|usage| usage.output_tokens))
+            }),
+        Ok(_) => None,
+    };
+    if let Some((model, output_tokens)) = truncated {
+        tracing::warn!(
+            slot,
+            provider = %target.provider,
+            model,
+            requested_max_tokens = call.max_tokens,
+            sent_max_tokens,
+            output_tokens,
+            "AI_GATEWAY_MAX_TOKENS_REACHED"
+        );
     }
 }
 
@@ -1757,5 +1807,135 @@ fallback = [{ provider = "fake", model = "m2", timeout_ms = 1000 }]
         let image_served = image_waiter.await.expect("join").expect("image waited");
         assert_eq!(image_served.provider, "claude_plan");
         holder.await.expect("join").expect("first");
+    }
+
+    #[tokio::test]
+    async fn replies_stopped_at_max_tokens_are_warn_logged_with_slot_model_and_sent_limit() {
+        use std::io;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        struct Writer(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for Writer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Ok(mut out) = self.0.lock() {
+                    out.extend_from_slice(buf);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+            type Writer = Writer;
+            fn make_writer(&'a self) -> Self::Writer {
+                Writer(Arc::clone(&self.0))
+            }
+        }
+
+        struct TruncatingBackend {
+            outcome: Mutex<Option<Result<ToolChatResponse, BackendError>>>,
+            sent_limit: u32,
+        }
+
+        #[async_trait]
+        impl ToolBackend for TruncatingBackend {
+            fn sent_max_tokens(&self, _target: &CallTarget) -> Option<u32> {
+                Some(self.sent_limit)
+            }
+
+            async fn complete(
+                &self,
+                _request: &ToolChatRequest,
+                _target: &CallTarget,
+            ) -> Result<ToolChatResponse, BackendError> {
+                self.outcome
+                    .lock()
+                    .expect("outcome")
+                    .take()
+                    .expect("one outcome")
+            }
+        }
+
+        let cases = [
+            (
+                Ok(ToolChatResponse {
+                    model: "claude-haiku-5-5".into(),
+                    content: vec![ContentBlock::Text {
+                        text: "cut".into(),
+                        cache_control: None,
+                    }],
+                    stop_reason: StopReason::MaxTokens,
+                    usage: Some(Usage {
+                        input_tokens: 10,
+                        output_tokens: 9_408,
+                        ..Usage::default()
+                    }),
+                    request_id: None,
+                }),
+                9_408_u32,
+            ),
+            (
+                Err(BackendError::stopped(
+                    "output_token_maximum",
+                    StoppedReply {
+                        stop_reason: Some("max_tokens"),
+                        model: "claude-haiku-5-5".into(),
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 9_920,
+                            ..Usage::default()
+                        }),
+                        request_id: None,
+                    },
+                )),
+                9_920_u32,
+            ),
+        ];
+
+        for (outcome, sent_limit) in cases {
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(buffer.clone())
+                .finish();
+            let backend = Arc::new(TruncatingBackend {
+                outcome: Mutex::new(Some(outcome)),
+                sent_limit,
+            });
+            let router = SlotRouter::new(
+                BTreeMap::from([(
+                    "brain_bot_task".to_owned(),
+                    vec![Target {
+                        max_tokens: 16_384,
+                        ..target("claude_plan", "claude-haiku-5-5")
+                    }],
+                )]),
+                BTreeMap::from([(
+                    "claude_plan".to_owned(),
+                    ProviderHandle::new(backend, 1, Duration::from_secs(1)),
+                )]),
+                Arc::new(FakeLedger::default()),
+            );
+            let _ = router
+                .complete("brain_bot_task", &request(Some(1_216)))
+                .with_subscriber(subscriber)
+                .await;
+            let logged = String::from_utf8(buffer.0.lock().expect("log").clone()).expect("utf8");
+            assert!(logged.contains("WARN"), "{logged}");
+            assert!(logged.contains("AI_GATEWAY_MAX_TOKENS_REACHED"), "{logged}");
+            assert!(logged.contains("slot=\"brain_bot_task\""), "{logged}");
+            assert!(logged.contains("model=\"claude-haiku-5-5\""), "{logged}");
+            assert!(
+                logged.contains(&format!("sent_max_tokens={sent_limit}")),
+                "{logged}"
+            );
+        }
     }
 }
