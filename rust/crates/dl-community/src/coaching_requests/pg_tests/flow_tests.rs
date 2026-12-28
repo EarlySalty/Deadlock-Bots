@@ -805,17 +805,17 @@ async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_anna
         .await;
     clock.advance(chrono::Duration::days(21));
 
+    assert!(matches!(
+        coaching
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
+            .await,
+        Ok(Some(_))
+    ));
     assert_eq!(
         coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
             .await,
-        Ok(true)
-    );
-    assert_eq!(
-        coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
-            .await,
-        Ok(false)
+        Ok(None)
     );
     assert_eq!(
         sessions_of(&db, request_id).await,
@@ -882,9 +882,9 @@ async fn weitergabe_bricht_keine_session_ab_die_im_voice_laeuft() {
 
     assert_eq!(
         coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
             .await,
-        Ok(false)
+        Ok(None)
     );
     assert_eq!(
         sessions_of(&db, request_id).await,

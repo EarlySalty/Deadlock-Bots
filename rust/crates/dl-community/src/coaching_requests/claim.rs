@@ -287,8 +287,13 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Claim blieb ohne Bestätigung");
+                if self.redraw_card_from_db(request_id).await {
+                    return BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
+                    );
+                }
                 return BridgeReply::ephemeral_text(
-                    "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
+                    "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
                 );
             }
         };
@@ -301,30 +306,19 @@ impl CoachingRequests {
         BridgeReply::ephemeral_text(texts::claim_success(thread))
     }
 
-    pub async fn transfer_to_coach(
-        &self,
-        request_id: i32,
-        coach_id: u64,
-        kind: LogKind,
-    ) -> Result<bool, String> {
-        self.transfer_to_coach_checked(request_id, coach_id, kind)
-            .await
-            .map_err(|err| err.into_message())
-    }
-
     pub(super) async fn transfer_to_coach_checked(
         &self,
         request_id: i32,
         coach_id: u64,
         kind: LogKind,
-    ) -> Result<bool, DbWriteError> {
+    ) -> Result<Option<Option<u64>>, DbWriteError> {
         if let Some(session) = self
             .active_session(request_id)
             .await
             .map_err(DbWriteError::Refused)?
         {
             if session.coach_id == Some(coach_id) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
@@ -332,7 +326,7 @@ impl CoachingRequests {
             .take_request(request_id, coach_id, TakeMode::Transfer)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if let Err(err) =
             cycle::mark_claimed_kind(&self.pool, request_id, coach_id, kind, cycle, self.now())
@@ -340,8 +334,8 @@ impl CoachingRequests {
         {
             tracing::warn!(%err, request_id, "Weitergabe-Claim im Vorschlagslog fehlt");
         }
-        self.after_take(request_id, coach_id, coach_name).await;
-        Ok(true)
+        let thread = self.after_take(request_id, coach_id, coach_name).await;
+        Ok(Some(thread))
     }
 
     pub(super) async fn set_no_time_reaction(&self, request_id: i64, coach_id: u64, on: bool) {
@@ -561,9 +555,15 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
-                BridgeReply::ephemeral_text(
-                    "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
-                )
+                if self.redraw_card_from_db(request_id).await {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
             }
         }
     }
@@ -719,9 +719,15 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
-                BridgeReply::ephemeral_text(
-                    "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
-                )
+                if self.redraw_card_from_db(request_id).await {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz auf die Coaching-Karte.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde, und die Coaching-Karte konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
             }
         }
     }

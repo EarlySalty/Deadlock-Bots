@@ -743,7 +743,7 @@ impl CoachingRequests {
                 self.transfer_to_coach_checked(request_id, coach_id, LogKind::Handoff)
                     .await
             }
-            Ok(false) => Ok(false),
+            Ok(false) => Ok(None),
             Err(err) => {
                 tracing::warn!(%err, request_id, "Weitergabe konnte nicht geladen werden");
                 return BridgeReply::ephemeral_text(
@@ -752,11 +752,8 @@ impl CoachingRequests {
             }
         };
         match taken {
-            Ok(true) => {
-                let thread = self.request_thread(request_id).await;
-                BridgeReply::ephemeral_text(texts::claim_success(thread))
-            }
-            Ok(false) => BridgeReply::ephemeral_text(texts::already_claimed()),
+            Ok(Some(thread)) => BridgeReply::ephemeral_text(texts::claim_success(thread)),
+            Ok(None) => BridgeReply::ephemeral_text(texts::already_claimed()),
             Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe konnte nicht übernommen werden");
                 BridgeReply::ephemeral_text(
@@ -765,25 +762,15 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe-Übernahme blieb ohne Bestätigung");
-                BridgeReply::ephemeral_text(
-                    "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
-                )
-            }
-        }
-    }
-
-    async fn request_thread(&self, request_id: i32) -> Option<u64> {
-        match sqlx::query_scalar::<_, Option<String>>(
-            "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
-        )
-        .bind(request_id)
-        .fetch_optional(&self.pool)
-        .await
-        {
-            Ok(row) => row.flatten().and_then(|raw| raw.trim().parse::<u64>().ok()),
-            Err(err) => {
-                tracing::warn!(%err, request_id, "Coaching-Thread-ID konnte nicht geladen werden");
-                None
+                if self.ensure_thread_for_claimed(request_id).await.is_ok() {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
             }
         }
     }

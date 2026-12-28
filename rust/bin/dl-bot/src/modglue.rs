@@ -2222,7 +2222,14 @@ impl BrainHandler {
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
-                let _ = replies.reaction(event, "👀", false).await;
+                if let Err(err) = replies.reaction(event, "👀", false).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Reaktion konnte nicht entfernt werden"
+                    );
+                }
             }
             self.send_privacy_notice(event, replies, english).await;
             return;
@@ -2270,9 +2277,23 @@ impl BrainHandler {
                     "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
+                    if let Err(err) = replies.reaction(event, "👀", false).await {
+                        tracing::warn!(
+                            %err,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            "Brain-Reaktion konnte nicht entfernt werden"
+                        );
+                    }
                     if failed {
-                        let _ = replies.reaction(event, "❌", true).await;
+                        if let Err(err) = replies.reaction(event, "❌", true).await {
+                            tracing::warn!(
+                                %err,
+                                channel_id = event.channel_id,
+                                message_id = event.message_id,
+                                "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                            );
+                        }
                     }
                 }
                 self.clear_guide_pending(event, proactive).await;
@@ -2376,9 +2397,23 @@ impl BrainHandler {
             failed = true;
         }
         if feedback {
-            let _ = replies.reaction(event, "👀", false).await;
+            if let Err(err) = replies.reaction(event, "👀", false).await {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain-Reaktion konnte nicht entfernt werden"
+                );
+            }
             if failed {
-                let _ = replies.reaction(event, "❌", true).await;
+                if let Err(err) = replies.reaction(event, "❌", true).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                    );
+                }
             }
             tracing::info!(
                 message_id = event.message_id,
@@ -2923,19 +2958,38 @@ impl dl_moderation::ModPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
-        self.adapter
+        match self
+            .adapter
             .send_raw_public(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
-            .ok()
+        {
+            Ok(message_id) => Some(message_id),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = dl_moderation::MOD_REVIEW_CHANNEL_ID,
+                    case_id,
+                    "Moderationsvorschlag konnte nicht gesendet werden"
+                );
+                None
+            }
+        }
     }
 
     async fn post_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_moderation::LOG_CHANNEL_ID,
+                "Moderations-Log konnte nicht gesendet werden"
+            );
+        }
     }
 
     async fn post_case_log(
@@ -2948,11 +3002,22 @@ impl dl_moderation::ModPort for ModGlue {
         apply_case_attachment_rendering(&mut embed, &case.attachments);
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        let log_message_id = self
+        let log_message_id = match self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
-            .ok();
+        {
+            Ok(message_id) => Some(message_id),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    case_id,
+                    "Moderations-Fall-Log konnte nicht gesendet werden"
+                );
+                None
+            }
+        };
 
         let original = safe_message_text(&case.content, DISCORD_MESSAGE_SAFE_LIMIT);
         let mut content_message = format!(">>> {original}");
@@ -2962,10 +3027,18 @@ impl dl_moderation::ModPort for ModGlue {
         let mut original_body = serde_json::Map::new();
         original_body.insert("content".into(), json!(content_message));
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &original_body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_moderation::LOG_CHANNEL_ID,
+                case_id,
+                "Originalnachricht im Moderations-Log konnte nicht gesendet werden"
+            );
+        }
         log_message_id
     }
 
@@ -4156,10 +4229,17 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
     async fn post_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_community::leave_survey::LOGS_CHANNEL_ID,
+                "Leave-Survey-Log konnte nicht gesendet werden"
+            );
+        }
     }
 
     async fn display_name(&self, guild_id: u64, user_id: u64) -> Option<String> {
@@ -4348,7 +4428,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
     }
 
     async fn delete_panel(&self, channel_id: u64, message_id: u64) {
-        let _ = self
+        if let Err(err) = self
             .adapter
             .rest(|http| {
                 http.delete_message(
@@ -4357,7 +4437,15 @@ impl dl_community::faq::FaqPort for FaqGlue {
                     Some("FAQ: Duplikat-Panel aufräumen"),
                 )
             })
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id,
+                message_id,
+                "FAQ-Duplikat-Panel konnte nicht gelöscht werden"
+            );
+        }
     }
 }
 
@@ -5537,17 +5625,23 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
             .unwrap_or(false)
     }
 
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 
-    async fn post_text(&self, channel_id: u64, content: &str) {
+    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -5867,10 +5961,17 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        self.adapter
+        match self
+            .adapter
             .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
             .await
-            .is_ok()
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Coaching-DM nicht zugestellt");
+                false
+            }
+        }
     }
 
     async fn add_role(
@@ -6291,10 +6392,17 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
     async fn send_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_community::retention::LOG_CHANNEL_ID,
+                "Retention-Log konnte nicht gesendet werden"
+            );
+        }
     }
 }
 
