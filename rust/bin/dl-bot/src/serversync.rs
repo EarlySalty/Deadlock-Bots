@@ -12805,6 +12805,102 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
     }
 
     #[tokio::test]
+    async fn service_support_balken_laeuft_auf_den_alten_drei_nachrichten_weiter() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_support_repo(repo.path());
+        let standard = FixedFundingSource::standard_funding();
+        for (index, message_id) in ["9301", "9302", "9303"].into_iter().enumerate() {
+            set_serversync_kv(
+                db.pool(),
+                &support_publish::support_message_id_key(index),
+                message_id,
+            )
+            .await;
+        }
+        for (key, value) in [
+            (support_publish::SUPPORT_PAYLOAD_FORMAT_KEY, "3".to_string()),
+            (
+                support_publish::SUPPORT_PAYLOAD_HASH_KEY,
+                "old-hash".to_string(),
+            ),
+            (support_publish::SUPPORT_FUNDING_LIVE_KEY, standard.to_kv()),
+            (
+                support_publish::SUPPORT_PANEL_OPTIONS_KEY,
+                FixedFundingSource::standard_options()
+                    .to_kv()
+                    .expect("options"),
+            ),
+        ] {
+            set_serversync_kv(db.pool(), key, &value).await;
+        }
+        let card = |component: Value| {
+            vec![
+                json!({"type": 17, "id": support_publish::SUPPORT_COMPONENT_ID_PAY_CONTAINER, "components": [component]}),
+            ]
+        };
+        let published = [
+            (9301, json!({"type": 10, "content": "Intro"})),
+            (9302, json!({"type": 10, "content": "Vorteile"})),
+            (
+                9303,
+                json!({"type": 10, "id": support_publish::SUPPORT_COMPONENT_ID_FUNDING, "content": "**Monatsziel:** alt"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(message_id, component)| {
+            fake_discord_message(
+                message_id,
+                42,
+                support_publish::SUPPORT_COMPONENTS_V2_FLAG,
+                card(component),
+                Vec::new(),
+            )
+        })
+        .collect();
+        let fake = spawn_fake_discord(42, published, Vec::new()).await;
+        let source = Arc::new(FixedFundingSource::standard());
+        let service = ServerSyncService::new_for_test_with_funding(
+            db.pool().clone(),
+            fake.base_url.clone(),
+            repo.path().to_path_buf(),
+            source.clone(),
+        );
+        let higher = support_publish::SupportFunding {
+            raised_cents: 7_000,
+            goal_cents: standard.goal_cents,
+        };
+        source.set(Ok(higher), FixedFundingSource::standard_options());
+
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Updated
+        );
+
+        let patches = fake
+            .state
+            .patch_bodies
+            .lock()
+            .expect("patch bodies")
+            .clone();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].0, 9303);
+        assert!(patches[0]
+            .1
+            .to_string()
+            .contains(&support_publish::format_euro(higher.raised_cents)));
+        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
+        assert_eq!(
+            get_serversync_kv(db.pool(), support_publish::SUPPORT_PAYLOAD_HASH_KEY)
+                .await
+                .as_deref(),
+            Some("old-hash")
+        );
+    }
+
+    #[tokio::test]
     async fn service_support_neues_banner_stoppt_den_balken_nicht_und_wird_nicht_veroeffentlicht() {
         let db = dl_central_db::testing::test_pool()
             .await
