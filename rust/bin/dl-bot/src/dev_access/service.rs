@@ -19,6 +19,7 @@ const STEP_ROLE: &str = "discord_role";
 const STEP_DM: &str = "dm_links";
 const GITHUB_PREFIX: &str = "github:";
 const TAILSCALE_PREFIX: &str = "tailscale:";
+const CLOSED: &str = "closed";
 const EPHEMERAL_FLAG: u64 = 1 << 6;
 const STALE_RUN: Duration = Duration::from_secs(15 * 60);
 const RECOVERY_EVERY: Duration = Duration::from_secs(60);
@@ -646,15 +647,16 @@ impl DevAccess {
             return ephemeral("Dafür fehlen dir die Rechte.");
         }
         if verb == "no" {
-            return match self.store.cancel(id, interaction.user_id).await {
+            return match self.cancelled(id, interaction.user_id).await {
                 Ok(true) => {
                     self.edit_prompt(&request, "Dev-Rechte-Anfrage abgebrochen.", false)
                         .await;
                     ephemeral("Abgebrochen.")
                 }
                 Ok(false) => ephemeral("Die Anfrage läuft schon oder ist bereits erledigt."),
-                Err(_) => {
-                    ephemeral("Abbrechen ging gerade nicht. Versuch es bitte gleich noch einmal.")
+                Err(err) => {
+                    tracing::warn!(%err, request_id = id, "dev_access_cancel_unconfirmed");
+                    ephemeral("Gerade ist unklar, ob die Anfrage abgebrochen wurde. Klick bitte gleich noch einmal auf „Abbrechen“.")
                 }
             };
         }
@@ -698,6 +700,11 @@ impl DevAccess {
             }
         }
         self.process(&claimed).await
+    }
+
+    async fn cancelled(&self, id: i64, clicker: u64) -> Result<bool, String> {
+        Ok(self.store.cancel(id, clicker).await?
+            || (self.store.get(id).await?).is_some_and(|request| request.cancelled))
     }
 
     async fn process(&self, request: &Request) -> BridgeReply {
@@ -992,6 +999,7 @@ impl DevAccess {
         self.hold(request).await?;
         let invite = match tailscale.create_invite(&device).await {
             Ok(invite) => invite,
+            Err(err @ ApiError::InviteUnknown) => return Ok(settled(key, &err.german())),
             Err(err) => return Ok(api_failure(key, "", &err)),
         };
         if self
@@ -1413,6 +1421,7 @@ async fn resolve_login(
 
 fn reusable(action: Action, step: &StepRecord) -> bool {
     match action {
+        Action::Grant if step.external_id.as_deref() == Some(CLOSED) => true,
         Action::Grant => step.state == StepState::Ok && !step.key.starts_with(TAILSCALE_PREFIX),
         Action::Revoke => {
             step.state == StepState::Ok
@@ -1492,6 +1501,12 @@ fn dm_failure(target: u64, err: DiscordError) -> StepRecord {
         DiscordError::Temporary => {
             failed("Discord ist gerade nicht erreichbar, bitte erneut versuchen.")
         }
+        DiscordError::Unknown => record(
+            STEP_DM,
+            StepState::Failed,
+            None,
+            &format!("unklar, ob die DM an <@{target}> angekommen ist. Frag die Person bitte, bevor du es erneut versuchst. Die Links poste ich nicht öffentlich."),
+        ),
     }
 }
 
@@ -1591,7 +1606,7 @@ fn manual(key: &str, detail: &str) -> StepRecord {
 }
 
 fn settled(key: &str, detail: &str) -> StepRecord {
-    record(key, StepState::Manual, Some("closed".to_owned()), detail)
+    record(key, StepState::Manual, Some(CLOSED.to_owned()), detail)
 }
 
 fn failed(key: &str, detail: &str) -> StepRecord {

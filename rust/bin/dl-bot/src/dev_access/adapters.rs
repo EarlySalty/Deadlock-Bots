@@ -54,6 +54,14 @@ fn transport_error(err: reqwest::Error) -> ApiError {
     ApiError::Failed("Dienst nicht erreichbar, bitte später erneut versuchen".into())
 }
 
+fn invite_error(err: reqwest::Error) -> ApiError {
+    if err.is_connect() {
+        return transport_error(err);
+    }
+    tracing::warn!(err = %err.without_url(), "dev_access_invite_outcome_unknown");
+    ApiError::InviteUnknown
+}
+
 fn body_error(err: reqwest::Error) -> ApiError {
     tracing::warn!(err = %err.without_url(), "dev_access_http_body_failed");
     ApiError::Failed("Antwort des Dienstes unlesbar, bitte später erneut versuchen".into())
@@ -374,15 +382,20 @@ impl TailscalePort for TailscaleHttp {
             .json(&json!([{ "multiUse": false, "allowExitNode": false }]))
             .send()
             .await
-            .map_err(transport_error)?;
-        if !response.status().is_success() {
+            .map_err(invite_error)?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+            tracing::warn!(%status, "dev_access_invite_outcome_unknown");
+            return Err(ApiError::InviteUnknown);
+        }
+        if !status.is_success() {
             return Err(status_error(&response));
         }
-        let body: Vec<TailscaleInviteBody> = response.json().await.map_err(body_error)?;
+        let body: Vec<TailscaleInviteBody> = response.json().await.map_err(invite_error)?;
         body.into_iter()
             .next()
             .map(TailscaleInvite::from)
-            .ok_or_else(|| ApiError::Failed("keine Einladung erhalten".into()))
+            .ok_or(ApiError::InviteUnknown)
     }
 
     async fn invite(&self, invite_id: &str) -> Result<Option<TailscaleInvite>, ApiError> {
@@ -500,6 +513,20 @@ fn logged(err: &serenity::Error, call: &str) -> DiscordError {
     discord_error(err)
 }
 
+fn dm_error(err: &serenity::Error) -> DiscordError {
+    use serenity::http::HttpError;
+    let error = logged(err, "send_dm");
+    match err {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if !matches!(response.status_code.as_u16(), 408 | 500..) =>
+        {
+            error
+        }
+        serenity::Error::Http(HttpError::Request(err)) if err.is_connect() => error,
+        _ => DiscordError::Unknown,
+    }
+}
+
 #[async_trait::async_trait]
 impl DiscordAccessPort for DiscordAccess {
     async fn member_roles(
@@ -566,7 +593,7 @@ impl DiscordAccessPort for DiscordAccess {
             .map_err(|err| match err {
                 DmError::OptedOut => DiscordError::DmOptedOut,
                 DmError::GateUnavailable(_) => DiscordError::Temporary,
-                DmError::Discord(err) => logged(&err, "send_dm"),
+                DmError::Discord(err) => dm_error(&err),
             })
     }
 

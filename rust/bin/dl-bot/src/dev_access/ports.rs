@@ -6,6 +6,7 @@ pub enum ApiError {
     NotFound,
     Refused(String),
     Failed(String),
+    InviteUnknown,
 }
 
 impl ApiError {
@@ -18,6 +19,9 @@ impl ApiError {
                 "nicht gefunden, bitte Namen und Rechte des Tokens prüfen".into()
             }
             Self::Refused(reason) | Self::Failed(reason) => reason.clone(),
+            Self::InviteUnknown => {
+                "unklar, ob die Einladung erstellt wurde, bitte in Tailscale prüfen, eine neue Einladung dort löschen und die Anfrage dann neu schreiben".into()
+            }
         }
     }
 }
@@ -58,6 +62,7 @@ pub enum DiscordError {
     DmOptedOut,
     Refused(u16),
     Temporary,
+    Unknown,
 }
 
 #[async_trait::async_trait]
@@ -175,6 +180,7 @@ pub struct Request {
     pub github_login: Option<String>,
     pub github_user_id: Option<u64>,
     pub claim: i64,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

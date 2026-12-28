@@ -52,10 +52,11 @@ fn request_from_row(row: &sqlx::postgres::PgRow) -> Result<Request, String> {
             .map_err(db)?
             .map(uid),
         claim: row.try_get("claim_seq").map_err(db)?,
+        cancelled: row.try_get("cancelled").map_err(db)?,
     })
 }
 
-const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login, github_user_id, claim_seq";
+const REQUEST_COLUMNS: &str = "id, action, guild_id, channel_id, prompt_message_id, requested_by, target_user_id, github_login, github_user_id, claim_seq, status = 'cancelled' AS cancelled";
 
 #[async_trait::async_trait]
 impl DevAccessStore for PgDevAccessStore {

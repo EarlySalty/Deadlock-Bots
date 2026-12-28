@@ -6,7 +6,7 @@ use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler, ModalField,
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use super::api::{ApiError, Preset, PugClient};
+use super::api::{ApiError, DecisionResult, Preset, PugClient, PugRequest};
 use super::render::{escape, mention, pick_page, player_ref, truncate};
 
 pub const PREFIX: &str = "pug:";
@@ -14,6 +14,9 @@ pub const COMMAND: &str = "pug anfragen";
 const FIELD_DATE: &str = "datum";
 const FIELD_TIME: &str = "uhrzeit";
 const FIELD_REASON: &str = "grund";
+const WRITE_UNKNOWN_MESSAGE: &str = "Die Turnierverwaltung hat nicht eindeutig geantwortet. Es ist unklar, ob das gespeichert wurde. Bitte schau erst im PUG-Kanal nach, bevor du es noch einmal versuchst.";
+const NOT_WRITTEN_MESSAGE: &str =
+    "Das hat gerade nicht geklappt. Es wurde nichts gespeichert. Bitte versuch es später noch einmal.";
 
 pub struct PugHandler {
     pub client: PugClient,
@@ -95,7 +98,7 @@ impl PugHandler {
                     ))
                 }
             }
-            Err(error) => failure("request", &error),
+            Err(error) => self.write_failure("request", &error),
         }
     }
 
@@ -116,25 +119,33 @@ impl PugHandler {
                 interaction.user_id,
                 &interaction.role_ids,
                 approve,
-                reason,
+                reason.clone(),
             )
             .await;
         match result {
-            Ok(_) => {
+            Ok(DecisionResult { request }) => {
                 self.wake.notify_one();
-                BridgeReply::ephemeral_text(if approve {
-                    "Freigegeben. Die Anmeldung erscheint gleich im Kanal."
-                } else {
-                    "Abgelehnt. Die Anfrage ist aktualisiert."
-                })
+                let text = decided_text(&request, interaction.user_id, approve, reason.as_deref());
+                BridgeReply::ephemeral_text(text)
             }
             Err(error) => {
                 if error.code == "already_decided" || error.code == "closed" {
                     self.wake.notify_one();
                 }
-                failure("decision", &error)
+                self.write_failure("decision", &error)
             }
         }
+    }
+
+    fn write_failure(&self, operation: &str, error: &ApiError) -> BridgeReply {
+        let mut reply = failure(operation, error);
+        if error.write_outcome_unknown() {
+            self.wake.notify_one();
+            reply.content = Some(WRITE_UNKNOWN_MESSAGE.to_string());
+        } else if error.category() != "business_rejection" {
+            reply.content = Some(NOT_WRITTEN_MESSAGE.to_string());
+        }
+        reply
     }
 
     async fn act(&self, interaction: &BridgeInteraction, action: &str, id: &str) -> BridgeReply {
@@ -152,7 +163,7 @@ impl PugHandler {
         self.wake.notify_one();
         match result {
             Ok(_) => BridgeReply::ephemeral_text(done),
-            Err(error) => failure("player_action", &error),
+            Err(error) => self.write_failure("player_action", &error),
         }
     }
 
@@ -218,9 +229,24 @@ impl PugHandler {
                 "{} Die Auswahl im Kanal wird gerade aktualisiert.",
                 error.user_message()
             )),
-            Err(error) => failure("pick", &error),
+            Err(error) => self.write_failure("pick", &error),
         }
     }
+}
+
+fn decided_text(request: &PugRequest, user_id: u64, approve: bool, reason: Option<&str>) -> String {
+    let own = request.decided_by.as_deref() == Some(user_id.to_string().as_str());
+    let reason_lost = reason.is_some() && request.decline_reason.as_deref() != reason;
+    let done = match (own && !reason_lost, approve) {
+        (true, true) => return "Freigegeben. Die Anmeldung erscheint gleich im Kanal.".to_string(),
+        (true, false) => return "Abgelehnt. Die Anfrage ist aktualisiert.".to_string(),
+        (false, true) => "freigegeben.",
+        (false, false) if reason_lost => "abgelehnt. Deine Begründung wurde nicht gespeichert.",
+        (false, false) => "abgelehnt.",
+    };
+    let actor = request.decided_by.as_deref().and_then(mention);
+    let actor = actor.unwrap_or_else(|| "jemand anderem".to_string());
+    format!("Diese Anfrage wurde schon von {actor} {done}")
 }
 
 fn browse_reply(content: String, components: Value, in_place: bool) -> BridgeReply {

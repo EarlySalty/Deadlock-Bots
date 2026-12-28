@@ -43,6 +43,7 @@ struct FakeDiscord {
     log: Log,
     roles: HashMap<u64, Vec<u64>>,
     dm_fails: bool,
+    dm_unknown: AtomicBool,
     role_error: Mutex<Option<DiscordError>>,
     bodies: Arc<Mutex<Vec<String>>>,
 }
@@ -70,7 +71,9 @@ impl DiscordAccessPort for FakeDiscord {
         if let Ok(mut bodies) = self.bodies.lock() {
             bodies.push(format!("DM:{text}"));
         }
-        if self.dm_fails {
+        if self.dm_unknown.load(Ordering::SeqCst) {
+            Err(DiscordError::Unknown)
+        } else if self.dm_fails {
             Err(DiscordError::DmClosed)
         } else {
             Ok(())
@@ -173,6 +176,7 @@ struct FakeTailscale {
     invites: Mutex<HashMap<String, TailscaleInvite>>,
     expiry: Result<Option<i64>, ApiError>,
     fail_device: Mutex<Option<String>>,
+    invite_unknown: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -198,6 +202,9 @@ impl TailscalePort for FakeTailscale {
         };
         if let Ok(mut invites) = self.invites.lock() {
             invites.insert(invite.id.clone(), invite.clone());
+        }
+        if self.invite_unknown.load(Ordering::SeqCst) {
+            return Err(ApiError::InviteUnknown);
         }
         Ok(invite)
     }
@@ -274,6 +281,7 @@ struct StoreState {
     reminders: Vec<String>,
     holds_left: Option<u32>,
     fail_writes: bool,
+    cancel_answer_lost: bool,
 }
 
 #[derive(Default)]
@@ -329,6 +337,7 @@ impl DevAccessStore for FakeStore {
                 github_login: new.github_login.clone(),
                 github_user_id: new.github_user_id,
                 claim: 0,
+                cancelled: false,
             };
             state.requests.insert(
                 state.next_id,
@@ -399,13 +408,22 @@ impl DevAccessStore for FakeStore {
         })
     }
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String> {
-        self.with(|state| match state.requests.get_mut(&id) {
-            Some(entry) if entry.request.requested_by == clicker && entry.status == "pending" => {
-                entry.status = "cancelled".into();
-                true
+        self.with(|state| {
+            let cancelled = match state.requests.get_mut(&id) {
+                Some(entry)
+                    if entry.request.requested_by == clicker && entry.status == "pending" =>
+                {
+                    entry.status = "cancelled".into();
+                    entry.request.cancelled = true;
+                    true
+                }
+                _ => false,
+            };
+            if std::mem::take(&mut state.cancel_answer_lost) {
+                return Err("Verbindung weg".to_owned());
             }
-            _ => false,
-        })
+            Ok(cancelled)
+        })?
     }
     async fn steps(&self, id: i64) -> Result<Vec<StepRecord>, String> {
         self.with(|state| state.steps.get(&id).cloned().unwrap_or_default())
@@ -568,6 +586,7 @@ fn discord_with(
             (TARGET, target_roles),
         ]),
         dm_fails,
+        dm_unknown: AtomicBool::new(false),
         role_error: Mutex::new(None),
         bodies: bodies.clone(),
     })
@@ -610,6 +629,7 @@ fn harness(answer: ExtractedIntent, dm_fails: bool) -> Harness {
         invites: Mutex::default(),
         expiry: Ok(None),
         fail_device: Mutex::new(None),
+        invite_unknown: AtomicBool::new(false),
     });
     let gate = Arc::new(FakeGate {
         log: log.clone(),
@@ -1055,6 +1075,81 @@ async fn failed_dm_keeps_links_out_of_channel() {
         .unwrap_or_default();
     assert!(channel_text.iter().all(|body| !body.contains(SECRET_URL)));
     assert!(!content.contains(SECRET_URL));
+}
+
+#[tokio::test]
+async fn an_unknown_invite_outcome_is_named_and_never_repeated() {
+    let h = harness(grant_intent(), false);
+    h.tailscale.invite_unknown.store(true, Ordering::SeqCst);
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = Some("uplink".into());
+    }
+    let id = open_grant(&h, OWNER).await;
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("unklar, ob die Einladung erstellt wurde"));
+    assert_eq!(calls(&h, "tailscale.create_invite").len(), 2);
+    assert_eq!(h.store.status(id), "partial");
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("unklar, ob die Einladung erstellt wurde"));
+    assert!(calls(&h, "tailscale.create_invite").is_empty());
+}
+
+#[tokio::test]
+async fn the_tailscale_client_separates_refused_from_unknown_invites() {
+    for (status, body, unknown) in [
+        (502, "", true),
+        (200, "kaputt", true),
+        (200, "[]", true),
+        (403, "", false),
+    ] {
+        let app = axum::Router::new().fallback(move || async move {
+            let status = axum::http::StatusCode::from_u16(status).expect("status");
+            (status, body)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tailscale mock");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = super::adapters::TailscaleHttp::new(
+            &base,
+            "-",
+            "fixture".into(),
+            Duration::from_secs(5),
+        )
+        .expect("client");
+        let outcome = client.create_invite("dev").await;
+        assert_eq!(outcome == Err(ApiError::InviteUnknown), unknown, "{status}");
+        assert!(outcome.is_err());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_dm_outcome_is_not_reported_as_unsent() {
+    let h = harness(grant_intent(), false);
+    h.discord.dm_unknown.store(true, Ordering::SeqCst);
+    let id = open_grant(&h, OWNER).await;
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("unklar, ob die DM"));
+    assert!(!reply.contains("ging nicht raus"));
+    assert!(!reply.contains(SECRET_URL));
+    assert_eq!(h.store.status(id), "partial");
+}
+
+#[tokio::test]
+async fn a_cancel_with_a_lost_answer_is_confirmed_on_the_next_click() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    let _ = h.store.with(|state| state.cancel_answer_lost = true);
+    let cancel = click(OWNER, vec![], &format!("devzugang:no:{id}"));
+    let reply = h.service.handle_click(&cancel).await;
+    assert!(reply.content.unwrap_or_default().contains("unklar"));
+    let reply = h.service.handle_click(&cancel).await;
+    assert_eq!(reply.content.as_deref(), Some("Abgebrochen."));
+    assert!(last_body(&h).contains("abgebrochen"));
 }
 
 #[tokio::test]
@@ -1664,6 +1759,7 @@ fn reminder(expiry: Result<Option<i64>, ApiError>) -> (Arc<TokenReminder>, Arc<F
         invites: Mutex::default(),
         expiry,
         fail_device: Mutex::new(None),
+        invite_unknown: AtomicBool::new(false),
     });
     let reminder = TokenReminder::new(
         config().reminder,
@@ -1849,6 +1945,10 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     let cancelled = store.create(&new_request(3)).await?;
     assert!(!store.cancel(cancelled, OWNER).await?);
     assert!(store.cancel(cancelled, MODERATOR).await?);
+    assert!(store
+        .get(cancelled)
+        .await?
+        .is_some_and(|request| request.cancelled));
     assert_eq!(store.claim(cancelled, MODERATOR).await?, Claim::Busy);
 
     let grant = Grant {

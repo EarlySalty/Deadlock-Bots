@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -6,6 +6,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use dl_ai::{GenerateRequest, TextGenerator};
+use dl_bridges::card_action::{ActionClaim, ActionGuardState};
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
     ModalField, ModalSpec,
@@ -22,7 +23,26 @@ const COMPONENTS_V2: u64 = 32_768;
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
+const WRITE_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob das gespeichert wurde. Bitte prüf die Karte, bevor du es noch einmal versuchst. Sie kann noch den alten Stand zeigen.";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFIX: &str = "turnier-proposal:";
+
+#[derive(Debug, PartialEq)]
+enum RequestFailure {
+    Rejected(String),
+    NotSent,
+    Unknown,
+}
+
+impl RequestFailure {
+    fn write_text(self) -> String {
+        match self {
+            Self::Rejected(detail) => detail,
+            Self::NotSent => INTERNAL_API_ERROR.to_string(),
+            Self::Unknown => WRITE_OUTCOME_UNKNOWN.to_string(),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct ProposalRejection {
@@ -139,11 +159,15 @@ impl TurnierClient {
     }
 
     async fn get(&self, proposal_id: i64) -> Result<ProposalEnvelope, String> {
-        self.request(self.http.get(format!(
+        self.send(self.http.get(format!(
             "{}/internal/turnier/v1/proposals/{proposal_id}",
             self.base_url
         )))
         .await
+        .map_err(|failure| match failure {
+            RequestFailure::Rejected(detail) => detail,
+            _ => INTERNAL_API_ERROR.to_string(),
+        })
     }
 
     async fn vote(
@@ -183,8 +207,8 @@ impl TurnierClient {
         proposal_id: i64,
         revised_id: i64,
         request: &ActivateRevisionRequest,
-    ) -> Result<ProposalEnvelope, String> {
-        self.request(
+    ) -> Result<ProposalEnvelope, RequestFailure> {
+        self.send(
             self.http
                 .post(format!(
                     "{}/internal/turnier/v1/proposals/{proposal_id}/revision/{revised_id}/activate",
@@ -260,34 +284,51 @@ impl TurnierClient {
     }
 
     async fn request(&self, request: reqwest::RequestBuilder) -> Result<ProposalEnvelope, String> {
+        let result = self.send(request).await;
+        result.map_err(RequestFailure::write_text)
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<ProposalEnvelope, RequestFailure> {
         if self.token.trim().is_empty() {
             tracing::warn!("Interne Turnier-API ohne Zugriffstoken");
-            return Err(INTERNAL_API_ERROR.to_string());
+            return Err(RequestFailure::NotSent);
         }
         let response = request
+            .timeout(REQUEST_TIMEOUT)
             .header(INTERNAL_TOKEN_HEADER, &self.token)
             .send()
             .await
             .map_err(|error| {
-                tracing::warn!(error = %error.without_url(), "Interne Turnier-API nicht erreichbar");
-                INTERNAL_API_ERROR.to_string()
+                let not_sent = error.is_connect();
+                tracing::warn!(error = %error.without_url(), not_sent, "Interne Turnier-API nicht erreichbar");
+                if not_sent {
+                    RequestFailure::NotSent
+                } else {
+                    RequestFailure::Unknown
+                }
             })?;
         let status = response.status();
         if !status.is_success() {
             tracing::warn!(%status, "Interne Turnier-API hat die Anfrage abgelehnt");
-            if status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED {
+            if !status.is_client_error() {
+                return Err(RequestFailure::Unknown);
+            }
+            if status != reqwest::StatusCode::UNAUTHORIZED {
                 if let Ok(rejection) = response.json::<ProposalRejection>().await {
                     let detail = rejection.detail.trim();
                     if !detail.is_empty() {
-                        return Err(short(detail, 300));
+                        return Err(RequestFailure::Rejected(short(detail, 300)));
                     }
                 }
             }
-            return Err(INTERNAL_API_ERROR.to_string());
+            return Err(RequestFailure::Rejected(INTERNAL_API_ERROR.to_string()));
         }
         response.json().await.map_err(|error| {
             tracing::warn!(error = %error.without_url(), "Antwort der internen Turnier-API unlesbar");
-            INTERNAL_API_ERROR.to_string()
+            RequestFailure::Unknown
         })
     }
 }
@@ -309,6 +350,7 @@ pub struct TurnierProposalService {
     generator: Option<Arc<dyn TextGenerator>>,
     model: String,
     revision_lock: tokio::sync::Mutex<()>,
+    drafts: Arc<ActionGuardState<i64, ()>>,
 }
 
 impl TurnierProposalService {
@@ -325,6 +367,7 @@ impl TurnierProposalService {
             generator,
             model,
             revision_lock: tokio::sync::Mutex::new(()),
+            drafts: ActionGuardState::new(),
         }
     }
 
@@ -396,6 +439,14 @@ impl TurnierProposalService {
             )
             .await
         {
+            match self.client.get(proposal_id).await {
+                Ok(current) if links_message(&current, message_id) => return Ok(message_id),
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::error!(%error, proposal_id, message_id, "Verknüpfung der Vorschlagskarte ist ungeklärt, Karte bleibt stehen");
+                    return Err(error);
+                }
+            }
             let cleanup = self
                 .adapter
                 .http
@@ -654,8 +705,11 @@ impl InteractionHandler for ProposalHandler {
                             went_live = envelope.went_live,
                             "Turniervorschlag-Aktion"
                         );
+                        let stored = approval_text(&envelope);
                         if let Err(error) = self.service.edit_proposal_message(&envelope).await {
-                            return BridgeReply::ephemeral_text(error);
+                            return BridgeReply::ephemeral_text(format!(
+                                "{stored} Die Karte zeigt noch den alten Stand, ein weiterer Klick auf den grünen Knopf versucht es erneut: {error}"
+                            ));
                         }
                         if needs_announcement(&envelope) {
                             let existing_draft =
@@ -670,6 +724,13 @@ impl InteractionHandler for ProposalHandler {
                             let planned = if existing_draft.is_some() {
                                 envelope.clone()
                             } else {
+                                let ActionClaim::Acquired(_guard) =
+                                    self.service.drafts.try_claim(envelope.proposal.id)
+                                else {
+                                    return BridgeReply::ephemeral_text(format!(
+                                        "{stored} Die Ankündigungsvorlage wird gerade schon erstellt."
+                                    ));
+                                };
                                 let draft = self.service.announcement_draft(&envelope).await;
                                 match self
                                     .service
@@ -688,12 +749,16 @@ impl InteractionHandler for ProposalHandler {
                                     .await
                                 {
                                     Ok(value) => value,
-                                    Err(error) => return BridgeReply::ephemeral_text(error),
+                                    Err(error) => {
+                                        return BridgeReply::ephemeral_text(format!(
+                                            "{stored} Die Ankündigungsvorlage ist nicht bestätigt: {error}"
+                                        ));
+                                    }
                                 }
                             };
                             if let Err(error) = self.service.edit_proposal_message(&planned).await {
                                 return BridgeReply::ephemeral_text(format!(
-                                    "Vorlage gespeichert, Karte konnte nicht aktualisiert werden: {error}"
+                                    "{stored} Vorlage gespeichert, die Karte ist nicht aktuell: {error}"
                                 ));
                             }
                             let Some(message_id) = planned.proposal.proposal_message_id.clone()
@@ -722,18 +787,20 @@ impl InteractionHandler for ProposalHandler {
                                 Ok(marked) => marked,
                                 Err(error) => {
                                     return BridgeReply::ephemeral_text(format!(
-                                        "Vorlage steht in der Karte, Status konnte nicht gespeichert werden: {error}"
+                                        "{stored} Vorlage steht in der Karte, ihr Status ist nicht bestätigt: {error}"
                                     ));
                                 }
                             };
                             if let Err(error) = self.service.edit_proposal_message(&marked).await {
-                                return BridgeReply::ephemeral_text(error);
+                                return BridgeReply::ephemeral_text(format!(
+                                    "{stored} Vorlage gespeichert, die Karte ist nicht aktuell: {error}"
+                                ));
                             }
                         }
-                        BridgeReply::ephemeral_text(if envelope.went_live {
-                            "Zweite Freigabe gespeichert; Turnier angelegt und interne Vorlage erstellt."
+                        BridgeReply::ephemeral_text(if is_live(&envelope) {
+                            format!("{stored} Die Ankündigungsvorlage steht in der Karte.")
                         } else {
-                            "Freigabe gespeichert."
+                            stored.to_string()
                         })
                     }
                     Err(error) => BridgeReply::ephemeral_text(error),
@@ -764,11 +831,16 @@ impl InteractionHandler for ProposalHandler {
                             approvals = envelope.approvals,
                             "Turniervorschlag-Aktion"
                         );
+                        let stored = if is_live(&envelope) {
+                            "Das Turnier ist schon angelegt, dein Einwand wurde nicht gespeichert."
+                        } else {
+                            "N und Grund wurden gespeichert."
+                        };
                         match self.service.edit_proposal_message(&envelope).await {
-                            Ok(()) => {
-                                BridgeReply::ephemeral_text("N und Grund wurden gespeichert.")
-                            }
-                            Err(error) => BridgeReply::ephemeral_text(error),
+                            Ok(()) => BridgeReply::ephemeral_text(stored),
+                            Err(error) => BridgeReply::ephemeral_text(format!(
+                                "{stored} Nur die Karte zeigt noch den alten Stand: {error}"
+                            )),
                         }
                     }
                     Err(error) => BridgeReply::ephemeral_text(error),
@@ -789,6 +861,11 @@ impl InteractionHandler for ProposalHandler {
                 let active_proposal_id = current.proposal.id;
                 let channel_id = current.proposal.channel_id.clone();
                 let message_id = current.proposal.proposal_message_id.clone();
+                let Some((channel_id, message_id)) = channel_id.zip(message_id) else {
+                    return BridgeReply::ephemeral_text(
+                        "Die Vorschlagskarte ist nicht gespeichert, deshalb wurde nichts geändert.",
+                    );
+                };
                 let config = match self.service.plan_config(&current, Some(&feedback)).await {
                     Ok(value) => value,
                     Err(error) => return BridgeReply::ephemeral_text(error),
@@ -816,11 +893,6 @@ impl InteractionHandler for ProposalHandler {
                             verdict = "revised",
                             "Turniervorschlag-Aktion"
                         );
-                        let Some((channel_id, message_id)) = channel_id.zip(message_id) else {
-                            return BridgeReply::ephemeral_text(
-                                "Die ursprüngliche Vorschlagskarte ist nicht gespeichert.",
-                            );
-                        };
                         let activated = self
                             .service
                             .client
@@ -844,9 +916,13 @@ impl InteractionHandler for ProposalHandler {
                             Ok(value) => value,
                             Err(error) => match self.service.client.get(active_proposal_id).await {
                                 Ok(value) if value.proposal.id == envelope.proposal.id => value,
+                                Err(_) if error == RequestFailure::Unknown => {
+                                    return BridgeReply::ephemeral_text(error.write_text());
+                                }
                                 _ => {
                                     return BridgeReply::ephemeral_text(format!(
-                                        "Neue Version konnte nicht aktiviert werden: {error}"
+                                        "Die neue Version ist nicht aktiv: {}",
+                                        error.write_text()
                                     ));
                                 }
                             },
@@ -951,9 +1027,24 @@ fn option_text(interaction: &BridgeInteraction, key: &str) -> String {
         .to_string()
 }
 
+fn links_message(envelope: &ProposalEnvelope, message_id: u64) -> bool {
+    envelope.proposal.proposal_message_id.as_deref() == Some(message_id.to_string().as_str())
+}
+
+fn is_live(envelope: &ProposalEnvelope) -> bool {
+    envelope.proposal.tournament_id.is_some() || envelope.tournament_id.is_some()
+}
+
 fn needs_announcement(envelope: &ProposalEnvelope) -> bool {
-    (envelope.proposal.tournament_id.is_some() || envelope.tournament_id.is_some())
-        && !envelope.announcement_posted
+    is_live(envelope) && !envelope.announcement_posted
+}
+
+fn approval_text(envelope: &ProposalEnvelope) -> &'static str {
+    match (envelope.went_live, is_live(envelope)) {
+        (true, _) => "Zweite Freigabe gespeichert und Turnier angelegt.",
+        (false, true) => "Das Turnier ist schon angelegt.",
+        (false, false) => "Freigabe gespeichert.",
+    }
 }
 
 fn modal(custom_id: String, title: &str, field_id: &str, label: &str) -> BridgeReply {
@@ -1204,6 +1295,108 @@ mod tests {
             Some(INTERNAL_API_ERROR)
         );
         server.abort();
+    }
+
+    async fn answer_all(status: StatusCode, body: String) -> ProposalHandler {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("local test listener");
+        let address = listener.local_addr().expect("local test address");
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move { (status, body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        handler_for(format!("http://{address}"))
+    }
+
+    fn handler_for(base_url: String) -> ProposalHandler {
+        let service = TurnierProposalService::from_env(
+            DiscordAdapter::new("unused"),
+            None,
+            dl_ai::DEFAULT_OPENAI_MODEL.to_string(),
+            |key| match key {
+                "TURNIER_INTERNAL_API_BASE_URL" => Some(base_url.clone()),
+                "TURNIER_INTERNAL_API_TOKEN" => Some("test-token".to_string()),
+                _ => None,
+            },
+        );
+        ProposalHandler {
+            service: Arc::new(service),
+        }
+    }
+
+    fn proposal_answer(tournament_id: Option<i64>) -> String {
+        json!({
+            "proposal": {"id": 42, "config_json": config().to_string(), "tournament_id": tournament_id},
+            "approvals": 1,
+            "required_approvals": 2,
+            "tournament_id": tournament_id,
+        })
+        .to_string()
+    }
+
+    async fn click(handler: &ProposalHandler, action: &str) -> String {
+        let text = json!("Passt zeitlich nicht");
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("{PREFIX}{action}:42"),
+                user_id: 7,
+                role_ids: vec![MOD_ROLE_ID],
+                options: [("reason", text.clone()), ("feedback", text)]
+                    .map(|(key, value)| (key.to_string(), value))
+                    .into(),
+                ..BridgeInteraction::default()
+            })
+            .await;
+        reply.content.unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn write_failures_separate_unknown_from_not_stored() {
+        let broken = answer_all(StatusCode::BAD_GATEWAY, String::new()).await;
+        let unreadable = answer_all(StatusCode::OK, "kein json".to_string()).await;
+        for handler in [&broken, &unreadable] {
+            assert_eq!(click(handler, "y").await, WRITE_OUTCOME_UNKNOWN);
+            assert_eq!(click(handler, "n-modal").await, WRITE_OUTCOME_UNKNOWN);
+            assert_eq!(
+                handler.service.client.get(42).await.err().as_deref(),
+                Some(INTERNAL_API_ERROR)
+            );
+        }
+        let refused = handler_for("http://127.0.0.1:1".to_string());
+        assert_eq!(click(&refused, "y").await, INTERNAL_API_ERROR);
+        let detail = json!({"detail": "Vorschlag ist nicht mehr abstimmbar"}).to_string();
+        let rejected = answer_all(StatusCode::CONFLICT, detail).await;
+        assert_eq!(
+            click(&rejected, "y").await,
+            "Vorschlag ist nicht mehr abstimmbar"
+        );
+    }
+
+    #[tokio::test]
+    async fn vote_replies_name_what_was_stored_when_the_card_edit_fails() {
+        let open = answer_all(StatusCode::OK, proposal_answer(None)).await;
+        assert!(click(&open, "y").await.starts_with("Freigabe gespeichert."));
+        assert!(click(&open, "n-modal")
+            .await
+            .starts_with("N und Grund wurden gespeichert."));
+        let live = answer_all(StatusCode::OK, proposal_answer(Some(7))).await;
+        assert!(click(&live, "y")
+            .await
+            .starts_with("Das Turnier ist schon angelegt."));
+        assert!(click(&live, "n-modal")
+            .await
+            .contains("dein Einwand wurde nicht gespeichert"));
+    }
+
+    #[tokio::test]
+    async fn change_without_a_stored_card_stops_before_the_ai_plan() {
+        let handler = answer_all(StatusCode::OK, proposal_answer(None)).await;
+        assert_eq!(
+            click(&handler, "change-modal").await,
+            "Die Vorschlagskarte ist nicht gespeichert, deshalb wurde nichts geändert."
+        );
     }
 
     #[test]
