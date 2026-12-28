@@ -1993,10 +1993,14 @@ async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
                 "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false,
                 "mute": false,
+                "flags": 0,
                 "permissions": "8"
             },
             "token": "tok-dev",
-            "version": 1
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
         }))
         .expect("component interaction")
     };

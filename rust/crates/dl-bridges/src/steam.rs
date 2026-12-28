@@ -1827,10 +1827,14 @@ mod tests {
                 "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false,
                 "mute": false,
+                "flags": 0,
                 "permissions": "8"
             },
             "token": "tok-steam",
-            "version": 1
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
         }))
         .expect("component interaction")
     }
@@ -1859,10 +1863,14 @@ mod tests {
                 "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false,
                 "mute": false,
+                "flags": 0,
                 "permissions": "8"
             },
             "token": "tok-steam-modal",
-            "version": 1
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
         }))
         .expect("modal interaction")
     }
@@ -1886,10 +1894,14 @@ mod tests {
                 "joined_at": "2026-01-01T00:00:00Z",
                 "deaf": false,
                 "mute": false,
+                "flags": 0,
                 "permissions": "8"
             },
             "token": "tok-steam-cmd",
-            "version": 1
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
         }))
         .expect("command interaction")
     }

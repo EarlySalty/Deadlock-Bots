@@ -12732,10 +12732,14 @@ mod tests {
                     "joined_at": "2026-01-01T00:00:00Z",
                     "deaf": false,
                     "mute": false,
+                    "flags": 0,
                     "permissions": permissions
                 },
                 "token": "tok-aimod",
-                "version": 1
+                "version": 1,
+                "locale": "de",
+                "entitlements": [],
+                "attachment_size_limit": 8388608
             }))
             .expect("component interaction")
         };
