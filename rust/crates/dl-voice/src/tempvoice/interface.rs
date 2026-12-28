@@ -51,6 +51,8 @@ const TV_RANK_GATE_FAILED: &str =
     "Das Rang-Gate konnte gerade nicht umgestellt werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_DISABLED: &str =
     "Das Rang-Gate ist zurzeit abgeschaltet. An deiner Lane hat sich nichts geändert.";
+const TV_RANK_PREF_DISABLED: &str =
+    "Einen Mindest-Rang gibt es zurzeit nicht, in deinen Sprachkanal kommen alle Ränge.";
 const TV_SAVE_FAILED: &str =
     "Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
@@ -1100,9 +1102,11 @@ impl PanelHandler {
         }
     }
 
-    fn prefs_text(default: Option<&DefaultPresetRecord>, is_dm: bool) -> String {
-        // In der DM steht statt „Default löschen" der Fertig-Button, deshalb
-        // gehört dort auch dazu, was er auslöst.
+    fn prefs_text(
+        default: Option<&DefaultPresetRecord>,
+        is_dm: bool,
+        rank_gate_enabled: bool,
+    ) -> String {
         let footer = match (is_dm, default.is_some()) {
             (true, true) => {
                 "\n\n-# Gespeichert. Sitzt du gerade in deiner Lane, läuft sie ab sofort so."
@@ -1111,28 +1115,36 @@ impl PanelHandler {
             (false, _) => "",
         };
         match default {
-            Some(default) => format!(
-                "## ⚙️ Voreinstellungen\n**Modus:** {}\n**Name:** {}\n**Limit:** {}\n**Rang:** {}{footer}",
-                prefs_mode_label(&default.mode),
-                default.base_name,
-                default.limit,
-                if default.min_rank == "unknown" {
-                    "noch keiner gesetzt".to_string()
-                } else {
-                    default.min_rank.clone()
-                }
-            ),
+            Some(default) => {
+                let rank_line = match (rank_gate_enabled, default.min_rank.as_str()) {
+                    (false, _) => String::new(),
+                    (true, "unknown") => "\n**Rang:** noch keiner gesetzt".to_string(),
+                    (true, rank) => format!("\n**Rang:** {rank}"),
+                };
+                format!(
+                    "## ⚙️ Voreinstellungen\n**Modus:** {}\n**Name:** {}\n**Limit:** {}{rank_line}{footer}",
+                    prefs_mode_label(&default.mode),
+                    default.base_name,
+                    default.limit,
+                )
+            }
             None => {
                 format!("## ⚙️ Voreinstellungen\n_Noch kein Standard gesetzt, wähle unten einen Modus._{footer}")
             }
         }
     }
 
-    fn prefs_components(has_default: bool, can_apply_lane: bool, is_dm: bool) -> Value {
-        // In der DM ersetzt „Fertig" das „Default löschen": dort geht es ums
-        // Einrichten, nicht ums Aufräumen. Gespeichert ist die Moduswahl schon
-        // beim Klick, Fertig ist der sichtbare Abschluss.
-        let (mode_row, second_row) = if is_dm {
+    fn prefs_components(
+        has_default: bool,
+        can_apply_lane: bool,
+        is_dm: bool,
+        rank_gate_enabled: bool,
+    ) -> Value {
+        let mut edit_buttons = vec![button("Name+Limit ändern", 2, "tv_prefs_name_limit")];
+        if rank_gate_enabled {
+            edit_buttons.push(button("Rang ändern", 2, "tv_prefs_rank"));
+        }
+        let (mode_row, final_button) = if is_dm {
             (
                 action_row(vec![
                     emoji_button(
@@ -1157,17 +1169,13 @@ impl PanelHandler {
                         "1522518262708174928",
                     ),
                 ]),
-                action_row(vec![
-                    button("Name+Limit ändern", 2, "tv_prefs_name_limit"),
-                    button("Rang ändern", 2, "tv_prefs_rank"),
-                    emoji_button(
-                        "Fertig",
-                        3,
-                        "router_dm_done",
-                        "dl_crown",
-                        "1522518265421631538",
-                    ),
-                ]),
+                emoji_button(
+                    "Fertig",
+                    3,
+                    "router_dm_done",
+                    "dl_crown",
+                    "1522518265421631538",
+                ),
             )
         } else {
             (
@@ -1176,14 +1184,11 @@ impl PanelHandler {
                     button("Ranked", 3, "tv_prefs_mode_ranked"),
                     button("Street Brawl", 2, "tv_prefs_mode_street_brawl"),
                 ]),
-                action_row(vec![
-                    button("Name+Limit ändern", 2, "tv_prefs_name_limit"),
-                    button("Rang ändern", 2, "tv_prefs_rank"),
-                    button("Default löschen", 4, "tv_prefs_delete"),
-                ]),
+                button("Default löschen", 4, "tv_prefs_delete"),
             )
         };
-        let mut rows = vec![mode_row, second_row];
+        edit_buttons.push(final_button);
+        let mut rows = vec![mode_row, action_row(edit_buttons)];
         if has_default && can_apply_lane {
             rows.push(action_row(vec![button(
                 "Auf aktuelle Lane anwenden",
@@ -1192,6 +1197,14 @@ impl PanelHandler {
             )]));
         }
         json!(rows)
+    }
+
+    async fn lane_takes_min_rank(&self, lane: u64) -> bool {
+        let Some((_, category_id)) = self.engine.lane_snapshot(lane).await else {
+            return false;
+        };
+        self.engine.config.minrank_categories.contains(&category_id)
+            && !self.engine.is_min_rank_blocked(lane).await
     }
 
     async fn prefs_open_reply(&self, interaction: &BridgeInteraction) -> BridgeReply {
@@ -1203,10 +1216,16 @@ impl PanelHandler {
             .ok()
             .flatten();
         let can_apply_lane = self.owned_lane_of(interaction).await.is_ok();
+        let is_dm = interaction.guild_id == 0;
         Self::prefs_reply(
-            Self::prefs_text(default.as_ref(), interaction.guild_id == 0),
-            Self::prefs_components(default.is_some(), can_apply_lane, interaction.guild_id == 0),
-            interaction.guild_id == 0,
+            Self::prefs_text(default.as_ref(), is_dm, self.rank_gate_enabled),
+            Self::prefs_components(
+                default.is_some(),
+                can_apply_lane,
+                is_dm,
+                self.rank_gate_enabled,
+            ),
+            is_dm,
         )
     }
 
@@ -1289,6 +1308,9 @@ impl InteractionHandler for PanelHandler {
             }
             custom_id if !self.rank_gate_enabled && custom_id.starts_with("tv_rank_gate") => {
                 BridgeReply::ephemeral_text(TV_RANK_GATE_DISABLED)
+            }
+            custom_id if !self.rank_gate_enabled && custom_id.starts_with("tv_prefs_rank") => {
+                BridgeReply::ephemeral_text(TV_RANK_PREF_DISABLED)
             }
             "tv_rank_gate" => {
                 let lane = match self.ranked_owned_lane_of(&interaction).await {
@@ -1577,11 +1599,12 @@ impl InteractionHandler for PanelHandler {
                 {
                     Ok(Some(default)) => default,
                     Ok(None) => {
+                        let is_dm = interaction.guild_id == 0;
                         return Self::prefs_reply(
-                            Self::prefs_text(None, interaction.guild_id == 0),
-                            Self::prefs_components(false, false, interaction.guild_id == 0),
-                            interaction.guild_id == 0,
-                        )
+                            Self::prefs_text(None, is_dm, self.rank_gate_enabled),
+                            Self::prefs_components(false, false, is_dm, self.rank_gate_enabled),
+                            is_dm,
+                        );
                     }
                     Err(err) => {
                         tracing::warn!(%err, user_id = interaction.user_id, "TempVoice: Standard-Preset konnte nicht geladen werden");
@@ -1623,7 +1646,7 @@ impl InteractionHandler for PanelHandler {
                         "Name und Limit konnten gerade nicht auf deine Lane übertragen werden. Versuch es bitte gleich nochmal.",
                     );
                 }
-                if default.min_rank != "unknown" {
+                if default.min_rank != "unknown" && self.lane_takes_min_rank(lane).await {
                     if let Err(err) = self
                         .engine
                         .set_min_rank(interaction.guild_id, lane, &default.min_rank)
@@ -1972,7 +1995,14 @@ impl InteractionHandler for PanelHandler {
 
             // ── Presets ───────────────────────────────────────────────
             "tv_presets" => BridgeReply {
-                content: Some(crate::lfg_panel::LFG_PRESETS_SUBMENU_TEXT.to_string()),
+                content: Some(
+                    if self.rank_gate_enabled {
+                        crate::lfg_panel::LFG_PRESETS_SUBMENU_TEXT
+                    } else {
+                        crate::lfg_panel::LFG_PRESETS_SUBMENU_TEXT_WITHOUT_RANK
+                    }
+                    .to_string(),
+                ),
                 components: Some(json!([{ "type": 1, "components": [
                     button(crate::lfg_panel::LFG_PRESETS_BTN_SAVE, 3, "tv_preset_save"),
                     button(crate::lfg_panel::LFG_PRESETS_BTN_LOAD, 1, "tv_preset_load"),
@@ -2137,9 +2167,7 @@ impl InteractionHandler for PanelHandler {
                         "Das Preset konnte gerade nicht vollständig geladen werden. Versuch es bitte gleich nochmal.",
                     );
                 }
-                if engine.config.minrank_categories.contains(&category_id)
-                    && !engine.is_min_rank_blocked(lane).await
-                {
+                if self.lane_takes_min_rank(lane).await {
                     if let Err(err) = engine
                         .set_min_rank(interaction.guild_id, lane, &min_rank)
                         .await
@@ -2728,8 +2756,7 @@ mod tests {
 
     #[test]
     fn prefs_components_dm_behaelt_fertig_statt_loeschen() {
-        // Fertig bleibt der sichtbare Abschluss, gespeichert ist da laengst.
-        let dm = serde_json::to_string(&PanelHandler::prefs_components(true, false, true))
+        let dm = serde_json::to_string(&PanelHandler::prefs_components(true, false, true, false))
             .expect("json");
         assert!(
             dm.contains("router_dm_done"),
@@ -2741,9 +2768,9 @@ mod tests {
         );
         assert!(dm.contains("tv_prefs_mode_casual"));
         assert!(dm.contains("tv_prefs_name_limit"));
-        // Guild-Panel unverändert: Default löschen, kein Fertig.
-        let guild = serde_json::to_string(&PanelHandler::prefs_components(true, false, false))
-            .expect("json");
+        let guild =
+            serde_json::to_string(&PanelHandler::prefs_components(true, false, false, false))
+                .expect("json");
         assert!(guild.contains("tv_prefs_delete"));
         assert!(!guild.contains("router_dm_done"));
     }
@@ -3924,6 +3951,126 @@ mod tests {
         }
         assert!(handler.pending_rank_gate.lock().await.is_empty());
         assert!(!handler.engine.rank_gate_active(4242).await);
+    }
+
+    #[tokio::test]
+    async fn abgeschaltetes_rang_gate_bietet_keinen_rang_an() {
+        let (_db, mut handler) = panel_handler_for_test().await;
+        handler.rank_gate_enabled = false;
+        for custom_id in ["tv_prefs_rank", "tv_prefs_rank_main", "tv_prefs_rank_sub"] {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: custom_id.to_string(),
+                    guild_id: 1,
+                    user_id: 42,
+                    values: vec!["archon".to_string()],
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert!(reply.ephemeral);
+            assert_eq!(reply.content.as_deref(), Some(TV_RANK_PREF_DISABLED));
+        }
+        assert!(handler.pending_default_rank.lock().await.is_empty());
+        assert!(handler
+            .engine
+            .store
+            .get_default_preset(42)
+            .await
+            .expect("default query")
+            .is_none());
+
+        handler
+            .engine
+            .store
+            .save_default_preset(DefaultPresetRecord {
+                user_id: 42,
+                mode: "casual".to_string(),
+                base_name: "Team Lane".to_string(),
+                limit: 3,
+                min_rank: "archon 2".to_string(),
+            })
+            .await
+            .expect("default");
+        for guild_id in [0, 1] {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: "tv_prefs_open".to_string(),
+                    guild_id,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert!(!reply_prefs_text(&reply).contains("Rang"));
+            assert!(!reply_custom_ids(&reply).contains(&"tv_prefs_rank".to_string()));
+        }
+
+        let presets = handler
+            .handle(BridgeInteraction {
+                custom_id: "tv_presets".to_string(),
+                guild_id: 1,
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            presets.content.as_deref(),
+            Some(crate::lfg_panel::LFG_PRESETS_SUBMENU_TEXT_WITHOUT_RANK)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemerkter_rang_bricht_das_anwenden_nicht_ab() {
+        let (_db, mut handler) = panel_handler_for_test().await;
+        handler
+            .engine
+            .store
+            .save_default_preset(DefaultPresetRecord {
+                user_id: 42,
+                mode: "casual".to_string(),
+                base_name: "Team Lane".to_string(),
+                limit: 3,
+                min_rank: "archon 2".to_string(),
+            })
+            .await
+            .expect("default");
+        handler
+            .engine
+            .store
+            .upsert_lane(LaneRecord {
+                channel_id: 4242,
+                guild_id: 1,
+                owner_id: 42,
+                initial_owner_id: Some(42),
+                base_name: "Lane 1".to_string(),
+                category_id: 1289721245281292290,
+                source_staging_id: None,
+            })
+            .await
+            .expect("lane");
+        handler.engine.rehydrate().await;
+
+        for rank_gate_enabled in [false, true] {
+            handler.rank_gate_enabled = rank_gate_enabled;
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: "tv_prefs_apply_lane".to_string(),
+                    guild_id: 1,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            let text = reply_prefs_text(&reply);
+            assert!(text.contains("**Name:** Team Lane"), "{text}");
+            assert_eq!(text.contains("archon 2"), rank_gate_enabled);
+        }
+        let default = handler
+            .engine
+            .store
+            .get_default_preset(42)
+            .await
+            .expect("default query")
+            .expect("default preset");
+        assert_eq!(default.min_rank, "archon 2");
     }
 
     #[tokio::test]

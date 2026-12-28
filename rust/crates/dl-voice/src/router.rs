@@ -605,13 +605,18 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: 
     } else {
         ("", "")
     };
+    let (preset_limits, preset_saved) = if rank_gate_enabled {
+        ("Name, Limit (und Rang-Bereich)", "Name, Plätze und Rang")
+    } else {
+        ("Name und Limit", "Name und Plätze")
+    };
     let router_join_line = if lobby_fill_enabled {
         "Router-VC-Join: Meistens landest du in einer offenen Lane, die zu deinem Modus passt, sonst bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst."
     } else {
         "Router-VC-Join: Der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual)."
     };
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** Name, Limit (und Rang-Bereich) jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         ROUTER_PANEL_GUIDE_CREATE,
         router_join_line,
         ROUTER_PANEL_GUIDE_OWNER,
@@ -2276,6 +2281,10 @@ pub fn router_intro_dm_body(lane_id: Option<u64>) -> Value {
 }
 
 pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value {
+    router_intro_dm_body_with(placement, crate::tempvoice::RANK_GATE_ENABLED)
+}
+
+fn router_intro_dm_body_with(placement: IntroDmPlacement, rank_gate_enabled: bool) -> Value {
     let (headline, situation) = match placement {
         IntroDmPlacement::Created(_) => (
             dm_headline(ROUTER_EMOJI_CASUAL, "Deine Lane steht"),
@@ -2296,6 +2305,15 @@ pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value 
     };
     let closing = format!("Dein Preset kannst du jederzeit in <#{ROUTER_TEXT_CHANNEL_ID}> ändern.");
     let step_two = "### 2. Feinschliff, wenn du magst";
+    let mut preset_buttons = vec![
+        json!({ "type": 2, "style": 2, "label": "Name+Limit ändern", "custom_id": "tv_prefs_name_limit" }),
+    ];
+    if rank_gate_enabled {
+        preset_buttons.push(
+            json!({ "type": 2, "style": 2, "label": "Rang ändern", "custom_id": "tv_prefs_rank" }),
+        );
+    }
+    preset_buttons.push(json!({ "type": 2, "style": 3, "label": "Fertig", "custom_id": "router_dm_done", "emoji": { "name": "dl_crown", "id": "1522518265421631538" } }));
 
     json!({
         "flags": ROUTER_COMPONENTS_V2_FLAG,
@@ -2318,11 +2336,7 @@ pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value 
                 ]},
                 { "type": 14, "divider": false, "spacing": 2 },
                 { "type": 10, "content": step_two },
-                { "type": 1, "components": [
-                    { "type": 2, "style": 2, "label": "Name+Limit ändern", "custom_id": "tv_prefs_name_limit" },
-                    { "type": 2, "style": 2, "label": "Rang ändern", "custom_id": "tv_prefs_rank" },
-                    { "type": 2, "style": 3, "label": "Fertig", "custom_id": "router_dm_done", "emoji": { "name": "dl_crown", "id": "1522518265421631538" } }
-                ]},
+                { "type": 1, "components": preset_buttons },
                 { "type": 14, "divider": true, "spacing": 2 },
                 { "type": 10, "content": closing }
             ]
@@ -2645,22 +2659,31 @@ mod tests {
         let body = router_intro_dm_body(Some(4242));
         assert_eq!(body["flags"], json!(32768));
         let text = serde_json::to_string(&body).expect("json");
-        // Enthält die echten Voreinstellungen-Buttons + den Fertig-Button.
         assert!(text.contains("tv_prefs_mode_casual"));
         assert!(text.contains("tv_prefs_mode_ranked"));
         assert!(text.contains("tv_prefs_mode_street_brawl"));
         assert!(text.contains("tv_prefs_name_limit"));
-        assert!(text.contains("tv_prefs_rank"));
         assert!(
             text.contains("router_dm_done"),
             "Fertig bleibt der Abschluss"
         );
-        // Kernbotschaft: die Lane steht schon, der Standard fehlt noch.
         assert!(text.contains("Deine Lane steht"));
         assert!(text.contains("Was spielst du am liebsten"));
-        // Der Abschluss ist ein Satz mit Link aufs Panel, keine Feature-Liste.
         assert!(text.contains("Preset kannst du jederzeit in"));
         assert!(text.contains(&format!("<#{ROUTER_TEXT_CHANNEL_ID}>")));
+    }
+
+    #[test]
+    fn intro_dm_bietet_den_rang_nur_mit_rang_gate_an() {
+        for rank_gate_enabled in [false, true] {
+            let body =
+                router_intro_dm_body_with(IntroDmPlacement::Created(4242), rank_gate_enabled);
+            let text = serde_json::to_string(&body).expect("json");
+            assert_eq!(text.contains("tv_prefs_rank"), rank_gate_enabled);
+            assert_eq!(text.contains("Rang ändern"), rank_gate_enabled);
+            assert!(text.contains("tv_prefs_name_limit"));
+            assert!(text.contains("router_dm_done"));
+        }
     }
 
     #[test]
@@ -2890,11 +2913,10 @@ mod tests {
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled);
-            assert_eq!(
-                voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled)
-                    .contains("Rang-Gate"),
-                rank_gate_enabled
-            );
+            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+            for rank_promise in ["Rang-Gate", "Rang-Bereich", "Plätze und Rang"] {
+                assert_eq!(guide.contains(rank_promise), rank_gate_enabled, "{guide}");
+            }
             assert_eq!(reply.message_flags, Some(64 | ROUTER_COMPONENTS_V2_FLAG));
             assert_eq!(reply.attachments.len(), 1);
             assert_eq!(reply.attachments[0].filename, ROUTER_GUIDE_BANNER_FILENAME);
