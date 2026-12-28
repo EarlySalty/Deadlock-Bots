@@ -1121,7 +1121,6 @@ mod tests {
                 .as_str()
                 .expect("lfg text");
             assert!(lfg_text.contains("/555/555"));
-            // Message 2: Verwalten-Reihe ohne ⚙️ Voreinstellungen.
             let msg1_custom_ids =
                 collect_component_custom_ids(&target.messages[1].payload.components);
             assert!(!msg1_custom_ids.contains(&"tv_prefs_open".to_string()));

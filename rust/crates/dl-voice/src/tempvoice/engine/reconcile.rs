@@ -135,7 +135,12 @@ impl TempVoiceEngine {
             let managed = known_lanes.contains(&channel_id)
                 || category
                     .is_some_and(|category| self.config.tempvoice_categories.contains(&category));
-            if !managed || self.cleanup_excluded(channel_id) || lifted.contains(&channel_id) {
+            let rank_manager_anchor = *category == Some(crate::rank::MONITORED_CATEGORY_ID);
+            if !managed
+                || rank_manager_anchor
+                || self.cleanup_excluded(channel_id)
+                || lifted.contains(&channel_id)
+            {
                 continue;
             }
             match timeout(

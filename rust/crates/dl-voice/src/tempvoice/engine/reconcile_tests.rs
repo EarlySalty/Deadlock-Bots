@@ -383,12 +383,16 @@ async fn abgeschaltetes_rang_gate_oeffnet_gesperrte_lanes_genau_einmal() {
     let (_db, engine, port, staging) = setup().await;
     let guild_id = engine.config.guild_id_hint;
     seed_reconcile_lane(&engine, &port, 4242).await;
-    port.categories.lock().expect("lock").insert(5555, 1);
+    port.categories
+        .lock()
+        .expect("lock")
+        .extend([(5555, 1), (6666, crate::rank::MONITORED_CATEGORY_ID)]);
     port.names.lock().expect("lock").extend([
         (5555, "Fremd".to_string()),
+        (6666, "Phantom 3".to_string()),
         (staging, "Einstieg".to_string()),
     ]);
-    for channel_id in [4242, 5555, staging] {
+    for channel_id in [4242, 5555, 6666, staging] {
         engine
             .apply_rank_gate(guild_id, channel_id, 100, "archon", 3, 9)
             .await
@@ -411,5 +415,6 @@ async fn abgeschaltetes_rang_gate_oeffnet_gesperrte_lanes_genau_einmal() {
     assert!(batches[before].cleared.contains(&guild_id));
     assert!(!engine.rank_gate_active(4242).await);
     assert!(engine.rank_gate_active(5555).await);
+    assert!(engine.rank_gate_active(6666).await);
     assert!(engine.rank_gate_active(staging).await);
 }
