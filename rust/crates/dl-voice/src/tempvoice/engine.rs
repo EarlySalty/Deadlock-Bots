@@ -376,7 +376,10 @@ pub struct TempVoiceEngine {
     /// Serialisiert Panel-Moderation mit Owner-Wechseln derselben Engine.
     pub(super) moderation_operations: tokio::sync::Mutex<()>,
     state: tokio::sync::Mutex<EngineState>,
+    new_lanes: std::sync::OnceLock<NewLaneSender>,
 }
+
+type NewLaneSender = tokio::sync::mpsc::UnboundedSender<super::lane_panel::service::NewLane>;
 
 impl TempVoiceEngine {
     pub fn new(
@@ -409,7 +412,18 @@ impl TempVoiceEngine {
             voice_pair_operations,
             moderation_operations: tokio::sync::Mutex::new(()),
             state: tokio::sync::Mutex::new(EngineState::default()),
+            new_lanes: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(crate) fn announce_new_lanes_to(&self, sender: NewLaneSender) {
+        let _ = self.new_lanes.set(sender);
+    }
+
+    fn announce_new_lane(&self, guild_id: u64, lane_id: u64) {
+        if let Some(sender) = self.new_lanes.get() {
+            let _ = sender.send(super::lane_panel::service::NewLane { guild_id, lane_id });
+        }
     }
 
     pub async fn add_owner_ban(
@@ -1176,6 +1190,7 @@ impl TempVoiceEngine {
                 }
             }
         }
+        self.announce_new_lane(guild_id, lane_id);
         tracing::debug!(user_id, mode, category_id, lane_id, "Router: Lane erstellt");
         Ok(Some(lane_id))
     }
@@ -1316,6 +1331,7 @@ impl TempVoiceEngine {
             return Err(err);
         }
         self.apply_owner_settings(guild_id, lane_id, user_id).await;
+        self.announce_new_lane(guild_id, lane_id);
         tracing::info!(lane_id, user_id, staging_id, base = %base, "TempVoice: Lane erstellt");
         Ok(())
     }
@@ -2520,6 +2536,7 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     include!("engine/reconcile_tests.rs");
+    include!("lane_panel/engine_tests.rs");
 
     #[derive(Default)]
     struct MockPort {

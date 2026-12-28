@@ -7,6 +7,7 @@
 
 pub mod engine;
 pub mod interface;
+pub mod lane_panel;
 pub mod logic;
 pub mod store;
 
