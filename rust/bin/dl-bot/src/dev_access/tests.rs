@@ -1907,3 +1907,141 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     assert_eq!(left, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
+    use serde_json::json;
+
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_clone = calls.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let calls = calls_clone.clone();
+        async move {
+            let path = uri.path().to_string();
+            let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            calls
+                .lock()
+                .expect("calls lock")
+                .push((path.clone(), parsed));
+            if path.contains("/callback") {
+                (axum::http::StatusCode::NO_CONTENT, String::new())
+            } else {
+                (
+                    axum::http::StatusCode::OK,
+                    json!({
+                        "id": "9001",
+                        "channel_id": "42",
+                        "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                        "content": "",
+                        "timestamp": "2026-12-28T00:00:00Z",
+                        "tts": false,
+                        "mention_everyone": false,
+                        "mentions": [],
+                        "mention_roles": [],
+                        "attachments": [],
+                        "embeds": [],
+                        "pinned": false,
+                        "type": 0
+                    })
+                    .to_string(),
+                )
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind discord mock");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let adapter = dl_discord::DiscordAdapter::local_simulator(addr);
+    adapter
+        .http
+        .set_application_id(serenity::all::ApplicationId::new(1));
+    let mut router = dl_discord::InteractionRouter::new();
+    super::register(&mut router, None);
+    let router = Arc::new(router);
+
+    let make_click = |custom_id: &str| -> serenity::all::Interaction {
+        serde_json::from_value(json!({
+            "id": "3001",
+            "application_id": "1",
+            "type": 3,
+            "data": { "custom_id": custom_id, "component_type": 2 },
+            "guild_id": "7",
+            "channel_id": "42",
+            "message": {
+                "id": "888",
+                "channel_id": "42",
+                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                "content": "",
+                "timestamp": "2026-12-28T00:00:00Z",
+                "tts": false,
+                "mention_everyone": false,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            },
+            "member": {
+                "user": { "id": "42", "username": "admin", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "8"
+            },
+            "token": "tok-dev",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("component interaction")
+    };
+
+    dl_discord::dispatch::dispatch(&adapter, &router, &make_click("devzugang:ok:42")).await;
+    {
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].1["type"], 5);
+        assert_eq!(recorded[0].1["data"]["flags"], 64);
+        assert_eq!(
+            recorded[1].1["content"],
+            super::MSG_DEV_ACCESS_NOT_CONFIGURED
+        );
+        assert_eq!(recorded[1].1["flags"], 64);
+    }
+
+    calls.lock().expect("lock").clear();
+    dl_discord::dispatch::dispatch(&adapter, &router, &make_click("devzugang:no:42")).await;
+    {
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1["type"], 4);
+        assert_eq!(
+            recorded[0].1["data"]["content"],
+            super::MSG_DEV_ACCESS_NOT_CONFIGURED
+        );
+        assert_eq!(recorded[0].1["data"]["flags"], 64);
+    }
+
+    calls.lock().expect("lock").clear();
+    dl_discord::dispatch::dispatch(&adapter, &router, &make_click("devzugang:bogus")).await;
+    {
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].1["type"], 4);
+        assert_eq!(
+            recorded[0].1["data"]["content"],
+            "Dieser Knopf ist ungültig."
+        );
+    }
+
+    server.abort();
+}

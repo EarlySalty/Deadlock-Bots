@@ -19,8 +19,39 @@ use dl_discord::{
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::card_action::MSG_NOT_CONFIGURED;
-use crate::twitch::TwitchApiClient;
+use crate::card_action::{
+    sanitize_code_span, ActionClaim, ActionGuardState, MSG_CARD_UPDATE_FAILED, MSG_NOT_CONFIGURED,
+    MSG_UNAUTHORIZED,
+};
+use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
+
+const MSG_SLM_INVALID_BUTTON: &str = "Dieser Button ist ungültig. Es wurde nichts geändert.";
+const MSG_SLM_INVALID_PROPOSAL: &str = "Dieser Vorschlag ist ungültig. Es wurde nichts geändert.";
+const MSG_SLM_INVALID_MODAL: &str = "Dieses Formular ist ungültig. Es wurde nichts geändert.";
+const MSG_SLM_PROPOSAL_IN_FLIGHT: &str = "Dieser Vorschlag wird bereits bearbeitet.";
+const MSG_SLM_PROPOSAL_ALREADY_DONE: &str = "Dieser Vorschlag wurde bereits bearbeitet.";
+const MSG_SLM_MANUAL_IN_FLIGHT: &str = "Diese manuelle Verknüpfung läuft bereits.";
+const MSG_SLM_MANUAL_ALREADY_DONE: &str = "Dieser Streamer wurde bereits manuell verknüpft.";
+const MSG_SLM_MISSING_INPUT: &str =
+    "Bitte gib einen Discord-Namen oder eine numerische Discord-ID ein.";
+const MSG_SLM_MEMBERS_UNAVAILABLE: &str = "Die Mitgliederliste des Servers konnte gerade nicht geladen werden. Es wurde nichts geändert. Bitte versuch es gleich noch einmal.";
+const MSG_SLM_NOT_FOUND: &str =
+    "Dieser Streamer wurde im Twitch-Bot nicht gefunden. Es wurde nichts verknüpft.";
+const MSG_SLM_REJECTED: &str =
+    "Die Verknüpfung wurde vom Twitch-Bot abgelehnt. Es wurde nichts geändert.";
+const MSG_SLM_UNKNOWN: &str = "Ob die Verknüpfung geklappt hat, ist nicht bekannt. Der Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den Streamer im Dashboard, bevor du es noch einmal versuchst.";
+
+fn manual_guard_key(login_key: &str) -> String {
+    format!("manual:{login_key}")
+}
+
+#[derive(Debug, Clone)]
+struct MatcherCompleted {
+    channel_id: Option<u64>,
+    message_id: Option<u64>,
+    status: String,
+    color: u32,
+}
 
 pub const DEFAULT_NOTIFY_CHANNEL_ID: u64 = 1374364800817303632;
 pub const DEFAULT_STREAMER_ROLE_ID: u64 = 1313624729466441769;
@@ -208,8 +239,13 @@ pub trait GuildPort: Send + Sync {
 pub trait Notifier: Send + Sync {
     /// Embed (+ optionale Components) in den Ops-Kanal → (channel_id, message_id).
     async fn notify(&self, embed: Value, components: Option<Value>) -> Option<(u64, u64)>;
-    /// Review-Nachricht finalisieren (Status-Feld anhängen, Buttons entfernen).
-    async fn finalize_review(&self, channel_id: u64, message_id: u64, status: String, color: u32);
+    async fn finalize_review(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        status: String,
+        color: u32,
+    ) -> bool;
     /// Klartext-Antwort (für die !twitch_link_*-Kommandos).
     async fn send_text(&self, channel_id: u64, text: String);
 }
@@ -255,9 +291,22 @@ pub struct LinkState {
 
 impl LinkState {
     pub fn load(path: PathBuf) -> Self {
-        let (processed, pending, manual_pending) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => Some(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand nicht lesbar");
+                None
+            }
+        };
+        let (processed, pending, manual_pending) = raw
+            .and_then(|raw| match serde_json::from_str::<Value>(&raw) {
+                Ok(data) => Some(data),
+                Err(err) => {
+                    tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand ist kein gültiges JSON");
+                    None
+                }
+            })
             .map(|data| {
                 let get = |key: &str| {
                     data.get(key)
@@ -282,12 +331,15 @@ impl LinkState {
             "pending": self.pending,
             "manual_pending": self.manual_pending,
         });
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, payload.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        let result = self
+            .path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, payload.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(err) = result {
+            tracing::error!(%err, path = %self.path.display(), "Matcher: Stand konnte nicht gespeichert werden");
         }
     }
 
@@ -410,6 +462,7 @@ pub struct Matcher {
     pub scorer: Arc<dyn AiScorer>,
     pub state: tokio::sync::Mutex<LinkState>,
     scan_lock: tokio::sync::Mutex<()>,
+    action_guard: Arc<ActionGuardState<String, MatcherCompleted>>,
 }
 
 impl Matcher {
@@ -429,6 +482,7 @@ impl Matcher {
             scorer,
             state: tokio::sync::Mutex::new(state),
             scan_lock: tokio::sync::Mutex::new(()),
+            action_guard: ActionGuardState::new(),
         })
     }
 
@@ -662,23 +716,41 @@ impl Matcher {
     }
 
     async fn auto_link(&self, login: &str, member: &MemberLite, score: i64, reason: &str) -> bool {
-        if let Err(err) = self
+        match self
             .client
-            .link_discord_profile(login, member.user_id, member.display())
+            .link_discord_profile_checked(login, member.user_id, member.display())
             .await
         {
-            tracing::error!(%err, login, "Matcher: Auto-Link DB-Write fehlgeschlagen");
-            self.notifier
-                .notify(
-                    error_embed(&format!(
-                        "Auto-Link für **{login}** → <@{}> fehlgeschlagen: `{}`",
-                        member.user_id,
-                        err.to_string().chars().take(160).collect::<String>()
-                    )),
-                    None,
-                )
-                .await;
-            return false;
+            DiscordProfileLinkOutcome::Done => {}
+            outcome => {
+                tracing::error!(
+                    ?outcome,
+                    login,
+                    user_id = member.user_id,
+                    "Matcher: Auto-Link fehlgeschlagen"
+                );
+                let text = match outcome {
+                    DiscordProfileLinkOutcome::NotFound => format!(
+                        "Auto-Link für **{login}** → <@{}> nicht ausgeführt: Streamer im Twitch-Bot nicht gefunden.",
+                        member.user_id
+                    ),
+                    DiscordProfileLinkOutcome::Unauthorized => format!(
+                        "Auto-Link für **{login}** → <@{}> fehlgeschlagen: interne Anmeldung am Twitch-Bot abgelehnt.",
+                        member.user_id
+                    ),
+                    DiscordProfileLinkOutcome::Rejected { .. } => format!(
+                        "Auto-Link für **{login}** → <@{}> wurde vom Twitch-Bot abgelehnt.",
+                        member.user_id
+                    ),
+                    DiscordProfileLinkOutcome::Unknown { .. }
+                    | DiscordProfileLinkOutcome::Done => format!(
+                        "Auto-Link für **{login}** → <@{}>: Ausgang unbekannt (Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet). Bitte im Dashboard prüfen.",
+                        member.user_id
+                    ),
+                };
+                self.notifier.notify(error_embed(&text), None).await;
+                return false;
+            }
         }
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
         self.mark(
@@ -759,13 +831,54 @@ impl Matcher {
         state.pending.insert(token, Value::Object(record));
     }
 
-    /// Review-Button bestätigt/abgelehnt (slm:link:* / slm:reject:*).
+    async fn finalize_completed_card(&self, key: &str, completed: &MatcherCompleted) -> bool {
+        let Some((channel_id, message_id)) = completed.channel_id.zip(completed.message_id) else {
+            return true;
+        };
+        let ok = self
+            .notifier
+            .finalize_review(
+                channel_id,
+                message_id,
+                completed.status.clone(),
+                completed.color,
+            )
+            .await;
+        if ok {
+            self.action_guard
+                .mark_card_updated(&key.to_string(), Some(message_id));
+        }
+        ok
+    }
+
     pub async fn confirm_pending(
         &self,
         token: &str,
         approve: bool,
         moderator: &str,
     ) -> BridgeReply {
+        let token = token.trim();
+        if token.is_empty() {
+            return BridgeReply::ephemeral_text(MSG_SLM_INVALID_BUTTON);
+        }
+        let guard_key = format!("pending:{token}");
+        let mut guard = match self.action_guard.try_claim(guard_key.clone()) {
+            ActionClaim::Acquired(guard) => guard,
+            ActionClaim::AlreadyInFlight => {
+                return BridgeReply::ephemeral_text(MSG_SLM_PROPOSAL_IN_FLIGHT);
+            }
+            ActionClaim::AlreadyCompleted(done) => {
+                let mut text = MSG_SLM_PROPOSAL_ALREADY_DONE.to_string();
+                if done.needs_card_update(done.value.message_id)
+                    && !self.finalize_completed_card(&guard_key, &done.value).await
+                {
+                    text.push('\n');
+                    text.push_str(MSG_CARD_UPDATE_FAILED);
+                }
+                return BridgeReply::ephemeral_text(text);
+            }
+        };
+
         let record = {
             let state = self.state.lock().await;
             state.pending.get(token).cloned()
@@ -776,12 +889,24 @@ impl Matcher {
         let login = record
             .get("login")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(login) = login else {
+            return BridgeReply::ephemeral_text(MSG_SLM_INVALID_PROPOSAL);
+        };
         let channel_id = record.get("channel_id").and_then(Value::as_u64);
         let message_id = record.get("message_id").and_then(Value::as_u64);
 
         if !approve {
+            let status = format!("❌ Abgelehnt von {moderator} – **{login}**");
+            let completed = MatcherCompleted {
+                channel_id,
+                message_id,
+                status,
+                color: 0x95A5A6,
+            };
+            guard.mark_completed(completed.clone());
             {
                 let mut state = self.state.lock().await;
                 state.pending.remove(token);
@@ -795,40 +920,62 @@ impl Matcher {
                 );
                 state.save();
             }
-            if let (Some(channel_id), Some(message_id)) = (channel_id, message_id) {
-                self.notifier
-                    .finalize_review(
-                        channel_id,
-                        message_id,
-                        format!("❌ Abgelehnt von {moderator} – **{login}**"),
-                        0x95A5A6,
-                    )
-                    .await;
+            let mut text = format!("Abgelehnt: {login}");
+            if !self.finalize_completed_card(&guard_key, &completed).await {
+                text.push('\n');
+                text.push_str(MSG_CARD_UPDATE_FAILED);
             }
-            return BridgeReply::ephemeral_text(format!("Abgelehnt: {login}"));
+            return BridgeReply::ephemeral_text(text);
         }
 
-        let user_id = record
+        let Some(user_id) = record
             .get("discord_user_id")
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+            .filter(|id| *id > 0)
+        else {
+            return BridgeReply::ephemeral_text(MSG_SLM_INVALID_PROPOSAL);
+        };
         let display_name = record
             .get("discord_display_name")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if let Err(err) = self
+
+        match self
             .client
-            .link_discord_profile(&login, user_id, &display_name)
+            .link_discord_profile_checked(&login, user_id, &display_name)
             .await
         {
-            return BridgeReply::ephemeral_text(format!(
-                "DB-Write fehlgeschlagen: `{}`",
-                err.to_string().chars().take(160).collect::<String>()
-            ));
+            DiscordProfileLinkOutcome::Done => {}
+            DiscordProfileLinkOutcome::NotFound => {
+                tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Streamer im Twitch-Bot nicht gefunden");
+                return BridgeReply::ephemeral_text(MSG_SLM_NOT_FOUND);
+            }
+            DiscordProfileLinkOutcome::Unauthorized => {
+                tracing::error!(login = %login, user_id, result = "unauthorized", "Matcher: Twitch-API-Anmeldung abgelehnt");
+                return BridgeReply::ephemeral_text(MSG_UNAUTHORIZED);
+            }
+            DiscordProfileLinkOutcome::Rejected { status, detail } => {
+                tracing::warn!(login = %login, user_id, status, %detail, result = "rejected", "Matcher: Verknüpfung abgelehnt");
+                return BridgeReply::ephemeral_text(MSG_SLM_REJECTED);
+            }
+            DiscordProfileLinkOutcome::Unknown { detail } => {
+                tracing::warn!(login = %login, user_id, %detail, result = "unknown", "Matcher: Ausgang der Verknüpfung unbekannt");
+                return BridgeReply::ephemeral_text(MSG_SLM_UNKNOWN);
+            }
         }
+
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
+        let status =
+            format!("✅ Bestätigt von {moderator} – **{login}** → <@{user_id}>. {role_note}");
+        let completed = MatcherCompleted {
+            channel_id,
+            message_id,
+            status,
+            color: 0x2ECC71,
+        };
+        guard.mark_completed(completed.clone());
         {
             let mut state = self.state.lock().await;
             state.pending.remove(token);
@@ -842,19 +989,12 @@ impl Matcher {
             );
             state.save();
         }
-        if let (Some(channel_id), Some(message_id)) = (channel_id, message_id) {
-            self.notifier
-                .finalize_review(
-                    channel_id,
-                    message_id,
-                    format!(
-                        "✅ Bestätigt von {moderator} – **{login}** → <@{user_id}>. {role_note}"
-                    ),
-                    0x2ECC71,
-                )
-                .await;
+        let mut text = format!("Verknüpft: {login}");
+        if !self.finalize_completed_card(&guard_key, &completed).await {
+            text.push('\n');
+            text.push_str(MSG_CARD_UPDATE_FAILED);
         }
-        BridgeReply::ephemeral_text(format!("Verknüpft: {login}"))
+        BridgeReply::ephemeral_text(text)
     }
 
     async fn post_manual_link_prompt(self: &Arc<Self>, login: &str) {
@@ -871,6 +1011,8 @@ impl Matcher {
             "label": "Discord eingeben",
             "custom_id": format!("slm:manual:{login}"),
         }]}]);
+        self.action_guard
+            .forget_completed(&manual_guard_key(&login.to_lowercase()));
         let posted = self.notifier.notify(embed, Some(components)).await;
         let (channel_val, message_val) = match posted {
             Some((ch, msg)) => (json!(ch), json!(msg)),
@@ -883,7 +1025,6 @@ impl Matcher {
         );
     }
 
-    /// Modaleingabe verarbeiten: Member via Name oder ID suchen, Profil verknüpfen.
     pub async fn handle_manual_submit(
         self: &Arc<Self>,
         login: &str,
@@ -892,6 +1033,10 @@ impl Matcher {
         if !interaction.author_can_manage_roles {
             return BridgeReply::ephemeral_text("Nur Mods mit Rollen-Rechten.");
         }
+        let login = login.trim();
+        if login.is_empty() {
+            return BridgeReply::ephemeral_text(MSG_SLM_INVALID_MODAL);
+        }
         let value = interaction
             .options
             .get("discord_input")
@@ -899,10 +1044,32 @@ impl Matcher {
             .unwrap_or_default()
             .trim()
             .to_string();
+        if value.is_empty() {
+            return BridgeReply::ephemeral_text(MSG_SLM_MISSING_INPUT);
+        }
+
+        let login_key = login.to_lowercase();
+        let guard_key = manual_guard_key(&login_key);
+        let mut guard = match self.action_guard.try_claim(guard_key.clone()) {
+            ActionClaim::Acquired(guard) => guard,
+            ActionClaim::AlreadyInFlight => {
+                return BridgeReply::ephemeral_text(MSG_SLM_MANUAL_IN_FLIGHT);
+            }
+            ActionClaim::AlreadyCompleted(done) => {
+                let mut text = MSG_SLM_MANUAL_ALREADY_DONE.to_string();
+                if done.needs_card_update(done.value.message_id)
+                    && !self.finalize_completed_card(&guard_key, &done.value).await
+                {
+                    text.push('\n');
+                    text.push_str(MSG_CARD_UPDATE_FAILED);
+                }
+                return BridgeReply::ephemeral_text(text);
+            }
+        };
 
         let (channel_id, message_id) = {
             let state = self.state.lock().await;
-            let rec = state.manual_pending.get(&login.to_lowercase());
+            let rec = state.manual_pending.get(&login_key);
             (
                 rec.and_then(|r| r.get("channel_id"))
                     .and_then(Value::as_u64),
@@ -912,12 +1079,15 @@ impl Matcher {
         };
 
         let Some(members) = self.guild.members(self.config.guild_id).await else {
-            return BridgeReply::ephemeral_text("Guild nicht gefunden.");
+            return BridgeReply::ephemeral_text(MSG_SLM_MEMBERS_UNAVAILABLE);
         };
 
-        let member = if value.chars().all(|c| c.is_ascii_digit()) && !value.is_empty() {
-            let id: u64 = value.parse().unwrap_or(0);
-            members.iter().find(|m| m.user_id == id).cloned()
+        let member = if value.chars().all(|c| c.is_ascii_digit()) {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id > 0)
+                .and_then(|id| members.iter().find(|m| m.user_id == id).cloned())
         } else {
             let vl = value.to_lowercase();
             members
@@ -938,30 +1108,57 @@ impl Matcher {
         };
 
         let Some(member) = member else {
-            return BridgeReply::ephemeral_text(format!(
-                "Kein Member für `{value}` gefunden. Bitte numerische Discord-ID eingeben."
-            ));
+            let safe_value = sanitize_code_span(&value);
+            return BridgeReply::ephemeral_text(if safe_value.is_empty() {
+                "Kein Mitglied für diese Eingabe gefunden. Bitte gib eine numerische Discord-ID ein."
+                    .to_string()
+            } else {
+                format!(
+                    "Kein Mitglied für `{safe_value}` gefunden. Bitte gib eine numerische Discord-ID ein."
+                )
+            });
         };
 
         let display = member.display().to_string();
         let user_id = member.user_id;
 
-        if let Err(err) = self
+        match self
             .client
-            .link_discord_profile(login, user_id, &display)
+            .link_discord_profile_checked(login, user_id, &display)
             .await
         {
-            return BridgeReply::ephemeral_text(format!(
-                "DB-Write fehlgeschlagen: `{}`",
-                err.to_string().chars().take(160).collect::<String>()
-            ));
+            DiscordProfileLinkOutcome::Done => {}
+            DiscordProfileLinkOutcome::NotFound => {
+                tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Manueller Link nicht gefunden");
+                return BridgeReply::ephemeral_text(MSG_SLM_NOT_FOUND);
+            }
+            DiscordProfileLinkOutcome::Unauthorized => {
+                tracing::error!(login = %login, user_id, result = "unauthorized", "Matcher: Twitch-API-Anmeldung abgelehnt");
+                return BridgeReply::ephemeral_text(MSG_UNAUTHORIZED);
+            }
+            DiscordProfileLinkOutcome::Rejected { status, detail } => {
+                tracing::warn!(login = %login, user_id, status, %detail, result = "rejected", "Matcher: Manueller Link abgelehnt");
+                return BridgeReply::ephemeral_text(MSG_SLM_REJECTED);
+            }
+            DiscordProfileLinkOutcome::Unknown { detail } => {
+                tracing::warn!(login = %login, user_id, %detail, result = "unknown", "Matcher: Ausgang des manuellen Links unbekannt");
+                return BridgeReply::ephemeral_text(MSG_SLM_UNKNOWN);
+            }
         }
 
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
+        let moderator = format!("<@{}>", interaction.user_id);
+        let status = format!("Manuell verknüpft von {moderator} → <@{user_id}>. {role_note}");
+        let completed = MatcherCompleted {
+            channel_id,
+            message_id,
+            status,
+            color: 0x2ECC71,
+        };
+        guard.mark_completed(completed.clone());
         {
             let mut state = self.state.lock().await;
-            state.processed.remove(&login.to_lowercase());
-            let moderator = format!("<@{}>", interaction.user_id);
+            state.processed.remove(&login_key);
             state.mark(
                 login,
                 "linked",
@@ -970,28 +1167,16 @@ impl Matcher {
                     .cloned()
                     .unwrap_or_default(),
             );
-            state.manual_pending.remove(&login.to_lowercase());
+            state.manual_pending.remove(&login_key);
             state.save();
         }
 
-        if let (Some(channel_id), Some(message_id)) = (channel_id, message_id) {
-            let moderator = format!("<@{}>", interaction.user_id);
-            self.notifier
-                .finalize_review(
-                    channel_id,
-                    message_id,
-                    format!(
-                        "Manuell verknüpft von {} → <@{user_id}>. {role_note}",
-                        moderator
-                    ),
-                    0x2ECC71,
-                )
-                .await;
+        let mut text = format!("✅ **{login}** → <@{user_id}> verknüpft. {role_note}");
+        if !self.finalize_completed_card(&guard_key, &completed).await {
+            text.push('\n');
+            text.push_str(MSG_CARD_UPDATE_FAILED);
         }
-
-        BridgeReply::ephemeral_text(format!(
-            "✅ **{login}** → <@{user_id}> verknüpft. {role_note}"
-        ))
+        BridgeReply::ephemeral_text(text)
     }
 }
 
@@ -1081,7 +1266,9 @@ impl InteractionHandler for ReviewHandler {
             "link" => matcher.confirm_pending(token, true, &moderator).await,
             "reject" => matcher.confirm_pending(token, false, &moderator).await,
             "manual" => {
-                // token = login; Button öffnet Modal
+                if token.trim().is_empty() {
+                    return BridgeReply::ephemeral_text(MSG_SLM_INVALID_BUTTON);
+                }
                 BridgeReply {
                     modal: Some(ModalSpec {
                         custom_id: format!("slm:manual_submit:{token}"),
@@ -1372,8 +1559,9 @@ mod tests {
             _message_id: u64,
             _status: String,
             _color: u32,
-        ) {
+        ) -> bool {
             self.statuses.lock().expect("lock").push(_status);
+            true
         }
 
         async fn send_text(&self, _channel_id: u64, _text: String) {}
@@ -1562,5 +1750,545 @@ mod tests {
         assert!(reloaded.is_handled("other")); // pending zählt als handled
         assert!(!reloaded.is_handled("dritter"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[derive(Debug, Clone)]
+    struct DiscordCall {
+        path: String,
+        body: Value,
+    }
+
+    async fn mock_discord_api() -> (
+        Arc<dl_discord::DiscordAdapter>,
+        Arc<Mutex<Vec<DiscordCall>>>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let calls: Arc<Mutex<Vec<DiscordCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_clone = calls.clone();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_clone = notify.clone();
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls_clone.clone();
+                let notify = notify_clone.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    calls.lock().expect("calls lock").push(DiscordCall {
+                        path: path.clone(),
+                        body: parsed,
+                    });
+                    notify.notify_waiters();
+                    if path.contains("/callback") {
+                        (axum::http::StatusCode::NO_CONTENT, String::new())
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "id": "9001",
+                                "channel_id": "42",
+                                "author": {
+                                    "id": "1",
+                                    "username": "bot",
+                                    "discriminator": "0000"
+                                },
+                                "content": "",
+                                "timestamp": "2026-12-28T00:00:00Z",
+                                "tts": false,
+                                "mention_everyone": false,
+                                "mentions": [],
+                                "mention_roles": [],
+                                "attachments": [],
+                                "embeds": [],
+                                "pinned": false,
+                                "type": 0
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let adapter = dl_discord::DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        (adapter, calls, notify, server)
+    }
+
+    fn component_interaction(
+        custom_id: &str,
+        can_manage_roles: bool,
+    ) -> serenity::all::Interaction {
+        let permissions = if can_manage_roles { "268435456" } else { "0" };
+        serde_json::from_value(json!({
+            "id": "1010",
+            "application_id": "1",
+            "type": 3,
+            "data": { "custom_id": custom_id, "component_type": 2 },
+            "guild_id": "7",
+            "channel_id": "42",
+            "message": {
+                "id": "888",
+                "channel_id": "42",
+                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                "content": "",
+                "timestamp": "2026-12-28T00:00:00Z",
+                "tts": false,
+                "mention_everyone": false,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            },
+            "member": {
+                "user": { "id": "99", "username": "mod", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": permissions
+            },
+            "token": "tok-slm",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("component interaction")
+    }
+
+    fn modal_interaction(custom_id: &str, discord_input: &str) -> serenity::all::Interaction {
+        serde_json::from_value(json!({
+            "id": "1011",
+            "application_id": "1",
+            "type": 5,
+            "data": {
+                "custom_id": custom_id,
+                "components": [{
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": "discord_input",
+                        "value": discord_input
+                    }]
+                }]
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "member": {
+                "user": { "id": "99", "username": "mod", "discriminator": "0000" },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "268435456"
+            },
+            "token": "tok-slm-modal",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("modal interaction")
+    }
+
+    fn matcher_for_test(
+        url: String,
+        timeout: std::time::Duration,
+        members: Vec<MemberLite>,
+        notifier: Arc<dyn Notifier>,
+    ) -> (tempfile::TempDir, Arc<Matcher>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let matcher = Matcher::new(
+            MatcherConfig {
+                enabled: true,
+                notify_channel_id: DEFAULT_NOTIFY_CHANNEL_ID,
+                role_id: DEFAULT_STREAMER_ROLE_ID,
+                guild_id: DEFAULT_GUILD_ID,
+                auto_threshold: 90,
+                review_threshold: 70,
+                fuzzy_floor: 0.62,
+                max_ai_per_scan: 40,
+                scan_interval_hours: 6,
+                state_path: dir.path().join("state.json"),
+                ai_provider: "minimax".to_string(),
+            },
+            TwitchApiClient::new(url, "tok", timeout),
+            Arc::new(MockGuild { members }),
+            notifier,
+            Arc::new(NoAi),
+        );
+        (dir, matcher)
+    }
+
+    #[tokio::test]
+    async fn slm_manual_opens_modal_without_defer_through_dispatcher() {
+        let (adapter, calls, _notify, discord_server) = mock_discord_api().await;
+        let notifier = Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let (_dir, matcher) = matcher_for_test(
+            "http://127.0.0.1:9".to_string(),
+            std::time::Duration::from_secs(1),
+            Vec::new(),
+            notifier,
+        );
+        let mut router = InteractionRouter::new();
+        register(&mut router, Some(matcher));
+        let router = Arc::new(router);
+
+        dl_discord::dispatch::dispatch(
+            &adapter,
+            &router,
+            &component_interaction("slm:manual:dragskope", true),
+        )
+        .await;
+
+        let calls = calls.lock().expect("calls lock");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].path.contains("/callback"));
+        assert_eq!(calls[0].body["type"], 9);
+        assert_eq!(
+            calls[0].body["data"]["custom_id"],
+            "slm:manual_submit:dragskope"
+        );
+        discord_server.abort();
+    }
+
+    #[tokio::test]
+    async fn slm_link_defers_immediately_and_guards_concurrent_clicks_through_dispatcher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let release_twitch = Arc::new(tokio::sync::Notify::new());
+        let twitch_started = Arc::new(tokio::sync::Notify::new());
+        let twitch_hits = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/internal/twitch/v1/streamers/{login}/discord-profile",
+            axum::routing::post({
+                let release_twitch = release_twitch.clone();
+                let twitch_started = twitch_started.clone();
+                let twitch_hits = twitch_hits.clone();
+                move || {
+                    let release_twitch = release_twitch.clone();
+                    let twitch_started = twitch_started.clone();
+                    let twitch_hits = twitch_hits.clone();
+                    async move {
+                        twitch_hits.fetch_add(1, Ordering::SeqCst);
+                        twitch_started.notify_one();
+                        release_twitch.notified().await;
+                        axum::Json(
+                            json!({ "ok": true, "login": "dragskope", "message": "updated" }),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind twitch mock");
+        let twitch_addr = listener.local_addr().expect("addr");
+        let twitch_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (adapter, calls, discord_notify, discord_server) = mock_discord_api().await;
+        let notifier = Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let (_dir, matcher) = matcher_for_test(
+            format!("http://{twitch_addr}"),
+            std::time::Duration::from_secs(5),
+            Vec::new(),
+            notifier.clone(),
+        );
+        matcher.state.lock().await.pending.insert(
+            "tok1".to_string(),
+            json!({
+                "login": "dragskope",
+                "discord_user_id": "42",
+                "discord_display_name": "Drag",
+                "channel_id": 10,
+                "message_id": 20
+            }),
+        );
+        let mut router = InteractionRouter::new();
+        register(&mut router, Some(matcher));
+        let router = Arc::new(router);
+
+        let first = tokio::spawn({
+            let adapter = adapter.clone();
+            let router = router.clone();
+            async move {
+                dl_discord::dispatch::dispatch(
+                    &adapter,
+                    &router,
+                    &component_interaction("slm:link:tok1", true),
+                )
+                .await;
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let notified = discord_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !calls.lock().expect("lock").is_empty() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("immediate defer before twitch completes");
+
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded[0].body["type"], 5);
+            assert_eq!(recorded[0].body["data"]["flags"], 64);
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), twitch_started.notified())
+            .await
+            .expect("twitch post started");
+
+        dl_discord::dispatch::dispatch(
+            &adapter,
+            &router,
+            &component_interaction("slm:reject:tok1", true),
+        )
+        .await;
+
+        release_twitch.notify_one();
+        first.await.expect("first dispatch");
+
+        assert_eq!(twitch_hits.load(Ordering::SeqCst), 1);
+
+        {
+            let recorded = calls.lock().expect("lock");
+            let followups: Vec<&str> = recorded
+                .iter()
+                .filter(|call| call.path.contains("/webhooks/"))
+                .filter_map(|call| call.body["content"].as_str())
+                .collect();
+            assert!(
+                followups.contains(&MSG_SLM_PROPOSAL_IN_FLIGHT),
+                "{followups:?}"
+            );
+            assert!(followups.contains(&"Verknüpft: dragskope"), "{followups:?}");
+        }
+
+        dl_discord::dispatch::dispatch(
+            &adapter,
+            &router,
+            &component_interaction("slm:link:tok1", true),
+        )
+        .await;
+        assert_eq!(twitch_hits.load(Ordering::SeqCst), 1);
+
+        let recorded = calls.lock().expect("lock");
+        let last_content = recorded
+            .last()
+            .and_then(|c| c.body["content"].as_str())
+            .expect("last followup");
+        assert_eq!(last_content, MSG_SLM_PROPOSAL_ALREADY_DONE);
+
+        twitch_server.abort();
+        discord_server.abort();
+    }
+
+    #[tokio::test]
+    async fn slm_link_distinguishes_refused_certainly_not_done_and_unknown_without_raw_errors() {
+        for (status, body, expected) in [
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                r#"{"error":"raw secret sql not found"}"#.to_string(),
+                MSG_SLM_NOT_FOUND,
+            ),
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                r#"{"error":"bad token detail"}"#.to_string(),
+                MSG_UNAUTHORIZED,
+            ),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                r#"{"error":"raw validation stacktrace"}"#.to_string(),
+                MSG_SLM_REJECTED,
+            ),
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"pg deadlock raw"}"#.to_string(),
+                MSG_SLM_UNKNOWN,
+            ),
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "upstream unavailable".to_string(),
+                MSG_SLM_UNKNOWN,
+            ),
+            (
+                axum::http::StatusCode::OK,
+                "not-json".to_string(),
+                MSG_SLM_UNKNOWN,
+            ),
+        ] {
+            let app = axum::Router::new().route(
+                "/internal/twitch/v1/streamers/{login}/discord-profile",
+                axum::routing::post(move || {
+                    let body = body.clone();
+                    async move { (status, body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let notifier = Arc::new(MockNotifier {
+                embeds: Mutex::new(Vec::new()),
+                statuses: Mutex::new(Vec::new()),
+            });
+            let (_dir, matcher) = matcher_for_test(
+                format!("http://{addr}"),
+                std::time::Duration::from_secs(2),
+                Vec::new(),
+                notifier,
+            );
+            matcher.state.lock().await.pending.insert(
+                "tok".to_string(),
+                json!({
+                    "login": "dragskope",
+                    "discord_user_id": "42",
+                    "discord_display_name": "Drag"
+                }),
+            );
+
+            let reply = matcher.confirm_pending("tok", true, "<@99>").await;
+            let content = reply.content.expect("content");
+            assert_eq!(content, expected, "status={status}");
+            assert!(!content.contains("DB-Write"));
+            assert!(!content.contains("raw"));
+            assert!(matcher.state.lock().await.pending.contains_key("tok"));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn slm_manual_submit_defers_and_reports_timeout_as_unknown_through_dispatcher() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled twitch");
+        let addr = listener.local_addr().expect("addr");
+        let stalled_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let (adapter, calls, _notify, discord_server) = mock_discord_api().await;
+        let notifier = Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let (_dir, matcher) = matcher_for_test(
+            format!("http://{addr}"),
+            std::time::Duration::from_millis(120),
+            vec![MemberLite {
+                user_id: 42,
+                name: "drag".to_string(),
+                ..MemberLite::default()
+            }],
+            notifier,
+        );
+        let mut router = InteractionRouter::new();
+        register(&mut router, Some(matcher));
+        let router = Arc::new(router);
+
+        dl_discord::dispatch::dispatch(
+            &adapter,
+            &router,
+            &modal_interaction("slm:manual_submit:dragskope", "42"),
+        )
+        .await;
+
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].body["type"], 5);
+        assert_eq!(recorded[0].body["data"]["flags"], 64);
+        assert_eq!(recorded[1].body["content"], MSG_SLM_UNKNOWN);
+        assert_eq!(recorded[1].body["flags"], 64);
+
+        stalled_server.abort();
+        discord_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_manual_prompt_allows_linking_the_same_streamer_again() {
+        let app = axum::Router::new().route(
+            "/internal/twitch/v1/streamers/{login}/discord-profile",
+            axum::routing::post(|| async {
+                axum::Json(json!({ "ok": true, "login": "dragskope", "message": "updated" }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind twitch mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let notifier = Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let (_dir, matcher) = matcher_for_test(
+            format!("http://{addr}"),
+            std::time::Duration::from_secs(5),
+            vec![MemberLite {
+                user_id: 42,
+                name: "drag".to_string(),
+                ..MemberLite::default()
+            }],
+            notifier,
+        );
+        let submit = BridgeInteraction {
+            user_id: 7,
+            author_can_manage_roles: true,
+            options: std::collections::HashMap::from([("discord_input".to_string(), json!("42"))]),
+            ..BridgeInteraction::default()
+        };
+
+        let first = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(first.content.expect("first answer").contains("verknüpft."));
+        let repeated = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(repeated
+            .content
+            .expect("repeated answer")
+            .contains(MSG_SLM_MANUAL_ALREADY_DONE));
+
+        matcher.post_manual_link_prompt("DragSkope").await;
+        let again = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(!again
+            .content
+            .expect("answer after new prompt")
+            .contains(MSG_SLM_MANUAL_ALREADY_DONE));
+        server.abort();
     }
 }

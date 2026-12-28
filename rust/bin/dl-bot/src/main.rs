@@ -879,9 +879,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
     dl_bridges::steam::register_with_db(&mut router, steam_client.clone(), central_pool.clone());
-    router.on_command(
+    router.on_command_with_defer(
         "changelog post",
         changelog_command_spec(),
+        dl_discord::ImmediateDefer::Ephemeral,
         Arc::new(ChangelogPostCommand {
             state: changelog.clone(),
         }),
@@ -1349,9 +1350,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             budget: brain_privacy_budget,
         },
     );
-    if let Some(dev_access) = &dev_access {
-        router.on_prefix(dev_access::CUSTOM_ID_PREFIX, dev_access.clone());
-    }
+    dev_access::register(&mut router, dev_access.clone());
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1403,9 +1402,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
     };
     if let Some(handler) = &brain_handler {
-        router.on_command(
+        router.on_command_with_defer(
             "brain",
             modglue::brain_command_spec(handler.config.max_question_len),
+            dl_discord::ImmediateDefer::Public,
             handler.clone(),
         );
     }
@@ -1670,14 +1670,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     enforce: moderation_enforce,
                 },
             );
-            router.on_prefix(
-                "aimod:",
-                Arc::new(modglue::ReviewHandler::new(moderator.clone())),
-            );
             Some(moderator)
         }
         _ => None,
     };
+    modglue::register_aimod(&mut router, moderator.clone());
 
     let router = Arc::new(router);
     let command_sync_config = master::CommandSyncStartupConfig::from_lookup(operating_value);

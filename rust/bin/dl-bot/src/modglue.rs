@@ -3429,18 +3429,25 @@ impl AimodReviewActions for dl_moderation::ModerationSystem {
     }
 }
 
+pub const MSG_AIMOD_NOT_CONFIGURED: &str =
+    "Die KI-Moderation ist gerade nicht eingerichtet. Es wurde nichts geändert. Bitte melde das einem Admin.";
+
 pub struct ReviewHandler {
-    moderator: Arc<dyn AimodReviewActions>,
+    moderator: Option<Arc<dyn AimodReviewActions>>,
 }
 
 impl ReviewHandler {
-    pub fn new(moderator: Arc<dl_moderation::ModerationSystem>) -> Self {
-        Self { moderator }
+    pub fn new(moderator: Option<Arc<dl_moderation::ModerationSystem>>) -> Self {
+        Self {
+            moderator: moderator.map(|m| m as Arc<dyn AimodReviewActions>),
+        }
     }
 
     #[cfg(test)]
     fn with_actions(moderator: Arc<dyn AimodReviewActions>) -> Self {
-        Self { moderator }
+        Self {
+            moderator: Some(moderator),
+        }
     }
 
     fn outcome_reply(outcome: dl_moderation::ReviewOutcome) -> BridgeReply {
@@ -3453,6 +3460,13 @@ impl ReviewHandler {
             ReviewOutcome::Done(text) => BridgeReply::ephemeral_text(text),
         }
     }
+}
+
+pub fn register_aimod(
+    router: &mut dl_discord::InteractionRouter,
+    moderator: Option<Arc<dl_moderation::ModerationSystem>>,
+) {
+    router.on_prefix("aimod:", Arc::new(ReviewHandler::new(moderator)));
 }
 
 #[async_trait::async_trait]
@@ -3470,25 +3484,29 @@ impl InteractionHandler for ReviewHandler {
                 interaction.author_can_moderate_members
             }
             "ban" | "unban" => interaction.author_can_ban_members,
-            _ => true,
+            _ => return BridgeReply::ephemeral_text("Unbekannte Aktion."),
         };
         if !authorized {
             return BridgeReply::ephemeral_text("Dir fehlt die Berechtigung für diese Aktion.");
         }
+        let Some(moderator) = &self.moderator else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "not_configured",
+                "AI-Moderation-Klick ohne konfigurierten Moderator"
+            );
+            return BridgeReply::ephemeral_text(MSG_AIMOD_NOT_CONFIGURED);
+        };
         match action {
             "accept" => {
-                let outcome = self
-                    .moderator
-                    .accept_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.accept_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "ban" => {
-                let outcome = self.moderator.ban_case(case_id, interaction.user_id).await;
+                let outcome = moderator.ban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
-            // Button: Modal mit Pflicht-Grund öffnen (Original: DenyReasonModal,
-            // required, min 4 / max 500, mehrzeilig).
             "deny" => BridgeReply {
                 modal: Some(dl_discord::ModalSpec {
                     custom_id: format!("aimod:denysubmit:{case_id}"),
@@ -3506,7 +3524,6 @@ impl InteractionHandler for ReviewHandler {
                 }),
                 ..BridgeReply::default()
             },
-            // Modal-Submit: Grund speichern + Log posten.
             "denysubmit" => {
                 let reason = interaction
                     .options
@@ -3515,24 +3532,17 @@ impl InteractionHandler for ReviewHandler {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let outcome = self
-                    .moderator
+                let outcome = moderator
                     .deny_case(case_id, interaction.user_id, &reason)
                     .await;
                 Self::outcome_reply(outcome)
             }
             "untimeout" => {
-                let outcome = self
-                    .moderator
-                    .untimeout_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.untimeout_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "unban" => {
-                let outcome = self
-                    .moderator
-                    .unban_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.unban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             _ => BridgeReply::ephemeral_text("Unbekannte Aktion."),
@@ -12692,5 +12702,148 @@ mod tests {
         server.abort();
 
         assert_eq!(created, Ok(777));
+    }
+
+    #[tokio::test]
+    async fn unconfigured_aimod_replies_clearly_through_dispatcher() {
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_clone = calls.clone();
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls_clone.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    calls
+                        .lock()
+                        .expect("calls lock")
+                        .push((path.clone(), parsed));
+                    if path.contains("/callback") {
+                        (axum::http::StatusCode::NO_CONTENT, String::new())
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "id": "9001",
+                                "channel_id": "42",
+                                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                                "content": "",
+                                "timestamp": "2026-12-28T00:00:00Z",
+                                "tts": false,
+                                "mention_everyone": false,
+                                "mentions": [],
+                                "mention_roles": [],
+                                "attachments": [],
+                                "embeds": [],
+                                "pinned": false,
+                                "type": 0
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let mut router = dl_discord::InteractionRouter::new();
+        register_aimod(&mut router, None);
+        let router = Arc::new(router);
+
+        let make_click = |custom_id: &str, permissions: &str| -> serenity::all::Interaction {
+            serde_json::from_value(json!({
+                "id": "4001",
+                "application_id": "1",
+                "type": 3,
+                "data": { "custom_id": custom_id, "component_type": 2 },
+                "guild_id": "7",
+                "channel_id": "42",
+                "message": {
+                    "id": "888",
+                    "channel_id": "42",
+                    "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                    "content": "",
+                    "timestamp": "2026-12-28T00:00:00Z",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                },
+                "member": {
+                    "user": { "id": "42", "username": "mod", "discriminator": "0000" },
+                    "roles": [],
+                    "joined_at": "2026-01-01T00:00:00Z",
+                    "deaf": false,
+                    "mute": false,
+                    "flags": 0,
+                    "permissions": permissions
+                },
+                "token": "tok-aimod",
+                "version": 1,
+                "locale": "de",
+                "entitlements": [],
+                "attachment_size_limit": 8388608
+            }))
+            .expect("component interaction")
+        };
+
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].1["type"], 5);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+            assert_eq!(recorded[1].1["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[1].1["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:deny:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["type"], 4);
+            assert_eq!(recorded[0].1["data"]["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "0"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[1].1["content"],
+                "Dir fehlt die Berechtigung für diese Aktion."
+            );
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:unknown:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["data"]["content"], "Unbekannte Aktion.");
+        }
+
+        server.abort();
     }
 }
