@@ -322,7 +322,13 @@ pub fn spawn_watcher(
 struct WatcherState {
     baselined: bool,
     seen: HashSet<String>,
-    unsettled: HashMap<u64, String>,
+    unsettled: HashMap<u64, OpenLink>,
+}
+
+#[derive(Default)]
+struct OpenLink {
+    login: String,
+    maybe_linked: bool,
 }
 
 impl WatcherState {
@@ -350,12 +356,12 @@ impl WatcherState {
                 return;
             }
         };
-        pending.retain(|intent| !self.unsettled.contains_key(&intent.discord_id));
+        self.drop_expired(&pending);
         for login in logins {
             if self.seen.contains(&login) {
                 continue;
             }
-            let Some(discord_id) = correlate(&login, &pending, FUZZY_FLOOR) else {
+            let Some(discord_id) = self.pick_intent(&login, &pending) else {
                 self.seen.insert(login);
                 continue;
             };
@@ -376,18 +382,62 @@ impl WatcherState {
         }
     }
 
+    fn pick_intent(&self, login: &str, pending: &[StreamerIntent]) -> Option<u64> {
+        let reserved = self
+            .unsettled
+            .iter()
+            .find(|(_, open)| open.login == login)
+            .map(|(discord_id, _)| *discord_id);
+        if reserved.is_some() {
+            return reserved;
+        }
+        let free: Vec<StreamerIntent> = pending
+            .iter()
+            .filter(|intent| !self.unsettled.contains_key(&intent.discord_id))
+            .cloned()
+            .collect();
+        correlate(login, &free, FUZZY_FLOOR)
+    }
+
+    fn drop_expired(&mut self, pending: &[StreamerIntent]) {
+        let seen = &mut self.seen;
+        self.unsettled.retain(|discord_id, open| {
+            let active = pending
+                .iter()
+                .any(|intent| intent.discord_id == *discord_id);
+            if !active {
+                seen.insert(open.login.clone());
+            }
+            active
+        });
+    }
+
     async fn settle_links(&mut self, intents: &StreamerIntents, logins: &[String]) {
-        for (discord_id, login) in std::mem::take(&mut self.unsettled) {
-            if !logins.contains(&login) {
-                self.record_link(intents, &login, discord_id).await;
+        let gone: Vec<u64> = self
+            .unsettled
+            .iter()
+            .filter(|(_, open)| !logins.contains(&open.login))
+            .map(|(discord_id, _)| *discord_id)
+            .collect();
+        for discord_id in gone {
+            if let Some(open) = self.unsettled.remove(&discord_id) {
+                if open.maybe_linked {
+                    self.record_link(intents, &open.login, discord_id).await;
+                }
             }
         }
+    }
+
+    fn reserve(&mut self, login: &str, discord_id: u64, maybe_linked: bool) {
+        let open = self.unsettled.entry(discord_id).or_default();
+        open.login = login.to_string();
+        open.maybe_linked |= maybe_linked;
     }
 
     async fn record_link(&mut self, intents: &StreamerIntents, login: &str, discord_id: u64) {
         if let Err(err) = intents.mark_linked(discord_id, login).await {
             tracing::warn!(%err, %login, discord_id, "Verknüpfte Streamer-Absicht nicht gespeichert");
-            self.unsettled.insert(discord_id, login.to_string());
+            self.reserve(login, discord_id, true);
         }
     }
 
@@ -401,26 +451,30 @@ impl WatcherState {
         match outcome {
             DiscordProfileLinkOutcome::Done => {
                 self.seen.insert(login.to_string());
+                self.unsettled.remove(&discord_id);
                 self.record_link(intents, login, discord_id).await;
                 tracing::info!(%login, discord_id, "Streamer-Absicht automatisch verknüpft");
                 true
             }
             DiscordProfileLinkOutcome::Unknown { detail } => {
                 tracing::warn!(%detail, %login, discord_id, "Ausgang der Streamer-Verknüpfung unbekannt");
-                self.unsettled.insert(discord_id, login.to_string());
+                self.reserve(login, discord_id, true);
                 true
             }
             DiscordProfileLinkOutcome::Unauthorized => {
                 tracing::warn!(%login, "Streamer-Verknüpfung nicht autorisiert");
+                self.reserve(login, discord_id, false);
                 true
             }
             DiscordProfileLinkOutcome::NotFound => {
                 tracing::warn!(%login, "Streamer für die Verknüpfung nicht gefunden");
+                self.unsettled.remove(&discord_id);
                 self.seen.insert(login.to_string());
                 false
             }
             DiscordProfileLinkOutcome::Rejected { status, detail } => {
                 tracing::warn!(status, %detail, %login, "Streamer-Verknüpfung abgelehnt");
+                self.unsettled.remove(&discord_id);
                 self.seen.insert(login.to_string());
                 false
             }
@@ -599,9 +653,24 @@ mod tests {
         };
         assert!(state.apply_outcome(&intents, "neu", 1, unknown).await);
         assert!(!state.seen.contains("neu"));
-        assert_eq!(state.unsettled.get(&1).map(String::as_str), Some("neu"));
-
         state.settle_links(&intents, &["neu".to_string()]).await;
+        let pending = [intent(1, "wwwwwwww"), intent(5, "vvvvvvvv")];
+        assert_eq!(state.pick_intent("neu", &pending), Some(1));
+        assert_eq!(state.pick_intent("neu", &pending[1..]), Some(1));
+        assert_eq!(state.pick_intent("anderer", &pending), Some(5));
+
+        state.drop_expired(&pending[1..]);
+        assert!(state.unsettled.is_empty());
+        assert!(state.seen.contains("neu"));
+
+        let unauthorized = DiscordProfileLinkOutcome::Unauthorized;
+        assert!(
+            state
+                .apply_outcome(&intents, "offen", 4, unauthorized)
+                .await
+        );
+        assert_eq!(state.pick_intent("offen", &pending[1..]), Some(4));
+        state.settle_links(&intents, &[]).await;
         assert!(state.unsettled.is_empty());
 
         assert!(

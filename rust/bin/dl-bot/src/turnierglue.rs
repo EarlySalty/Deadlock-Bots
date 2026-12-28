@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -223,8 +223,8 @@ impl TurnierClient {
         &self,
         proposal_id: i64,
         request: &RenderedRequest,
-    ) -> Result<ProposalEnvelope, String> {
-        self.request(
+    ) -> Result<ProposalEnvelope, RequestFailure> {
+        self.send(
             self.http
                 .post(format!(
                     "{}/internal/turnier/v1/proposals/{proposal_id}/rendered",
@@ -351,6 +351,12 @@ pub struct TurnierProposalService {
     model: String,
     revision_lock: tokio::sync::Mutex<()>,
     drafts: Arc<ActionGuardState<i64, ()>>,
+    unlinked_cards: tokio::sync::Mutex<HashMap<i64, PostedCard>>,
+}
+
+struct PostedCard {
+    message_id: u64,
+    config_json: String,
 }
 
 impl TurnierProposalService {
@@ -368,6 +374,7 @@ impl TurnierProposalService {
             model,
             revision_lock: tokio::sync::Mutex::new(()),
             drafts: ActionGuardState::new(),
+            unlinked_cards: tokio::sync::Mutex::default(),
         }
     }
 
@@ -382,7 +389,12 @@ impl TurnierProposalService {
             .as_deref()
             .and_then(|value| value.parse::<u64>().ok())
         {
+            self.unlinked_cards.lock().await.remove(&proposal_id);
             return Ok(message_id);
+        }
+        let unlinked = self.unlinked_cards.lock().await.remove(&proposal_id);
+        if let Some(card) = unlinked {
+            return self.link_card(proposal_id, channel_id, card).await;
         }
 
         let current: Value = parse_saved_plan(&proposal.proposal.config_json)?;
@@ -427,53 +439,67 @@ impl TurnierProposalService {
                 tracing::warn!(%error, channel_id, "Vorschlagskarte konnte nicht gesendet werden");
                 "Die Vorschlagskarte konnte nicht gesendet werden.".to_string()
             })?;
-        if let Err(error) = self
-            .client
-            .rendered(
+        let card = PostedCard {
+            message_id,
+            config_json: config.to_string(),
+        };
+        self.link_card(proposal_id, channel_id, card).await
+    }
+
+    async fn link_card(
+        &self,
+        proposal_id: i64,
+        channel_id: u64,
+        card: PostedCard,
+    ) -> Result<u64, String> {
+        let message_id = card.message_id;
+        let request = RenderedRequest {
+            config_json: card.config_json.clone(),
+            channel_id: channel_id.to_string(),
+            message_id: message_id.to_string(),
+        };
+        let Err(error) = self.client.rendered(proposal_id, &request).await else {
+            return Ok(message_id);
+        };
+        if error == RequestFailure::Unknown {
+            let current = self.client.get(proposal_id).await;
+            if current.is_ok_and(|current| links_message(&current, message_id)) {
+                return Ok(message_id);
+            }
+            tracing::error!(
                 proposal_id,
-                &RenderedRequest {
-                    config_json: config.to_string(),
-                    channel_id: channel_id.to_string(),
-                    message_id: message_id.to_string(),
-                },
+                message_id,
+                "Verknüpfung der Vorschlagskarte ist ungeklärt, Karte bleibt für den nächsten Versuch stehen"
+            );
+            self.unlinked_cards.lock().await.insert(proposal_id, card);
+            return Err(error.write_text());
+        }
+        let cleanup = self
+            .adapter
+            .http
+            .delete_message(
+                ChannelId::new(channel_id),
+                MessageId::new(message_id),
+                Some("Turniervorschlag konnte nicht persistiert werden"),
             )
-            .await
-        {
-            match self.client.get(proposal_id).await {
-                Ok(current) if links_message(&current, message_id) => return Ok(message_id),
-                Ok(_) => {}
-                Err(_) => {
-                    tracing::error!(%error, proposal_id, message_id, "Verknüpfung der Vorschlagskarte ist ungeklärt, Karte bleibt stehen");
-                    return Err(error);
-                }
-            }
-            let cleanup = self
-                .adapter
-                .http
-                .delete_message(
-                    ChannelId::new(channel_id),
-                    MessageId::new(message_id),
-                    Some("Turniervorschlag konnte nicht persistiert werden"),
-                )
-                .await;
-            if let Err(cleanup_error) = cleanup {
-                tracing::error!(
-                    proposal_id,
-                    channel_id,
-                    message_id,
-                    %error,
-                    cleanup_error = %cleanup_error,
-                    "Nicht persistierte Vorschlagskarte konnte nicht entfernt werden"
-                );
-            } else {
-                tracing::warn!(%error, proposal_id, "Vorschlagskarte konnte nicht verknüpft werden");
-            }
-            return Err(
-                "Die Vorschlagskarte konnte nicht mit dem Turnierplan verknüpft werden."
-                    .to_string(),
+            .await;
+        if let Err(cleanup_error) = cleanup {
+            tracing::error!(
+                proposal_id,
+                channel_id,
+                message_id,
+                ?error,
+                %cleanup_error,
+                "Nicht persistierte Vorschlagskarte konnte nicht entfernt werden"
+            );
+        } else {
+            tracing::warn!(
+                ?error,
+                proposal_id,
+                "Vorschlagskarte konnte nicht verknüpft werden"
             );
         }
-        Ok(message_id)
+        Err("Die Vorschlagskarte konnte nicht mit dem Turnierplan verknüpft werden.".to_string())
     }
 
     async fn plan_config(
@@ -916,7 +942,7 @@ impl InteractionHandler for ProposalHandler {
                             Ok(value) => value,
                             Err(error) => match self.service.client.get(active_proposal_id).await {
                                 Ok(value) if value.proposal.id == envelope.proposal.id => value,
-                                Err(_) if error == RequestFailure::Unknown => {
+                                _ if error == RequestFailure::Unknown => {
                                     return BridgeReply::ephemeral_text(error.write_text());
                                 }
                                 _ => {

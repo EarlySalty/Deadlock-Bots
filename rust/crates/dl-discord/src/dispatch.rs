@@ -33,8 +33,9 @@ const EPHEMERAL_FLAG: u64 = 64;
 const DEFER_THRESHOLD: Duration = Duration::from_secs(2);
 const DEFER_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn modal_immediate_defer(custom_id: &str) -> ImmediateDefer {
+fn modal_immediate_defer(custom_id: &str, in_dm: bool) -> ImmediateDefer {
     match component_immediate_defer(custom_id) {
+        _ if in_dm && custom_id == "tv_prefs_name_limit_modal" => ImmediateDefer::Public,
         ImmediateDefer::Update => ImmediateDefer::Ephemeral,
         other => other,
     }
@@ -245,7 +246,7 @@ async fn dispatch_modal(
         tracing::debug!(%custom_id, "Kein Handler für Modal");
         return;
     };
-    let immediate_defer = modal_immediate_defer(&custom_id);
+    let immediate_defer = modal_immediate_defer(&custom_id, modal.guild_id.is_none());
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
         for component in &row.components {
@@ -2091,8 +2092,16 @@ mod tests {
             );
         }
         assert_eq!(
-            modal_immediate_defer("tv_prefs_open"),
+            modal_immediate_defer("tv_prefs_open", false),
             ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            modal_immediate_defer("tv_prefs_name_limit_modal", false),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            modal_immediate_defer("tv_prefs_name_limit_modal", true),
+            ImmediateDefer::Public
         );
     }
 
