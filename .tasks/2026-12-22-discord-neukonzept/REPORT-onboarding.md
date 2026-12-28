@@ -33,7 +33,9 @@ No code reads prompt IDs, option IDs or prompt titles. Role readers, all unaffec
 
 ## Open points
 
-1. "Streams" and "Spielersuche" promise a ping nobody sends. Both roles are not mentionable and no sender was found in the local repos; only staff with "mention everyone" could ping them by hand. The approved wording was kept.
+1. "Streams" (role 1522384962207088773) and "Spielersuche" (role 1411798947936342097, "Spieler Suche Ping") promise a ping for which no sender was found. Both roles are not mentionable in the 2026-12-22 dump; only staff with "mention everyone" could ping them by hand. The approved wording was kept.
+   Searched for the two IDs and their constant names: this worktree, and the checked-out state of every git repository directly under `/home/nathanael/repos`. Searched for the name "Spieler Suche Ping" in the same places. No mention of either ID in the channel message dump `live/msgs.json`. Hits are only the onboarding code, `journeyglue.rs`, `dl-server-as-code/src/rules.rs` and tests.
+   Not searched: unchecked-out branches, database contents and database-held configuration, third-party bots, systemd and other host configuration, Discord message history beyond that dump.
 2. Discord may refuse a voice channel ("Sprachkanal erstellen", 1513468587195633674) as a guide action. Not checkable without a write. The apply would then fail as a whole; switch the step to sprachkanal-verwalten (1513468476365209670).
 3. The three former ping option IDs move into the interest prompt. Whether Discord keeps them is not verified; roles do not depend on it.
 
