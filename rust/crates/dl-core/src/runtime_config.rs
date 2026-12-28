@@ -988,6 +988,7 @@ impl BotConfig {
                 "VERBINDER_KRITIK" => Some(UseCase::VerbinderKritik),
                 "AI_ONBOARDING" => Some(UseCase::AiOnboarding),
                 "BRAIN_ANTWORT" => Some(UseCase::BrainAntwort),
+                "BRAIN_FOLLOWUP_ADDRESSEE" => Some(UseCase::BrainFollowupAddressee),
                 "COACHING_ANFRAGE" => Some(UseCase::CoachingAnfrage),
                 "MODERATION_TEXT" => Some(UseCase::ModerationText),
                 "MODERATION_VERIFY" => Some(UseCase::ModerationVerify),
@@ -1612,5 +1613,25 @@ mod supporter_bound_tests {
         assert!(parse("coaching_takeaway_reminder_enabled=true"));
         assert!(parse("coaching_takeaway_reminder_enabled=false"));
         assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));
+    }
+
+    #[test]
+    fn brain_followup_addressee_use_case_is_exposed_via_runtime_value() {
+        let config = BotConfig::parse(
+            "schema_version = 1\n[llm.use_cases.brain_followup_addressee]\nmax_output_tokens = 64\ntemperature = 0.0\nrequest_timeout_seconds = 5\n",
+        )
+        .expect("BrainFollowupAddressee config");
+        assert_eq!(
+            config.runtime_value("DL_LLM_MAX_OUTPUT_TOKENS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("64".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_TEMPERATURE_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("0".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_REQUEST_TIMEOUT_SECONDS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("5".into())
+        );
     }
 }

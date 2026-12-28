@@ -1395,6 +1395,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
                 guide_pending: Default::default(),
                 conversations: Default::default(),
+                followup_decisions: Default::default(),
                 reply_owners: brain_reply_owners.clone(),
                 asker_scope,
                 dev_access: dev_access.clone(),

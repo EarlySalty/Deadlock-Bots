@@ -4,7 +4,10 @@
 //! gibt. Statt vierzehn Aufrufstellen einzeln zu instrumentieren, haengt hier
 //! ein Decorator vor jedem [`ChatProvider`], den
 //! [`crate::LlmProviderConfig::build_provider_for_env`] ausliefert. Damit ist
-//! jeder Anwendungsfall erfasst, der ueber die gepruefte Fabrik laeuft.
+//! jeder Anwendungsfall erfasst, der ueber die gepruefte Fabrik laeuft —
+//! ausgenommen interne Routing-Klassifikatoren, die `wraps_transparency`
+//! bewusst ausschließt (derzeit [`LlmUseCase::BrainFollowupAddressee`]),
+//! damit sie nicht in den Transparenz-Kanal gepostet werden.
 //!
 //! Drei Regeln haengen an dieser Datei:
 //! - Das Melden darf einen `chat()`-Aufruf niemals verzoegern oder scheitern
