@@ -9,6 +9,7 @@ pub mod platform_connections;
 pub mod pool;
 mod proactive_dm;
 pub mod scrim_runtime;
+mod streamer_link_state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -25,6 +26,12 @@ pub use platform_connections::{
 };
 pub use pool::{connect_pool, connect_pool_with, dsn_from_env};
 pub use proactive_dm::{is_proactive_dm_allowed, ProactiveDmDenialReason, ProactiveDmEligibility};
+pub use streamer_link_state::{
+    lock_streamer_link_members, lock_streamer_link_state, parse_legacy_link_state,
+    streamer_link_subject_hidden, strip_hidden_link_members, take_over_link_state, LegacyLinkRow,
+    LinkStateTakeover, STREAMER_LINK_MANUAL_PENDING, STREAMER_LINK_PENDING,
+    STREAMER_LINK_PROCESSED, STREAMER_LINK_TAKEOVER,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use testing::{test_pool, TestDb};
 

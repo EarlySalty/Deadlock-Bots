@@ -1,7 +1,7 @@
 SET LOCAL lock_timeout TO '5s';
 
 CREATE TABLE bot.streamer_link_state (
-    bucket TEXT NOT NULL CHECK (bucket IN ('processed', 'pending', 'manual_pending')),
+    bucket TEXT NOT NULL CHECK (bucket IN ('processed', 'pending', 'manual_pending', 'legacy_import')),
     key TEXT NOT NULL CHECK (key <> ''),
     record JSONB NOT NULL CHECK (jsonb_typeof(record) = 'object'),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),

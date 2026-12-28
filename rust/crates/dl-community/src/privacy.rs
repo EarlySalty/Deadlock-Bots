@@ -1893,6 +1893,7 @@ async fn redact_streamer_link_state(
     tx: &mut Transaction<'_, Postgres>,
     user_key: &str,
 ) -> Result<i64, sqlx::Error> {
+    dl_central_db::lock_streamer_link_state(tx).await?;
     let moderated = sqlx::query(
         "UPDATE bot.streamer_link_state
             SET record = record - 'by', updated_at = now()
@@ -1925,7 +1926,8 @@ async fn redact_streamer_link_state(
     .rows_affected();
     let handled = sqlx::query(
         "UPDATE bot.streamer_link_state
-            SET record = record - 'discord_user_id' - 'reason' - 'score', updated_at = now()
+            SET record = record - 'discord_user_id' - 'discord_display_name' - 'reason' - 'score',
+                updated_at = now()
           WHERE record ->> 'discord_user_id' = $1",
     )
     .bind(user_key)
@@ -4496,7 +4498,22 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
 
     if relations.contains(STREAMER_LINK_STATE_REL) {
         let rows: Value = sqlx::query_scalar(
-            "SELECT COALESCE(jsonb_agg(to_jsonb(state) ORDER BY state.bucket, state.key), '[]'::jsonb)
+            "SELECT COALESCE(jsonb_agg(
+                        CASE WHEN state.record ->> 'discord_user_id' = $1 THEN
+                            jsonb_build_object(
+                                'bucket', state.bucket,
+                                'key', state.key,
+                                'record', CASE WHEN state.record ->> 'by' = '<@' || $1 || '>'
+                                               THEN state.record ELSE state.record - 'by' END,
+                                'updated_at', state.updated_at)
+                        ELSE
+                            jsonb_build_object(
+                                'bucket', state.bucket,
+                                'status', state.record -> 'status',
+                                'at', state.record -> 'at',
+                                'by', state.record -> 'by')
+                        END
+                        ORDER BY state.bucket, state.key), '[]'::jsonb)
                FROM bot.streamer_link_state AS state
               WHERE state.record ->> 'discord_user_id' = $1
                  OR state.record ->> 'by' = '<@' || $1 || '>'",
@@ -5465,6 +5482,59 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn streamer_link_state_exports_each_side_only_and_erasure_removes_the_member() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            r#"INSERT INTO bot.streamer_link_state (bucket, key, record) VALUES
+                ('processed', 'eigener', '{"status":"linked","at":"a","discord_user_id":"42","score":90,"reason":"Eigengrund","by":"<@99>"}'),
+                ('processed', 'fremder', '{"status":"rejected","at":"b","discord_user_id":"99","reason":"Fremdgrund","by":"<@42>"}'),
+                ('pending', 'tok', '{"login":"vorschlag","discord_user_id":"42","discord_display_name":"Anzeigename","message_id":1}')"#,
+        )
+        .execute(pool)
+        .await
+        .expect("state");
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        let rows = exported["tables"]["streamer_link_state.record"]
+            .as_array()
+            .expect("state export");
+        assert_eq!(rows.len(), 3);
+        let moderated = rows
+            .iter()
+            .find(|row| row["status"] == "rejected")
+            .expect("moderated");
+        assert_eq!(
+            moderated,
+            &serde_json::json!({"bucket": "processed", "status": "rejected", "at": "b", "by": "<@42>"})
+        );
+        let own = rows
+            .iter()
+            .find(|row| row["key"] == "eigener")
+            .expect("own row");
+        assert_eq!(own["record"]["score"], 90);
+        assert!(own["record"].get("by").is_none());
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let remaining: String = sqlx::query_scalar(
+            "SELECT COALESCE(string_agg(bucket || ' ' || key || ' ' || record::text, ';'), '')
+               FROM bot.streamer_link_state",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("remaining");
+        for personal in ["<@42>", "\"42\"", "Anzeigename", "Eigengrund"] {
+            assert!(!remaining.contains(personal), "{personal}");
+        }
+        assert!(remaining.contains("processed vorschlag"));
+        assert!(remaining.contains("Fremdgrund"));
     }
 
     #[tokio::test]

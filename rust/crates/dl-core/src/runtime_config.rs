@@ -429,13 +429,13 @@ section!(ClipStudioOptions {
 });
 
 #[derive(Clone, Copy)]
-enum PathKind {
+pub(crate) enum PathKind {
     File,
     Directory,
 }
 
 impl PathKind {
-    fn accepts(self, path: &Path) -> bool {
+    pub(crate) fn accepts(self, path: &Path) -> bool {
         let text = path.to_string_lossy();
         !text.trim().is_empty()
             && !text.chars().any(char::is_control)

@@ -1,3 +1,15 @@
+# Übernahme des alten Streamer-Abgleich-Stands
+
+`dl-central-migrate --import-streamer-link-state <Datei> --config <Bot-TOML>`
+übernimmt die alte JSON-Datei des Streamer-Abgleichs einmalig nach
+`bot.streamer_link_state`. `--init-streamer-link-state` beginnt stattdessen
+ausdrücklich mit einem leeren Stand. Ohne einen dieser beiden Schritte
+verweigert der Bot jeden Abgleich und jede Kartenaktion.
+
+Vorher muss der normale Migrationslauf erfolgt sein. Vorhandene Einträge werden
+nicht überschrieben, ein zweiter Lauf schreibt nichts. Eine fehlende oder
+falsch aufgebaute Datei bricht den Lauf ab. Ausgegeben werden nur Zahlen.
+
 # Begrenzte Steam-Migration
 
 `dl-central-migrate --steam-credentials-only --config <Bot-TOML>`
