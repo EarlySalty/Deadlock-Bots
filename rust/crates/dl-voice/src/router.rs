@@ -3058,6 +3058,24 @@ mod tests {
         println!("{}", output.payload);
     }
 
+    #[tokio::test]
+    async fn switch_off_keeps_the_previous_central_panel_payload() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(db.pool().clone(), port);
+
+        let output = interface.apply_panel(false).await.expect("dry run");
+
+        let expected = router_panel_body_for_attachments(
+            &router_panel_attachments(),
+            crate::tempvoice::RANK_GATE_ENABLED,
+        );
+        assert_eq!(output.payload, Value::Object(expected));
+        assert!(!output.payload.to_string().contains("tv_panel_post"));
+    }
+
     #[test]
     fn open_panel_is_grey_complete_and_within_limits() {
         let components = open_panel_components();

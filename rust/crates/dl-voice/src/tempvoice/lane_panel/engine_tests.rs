@@ -245,6 +245,109 @@ mod lane_panel_service {
         assert_eq!(rows(&engine).await, 0);
     }
 
+    fn routed(
+        engine: Arc<TempVoiceEngine>,
+        panels: Option<Arc<LanePanels>>,
+    ) -> dl_discord::interactions::InteractionRouter {
+        let mut router = dl_discord::interactions::InteractionRouter::new();
+        crate::tempvoice::lane_panel::my_lane::register(&mut router, engine.clone(), panels);
+        crate::tempvoice::interface::register(&mut router, engine, None, false);
+        router
+    }
+
+    async fn click_my_lane(
+        router: &dl_discord::interactions::InteractionRouter,
+        user_id: u64,
+    ) -> String {
+        let custom_id = crate::tempvoice::lane_panel::my_lane::MY_LANE_CUSTOM_ID;
+        router
+            .resolve_component(custom_id)
+            .expect("route")
+            .handle(dl_discord::interactions::BridgeInteraction {
+                custom_id: custom_id.to_string(),
+                guild_id: 1,
+                user_id,
+                ..Default::default()
+            })
+            .await
+            .content
+            .unwrap_or_default()
+    }
+
+    fn sit_in(port: &MockPort, user_id: u64, channel_id: u64) {
+        port.voice
+            .lock()
+            .expect("lock")
+            .insert((1, user_id), channel_id);
+    }
+
+    #[tokio::test]
+    async fn my_lane_posts_once_and_then_links_the_existing_panel() {
+        let (_db, engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        let router = routed(engine.clone(), Some(panels));
+        sit_in(&port, 101, LANE);
+
+        let first = click_my_lane(&router, 101).await;
+        let second = click_my_lane(&router, 101).await;
+        let outsider = click_my_lane(&router, 555).await;
+
+        assert_eq!(panel_port.posts(), 1);
+        assert!(first.contains("steht jetzt"), "{first}");
+        assert!(first.contains("/5000/9001"), "{first}");
+        assert!(second.contains("gibt es schon"), "{second}");
+        assert!(second.contains("/5000/9001"), "{second}");
+        assert_eq!(outsider, "Du musst dafür in einem Sprachkanal sein.");
+    }
+
+    #[tokio::test]
+    async fn my_lane_refuses_channels_without_a_panel() {
+        let (_db, engine, port, panel_port, panels) =
+            lane_setup(crate::rank::MONITORED_CATEGORY_ID).await;
+        let router = routed(engine.clone(), Some(panels));
+
+        sit_in(&port, 101, LANE);
+        let rank_lane = click_my_lane(&router, 101).await;
+        sit_in(&port, 101, CASUAL_STAGING);
+        let staging = click_my_lane(&router, 101).await;
+
+        assert_eq!(rank_lane, "Für diesen Kanal gibt es kein Panel.");
+        assert_eq!(staging, "Du musst dafür in einem Sprachkanal sein.");
+        assert_eq!(panel_port.posts(), 0);
+    }
+
+    #[tokio::test]
+    async fn switch_off_posts_nothing_for_new_lanes_or_my_lane() {
+        let (_db, engine, port, staging) = setup().await;
+        let panel_port = Arc::new(PanelPort::default());
+        let interface = crate::tempvoice::interface::TempVoiceInterface::with_lane_panels(
+            engine.clone(),
+            panel_port.clone(),
+            false,
+            false,
+            None,
+        );
+        let router = routed(engine.clone(), None);
+        interface.refresh_all_interfaces().await;
+        sit_in(&port, OWNER, staging);
+        engine
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: OWNER,
+                channel_id: staging,
+            })
+            .await;
+        let lane = engine.store.all_lanes().await.expect("lanes")[0].channel_id;
+        members(&port, lane, &[OWNER]);
+        sit_in(&port, OWNER, lane);
+
+        let reply = click_my_lane(&router, OWNER).await;
+
+        assert_eq!(reply, "Für diesen Kanal gibt es kein Panel.");
+        assert_eq!(panel_port.posts(), 0);
+        assert!(panel_port.edits().is_empty());
+        assert_eq!(rows(&engine).await, 0);
+    }
+
     #[tokio::test]
     async fn a_lane_created_by_the_engine_announces_itself() {
         let (_db, engine, port, staging) = setup().await;
