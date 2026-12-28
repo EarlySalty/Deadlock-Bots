@@ -10,7 +10,6 @@
 //! Auto-Bereich).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use dl_discord::{
@@ -23,8 +22,13 @@ use crate::card_action::{
     sanitize_code_span, ActionClaim, ActionGuardState, MSG_CARD_UPDATE_FAILED, MSG_NOT_CONFIGURED,
     MSG_UNAUTHORIZED,
 };
+pub use crate::matcher_store::{Bucket, Change, LinkState, LinkStore, PgLinkStore, StoreError};
 use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
 
+const MSG_SLM_STATE_UNAVAILABLE: &str =
+    "Der gespeicherte Stand ist gerade nicht erreichbar. Es wurde nichts geändert. Bitte versuch es gleich noch einmal.";
+const MSG_SCAN_STATE_UNAVAILABLE: &str =
+    "Streamer-Abgleich abgebrochen: Der gespeicherte Stand ist nicht erreichbar.";
 const MSG_SLM_INVALID_BUTTON: &str = "Dieser Button ist ungültig. Es wurde nichts geändert.";
 const MSG_SLM_INVALID_PROPOSAL: &str = "Dieser Vorschlag ist ungültig. Es wurde nichts geändert.";
 const MSG_SLM_INVALID_MODAL: &str = "Dieses Formular ist ungültig. Es wurde nichts geändert.";
@@ -278,90 +282,6 @@ impl AiScorer for NoAi {
     }
 }
 
-// ── Persistenter Zustand ───────────────────────────────────────────────────
-
-#[derive(Debug, Default)]
-pub struct LinkState {
-    path: PathBuf,
-    pub processed: Map<String, Value>,
-    pub pending: Map<String, Value>,
-    /// Offene manuelle Verknüpfungs-Prompts (kein Auto-Match) — für Neustart-Restore.
-    pub manual_pending: Map<String, Value>,
-}
-
-impl LinkState {
-    pub fn load(path: PathBuf) -> Self {
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => Some(raw),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand nicht lesbar");
-                None
-            }
-        };
-        let (processed, pending, manual_pending) = raw
-            .and_then(|raw| match serde_json::from_str::<Value>(&raw) {
-                Ok(data) => Some(data),
-                Err(err) => {
-                    tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand ist kein gültiges JSON");
-                    None
-                }
-            })
-            .map(|data| {
-                let get = |key: &str| {
-                    data.get(key)
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default()
-                };
-                (get("processed"), get("pending"), get("manual_pending"))
-            })
-            .unwrap_or_default();
-        Self {
-            path,
-            processed,
-            pending,
-            manual_pending,
-        }
-    }
-
-    pub fn save(&self) {
-        let payload = json!({
-            "processed": self.processed,
-            "pending": self.pending,
-            "manual_pending": self.manual_pending,
-        });
-        let tmp = self.path.with_extension("tmp");
-        let result = self
-            .path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, payload.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
-        if let Err(err) = result {
-            tracing::error!(%err, path = %self.path.display(), "Matcher: Stand konnte nicht gespeichert werden");
-        }
-    }
-
-    pub fn is_handled(&self, login: &str) -> bool {
-        let login = login.to_lowercase();
-        self.processed.contains_key(&login)
-            || self
-                .pending
-                .values()
-                .any(|p| p.get("login").and_then(Value::as_str) == Some(login.as_str()))
-    }
-
-    pub fn mark(&mut self, login: &str, status: &str, extra: Map<String, Value>) {
-        let mut record = Map::new();
-        record.insert("status".into(), json!(status));
-        record.insert("at".into(), json!(chrono::Utc::now().to_rfc3339()));
-        record.extend(extra);
-        self.processed
-            .insert(login.to_lowercase(), Value::Object(record));
-    }
-}
-
 // ── Matcher ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -375,12 +295,11 @@ pub struct MatcherConfig {
     pub fuzzy_floor: f64,
     pub max_ai_per_scan: u64,
     pub scan_interval_hours: u64,
-    pub state_path: PathBuf,
     pub ai_provider: String,
 }
 
 impl MatcherConfig {
-    /// ENV-Namen wie das Original (+ STREAMER_LINK_STATE_PATH für den Pfad).
+    /// ENV-Namen wie das Original .
     pub fn from_env(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let get = |key: &str| {
             lookup(key)
@@ -412,10 +331,6 @@ impl MatcherConfig {
                 .unwrap_or(0.62),
             max_ai_per_scan: int("STREAMER_LINK_MAX_AI_PER_SCAN", 40).max(0) as u64,
             scan_interval_hours: int("STREAMER_LINK_SCAN_INTERVAL_HOURS", 6).max(0) as u64,
-            state_path: PathBuf::from(
-                get("STREAMER_LINK_STATE_PATH")
-                    .unwrap_or_else(|| "data/streamer_link_state.json".to_string()),
-            ),
             ai_provider: get("STREAMER_LINK_AI_PROVIDER")
                 .unwrap_or_else(|| "minimax".to_string())
                 .to_ascii_lowercase(),
@@ -460,7 +375,7 @@ pub struct Matcher {
     pub guild: Arc<dyn GuildPort>,
     pub notifier: Arc<dyn Notifier>,
     pub scorer: Arc<dyn AiScorer>,
-    pub state: tokio::sync::Mutex<LinkState>,
+    store: Arc<dyn LinkStore>,
     scan_lock: tokio::sync::Mutex<()>,
     action_guard: Arc<ActionGuardState<String, MatcherCompleted>>,
 }
@@ -472,18 +387,68 @@ impl Matcher {
         guild: Arc<dyn GuildPort>,
         notifier: Arc<dyn Notifier>,
         scorer: Arc<dyn AiScorer>,
+        store: Arc<dyn LinkStore>,
     ) -> Arc<Self> {
-        let state = LinkState::load(config.state_path.clone());
         Arc::new(Self {
             config,
             client,
             guild,
             notifier,
             scorer,
-            state: tokio::sync::Mutex::new(state),
+            store,
             scan_lock: tokio::sync::Mutex::new(()),
             action_guard: ActionGuardState::new(),
         })
+    }
+
+    pub async fn log_loaded_state(&self) {
+        if let Some(state) = self.load_state().await {
+            tracing::info!(
+                processed = state.processed.len(),
+                pending = state.pending.len(),
+                manual_pending = state.manual_pending.len(),
+                "Matcher: gespeicherter Stand geladen"
+            );
+        }
+    }
+
+    async fn load_state(&self) -> Option<LinkState> {
+        self.store
+            .load()
+            .await
+            .inspect_err(|err| tracing::error!(%err, "Matcher: gespeicherter Stand nicht lesbar"))
+            .ok()
+    }
+
+    async fn persist(&self, changes: &[Change]) -> bool {
+        self.store
+            .apply(changes)
+            .await
+            .inspect_err(
+                |err| tracing::error!(%err, "Matcher: Stand konnte nicht gespeichert werden"),
+            )
+            .is_ok()
+    }
+
+    async fn reopen_login(&self, login: &str) -> bool {
+        let Some(state) = self.load_state().await else {
+            return false;
+        };
+        let mut changes = vec![Change::Delete {
+            bucket: Bucket::Processed,
+            key: login.to_string(),
+        }];
+        changes.extend(
+            state
+                .pending
+                .iter()
+                .filter(|(_, rec)| rec.get("login").and_then(Value::as_str) == Some(login))
+                .map(|(token, _)| Change::Delete {
+                    bucket: Bucket::Pending,
+                    key: token.clone(),
+                }),
+        );
+        self.persist(&changes).await
     }
 
     pub fn scan_running(&self) -> bool {
@@ -574,6 +539,15 @@ impl Matcher {
             }
         };
 
+        let Some(state) = self.load_state().await else {
+            self.notifier
+                .notify(error_embed(MSG_SCAN_STATE_UNAVAILABLE), None)
+                .await;
+            stats.errors += 1;
+            return stats;
+        };
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         let (exact, bucket) = Self::build_index(&members);
         let mut used_member_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let ai_available = self.scorer.is_available();
@@ -588,11 +562,8 @@ impl Matcher {
             if login.is_empty() {
                 continue;
             }
-            {
-                let state = self.state.lock().await;
-                if state.is_handled(&login) {
-                    continue;
-                }
+            if state.is_handled(&login) || !seen.insert(login.clone()) {
+                continue;
             }
             stats.checked += 1;
             let entry_idx = stats.new_streamers.len();
@@ -606,31 +577,46 @@ impl Matcher {
                 .unwrap_or(false);
             let login_key = norm_key(&login);
             if login_key.is_empty() {
-                self.mark(&login, "no_match", json!({"reason": "leerer Schlüssel"}))
-                    .await;
+                if !self
+                    .mark(&login, "no_match", json!({"reason": "leerer Schlüssel"}))
+                    .await
+                {
+                    stats.errors += 1;
+                    break;
+                }
                 stats.skipped += 1;
                 continue;
             }
 
             let (member, ratio, exact_unique) = Self::best_member(&login_key, &exact, &bucket);
             let Some(member) = member.filter(|_| ratio >= self.config.fuzzy_floor) else {
-                self.mark(
-                    &login,
-                    "no_match",
-                    json!({"reason": format!("kein Member (beste Ähnlichkeit {ratio:.2})")}),
-                )
-                .await;
+                let reason = format!("kein Member (beste Ähnlichkeit {ratio:.2})");
+                if !self
+                    .mark(&login, "no_match", json!({ "reason": reason }))
+                    .await
+                {
+                    stats.errors += 1;
+                    break;
+                }
                 stats.skipped += 1;
-                self.post_manual_link_prompt(&login).await;
+                if !self.post_manual_link_prompt(&login).await {
+                    stats.errors += 1;
+                    break;
+                }
                 continue;
             };
             if used_member_ids.contains(&member.user_id) {
-                self.mark(
-                    &login,
-                    "no_match",
-                    json!({"reason": "Member-Kollision im Lauf"}),
-                )
-                .await;
+                if !self
+                    .mark(
+                        &login,
+                        "no_match",
+                        json!({"reason": "Member-Kollision im Lauf"}),
+                    )
+                    .await
+                {
+                    stats.errors += 1;
+                    break;
+                }
                 stats.skipped += 1;
                 continue;
             }
@@ -663,7 +649,8 @@ impl Matcher {
 
             let can_auto = score >= self.config.auto_threshold && !is_monitored;
             if can_auto {
-                if self.auto_link(&login, member, score, &reason).await {
+                let (linked, saved) = self.auto_link(&login, member, score, &reason).await;
+                if linked {
                     used_member_ids.insert(member.user_id);
                     stats.auto += 1;
                     stats.new_streamers[entry_idx].outcome = ScanOutcome::AutoLinked {
@@ -673,30 +660,41 @@ impl Matcher {
                     stats.errors += 1;
                     stats.new_streamers[entry_idx].outcome = ScanOutcome::Failed;
                 }
+                if !saved {
+                    stats.errors += 1;
+                    break;
+                }
             } else if score >= self.config.review_threshold {
-                self.post_review(&login, entry, member, score, &reason, is_monitored)
-                    .await;
+                if !self
+                    .post_review(&login, entry, member, score, &reason, is_monitored)
+                    .await
+                {
+                    stats.errors += 1;
+                    stats.new_streamers[entry_idx].outcome = ScanOutcome::Failed;
+                    break;
+                }
                 used_member_ids.insert(member.user_id);
                 stats.review += 1;
                 stats.new_streamers[entry_idx].outcome = ScanOutcome::Review {
                     discord_user_id: member.user_id,
                 };
             } else {
-                self.mark(
-                    &login,
-                    "no_match",
-                    json!({"reason": format!("Score {score} < {}", self.config.review_threshold)}),
-                )
-                .await;
+                let reason = format!("Score {score} < {}", self.config.review_threshold);
+                if !self
+                    .mark(&login, "no_match", json!({ "reason": reason }))
+                    .await
+                {
+                    stats.errors += 1;
+                    break;
+                }
                 stats.skipped += 1;
-                self.post_manual_link_prompt(&login).await;
+                if !self.post_manual_link_prompt(&login).await {
+                    stats.errors += 1;
+                    break;
+                }
             }
         }
 
-        {
-            let state = self.state.lock().await;
-            state.save();
-        }
         let nothing_happened = stats.new_streamers.is_empty() && stats.errors == 0;
         if !(quiet_when_empty && nothing_happened) {
             self.notifier
@@ -706,16 +704,17 @@ impl Matcher {
         stats
     }
 
-    async fn mark(&self, login: &str, status: &str, extra: Value) {
-        let mut state = self.state.lock().await;
-        state.mark(
-            login,
-            status,
-            extra.as_object().cloned().unwrap_or_default(),
-        );
+    async fn mark(&self, login: &str, status: &str, extra: Value) -> bool {
+        self.persist(&[Change::mark(login, status, extra)]).await
     }
 
-    async fn auto_link(&self, login: &str, member: &MemberLite, score: i64, reason: &str) -> bool {
+    async fn auto_link(
+        &self,
+        login: &str,
+        member: &MemberLite,
+        score: i64,
+        reason: &str,
+    ) -> (bool, bool) {
         match self
             .client
             .link_discord_profile_checked(login, member.user_id, member.display())
@@ -749,16 +748,17 @@ impl Matcher {
                     ),
                 };
                 self.notifier.notify(error_embed(&text), None).await;
-                return false;
+                return (false, true);
             }
         }
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
-        self.mark(
-            login,
-            "auto_linked",
-            json!({"discord_user_id": member.user_id.to_string(), "score": score}),
-        )
-        .await;
+        let saved = self
+            .mark(
+                login,
+                "auto_linked",
+                json!({"discord_user_id": member.user_id.to_string(), "score": score}),
+            )
+            .await;
         let embed = json!({
             "title": "✅ Auto-verknüpft",
             "description": format!(
@@ -768,7 +768,7 @@ impl Matcher {
             "color": 0x2ECC71,
         });
         self.notifier.notify(embed, None).await;
-        true
+        (true, saved)
     }
 
     async fn post_review(
@@ -779,7 +779,7 @@ impl Matcher {
         score: i64,
         reason: &str,
         monitored: bool,
-    ) {
+    ) -> bool {
         let token = hex::encode(rand::random::<[u8; 8]>());
         let note = if monitored {
             "\n*(nur überwachter Kanal – nie automatisch)*"
@@ -798,8 +798,6 @@ impl Matcher {
             { "type": 2, "style": 3, "label": "Verknüpfen", "custom_id": format!("slm:link:{token}") },
             { "type": 2, "style": 4, "label": "Ablehnen", "custom_id": format!("slm:reject:{token}") },
         ]}]);
-        let posted = self.notifier.notify(embed, Some(components)).await;
-
         let mut record = Map::new();
         record.insert("login".into(), json!(login));
         record.insert(
@@ -819,16 +817,25 @@ impl Matcher {
         );
         record.insert("score".into(), json!(score));
         record.insert("reason".into(), json!(reason));
-        record.insert(
-            "message_id".into(),
-            posted.map(|(_, m)| json!(m)).unwrap_or(Value::Null),
-        );
-        record.insert(
-            "channel_id".into(),
-            posted.map(|(c, _)| json!(c)).unwrap_or(Value::Null),
-        );
-        let mut state = self.state.lock().await;
-        state.pending.insert(token, Value::Object(record));
+        record.insert("message_id".into(), Value::Null);
+        record.insert("channel_id".into(), Value::Null);
+
+        let _claim = self.action_guard.try_claim(format!("pending:{token}"));
+        let put = |record: Map<String, Value>| Change::Put {
+            bucket: Bucket::Pending,
+            key: token.clone(),
+            record: Value::Object(record),
+        };
+        if !self.persist(&[put(record.clone())]).await {
+            return false;
+        }
+        let Some((channel_id, message_id)) = self.notifier.notify(embed, Some(components)).await
+        else {
+            return true;
+        };
+        record.insert("message_id".into(), json!(message_id));
+        record.insert("channel_id".into(), json!(channel_id));
+        self.persist(&[put(record)]).await
     }
 
     async fn finalize_completed_card(&self, key: &str, completed: &MatcherCompleted) -> bool {
@@ -879,11 +886,10 @@ impl Matcher {
             }
         };
 
-        let record = {
-            let state = self.state.lock().await;
-            state.pending.get(token).cloned()
+        let Some(state) = self.load_state().await else {
+            return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
         };
-        let Some(record) = record else {
+        let Some(record) = state.pending.get(token).cloned() else {
             return BridgeReply::ephemeral_text("Dieser Vorschlag ist nicht mehr offen.");
         };
         let login = record
@@ -906,20 +912,17 @@ impl Matcher {
                 status,
                 color: 0x95A5A6,
             };
-            guard.mark_completed(completed.clone());
-            {
-                let mut state = self.state.lock().await;
-                state.pending.remove(token);
-                state.mark(
-                    &login,
-                    "rejected",
-                    json!({"by": moderator})
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-                state.save();
+            let changes = [
+                Change::Delete {
+                    bucket: Bucket::Pending,
+                    key: token.to_string(),
+                },
+                Change::mark(&login, "rejected", json!({"by": moderator})),
+            ];
+            if !self.persist(&changes).await {
+                return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
             }
+            guard.mark_completed(completed.clone());
             let mut text = format!("Abgelehnt: {login}");
             if !self.finalize_completed_card(&guard_key, &completed).await {
                 text.push('\n');
@@ -976,19 +979,18 @@ impl Matcher {
             color: 0x2ECC71,
         };
         guard.mark_completed(completed.clone());
-        {
-            let mut state = self.state.lock().await;
-            state.pending.remove(token);
-            state.mark(
+        self.persist(&[
+            Change::Delete {
+                bucket: Bucket::Pending,
+                key: token.to_string(),
+            },
+            Change::mark(
                 &login,
                 "linked",
-                json!({"discord_user_id": user_id.to_string(), "by": moderator})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            state.save();
-        }
+                json!({"discord_user_id": user_id.to_string(), "by": moderator}),
+            ),
+        ])
+        .await;
         let mut text = format!("Verknüpft: {login}");
         if !self.finalize_completed_card(&guard_key, &completed).await {
             text.push('\n');
@@ -997,7 +999,7 @@ impl Matcher {
         BridgeReply::ephemeral_text(text)
     }
 
-    async fn post_manual_link_prompt(self: &Arc<Self>, login: &str) {
+    async fn post_manual_link_prompt(self: &Arc<Self>, login: &str) -> bool {
         let embed = json!({
             "title": "🔗 Kein Discord-Match",
             "description": format!(
@@ -1011,18 +1013,24 @@ impl Matcher {
             "label": "Discord eingeben",
             "custom_id": format!("slm:manual:{login}"),
         }]}]);
-        self.action_guard
-            .forget_completed(&manual_guard_key(&login.to_lowercase()));
-        let posted = self.notifier.notify(embed, Some(components)).await;
-        let (channel_val, message_val) = match posted {
-            Some((ch, msg)) => (json!(ch), json!(msg)),
-            None => (Value::Null, Value::Null),
+        let key = login.to_lowercase();
+        let guard_key = manual_guard_key(&key);
+        self.action_guard.forget_completed(&guard_key);
+        let _claim = self.action_guard.try_claim(guard_key);
+        let put = |channel_id: Option<u64>, message_id: Option<u64>| Change::Put {
+            bucket: Bucket::ManualPending,
+            key: key.clone(),
+            record: json!({"login": login, "message_id": message_id, "channel_id": channel_id}),
         };
-        let mut state = self.state.lock().await;
-        state.manual_pending.insert(
-            login.to_lowercase(),
-            json!({"login": login, "message_id": message_val, "channel_id": channel_val}),
-        );
+        if !self.persist(&[put(None, None)]).await {
+            return false;
+        }
+        let Some((channel_id, message_id)) = self.notifier.notify(embed, Some(components)).await
+        else {
+            return true;
+        };
+        self.persist(&[put(Some(channel_id), Some(message_id))])
+            .await
     }
 
     pub async fn handle_manual_submit(
@@ -1067,8 +1075,10 @@ impl Matcher {
             }
         };
 
+        let Some(state) = self.load_state().await else {
+            return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
+        };
         let (channel_id, message_id) = {
-            let state = self.state.lock().await;
             let rec = state.manual_pending.get(&login_key);
             (
                 rec.and_then(|r| r.get("channel_id"))
@@ -1156,20 +1166,18 @@ impl Matcher {
             color: 0x2ECC71,
         };
         guard.mark_completed(completed.clone());
-        {
-            let mut state = self.state.lock().await;
-            state.processed.remove(&login_key);
-            state.mark(
-                login,
+        self.persist(&[
+            Change::mark(
+                &login_key,
                 "linked",
-                json!({"discord_user_id": user_id.to_string(), "by": moderator})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            state.manual_pending.remove(&login_key);
-            state.save();
-        }
+                json!({"discord_user_id": user_id.to_string(), "by": moderator}),
+            ),
+            Change::Delete {
+                bucket: Bucket::ManualPending,
+                key: login_key.clone(),
+            },
+        ])
+        .await;
 
         let mut text = format!("✅ **{login}** → <@{user_id}> verknüpft. {role_note}");
         if !self.finalize_completed_card(&guard_key, &completed).await {
@@ -1380,29 +1388,12 @@ pub fn spawn_command_listener(
                 Some("!twitch_link_rescan_login") => {
                     let Some(login) = parts.next() else { continue };
                     let key = login.trim().to_lowercase();
-                    {
-                        let mut state = matcher.state.lock().await;
-                        state.processed.remove(&key);
-                        let stale: Vec<String> = state
-                            .pending
-                            .iter()
-                            .filter(|(_, rec)| {
-                                rec.get("login").and_then(Value::as_str) == Some(key.as_str())
-                            })
-                            .map(|(token, _)| token.clone())
-                            .collect();
-                        for token in stale {
-                            state.pending.remove(&token);
-                        }
-                        state.save();
-                    }
-                    matcher
-                        .notifier
-                        .send_text(
-                            event.channel_id,
-                            format!("`{key}` ist wieder offen für den nächsten Abgleich."),
-                        )
-                        .await;
+                    let text = if matcher.reopen_login(&key).await {
+                        format!("`{key}` ist wieder offen für den nächsten Abgleich.")
+                    } else {
+                        MSG_SLM_STATE_UNAVAILABLE.to_string()
+                    };
+                    matcher.notifier.send_text(event.channel_id, text).await;
                 }
                 _ => {}
             }
@@ -1413,6 +1404,7 @@ pub fn spawn_command_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matcher_store::MemoryLinkStore;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -1610,7 +1602,6 @@ mod tests {
             { "twitch_login": "carol" }
         ]);
         let (url, server) = mock_link_candidates(entries).await;
-        let dir = tempfile::tempdir().expect("tempdir");
         let config = MatcherConfig {
             enabled: true,
             notify_channel_id: DEFAULT_NOTIFY_CHANNEL_ID,
@@ -1621,7 +1612,6 @@ mod tests {
             fuzzy_floor: 0.62,
             max_ai_per_scan: 2,
             scan_interval_hours: 6,
-            state_path: dir.path().join("state.json"),
             ai_provider: "minimax".to_string(),
         };
         let guild = Arc::new(MockGuild {
@@ -1656,6 +1646,7 @@ mod tests {
             guild,
             notifier.clone(),
             scorer.clone(),
+            Arc::new(MemoryLinkStore::default()),
         );
 
         let stats = matcher.run_scan("Test").await;
@@ -1677,7 +1668,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_status_verwendet_moderator_mention() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemoryLinkStore::default());
         let notifier = Arc::new(MockNotifier {
             embeds: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
@@ -1693,7 +1684,6 @@ mod tests {
                 fuzzy_floor: 0.62,
                 max_ai_per_scan: 40,
                 scan_interval_hours: 6,
-                state_path: dir.path().join("state.json"),
                 ai_provider: "minimax".to_string(),
             },
             TwitchApiClient::new(
@@ -1706,15 +1696,18 @@ mod tests {
             }),
             notifier.clone(),
             Arc::new(NoAi),
+            store.clone(),
         );
-        matcher.state.lock().await.pending.insert(
-            "tok".to_string(),
+        put_pending(
+            &store,
+            "tok",
             json!({
                 "login": "dragskope",
                 "channel_id": 10,
                 "message_id": 20,
             }),
-        );
+        )
+        .await;
         let handler = ReviewHandler {
             matcher: Some(matcher.clone()),
         };
@@ -1733,23 +1726,66 @@ mod tests {
         assert!(!statuses[0].contains("Moderator"));
     }
 
-    #[test]
-    fn state_roundtrip_und_handled() {
-        let dir = std::env::temp_dir().join(format!("slm-test-{}", std::process::id()));
-        let path = dir.join("state.json");
-        let mut state = LinkState::load(path.clone());
-        assert!(!state.is_handled("nani"));
-        state.mark("Nani", "auto_linked", Map::new());
-        state
-            .pending
-            .insert("tok1".into(), json!({"login": "other"}));
-        state.save();
+    async fn put_pending(store: &MemoryLinkStore, token: &str, record: Value) {
+        store
+            .apply(&[Change::Put {
+                bucket: Bucket::Pending,
+                key: token.to_string(),
+                record,
+            }])
+            .await
+            .expect("pending");
+    }
 
-        let reloaded = LinkState::load(path);
-        assert!(reloaded.is_handled("NANI"));
-        assert!(reloaded.is_handled("other")); // pending zählt als handled
-        assert!(!reloaded.is_handled("dritter"));
-        let _ = std::fs::remove_dir_all(dir);
+    #[test]
+    fn handled_covers_processed_and_pending() {
+        let mut state = LinkState::default();
+        assert!(!state.is_handled("nani"));
+        state.apply(&Change::mark("Nani", "auto_linked", json!({})));
+        state.apply(&Change::Put {
+            bucket: Bucket::Pending,
+            key: "tok1".into(),
+            record: json!({"login": "other"}),
+        });
+        assert!(state.is_handled("NANI"));
+        assert!(state.is_handled("other"));
+        assert!(!state.is_handled("dritter"));
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_store_stops_scan_and_buttons_before_anything_is_sent() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for fail_load in [true, false] {
+            let (url, server) = mock_link_candidates(json!([{ "twitch_login": "alice" }])).await;
+            let notifier = Arc::new(MockNotifier {
+                embeds: Mutex::new(Vec::new()),
+                statuses: Mutex::new(Vec::new()),
+            });
+            let (store, matcher) = matcher_for_test(
+                url,
+                std::time::Duration::from_secs(2),
+                Vec::new(),
+                notifier.clone(),
+            );
+            put_pending(&store, "tok", json!({"login": "bob"})).await;
+            store.fail_load.store(fail_load, SeqCst);
+            store.fail_apply.store(true, SeqCst);
+
+            let stats = matcher.run_scan("Test").await;
+            assert_eq!(stats.errors, 1, "fail_load={fail_load}");
+            assert!(!notifier
+                .embeds
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|embed| embed["title"] == "🔗 Kein Discord-Match"));
+
+            let reply = matcher.confirm_pending("tok", false, "<@99>").await;
+            assert_eq!(reply.content.as_deref(), Some(MSG_SLM_STATE_UNAVAILABLE));
+            assert!(store.snapshot().pending.contains_key("tok"));
+            assert!(store.snapshot().processed.is_empty());
+            server.abort();
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -1909,8 +1945,8 @@ mod tests {
         timeout: std::time::Duration,
         members: Vec<MemberLite>,
         notifier: Arc<dyn Notifier>,
-    ) -> (tempfile::TempDir, Arc<Matcher>) {
-        let dir = tempfile::tempdir().expect("tempdir");
+    ) -> (Arc<MemoryLinkStore>, Arc<Matcher>) {
+        let store = Arc::new(MemoryLinkStore::default());
         let matcher = Matcher::new(
             MatcherConfig {
                 enabled: true,
@@ -1922,15 +1958,15 @@ mod tests {
                 fuzzy_floor: 0.62,
                 max_ai_per_scan: 40,
                 scan_interval_hours: 6,
-                state_path: dir.path().join("state.json"),
                 ai_provider: "minimax".to_string(),
             },
             TwitchApiClient::new(url, "tok", timeout),
             Arc::new(MockGuild { members }),
             notifier,
             Arc::new(NoAi),
+            store.clone(),
         );
-        (dir, matcher)
+        (store, matcher)
     }
 
     #[tokio::test]
@@ -1940,7 +1976,7 @@ mod tests {
             embeds: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         });
-        let (_dir, matcher) = matcher_for_test(
+        let (_store, matcher) = matcher_for_test(
             "http://127.0.0.1:9".to_string(),
             std::time::Duration::from_secs(1),
             Vec::new(),
@@ -2009,14 +2045,15 @@ mod tests {
             embeds: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         });
-        let (_dir, matcher) = matcher_for_test(
+        let (store, matcher) = matcher_for_test(
             format!("http://{twitch_addr}"),
             std::time::Duration::from_secs(5),
             Vec::new(),
             notifier.clone(),
         );
-        matcher.state.lock().await.pending.insert(
-            "tok1".to_string(),
+        put_pending(
+            &store,
+            "tok1",
             json!({
                 "login": "dragskope",
                 "discord_user_id": "42",
@@ -2024,7 +2061,8 @@ mod tests {
                 "channel_id": 10,
                 "message_id": 20
             }),
-        );
+        )
+        .await;
         let mut router = InteractionRouter::new();
         register(&mut router, Some(matcher));
         let router = Arc::new(router);
@@ -2164,27 +2202,29 @@ mod tests {
                 embeds: Mutex::new(Vec::new()),
                 statuses: Mutex::new(Vec::new()),
             });
-            let (_dir, matcher) = matcher_for_test(
+            let (store, matcher) = matcher_for_test(
                 format!("http://{addr}"),
                 std::time::Duration::from_secs(2),
                 Vec::new(),
                 notifier,
             );
-            matcher.state.lock().await.pending.insert(
-                "tok".to_string(),
+            put_pending(
+                &store,
+                "tok",
                 json!({
                     "login": "dragskope",
                     "discord_user_id": "42",
                     "discord_display_name": "Drag"
                 }),
-            );
+            )
+            .await;
 
             let reply = matcher.confirm_pending("tok", true, "<@99>").await;
             let content = reply.content.expect("content");
             assert_eq!(content, expected, "status={status}");
             assert!(!content.contains("DB-Write"));
             assert!(!content.contains("raw"));
-            assert!(matcher.state.lock().await.pending.contains_key("tok"));
+            assert!(store.snapshot().pending.contains_key("tok"));
             server.abort();
         }
     }
@@ -2207,7 +2247,7 @@ mod tests {
             embeds: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         });
-        let (_dir, matcher) = matcher_for_test(
+        let (_store, matcher) = matcher_for_test(
             format!("http://{addr}"),
             std::time::Duration::from_millis(120),
             vec![MemberLite {
@@ -2258,7 +2298,7 @@ mod tests {
             embeds: Mutex::new(Vec::new()),
             statuses: Mutex::new(Vec::new()),
         });
-        let (_dir, matcher) = matcher_for_test(
+        let (_store, matcher) = matcher_for_test(
             format!("http://{addr}"),
             std::time::Duration::from_secs(5),
             vec![MemberLite {

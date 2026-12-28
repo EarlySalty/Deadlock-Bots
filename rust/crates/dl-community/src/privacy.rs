@@ -1515,6 +1515,7 @@ const REDACTED_TEXT_USER_COLUMNS: &[RedactionSpec] = &[
 const USER_CO_PLAYERS_REL: &str = "activity.user_co_players";
 const KV_REL: &str = "bot.kv_store";
 const BRAIN_DAILY_USAGE_REL: &str = "bot.brain_daily_usage";
+const STREAMER_LINK_STATE_REL: &str = "bot.streamer_link_state";
 const KV_NATIVE_ONBOARDING_COMPLETED_NS: &str = "native_onboarding:completed";
 const KV_CONCIERGE_T0_NS: &str = "concierge:t0";
 const KV_CONCIERGE_FALLBACK_NS: &str = "concierge:fallback_channel";
@@ -1888,6 +1889,52 @@ pub(crate) async fn delete_concierge_claims(
     Ok(deleted)
 }
 
+async fn redact_streamer_link_state(
+    tx: &mut Transaction<'_, Postgres>,
+    user_key: &str,
+) -> Result<i64, sqlx::Error> {
+    let moderated = sqlx::query(
+        "UPDATE bot.streamer_link_state
+            SET record = record - 'by', updated_at = now()
+          WHERE record ->> 'by' = '<@' || $1 || '>'",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "INSERT INTO bot.streamer_link_state (bucket, key, record)
+         SELECT 'processed', lower(record ->> 'login'),
+                jsonb_build_object('status', 'erased', 'at', now())
+           FROM bot.streamer_link_state
+          WHERE bucket = 'pending'
+            AND record ->> 'discord_user_id' = $1
+            AND COALESCE(record ->> 'login', '') <> ''
+         ON CONFLICT (bucket, key) DO NOTHING",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?;
+    let proposals = sqlx::query(
+        "DELETE FROM bot.streamer_link_state
+          WHERE bucket = 'pending' AND record ->> 'discord_user_id' = $1",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let handled = sqlx::query(
+        "UPDATE bot.streamer_link_state
+            SET record = record - 'discord_user_id' - 'reason' - 'score', updated_at = now()
+          WHERE record ->> 'discord_user_id' = $1",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(rows_to_i64(moderated + proposals + handled))
+}
+
 async fn delete_launch_step_markers(
     tx: &mut Transaction<'_, Postgres>,
     user_key: &str,
@@ -1968,6 +2015,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_CO_PLAYERS_REL,
             KV_REL,
             BRAIN_DAILY_USAGE_REL,
+            STREAMER_LINK_STATE_REL,
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
@@ -4175,6 +4223,11 @@ pub async fn delete_user_data(
         );
     }
 
+    if relations.contains(STREAMER_LINK_STATE_REL) {
+        let redacted = redact_streamer_link_state(&mut tx, &user_key).await?;
+        counts.insert("streamer_link_state.record".to_string(), redacted);
+    }
+
     if relations.contains("bot.action_outbox") {
         let (deleted, redacted) = scrub_action_outbox_requester(&mut tx, &user_key).await?;
         counts.insert(
@@ -4439,6 +4492,19 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         .fetch_one(pool)
         .await?;
         tbl.insert("brain_daily_usage.subject_id".into(), rows);
+    }
+
+    if relations.contains(STREAMER_LINK_STATE_REL) {
+        let rows: Value = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(state) ORDER BY state.bucket, state.key), '[]'::jsonb)
+               FROM bot.streamer_link_state AS state
+              WHERE state.record ->> 'discord_user_id' = $1
+                 OR state.record ->> 'by' = '<@' || $1 || '>'",
+        )
+        .bind(&user_key)
+        .fetch_one(pool)
+        .await?;
+        tbl.insert("streamer_link_state.record".into(), rows);
     }
 
     if relations.contains("bot.action_outbox") {

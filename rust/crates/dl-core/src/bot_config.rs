@@ -438,7 +438,10 @@ impl Default for TwitchInvitesConfig {
     }
 }
 
-const RETIRED_KEYS: &[&[&str]] = &[&["runtime", "community", "lane_pairing"]];
+const RETIRED_KEYS: &[&[&str]] = &[
+    &["runtime", "community", "lane_pairing"],
+    &["runtime", "bridges", "matcher_state_path"],
+];
 
 pub(crate) fn strip_retired_keys(document: &mut toml_edit::DocumentMut) -> bool {
     let mut removed = false;
