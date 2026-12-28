@@ -1155,6 +1155,7 @@ pub async fn register_missing_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::STEAM_FRIEND_CODE_MODAL_CUSTOM_ID;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]

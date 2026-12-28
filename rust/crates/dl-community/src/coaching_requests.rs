@@ -3605,27 +3605,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn coaching_status_requests_a_private_immediate_defer() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1:1/none")
-            .expect("lazy pool");
-        let port = Arc::new(MockCoachingPort::default());
-        let mut router = InteractionRouter::new();
-        register(
-            &mut router,
-            CoachingRequests::new(pool, port, None, 1, None),
-        );
-        assert_eq!(
-            router.command_immediate_defer("coaching-status"),
-            ImmediateDefer::Ephemeral
-        );
-        assert_eq!(
-            router.command_immediate_defer("coaching-anfrage"),
-            ImmediateDefer::None
-        );
-    }
-
     /// Regression: `coaching_complete_{id}` wurde von `on_prefix("coach_")`
     /// nicht gematcht — der grüne "Coaching abgeschlossen"-Button lief ohne
     /// Handler ins 3-Sekunden-Timeout von Discord.
@@ -4440,6 +4419,27 @@ mod pg_tests {
             .insert(9, None);
         assert_eq!(port.member_name(1, 9).await, Ok(None));
         assert_eq!(port.precheck(7).await, None);
+    }
+
+    #[tokio::test]
+    async fn coaching_status_requests_a_private_immediate_defer() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .expect("lazy pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let mut router = InteractionRouter::new();
+        register(
+            &mut router,
+            CoachingRequests::new(pool, port, None, 1, None),
+        );
+        assert_eq!(
+            router.command_immediate_defer("coaching-status"),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            router.command_immediate_defer("coaching-anfrage"),
+            ImmediateDefer::None
+        );
     }
 
     async fn test_coaching() -> (TestDb, Arc<MockCoachingPort>, Arc<CoachingRequests>) {
