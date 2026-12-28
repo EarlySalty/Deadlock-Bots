@@ -18,9 +18,9 @@
 | # | Question | Recommendation | State |
 |---|---|---|---|
 | 1 | Banner direction | goldsmith frame, dark brown field, original logo shape in cream gold | APPROVED 2026-12-22 ("ja das ist gut") |
-| 2 | YouTube channel link | `https://www.youtube.com/@earlysalty` (shows the dach_lock streams, links to the community site). "Dach Lock oder DDL" from the owner may mean the button label | URL found by lookup, label OPEN |
-| 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | OPEN |
-| 4 | Brain: knowledge only, or also look and voice | knowledge only | OPEN |
+| 2 | YouTube channel link | `https://www.youtube.com/@earlysalty` (shows the dach_lock streams, links to the community site). "Dach Lock oder DDL" from the owner may mean the button label | DEFAULT TAKEN 2026-12-28 after six days without an answer: this URL, label "YouTube: Dach Lock" |
+| 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | DEFAULT TAKEN: nothing is stripped |
+| 4 | Brain: knowledge only, or also look and voice | knowledge only | DEFAULT TAKEN: knowledge only |
 | 5 | Deletions (3 legacy panels, 16 closed tickets, 2 empty hidden channels) | ask with the list, never by timeout | OPEN |
 
 ## Own choices, not wishes of the owner

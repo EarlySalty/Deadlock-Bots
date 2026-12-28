@@ -50,7 +50,7 @@ channels = ["server-faq", "support-ticket", "regelwerk"]
 website = "https://deutsche-deadlock-community.de"
 twitch_earlysalty = "https://www.twitch.tv/earlysalty"
 twitch_dach_lock = "https://www.twitch.tv/dach_lock"
-youtube = ""
+youtube = "https://www.youtube.com/@earlysalty"
 streamer = "https://deutsche-deadlock-community.de/streamer"
 
 # Beschriftungen der Buttons.
@@ -58,7 +58,7 @@ streamer = "https://deutsche-deadlock-community.de/streamer"
 website = "Website"
 twitch_earlysalty = "Twitch: EarlySalty"
 twitch_dach_lock = "Twitch: dach_lock"
-youtube = "YouTube"
+youtube = "YouTube: Dach Lock"
 streamer = "Streamer-Programm"
 team = "Team"
 
