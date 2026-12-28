@@ -1528,7 +1528,7 @@ mod tests {
             }),
         );
         let handler = ReviewHandler {
-            matcher: matcher.clone(),
+            matcher: Some(matcher.clone()),
         };
         let _ = handler
             .handle(BridgeInteraction {
