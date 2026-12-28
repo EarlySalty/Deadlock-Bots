@@ -188,11 +188,14 @@ impl CoachingRequests {
         Ok(())
     }
 
-    async fn open_card_body(&self, request_id: i64) -> Result<Option<Map<String, Value>>, String> {
-        let Some((request, _, _, _, _, _)) = self.load_request(request_id).await? else {
+    async fn open_card_body(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        let Some((request, _, _, _, _, _)) = Self::load_request_on(conn, request_id).await? else {
             return Ok(None);
         };
-        let unavailable = self.unavailable_coaches(request_id).await?;
+        let unavailable = Self::unavailable_coaches_on(conn, request_id).await?;
         Ok(Some(request_body_v2(
             &request,
             &RequestView {
@@ -239,8 +242,7 @@ impl CoachingRequests {
         {
             return Ok(false);
         }
-        let body = self
-            .open_card_body(request_key)
+        let body = Self::open_card_body(&mut tx, request_key)
             .await?
             .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
         let (channel_id, message_id) = self

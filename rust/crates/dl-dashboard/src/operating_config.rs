@@ -13,6 +13,16 @@ use dl_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+static FINGERPRINT_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static STEAM_CLIENT: Mutex<Option<CachedSteamClient>> = Mutex::new(None);
+
+struct CachedSteamClient {
+    base_url: String,
+    token: Option<String>,
+    client: Arc<dl_bridges::steam::SteamBotClient>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,14 +82,22 @@ async fn active_bot_fingerprint() -> Option<(String, u64)> {
     fetch_bot_fingerprint(&url, &token).await
 }
 
-async fn fetch_bot_fingerprint(url: &str, token: &str) -> Option<(String, u64)> {
+fn fingerprint_http() -> Option<&'static reqwest::Client> {
+    if let Some(http) = FINGERPRINT_HTTP.get() {
+        return Some(http);
+    }
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
+        .pool_max_idle_per_host(0)
         .build()
         .ok()?;
-    let mut response = http
+    Some(FINGERPRINT_HTTP.get_or_init(|| http))
+}
+
+async fn fetch_bot_fingerprint(url: &str, token: &str) -> Option<(String, u64)> {
+    let mut response = fingerprint_http()?
         .get(url)
         .header("X-Internal-Token", token)
         .send()
@@ -220,6 +238,23 @@ pub async fn save(State(app): State<DashboardApp>, headers: HeaderMap, body: Byt
     }
 }
 
+fn steam_client(base_url: &str, token: Option<String>) -> Arc<dl_bridges::steam::SteamBotClient> {
+    let mut cached = STEAM_CLIENT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = cached
+        .as_ref()
+        .filter(|known| known.base_url == base_url && known.token == token)
+    {
+        return Arc::clone(&known.client);
+    }
+    let client = dl_bridges::steam::SteamBotClient::new(base_url, token.clone());
+    *cached = Some(CachedSteamClient {
+        base_url: base_url.to_owned(),
+        token,
+        client: Arc::clone(&client),
+    });
+    client
+}
+
 async fn steam_request(save: Option<dl_bridges::steam_operating::WriteRequest>) -> Response {
     let config = match dl_core::config::process_bot_config() {
         Ok(value) => value.snapshot(),
@@ -237,7 +272,7 @@ async fn steam_request(save: Option<dl_bridges::steam_operating::WriteRequest>) 
     ]
     .into_iter()
     .find_map(dl_core::runtime_config::secret_value);
-    let client = dl_bridges::steam::SteamBotClient::new(&config.services.steam_api_url, token);
+    let client = steam_client(&config.services.steam_api_url, token);
     match client.operating_config_write(save.as_ref()).await {
         Ok(value) => no_store(Json(value).into_response()),
         Err(error) => {

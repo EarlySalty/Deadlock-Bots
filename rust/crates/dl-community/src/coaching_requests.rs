@@ -28,7 +28,7 @@ use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
@@ -96,6 +96,15 @@ pub fn normalize_inline(value: &str, fallback: &str, limit: usize) -> String {
 const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
+
+type LoadedRequest = (
+    RequestData,
+    String,
+    Option<u64>,
+    Option<i64>,
+    Option<u64>,
+    Option<i64>,
+);
 
 async fn new_flow_request_settled(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1425,6 +1434,14 @@ impl CoachingRequests {
     }
 
     async fn load_request(&self, request_id: i64) -> Result<Option<LoadedRequest>, String> {
+        let mut conn = self.pool.acquire().await.map_err(|err| err.to_string())?;
+        Self::load_request_on(&mut conn, request_id).await
+    }
+
+    async fn load_request_on(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Option<LoadedRequest>, String> {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
             return Ok(None);
         };
@@ -1451,7 +1468,7 @@ impl CoachingRequests {
             "#,
             request_id_i32,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|err| err.to_string())?
         else {
@@ -1506,6 +1523,14 @@ impl CoachingRequests {
     }
 
     async fn unavailable_coaches(&self, request_id: i64) -> Result<Vec<u64>, String> {
+        let mut conn = self.pool.acquire().await.map_err(|err| err.to_string())?;
+        Self::unavailable_coaches_on(&mut conn, request_id).await
+    }
+
+    async fn unavailable_coaches_on(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Vec<u64>, String> {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
             return Ok(Vec::new());
         };
@@ -1518,7 +1543,7 @@ impl CoachingRequests {
             "#,
         )
         .bind(request_id_i32)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|err| err.to_string())?;
         let mut coaches = Vec::with_capacity(rows.len());
@@ -4481,10 +4506,8 @@ pub fn spawn(
                         }
                         | dl_discord::VoiceEvent::Move {
                             guild_id, user_id, ..
-                        }
-                        | dl_discord::VoiceEvent::Update {
-                            guild_id, user_id, ..
                         } => (guild_id, user_id),
+                        dl_discord::VoiceEvent::Update { .. } => continue,
                     };
                     if guild_id == coaching.guild_id {
                         coaching.survey_sessions_for_member(user_id).await;
