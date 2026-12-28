@@ -409,7 +409,7 @@ async fn unbound_ban_panel_describes_personal_list() {
     let text = reply.content.expect("ban panel text");
     assert!(text.contains("eigenen Banliste"));
     assert!(text.contains("deinen Lanes"));
-    let global = global_panel_embed();
+    let global = global_panel_embed(crate::tempvoice::RANK_GATE_ENABLED);
     let global_text = global["description"].as_str().expect("panel description");
     assert!(global_text.contains("Banliste des Owners"));
     assert!(global_text.contains("nicht mehr beitreten"));

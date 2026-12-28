@@ -22,6 +22,11 @@ steuerst deine Lane komplett selbst über ein Button-Panel.
 Betritt einen der **Einstiegs-Kanäle** (Staging-Channels, meist mit `(+)`
 markiert). Es gibt drei Sorten, je nachdem was du spielen willst:
 
+> **Das Rang-Gate ist zurzeit abgeschaltet.** Der Knopf fehlt in allen Panels und
+> bestehende Gates öffnet der Bot nach dem Neustart selbst. Was hier zum Rang-Gate
+> steht, gilt erst wieder, wenn `RANK_GATE_ENABLED` in
+> `rust/crates/dl-voice/src/tempvoice/mod.rs` eingeschaltet ist.
+
 | Einstiegs-Kanal | Wofür | Plätze (Standard) | Rang-Gate möglich |
 |---|---|---|---|
 | **Chill** | Locker zocken, Quatschen, gemischte Ränge | 8 | nein |
@@ -158,7 +163,7 @@ er auf einfachere Anzeigen zurück.
 
 - **Meine Knöpfe tun nichts.** Du musst selbst in der Lane sitzen, die du steuern
   willst, und (für Kick/Ban/Filter) Owner oder Mod sein.
-- **Warum hat eine Lane ein 🔒?** Der Owner hat dort das Rang-Gate aktiviert und
+- **Warum hat eine Lane ein 🔒?** (nur bei eingeschaltetem Rang-Gate) Der Owner hat dort das Rang-Gate aktiviert und
   dein verifizierter Rang liegt außerhalb des eingestellten Fensters (oder du
   hast keinen verifizierten Rang). Alle anderen Lanes bleiben offen.
 - **Muss ich für Ranked verifiziert sein?** Nein — Ranked-Lanes erstellen und

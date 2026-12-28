@@ -118,6 +118,51 @@ impl TempVoiceEngine {
         }
     }
 
+    pub(super) async fn lift_rank_gates(&self, lifted: &mut HashSet<u64>) {
+        let Some(snapshot) = self.cleanup_snapshot().await else {
+            return;
+        };
+        let known_lanes: HashSet<u64> = self.state.lock().await.lanes.keys().copied().collect();
+        let anchors = crate::rank::RankStore {
+            pool: self.store.pool.clone(),
+        }
+        .load_anchors()
+        .await;
+        for channel_id in anchors.into_keys() {
+            let Some(category) = snapshot.channels.get(&channel_id) else {
+                continue;
+            };
+            let managed = known_lanes.contains(&channel_id)
+                || category
+                    .is_some_and(|category| self.config.tempvoice_categories.contains(&category));
+            let rank_manager_anchor = *category == Some(crate::rank::MONITORED_CATEGORY_ID);
+            if !managed
+                || rank_manager_anchor
+                || self.cleanup_excluded(channel_id)
+                || lifted.contains(&channel_id)
+            {
+                continue;
+            }
+            match timeout(
+                CLEANUP_TIMEOUT,
+                self.clear_rank_gate(self.config.guild_id_hint, channel_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    lifted.insert(channel_id);
+                    tracing::info!(channel_id, "TempVoice: abgeschaltetes Rang-Gate geöffnet");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, channel_id, "TempVoice: Rang-Gate nicht geöffnet, nächster Zyklus versucht erneut");
+                }
+                Err(_) => {
+                    tracing::warn!(channel_id, "TempVoice: Rang-Gate öffnen hat Zeitlimit erreicht, nächster Zyklus versucht erneut");
+                }
+            }
+        }
+    }
+
     pub async fn reconcile_lanes(self: &Arc<Self>) {
         self.reconcile_lanes_at(Instant::now()).await;
     }

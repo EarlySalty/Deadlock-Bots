@@ -11,7 +11,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::process::Command;
 
 use super::backend::{
-    BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend, UsageLimit,
+    output_token_limit, BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend,
+    UsageLimit, CLAUDE_MAX_OUTPUT_TOKENS,
 };
 use super::claude_reply::{self, StreamedReply};
 use super::emulation;
@@ -19,6 +20,10 @@ use super::types::{ToolChatRequest, ToolChatResponse, Usage};
 
 const PASSED_ENV: [&str; 5] = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR"];
 const ENVELOPE_TOKENS: u32 = 512;
+
+fn sent_output_tokens(max_tokens: u32) -> Option<u32> {
+    output_token_limit(max_tokens, ENVELOPE_TOKENS, CLAUDE_MAX_OUTPUT_TOKENS)
+}
 
 static PROMPT_FILES: AtomicU64 = AtomicU64::new(0);
 static CLI_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -297,14 +302,13 @@ impl ClaudePlanBackend {
             .current_dir(&self.work_dir)
             .env_clear()
             .envs(self.env.iter().map(|(name, value)| (*name, value)))
-            .env(
-                "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-                max_tokens.saturating_add(ENVELOPE_TOKENS).to_string(),
-            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(limit) = sent_output_tokens(max_tokens) {
+            command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", limit.to_string());
+        }
         command
     }
 
@@ -393,6 +397,10 @@ impl ClaudePlanBackend {
 impl ToolBackend for ClaudePlanBackend {
     fn supports_forced_tool_choice(&self) -> bool {
         true
+    }
+
+    fn sent_max_tokens(&self, target: &CallTarget) -> Option<u32> {
+        sent_output_tokens(target.max_tokens)
     }
 
     async fn complete(
@@ -1037,7 +1045,7 @@ mod tests {
         assert_eq!(
             response.content,
             vec![super::super::types::ContentBlock::Text {
-                text: "leak=0 max=833 file=1 settings=[] prompt_last=1".into(),
+                text: "leak=0 max=9025 file=1 settings=[] prompt_last=1".into(),
                 cache_control: None,
             }]
         );
@@ -1185,5 +1193,39 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_tokens_add_thinking_reserve_and_envelope_up_to_the_model_limit() {
+        let backend =
+            ClaudePlanBackend::new(PathBuf::from("/bin/claude"), PathBuf::from("/tmp"), 1);
+        for (asked, limit) in [
+            (0, None),
+            (1_216, Some(9_920)),
+            (16_384, Some(33_280)),
+            (20_000, Some(40_512)),
+            (63_800, Some(128_000)),
+            (u32::MAX, Some(128_000)),
+        ] {
+            let call = CallTarget {
+                model: MODEL.into(),
+                max_tokens: asked,
+                temperature: None,
+                effort: None,
+            };
+            assert_eq!(sent_output_tokens(asked), limit, "{asked}");
+            assert_eq!(backend.sent_max_tokens(&call), limit, "{asked}");
+            let command = backend.command(MODEL, Path::new("/tmp/system.txt"), "{}", asked);
+            let env_value = command
+                .as_std()
+                .get_envs()
+                .find_map(|(name, value)| {
+                    (name == "CLAUDE_CODE_MAX_OUTPUT_TOKENS").then_some(value)
+                })
+                .flatten()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned);
+            assert_eq!(env_value, limit.map(|value| value.to_string()), "{asked}");
+        }
     }
 }
