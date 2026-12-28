@@ -673,7 +673,7 @@ pub(super) mod tests {
         assert_eq!(output.payload.attachments.len(), 1);
         assert_eq!(output.payload.components.len(), 1);
         assert_eq!(output.payload.components[0]["components"][0]["type"], 12);
-        assert_eq!(component_count(&output.payload.components), 20);
+        assert_eq!(component_count(&output.payload.components), 21);
         let json = serde_json::to_string(&output.payload).expect("payload json");
         for channel_id in 21..20 + CHANNEL_NAMES.len() {
             assert!(json.contains(&format!("<#{channel_id}>")), "{channel_id}");
@@ -690,14 +690,16 @@ pub(super) mod tests {
                 "Website",
                 "Twitch: EarlySalty",
                 "Twitch: dach_lock",
+                "YouTube: Dach Lock",
                 "Streamer-Programm",
                 "Team"
             ]
         );
-        let with_youtube =
-            output_with_texts("[urls]\nyoutube = \"https://www.youtube.com/@test\"\n")
-                .expect("youtube");
-        assert!(button_labels(&with_youtube).contains(&"YouTube".to_string()));
+        let without_youtube =
+            output_with_texts("[urls]\nyoutube = \"\"\n").expect("without youtube");
+        assert!(!button_labels(&without_youtube)
+            .iter()
+            .any(|label| label.contains("YouTube")));
     }
 
     #[test]
