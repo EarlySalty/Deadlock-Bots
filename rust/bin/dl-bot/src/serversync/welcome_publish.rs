@@ -76,7 +76,6 @@ struct WelcomeGroup {
 #[serde(deny_unknown_fields)]
 struct WelcomeUrls {
     website: String,
-    twitch_earlysalty: String,
     twitch_dach_lock: String,
     youtube: String,
     streamer: String,
@@ -86,7 +85,6 @@ struct WelcomeUrls {
 #[serde(deny_unknown_fields)]
 struct WelcomeButtons {
     website: String,
-    twitch_earlysalty: String,
     twitch_dach_lock: String,
     youtube: String,
     streamer: String,
@@ -394,7 +392,6 @@ fn compass_components(
 fn link_rows(urls: &WelcomeUrls, labels: &WelcomeButtons) -> Vec<Value> {
     let channels = [
         (&labels.website, &urls.website),
-        (&labels.twitch_earlysalty, &urls.twitch_earlysalty),
         (&labels.twitch_dach_lock, &urls.twitch_dach_lock),
         (&labels.youtube, &urls.youtube),
     ]
@@ -705,7 +702,6 @@ pub(super) mod tests {
             shipped,
             [
                 "Website",
-                "Twitch: EarlySalty",
                 "Twitch: dach_lock",
                 "YouTube: Dach Lock",
                 "Streamer-Programm",

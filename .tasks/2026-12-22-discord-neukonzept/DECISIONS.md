@@ -12,6 +12,7 @@
 | Banners | Keep the heavy amber look, one logo. Flat variants A, B, C rejected; clockwork, Art Nouveau and medallion plates too busy; the calm frame too plain and too light. Current direction: rich 1880s goldsmith frame, dark brown field with a subtle pattern. The original logo keeps its shape; its colour is tinted slightly darker to a cream gold on the owner's request (`LOGO_TINT`). Frame and field approved. Thirteen banners rendered with `rust/scripts/welcome-banners/generate.py`. Still in the old look: rang-guide-schritt-2 to 4 (titles depend on the new linking text), bot-profile-banner, and files no code uses. |
 | Brain | Knows the whole server and can explain it. |
 | Clips | Submissions and admin dashboard go to another agent. |
+| Compass (2026-12-28) | Approved for publishing, together with deleting the four old messages below it and putting the new banner into server-support. The owner is not promoted personally: the button "Twitch: EarlySalty" goes, both Dach Lock buttons stay. |
 
 ## Asked on 2026-12-22, open
 
