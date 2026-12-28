@@ -364,9 +364,6 @@ async fn recent_raw_bot_messages(
     let response = discord_http()?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, adapter.http.token())
-        .timeout(std::time::Duration::from_millis(
-            dl_core::runtime_config::DISCORD_REQUEST_TIMEOUT_MS,
-        ))
         .send()
         .await
         .map_err(|err| err.to_string())?;
