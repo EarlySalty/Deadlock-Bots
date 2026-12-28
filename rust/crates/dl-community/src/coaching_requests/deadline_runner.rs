@@ -740,11 +740,16 @@ impl CoachingRequests {
         let _guard = self.handoff_lock.lock().await;
         let taken = match self.open_handoff_row(request_id, coach_id).await {
             Ok(true) => {
-                self.transfer_to_coach(request_id, coach_id, LogKind::Handoff)
+                self.transfer_to_coach_checked(request_id, coach_id, LogKind::Handoff)
                     .await
             }
             Ok(false) => Ok(false),
-            Err(err) => Err(err),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Weitergabe konnte nicht geladen werden");
+                return BridgeReply::ephemeral_text(
+                    "❌ Die Weitergabe konnte gerade nicht geladen werden. Bitte versuch es gleich nochmal.",
+                );
+            }
         };
         match taken {
             Ok(true) => {
@@ -752,26 +757,35 @@ impl CoachingRequests {
                 BridgeReply::ephemeral_text(texts::claim_success(thread))
             }
             Ok(false) => BridgeReply::ephemeral_text(texts::already_claimed()),
-            Err(err) => {
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe konnte nicht übernommen werden");
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
+                )
+            }
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Weitergabe-Übernahme blieb ohne Bestätigung");
+                BridgeReply::ephemeral_text(
+                    "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
                 )
             }
         }
     }
 
     async fn request_thread(&self, request_id: i32) -> Option<u64> {
-        sqlx::query_scalar::<_, Option<String>>(
+        match sqlx::query_scalar::<_, Option<String>>(
             "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
         )
         .bind(request_id)
         .fetch_optional(&self.pool)
         .await
-        .ok()
-        .flatten()
-        .flatten()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            Ok(row) => row.flatten().and_then(|raw| raw.trim().parse::<u64>().ok()),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Coaching-Thread-ID konnte nicht geladen werden");
+                None
+            }
+        }
     }
 
     pub(super) async fn decline_handoff(&self, request_id: i64, coach_id: u64) -> BridgeReply {
@@ -799,9 +813,6 @@ impl CoachingRequests {
         let cycle = cycle::current_cycle(&self.pool, request_id)
             .await
             .map_err(db_err)?;
-        cycle::set_no_time(&self.pool, request_id, coach_id, cycle, true, now)
-            .await
-            .map_err(db_err)?;
         sqlx::query(
             r#"
             INSERT INTO coaching.request_opt_outs(bot_request_id, coach_discord_id, created_at)
@@ -815,6 +826,9 @@ impl CoachingRequests {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        cycle::set_no_time(&self.pool, request_id, coach_id, cycle, true, now)
+            .await
+            .map_err(db_err)?;
         Ok(true)
     }
 }

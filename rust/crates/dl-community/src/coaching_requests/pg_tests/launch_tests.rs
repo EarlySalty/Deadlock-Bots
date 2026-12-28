@@ -769,7 +769,10 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
         coaching: coaching.clone(),
     };
 
-    assert!(coaching.uses_new_flow(i64::from(HANGING_REQUEST)).await);
+    assert_eq!(
+        coaching.uses_new_flow(i64::from(HANGING_REQUEST)).await,
+        Ok(true)
+    );
     coaching.expire_roles().await;
     assert!(port
         .removed_roles
@@ -782,7 +785,10 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
         .handle(launch_click(format!("coach_claim_{OPEN_REQUEST}"), COACH_A))
         .await;
     assert_eq!(request_status(&db, OPEN_REQUEST).await, "matched");
-    assert!(coaching.uses_new_flow(i64::from(OPEN_REQUEST)).await);
+    assert_eq!(
+        coaching.uses_new_flow(i64::from(OPEN_REQUEST)).await,
+        Ok(true)
+    );
     handler
         .handle(launch_click(
             format!("coach_release_{OPEN_REQUEST}_{OPEN_PLAYER}"),
@@ -820,13 +826,13 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
     assert!(!dm_texts_to(&port, HANGING_PLAYER).is_empty());
 
     seed_request(&db, 40, 940, "matched", Some(7040)).await;
-    assert!(!coaching.uses_new_flow(40).await);
+    assert_eq!(coaching.uses_new_flow(40).await, Ok(false));
     assert!(matches!(
         coaching.card_location(40).await,
-        Some(CardLocation::Legacy {
+        Ok(Some(CardLocation::Legacy {
             message_id: 7040,
             ..
-        })
+        }))
     ));
 }
 

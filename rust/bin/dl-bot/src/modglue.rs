@@ -5841,31 +5841,24 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         message_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
-    ) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht nicht aktualisiert");
-            return;
-        }
+    ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.restrict_legacy(&mut body);
-        if let Err(err) = self
-            .uploader
+        self.uploader
             .edit(channel_id, message_id, &body, files)
             .await
-        {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden");
-        }
     }
 
-    async fn send_channel_text(&self, channel_id: u64, content: &str) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, "Coaching: Kanaltext nicht gesendet");
-            return;
-        }
+    async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 
     async fn send_dm(&self, user_id: u64, content: &str) -> bool {
