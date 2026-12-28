@@ -19,7 +19,7 @@
 
 ## Checks
 
-`cargo-slot test` with `test-db-run deadlock_test`: dl-bot 627 passed, dl-voice 486, dl-community 387, dl-bridges 102, dl-dashboard 95, 0 failed. `cargo-slot clippy --all-targets` for the five crates: no errors, no warnings from changed code. `rustfmt --check` is clean except `router.rs`, which was already unformatted on main.
+`cargo-slot test` with `test-db-run deadlock_test`: On the state merged with main: dl-bot 628 passed, dl-voice 486, dl-community 387, dl-bridges 104, dl-dashboard 95, 0 failed. `cargo-slot clippy --all-targets` for the five crates: no errors, no warnings from changed code (the `ubuntu` build machine reports `double_must_use` from `async_trait` across the repo). `rustfmt --check` is clean except `router.rs`, which was already unformatted on main.
 
 ## Exempt hits
 
