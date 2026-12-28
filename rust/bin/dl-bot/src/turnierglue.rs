@@ -314,7 +314,7 @@ impl TurnierClient {
         let status = response.status();
         if !status.is_success() {
             tracing::warn!(%status, "Interne Turnier-API hat die Anfrage abgelehnt");
-            if !status.is_client_error() {
+            if !status.is_client_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
                 return Err(RequestFailure::Unknown);
             }
             if status != reqwest::StatusCode::UNAUTHORIZED {

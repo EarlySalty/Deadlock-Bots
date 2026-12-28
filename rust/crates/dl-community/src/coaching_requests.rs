@@ -24,8 +24,7 @@ use chrono_tz::Europe::Berlin;
 use dl_ai::TextGenerator;
 use dl_central_db::kv;
 use dl_discord::{
-    BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer, InteractionHandler,
-    InteractionRouter,
+    BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
@@ -3315,7 +3314,7 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
         },
         handler.clone(),
     );
-    router.on_command_with_defer(
+    router.on_command(
         "coaching-status",
         CommandSpec {
             definition: json!({
@@ -3324,7 +3323,6 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
                 "type": 1,
             }),
         },
-        ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     register_component_routes(router, handler);
@@ -4419,27 +4417,6 @@ mod pg_tests {
             .insert(9, None);
         assert_eq!(port.member_name(1, 9).await, Ok(None));
         assert_eq!(port.precheck(7).await, None);
-    }
-
-    #[tokio::test]
-    async fn coaching_status_requests_a_private_immediate_defer() {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1:1/none")
-            .expect("lazy pool");
-        let port = Arc::new(MockCoachingPort::default());
-        let mut router = InteractionRouter::new();
-        register(
-            &mut router,
-            CoachingRequests::new(pool, port, None, 1, None),
-        );
-        assert_eq!(
-            router.command_immediate_defer("coaching-status"),
-            ImmediateDefer::Ephemeral
-        );
-        assert_eq!(
-            router.command_immediate_defer("coaching-anfrage"),
-            ImmediateDefer::None
-        );
     }
 
     async fn test_coaching() -> (TestDb, Arc<MockCoachingPort>, Arc<CoachingRequests>) {

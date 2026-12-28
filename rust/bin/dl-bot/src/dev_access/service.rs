@@ -685,10 +685,8 @@ impl DevAccess {
                 return ephemeral(text);
             }
             Err(err) => {
-                tracing::warn!(%err, request_id = id, "dev_access_claim_failed");
-                return ephemeral(
-                    "Die Anfrage ist gerade nicht lesbar. Versuch es bitte gleich noch einmal.",
-                );
+                tracing::warn!(%err, request_id = id, "dev_access_claim_unconfirmed");
+                return ephemeral("Gerade ist unklar, ob die Anfrage gestartet wurde. Klick bitte gleich noch einmal. Steht dann da, dass sie schon läuft, versuch es in 15 Minuten wieder.");
             }
         };
         if claimed.prompt_message_id.is_none() {
@@ -964,7 +962,7 @@ impl DevAccess {
         {
             return Ok(failed(
                 key,
-                "eingeladen, aber nicht gespeichert, bitte erneut versuchen",
+                "eingeladen, aber das Speichern ist nicht bestätigt, bitte erneut versuchen",
             ));
         }
         Ok(ok(key, Some(external_id), detail))
@@ -1010,10 +1008,10 @@ impl DevAccess {
             return Ok(ok(key, Some(invite.id), "Einladung erstellt"));
         }
         Ok(match tailscale.delete_invite(&invite.id).await {
-            Ok(()) => failed(key, "Einladung nicht gespeichert und wieder gelöscht"),
+            Ok(()) => failed(key, "Speichern der Einladung nicht bestätigt, Einladung wieder gelöscht"),
             Err(_) => failed(
                 key,
-                "Einladung nicht gespeichert, bitte in Tailscale löschen",
+                "Speichern der Einladung nicht bestätigt, Löschen auch nicht, bitte in Tailscale prüfen",
             ),
         })
     }
@@ -1210,7 +1208,11 @@ impl DevAccess {
         for invitation in &pending {
             self.hold(request).await?;
             if let Err(err) = github.delete_invitation(repo, *invitation).await {
-                return Ok(api_failure(key, "Einladung nicht zurückgezogen", &err));
+                return Ok(api_failure(
+                    key,
+                    "Zurückziehen der Einladung nicht bestätigt",
+                    &err,
+                ));
             }
         }
         self.hold(request).await?;
@@ -1455,7 +1457,7 @@ fn role_add_failure(key: &str, err: DiscordError) -> StepRecord {
         ),
         _ => failed(
             key,
-            "Rolle nicht vergeben, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+            "unklar, ob die Rolle vergeben wurde, Discord hat nicht richtig geantwortet. Bitte erneut versuchen, dann steht es fest.",
         ),
     }
 }
@@ -1469,7 +1471,7 @@ fn role_remove_failure(key: &str, err: DiscordError) -> StepRecord {
         ),
         _ => failed(
             key,
-            "Rolle nicht entfernt, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+            "unklar, ob die Rolle entfernt wurde, Discord hat nicht richtig geantwortet. Bitte erneut versuchen, dann steht es fest.",
         ),
     }
 }

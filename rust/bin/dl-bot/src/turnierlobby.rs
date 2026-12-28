@@ -96,7 +96,7 @@ impl TurnierLobbyHandler {
             };
         }
         tracing::warn!(%status, match_id = target.match_id, "Turnier-Lobby abgelehnt");
-        if !status.is_client_error() {
+        if !status.is_client_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             return LOBBY_OUTCOME_UNKNOWN.to_string();
         }
         if status != reqwest::StatusCode::UNAUTHORIZED {

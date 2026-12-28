@@ -64,7 +64,10 @@ impl DiscordAccessPort for FakeDiscord {
     }
     async fn remove_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.remove_role {user} {role}"));
-        Ok(())
+        match self.role_error.lock().ok().and_then(|error| *error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
     async fn send_dm(&self, user: u64, text: &str) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.send_dm {user}"));
@@ -282,6 +285,7 @@ struct StoreState {
     holds_left: Option<u32>,
     fail_writes: bool,
     cancel_answer_lost: bool,
+    claim_answer_lost: bool,
 }
 
 #[derive(Default)]
@@ -405,6 +409,14 @@ impl DevAccessStore for FakeStore {
             entry.claimed_at = tokio::time::Instant::now();
             entry.request.claim += 1;
             Claim::Claimed(entry.request.clone())
+        })
+        .and_then(|claim| {
+            let lost = self.with(|state| std::mem::take(&mut state.claim_answer_lost))?;
+            if lost {
+                Err("Verbindung weg".to_owned())
+            } else {
+                Ok(claim)
+            }
         })
     }
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String> {
@@ -1466,7 +1478,7 @@ async fn role_errors_name_their_real_cause() {
         (DiscordError::Forbidden, "Rollen verwalten", "partial"),
         (
             DiscordError::Temporary,
-            "gerade nicht erreichbar",
+            "unklar, ob die Rolle vergeben wurde",
             "partial",
         ),
     ] {
@@ -1479,6 +1491,36 @@ async fn role_errors_name_their_real_cause() {
         assert!(reply.contains(text), "{reply}");
         assert_eq!(h.store.status(id), status);
     }
+}
+
+#[tokio::test]
+async fn an_unanswered_role_removal_is_reported_as_unknown() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    press(&h, &h.service, id).await;
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Temporary);
+    }
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(
+        reply.contains("unklar, ob die Rolle entfernt wurde"),
+        "{reply}"
+    );
+    assert!(!reply.contains("Rolle nicht entfernt"), "{reply}");
+}
+
+#[tokio::test]
+async fn a_claim_with_a_lost_answer_is_not_reported_as_a_read_error() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    let _ = h.store.with(|state| state.claim_answer_lost = true);
+    let reply = press(&h, &h.service, id).await;
+    assert!(
+        reply.contains("unklar, ob die Anfrage gestartet wurde"),
+        "{reply}"
+    );
+    assert_eq!(h.store.status(id), "running");
 }
 
 #[tokio::test]
