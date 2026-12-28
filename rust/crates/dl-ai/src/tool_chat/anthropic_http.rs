@@ -39,7 +39,7 @@ impl AnthropicHttpBackend {
         api_key: Option<HeaderValue>,
         forwards_tool_choice: bool,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()

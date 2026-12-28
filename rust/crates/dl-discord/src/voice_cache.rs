@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use chrono::{DateTime, Utc};
-use serenity::all::{Cache, ChannelType, GuildId};
+use serenity::all::{Cache, ChannelType, Guild, GuildId};
 
 /// Ein Guild-Cache nach GUILD_CREATE oder vollständig abgespieltem RESUMED.
 /// Ein fehlender Snapshot bedeutet unbekannt, nicht leer.
@@ -118,7 +118,12 @@ impl VoiceCacheHealth {
         shard.loaded.iter().copied().collect()
     }
 
-    pub(crate) fn snapshot(&self, cache: &Cache, guild_id: u64) -> Option<GuildVoiceSnapshot> {
+    fn with_confirmed_guild<T>(
+        &self,
+        cache: &Cache,
+        guild_id: u64,
+        read: impl FnOnce(&ShardCache, &Guild) -> T,
+    ) -> Option<T> {
         let shards = self.shards.lock().ok()?;
         let shard = shards
             .values()
@@ -127,25 +132,33 @@ impl VoiceCacheHealth {
         if guild.unavailable {
             return None;
         }
-        let observations = shard
-            .observations
-            .get(&guild_id)
-            .cloned()
-            .unwrap_or_default();
-        if observations.iter().any(|(user, observation)| {
-            guild
-                .voice_states
-                .get(&serenity::all::UserId::new(*user))
-                .and_then(|state| state.channel_id)
-                .map(|id| id.get())
-                != observation.channel
-        }) {
-            return None;
-        }
-        Some(GuildVoiceSnapshot {
+        let outdated = shard.observations.get(&guild_id).is_some_and(|observed| {
+            observed.iter().any(|(user, observation)| {
+                guild
+                    .voice_states
+                    .get(&serenity::all::UserId::new(*user))
+                    .and_then(|state| state.channel_id)
+                    .map(|id| id.get())
+                    != observation.channel
+            })
+        });
+        (!outdated).then(|| read(shard, &guild))
+    }
+
+    fn confirmed(&self, cache: &Cache, guild_id: u64) -> bool {
+        self.with_confirmed_guild(cache, guild_id, |_, _| ())
+            .is_some()
+    }
+
+    pub(crate) fn snapshot(&self, cache: &Cache, guild_id: u64) -> Option<GuildVoiceSnapshot> {
+        self.with_confirmed_guild(cache, guild_id, |shard, guild| GuildVoiceSnapshot {
             guild_id,
             generation: shard.generation,
-            observations,
+            observations: shard
+                .observations
+                .get(&guild_id)
+                .cloned()
+                .unwrap_or_default(),
             observed_at: Utc::now(),
             channels: guild
                 .channels
@@ -205,6 +218,12 @@ impl VoiceCacheHealth {
         } else {
             None
         };
+    }
+}
+
+impl crate::DiscordAdapter {
+    pub fn voice_cache_ready(&self, guild_id: u64) -> bool {
+        self.voice_cache_health.confirmed(self.cache(), guild_id)
     }
 }
 

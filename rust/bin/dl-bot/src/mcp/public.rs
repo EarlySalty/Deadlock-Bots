@@ -1,11 +1,12 @@
 use super::{discord_call, McpState};
 use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use serenity::all::GuildId;
 use sqlx::Row;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ const HISTORY: u64 = 1 << 16;
 const ADMIN: u64 = 1 << 3;
 const SEND: u64 = 1 << 11;
 const TTL: Duration = Duration::from_secs(60);
+const BOT_INFO_FETCHES: usize = 8;
 const MAX_TERMS: usize = 16;
 const MAX_TERM_CHARS: usize = 64;
 const MIN_MATCH_CHARS: usize = 4;
@@ -94,6 +96,47 @@ pub(super) struct Access {
     timed_out: bool,
 }
 
+fn cached_role_bits(st: &McpState, wanted: &[String]) -> Option<BTreeMap<String, u64>> {
+    let (adapter, _, guild_id) = st.public_source.as_ref()?;
+    if !adapter.voice_cache_ready(*guild_id) {
+        return None;
+    }
+    let guild = adapter.cache().guild(GuildId::new(*guild_id))?;
+    let role_bits: BTreeMap<String, u64> = guild
+        .roles
+        .iter()
+        .map(|(id, role)| (id.get().to_string(), role.permissions.bits()))
+        .collect();
+    wanted
+        .iter()
+        .all(|role| role_bits.contains_key(role))
+        .then_some(role_bits)
+}
+
+async fn fetched_role_bits(st: &McpState, guild_id: u64) -> Result<BTreeMap<String, u64>> {
+    let raw_roles = discord_call(
+        st,
+        "GET",
+        &format!("/guilds/{guild_id}/roles"),
+        &[],
+        None,
+        None,
+    )
+    .await?;
+    let mut role_bits = BTreeMap::new();
+    for role in raw_roles.as_array().context("Rollenformat ist unbekannt")? {
+        let id = role["id"].as_str().context("Rollen-ID fehlt")?.to_owned();
+        let bits = role["permissions"]
+            .as_str()
+            .context("Rollenrechte fehlen")?
+            .parse::<u64>()?;
+        if role_bits.insert(id, bits).is_some() {
+            bail!("Rollen-Zulassung ist uneindeutig");
+        }
+    }
+    Ok(role_bits)
+}
+
 pub(super) async fn access(st: &McpState, requested_user: Option<u64>) -> Result<Access> {
     let (_, _, guild_id) = st.public_source.as_ref().context("Gateway-Quelle fehlt")?;
     let verified = st
@@ -134,26 +177,15 @@ pub(super) async fn access(st: &McpState, requested_user: Option<u64>) -> Result
     if requested_user.is_some() && member_roles.is_none() {
         bail!("Mitgliedsrollen sind unbekannt");
     }
-    let raw_roles = discord_call(
-        st,
-        "GET",
-        &format!("/guilds/{guild_id}/roles"),
-        &[],
-        None,
-        None,
-    )
-    .await?;
-    let mut role_bits = std::collections::BTreeMap::new();
-    for role in raw_roles.as_array().context("Rollenformat ist unbekannt")? {
-        let id = role["id"].as_str().context("Rollen-ID fehlt")?.to_owned();
-        let bits = role["permissions"]
-            .as_str()
-            .context("Rollenrechte fehlen")?
-            .parse::<u64>()?;
-        if role_bits.insert(id, bits).is_some() {
-            bail!("Rollen-Zulassung ist uneindeutig");
-        }
-    }
+    let wanted_roles = [*guild_id, verified]
+        .iter()
+        .map(u64::to_string)
+        .chain(member_roles.iter().flatten().cloned())
+        .collect::<Vec<_>>();
+    let role_bits = match cached_role_bits(st, &wanted_roles) {
+        Some(role_bits) => role_bits,
+        None => fetched_role_bits(st, *guild_id).await?,
+    };
     let everyone = *role_bits
         .get(&guild_id.to_string())
         .context("everyone-Rolle fehlt")?;
@@ -1059,15 +1091,14 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         )?);
     }
     let channels_value = json!({"channels": channels, "readable": readable});
-    let mut cache = st.public_cache.lock().await;
-    if let Some(cached) = cache.as_ref().filter(|c| {
-        access.user_id.is_none()
-            && !personal
-            && c.guild == guild_id
-            && c.channels == channels_value
-            && c.created.elapsed() < TTL
-    }) {
-        return Ok(cached.facts.clone());
+    let shareable = access.user_id.is_none() && !personal;
+    if shareable {
+        let cache = st.public_cache.lock().await;
+        if let Some(cached) = cache.as_ref().filter(|c| {
+            c.guild == guild_id && c.channels == channels_value && c.created.elapsed() < TTL
+        }) {
+            return Ok(cached.facts.clone());
+        }
     }
     let mut voice_counts = Vec::new();
     for channel in &channels {
@@ -1133,16 +1164,22 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         bail!("Zu viele zugelassene Bot-Infotexte für den begrenzten Live-Aufruf");
     }
     let mut infos = Vec::new();
-    for (id, message_id) in references {
-        let message = discord_call(
-            st,
-            "GET",
-            &format!("/channels/{id}/messages/{message_id}"),
-            &[],
-            None,
-            None,
-        )
-        .await?;
+    let mut fetched = futures_util::stream::iter(references)
+        .map(|(id, message_id)| async move {
+            let message = discord_call(
+                st,
+                "GET",
+                &format!("/channels/{id}/messages/{message_id}"),
+                &[],
+                None,
+                None,
+            )
+            .await;
+            (id, message_id, message)
+        })
+        .buffered(BOT_INFO_FETCHES);
+    while let Some((id, message_id, message)) = fetched.next().await {
+        let message = message?;
         if let Some(text) = registered_info(&message, &bot_id, &id, &message_id) {
             infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
         }
@@ -1175,8 +1212,8 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
     let result: Facts = serde_json::from_value(
         json!({"schema": "discord.public-facts.v2", "guild_id": guild_id, "observed_at": chrono::Utc::now().to_rfc3339(), "cache_seconds": 60, "audience": if access.user_id.is_some() { "requester" } else { "verified_members" }, "channels": channels, "voice_counts": voice_counts, "bot_infos": infos, "tempvoice":tempvoice,"messages":messages}),
     )?;
-    if access.user_id.is_none() && !personal {
-        *cache = Some(CachedFacts {
+    if shareable {
+        *st.public_cache.lock().await = Some(CachedFacts {
             guild: guild_id,
             channels: channels_value,
             created: Instant::now(),

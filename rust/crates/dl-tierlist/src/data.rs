@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
-use crate::error::Result;
+use crate::error::{Result, TierlistError};
 use crate::settings::{
     tier_bounds, tier_for_winrate, Settings, SNAPSHOT_RETENTION_PER_BUCKET, TIER_ORDER,
 };
@@ -417,8 +417,96 @@ pub async fn tierlist_payload(pool: &PgPool, bucket: &str, settings: &Settings) 
     }))
 }
 
+async fn snapshot_hero_rows(
+    pool: &PgPool,
+    snapshot_ids: &[i64],
+) -> Result<HashMap<i64, Vec<(i64, i64, f64)>>> {
+    let mut by_snapshot: HashMap<i64, Vec<(i64, i64, f64)>> = HashMap::new();
+    if snapshot_ids.is_empty() {
+        return Ok(by_snapshot);
+    }
+    let rows = sqlx::query_as::<_, (i64, i64, i64, f64)>(
+        r#"
+        SELECT snapshot_id, hero_id, matches, winrate
+          FROM tierlist.tierlist_snapshot_heroes
+         WHERE snapshot_id = ANY($1)
+        "#,
+    )
+    .bind(snapshot_ids)
+    .fetch_all(pool)
+    .await?;
+    for (snapshot_id, hero_id, matches, winrate) in rows {
+        by_snapshot
+            .entry(snapshot_id)
+            .or_default()
+            .push((hero_id, matches, winrate));
+    }
+    Ok(by_snapshot)
+}
+
 /// `GET /api/tierlist/history`.
 pub async fn history_payload(pool: &PgPool, bucket: &str, settings: &Settings) -> Result<Value> {
+    let thresholds = &settings.thresholds;
+    let min_matches = settings.min_matches;
+    let (catalog, snaps) = tokio::try_join!(hero_catalog(pool), async {
+        sqlx::query!(
+            r#"
+        SELECT id, patch_id, fetched_at
+          FROM tierlist.tierlist_snapshots
+         WHERE bucket = $1
+         ORDER BY fetched_at DESC, id DESC
+         LIMIT $2
+        "#,
+            bucket,
+            SNAPSHOT_RETENTION_PER_BUCKET,
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(TierlistError::from)
+    })?;
+    let known: std::collections::HashSet<i64> = catalog.into_iter().map(|h| h.hero_id).collect();
+    let snapshot_ids: Vec<i64> = snaps.iter().map(|snap| snap.id).collect();
+    let mut rows_by_snapshot = snapshot_hero_rows(pool, &snapshot_ids).await?;
+
+    let mut snapshots = Vec::new();
+    for snap in snaps {
+        let mut heroes = Vec::new();
+        for (hero_id, matches, winrate) in rows_by_snapshot.remove(&snap.id).unwrap_or_default() {
+            if !known.contains(&hero_id) || matches < min_matches {
+                continue;
+            }
+            heroes.push((hero_id, py_round2(winrate)));
+        }
+        // Python: sort key (-wr, hero_id)
+        heroes.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        snapshots.push(json!({
+            "snapshot_id": snap.id,
+            "fetched_at": snap.fetched_at.timestamp(),
+            "patch_id": snap.patch_id,
+            "heroes": heroes
+                .into_iter()
+                .map(|(hero_id, wr)| json!({
+                    "hero_id": hero_id,
+                    "wr": wr,
+                    "tier": tier_for_winrate(wr, thresholds),
+                }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+
+    Ok(json!({ "bucket": bucket, "snapshots": snapshots }))
+}
+
+#[cfg(all(test, feature = "testing"))]
+async fn history_payload_sequential(
+    pool: &PgPool,
+    bucket: &str,
+    settings: &Settings,
+) -> Result<Value> {
     let thresholds = &settings.thresholds;
     let min_matches = settings.min_matches;
     let known: std::collections::HashSet<i64> = hero_catalog(pool)
@@ -760,6 +848,92 @@ mod pg_tests {
         assert_eq!(heroes[0]["builds"][0]["upvotes"], json!(3_i64));
         assert_eq!(heroes[0]["streamers"][0]["sort_order"], json!(100_i64));
 
+        Ok(())
+    }
+
+    async fn seed_history(pool: &PgPool) -> std::result::Result<(), sqlx::Error> {
+        for (hero_id, active) in [(1_i64, true), (2, true), (3, true), (4, false), (5, true)] {
+            sqlx::query(
+                "INSERT INTO tierlist.deadlock_heroes (hero_id, name, is_active) VALUES ($1, $2, $3)",
+            )
+            .bind(hero_id)
+            .bind(format!("Hero {hero_id}"))
+            .bind(active)
+            .execute(pool)
+            .await?;
+        }
+        let start = ts("2026-01-01T00:00:00Z");
+        for index in 0..35_i64 {
+            for bucket in ["all", "eternus"] {
+                let snapshot_id: i64 = sqlx::query_scalar(
+                    r#"
+                    INSERT INTO tierlist.tierlist_snapshots (bucket, patch_id, patch_at, fetched_at)
+                    VALUES ($1, $2, $3, $4)
+                    RETURNING id
+                    "#,
+                )
+                .bind(bucket)
+                .bind(format!("patch-{}", index / 10))
+                .bind(start)
+                .bind(start + chrono::Duration::hours(index))
+                .fetch_one(pool)
+                .await?;
+                if index % 7 == 3 {
+                    continue;
+                }
+                for (hero_id, matches, winrate) in [
+                    (5_i64, 500_i64, 51.234),
+                    (1, 500, 51.2341),
+                    (2, 499, 60.0),
+                    (3, 500 + index, 44.0 + index as f64 / 3.0),
+                    (4, 900, 55.0),
+                    (99, 900, 55.0),
+                ] {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO tierlist.tierlist_snapshot_heroes
+                            (snapshot_id, hero_id, matches, wins, losses, winrate)
+                        VALUES ($1, $2, $3, 0, 0, $4)
+                        "#,
+                    )
+                    .bind(snapshot_id)
+                    .bind(hero_id)
+                    .bind(matches)
+                    .bind(winrate)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn history_matches_sequential_oracle(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        seed_history(pool).await?;
+        let mut settings = settings::read_settings(pool).await?;
+
+        for min_matches in [0, 500, 10_000] {
+            settings.min_matches = min_matches;
+            for bucket in ["all", "eternus", "phantom_plus"] {
+                let batched = history_payload(pool, bucket, &settings).await?;
+                let sequential = history_payload_sequential(pool, bucket, &settings).await?;
+                assert_eq!(
+                    serde_json::to_vec(&batched)?,
+                    serde_json::to_vec(&sequential)?,
+                    "{bucket} mit min_matches {min_matches}"
+                );
+                let expected = if bucket == "phantom_plus" { 0 } else { 30 };
+                assert_eq!(
+                    batched["snapshots"].as_array().map(Vec::len),
+                    Some(expected)
+                );
+            }
+        }
         Ok(())
     }
 }

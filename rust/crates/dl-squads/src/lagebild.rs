@@ -6,6 +6,7 @@ use dl_ai::{ChatMessage, ChatParams, ChatProvider, ChatProviderError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
 
 pub const MAIN_GUILD_ID: u64 = 1289721245281292288;
@@ -29,6 +30,7 @@ pub fn enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
         )
     })
 }
+const EVIDENCE_BULK_ROWS: usize = 500;
 const CHANNEL_HISTORY_LIMIT: usize = 200;
 /// Höchstzahl der Teamkanal-Belege je Karte. Die AI sieht weiterhin alle
 /// gelesenen Nachrichten als Fakten; gespeichert und ausgeliefert wird nur eine
@@ -1313,10 +1315,14 @@ async fn load_lagebild_input(
         );
     }
 
-    let requests =
-        load_request_facts(pool, team_id_i32, team_id, &mut facts, &mut evidences).await?;
-    let reminders = load_reminder_facts(pool, team_id_i32, &mut facts, &mut evidences).await?;
-    let matches = load_match_facts(pool, team_id_i32, team_id, &mut facts).await?;
+    let (request_rows, reminder_rows, match_rows) = tokio::join!(
+        fetch_request_rows(pool, team_id_i32),
+        fetch_reminder_rows(pool, team_id_i32),
+        fetch_match_rows(pool, team_id_i32),
+    );
+    let requests = push_request_facts(request_rows?, team_id, &mut facts, &mut evidences);
+    let reminders = push_reminder_facts(reminder_rows?, &mut facts, &mut evidences);
+    let matches = push_match_facts(match_rows?, team_id, &mut facts);
     let corrections = load_corrections(pool, team_id_i32).await?;
     let data_limited = facts.len() <= 3
         || evidences.is_empty()
@@ -1344,14 +1350,8 @@ async fn load_lagebild_input(
     })
 }
 
-async fn load_request_facts(
-    pool: &PgPool,
-    team_id_i32: i32,
-    team_id: i64,
-    facts: &mut Vec<String>,
-    evidences: &mut Vec<ScrimLagebildEvidence>,
-) -> Result<bool, sqlx::Error> {
-    let rows = sqlx::query(
+async fn fetch_request_rows(pool: &PgPool, team_id_i32: i32) -> Result<Vec<PgRow>, sqlx::Error> {
+    sqlx::query(
         r#"
         SELECT mr.id::bigint AS request_id,
                b.deadline_at,
@@ -1375,11 +1375,18 @@ async fn load_request_facts(
     )
     .bind(team_id_i32)
     .fetch_all(pool)
-    .await?;
+    .await
+}
 
+fn push_request_facts(
+    rows: Vec<PgRow>,
+    team_id: i64,
+    facts: &mut Vec<String>,
+    evidences: &mut Vec<ScrimLagebildEvidence>,
+) -> bool {
     if rows.is_empty() {
         facts.push("Keine Terminabfragen in den jüngsten Scrim-Daten gefunden.".to_string());
-        return Ok(false);
+        return false;
     }
     for row in rows {
         let request_id = row.get::<i64, _>("request_id");
@@ -1416,16 +1423,11 @@ async fn load_request_facts(
                 .map(|dt| dt.to_rfc3339()),
         );
     }
-    Ok(true)
+    true
 }
 
-async fn load_reminder_facts(
-    pool: &PgPool,
-    team_id_i32: i32,
-    facts: &mut Vec<String>,
-    evidences: &mut Vec<ScrimLagebildEvidence>,
-) -> Result<bool, sqlx::Error> {
-    let rows = sqlx::query(
+async fn fetch_reminder_rows(pool: &PgPool, team_id_i32: i32) -> Result<Vec<PgRow>, sqlx::Error> {
+    sqlx::query(
         r#"
         SELECT id::bigint AS id,
                request_id::bigint AS request_id,
@@ -1441,7 +1443,14 @@ async fn load_reminder_facts(
     )
     .bind(team_id_i32)
     .fetch_all(pool)
-    .await?;
+    .await
+}
+
+fn push_reminder_facts(
+    rows: Vec<PgRow>,
+    facts: &mut Vec<String>,
+    evidences: &mut Vec<ScrimLagebildEvidence>,
+) -> bool {
     let found = !rows.is_empty();
     for row in rows {
         let id = row.get::<i64, _>("id");
@@ -1464,16 +1473,11 @@ async fn load_reminder_facts(
             ));
         }
     }
-    Ok(found)
+    found
 }
 
-async fn load_match_facts(
-    pool: &PgPool,
-    team_id_i32: i32,
-    team_id: i64,
-    facts: &mut Vec<String>,
-) -> Result<bool, sqlx::Error> {
-    let rows = sqlx::query(
+async fn fetch_match_rows(pool: &PgPool, team_id_i32: i32) -> Result<Vec<PgRow>, sqlx::Error> {
+    sqlx::query(
         r#"
         SELECT m.id::bigint AS id,
                m.status,
@@ -1496,10 +1500,13 @@ async fn load_match_facts(
     )
     .bind(team_id_i32)
     .fetch_all(pool)
-    .await?;
+    .await
+}
+
+fn push_match_facts(rows: Vec<PgRow>, team_id: i64, facts: &mut Vec<String>) -> bool {
     if rows.is_empty() {
         facts.push("Keine Match-History in den verfügbaren Scrim-Daten gefunden.".to_string());
-        return Ok(false);
+        return false;
     }
     for row in rows {
         let id = row.get::<i64, _>("id");
@@ -1537,7 +1544,7 @@ async fn load_match_facts(
             "Match {id}: Ergebnisreferenz {result_ref_id} final ausgewählt um {selected_at}."
         ));
     }
-    Ok(true)
+    true
 }
 
 async fn load_corrections(pool: &PgPool, team_id_i32: i32) -> Result<Vec<String>, sqlx::Error> {
@@ -1633,32 +1640,54 @@ async fn insert_evidences(
     snapshot_id: i64,
     evidences: &[ScrimLagebildEvidence],
 ) -> Result<(), sqlx::Error> {
-    for evidence in evidences {
+    for evidences in evidences.chunks(EVIDENCE_BULK_ROWS) {
         sqlx::query(
             r#"
             INSERT INTO scrim.lagebild_evidences(
                 snapshot_id, evidence_type, label, url, reference_id, occurred_at, payload
             )
-            VALUES($1, $2, $3, $4, $5, $6, $7::jsonb)
+            SELECT $1::bigint, evidence_type, label, url, reference_id, occurred_at, payload
+              FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[],
+                $7::jsonb[])
+                WITH ORDINALITY
+                AS input(evidence_type, label, url, reference_id, occurred_at, payload, row_order)
+             ORDER BY row_order
             "#,
         )
         .bind(snapshot_id)
-        .bind(&evidence.evidence_type)
-        .bind(&evidence.label)
-        .bind(&evidence.url)
-        .bind(&evidence.reference_id)
-        .bind(
-            evidence
-                .occurred_at
-                .as_deref()
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc)),
-        )
-        .bind(&evidence.payload)
+        .bind(evidence_column(evidences, |evidence| {
+            evidence.evidence_type.as_str()
+        }))
+        .bind(evidence_column(evidences, |evidence| {
+            evidence.label.as_str()
+        }))
+        .bind(evidence_column(evidences, |evidence| {
+            evidence.url.as_deref()
+        }))
+        .bind(evidence_column(evidences, |evidence| {
+            evidence.reference_id.as_deref()
+        }))
+        .bind(evidence_column(evidences, evidence_occurred_at))
+        .bind(evidence_column(evidences, |evidence| &evidence.payload))
         .execute(&mut *connection)
         .await?;
     }
     Ok(())
+}
+
+fn evidence_column<'a, V>(
+    evidences: &'a [ScrimLagebildEvidence],
+    value: impl Fn(&'a ScrimLagebildEvidence) -> V,
+) -> Vec<V> {
+    evidences.iter().map(value).collect()
+}
+
+fn evidence_occurred_at(evidence: &ScrimLagebildEvidence) -> Option<DateTime<Utc>> {
+    evidence
+        .occurred_at
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&Utc))
 }
 
 struct AiDecisionLog<'a> {

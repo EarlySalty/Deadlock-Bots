@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dl_central_db::kv;
+use dl_core::runtime_config;
 use dl_discord::interactions::{ChannelMessage, ModalField, ModalSpec};
 use dl_discord::{
     BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, Dispatcher, ImmediateDefer,
@@ -122,8 +123,19 @@ const ADMIN_COMMANDS: [&str; 6] = [
 
 // ── HTTP-Client ────────────────────────────────────────────────────────────
 
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(
+            runtime_config::INTERNAL_API_CONNECT_TIMEOUT_MS,
+        ))
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ))
+}
+
 pub struct SteamBotClient {
     pub(crate) http: reqwest::Client,
+    pub(crate) operating_http: Option<reqwest::Client>,
     pub(crate) base_url: String,
     pub(crate) token: Option<String>,
 }
@@ -146,7 +158,12 @@ impl SteamBotClient {
 
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
-            http: reqwest::Client::new(),
+            http: http_client_builder().build().unwrap_or_default(),
+            operating_http: http_client_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token,
         })

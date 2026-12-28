@@ -76,7 +76,7 @@ pub async fn run(
 async fn connect() -> anyhow::Result<sqlx::PgPool> {
     let dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    dl_central_db::connect_pool(dsn)
+    dl_central_db::connect_pool_profile(dsn, &dl_central_db::PoolProfile::BOT_COACHING_LAUNCH)
         .await
         .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))
 }

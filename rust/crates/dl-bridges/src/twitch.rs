@@ -14,6 +14,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dl_core::runtime_config;
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
 };
@@ -174,6 +175,12 @@ impl TwitchApiClient {
             .map_err(TwitchBridgeError::Api)?;
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .connect_timeout(Duration::from_millis(
+                runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
+            .pool_idle_timeout(Duration::from_millis(
+                runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+            ))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
