@@ -1938,6 +1938,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "dl-community",
+ "dl-core",
  "dl-discord",
  "hound",
  "libc",

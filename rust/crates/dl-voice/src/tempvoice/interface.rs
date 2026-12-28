@@ -1158,6 +1158,12 @@ impl PanelHandler {
     }
 }
 
+fn rename_queued_text(shown_name: &str) -> String {
+    format!(
+        "#### Name wird geändert\nDein Kanal heißt gleich **{shown_name}**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."
+    )
+}
+
 fn failed_reply(
     err: impl std::fmt::Display,
     interaction: &BridgeInteraction,
@@ -1551,7 +1557,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Name und Limit sind übernommen, der Mindest-Rang nicht. {err}"
+                            "Das Limit ist gesetzt, der Name folgt gleich. Der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2070,7 +2076,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Name und Limit aus dem Preset sind übernommen, der Mindest-Rang nicht. {err}"
+                            "Das Limit aus dem Preset ist gesetzt, der Name folgt gleich. Der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2081,11 +2087,11 @@ impl InteractionHandler for PanelHandler {
                 };
                 if let Err(err) = result {
                     return BridgeReply::ephemeral_text(format!(
-                        "Name und Limit aus dem Preset sind übernommen. {err}"
+                        "Das Limit aus dem Preset ist gesetzt, der Name folgt gleich. {err}"
                     ));
                 }
                 BridgeReply::ephemeral_text(format!(
-                    "Preset **{name}** angewendet (Limit {limit}, Region {region})."
+                    "Preset **{name}** angewendet (Limit {limit}, Region {region}). Der Kanalname folgt gleich."
                 ))
             }
 
@@ -2172,7 +2178,7 @@ impl InteractionHandler for PanelHandler {
                     {
                         Ok(()) => {
                             engine.set_base_name(lane, &name).await;
-                            BridgeReply::ephemeral_text(format!("Lane heißt jetzt **{name}**."))
+                            BridgeReply::ephemeral_text(rename_queued_text(&name))
                         }
                         Err(err) => {
                             failed_reply(
@@ -2906,6 +2912,45 @@ mod tests {
             .await
             .expect("default")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn rename_replies_do_not_claim_the_name_has_changed() {
+        let (_db, handler) = panel_handler_for_test().await;
+        handler
+            .engine
+            .store
+            .upsert_lane(LaneRecord {
+                channel_id: 4242,
+                guild_id: 1,
+                owner_id: 42,
+                initial_owner_id: Some(42),
+                base_name: "Lane 1".to_string(),
+                category_id: 1289721245281292290,
+                source_staging_id: None,
+            })
+            .await
+            .expect("lane");
+        handler.engine.rehydrate().await;
+
+        for custom_id in ["tv_lane:4242:tv_lane_rename_modal", "tv_rename_modal"] {
+            let mut interaction = BridgeInteraction {
+                custom_id: custom_id.to_string(),
+                guild_id: 1,
+                user_id: 42,
+                ..BridgeInteraction::default()
+            };
+            interaction
+                .options
+                .insert("name".to_string(), json!("Abendrunde"));
+            let reply = handler.handle(interaction).await;
+
+            assert_eq!(
+                reply.content.as_deref(),
+                Some("#### Name wird geändert\nDein Kanal heißt gleich **Abendrunde**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."),
+                "{custom_id}"
+            );
+        }
     }
 
     #[tokio::test]

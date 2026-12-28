@@ -11,7 +11,6 @@ use crate::tempvoice::lane_panel::{
 const RENAME_MODAL: &str = "tv_lane_rename_modal";
 const NOT_IN_THIS_LANE: &str = "Du musst dafür in diesem Sprachkanal sein.";
 const RENAME_FAILED: &str = "#### Das hat nicht geklappt\nVersuch es gleich nochmal.";
-const RENAME_THROTTLED: &str = "#### Das hat nicht geklappt\nDiscord bremst Umbenennungen gerade. Versuch es in ein paar Minuten nochmal.";
 
 tokio::task_local! {
     static CLICKED_LANE: u64;
@@ -97,9 +96,6 @@ impl PanelHandler {
         else {
             return BridgeReply::ephemeral_text("Bitte einen Namen eingeben.");
         };
-        if crate::rename_queue::is_throttled(&self.engine.store.pool, lane).await {
-            return BridgeReply::ephemeral_text(RENAME_THROTTLED);
-        }
         match self
             .engine
             .port
@@ -108,10 +104,7 @@ impl PanelHandler {
         {
             Ok(()) => {
                 self.engine.set_base_name(lane, name).await;
-                BridgeReply::ephemeral_text(format!(
-                    "#### Name geändert\nDein Kanal heißt jetzt **{}**.",
-                    escape_markdown(name)
-                ))
+                BridgeReply::ephemeral_text(super::rename_queued_text(&escape_markdown(name)))
             }
             Err(err) => failed_reply(err, interaction, RENAME_FAILED),
         }

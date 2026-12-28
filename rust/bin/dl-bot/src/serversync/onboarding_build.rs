@@ -27,6 +27,7 @@ struct Answer {
     emoji: Option<ServerEmoji>,
     role_id: Option<u64>,
     channel_id: Option<u64>,
+    ping_without_sender: bool,
 }
 
 const INTENT_ANSWERS: [Answer; 3] = [
@@ -36,6 +37,7 @@ const INTENT_ANSWERS: [Answer; 3] = [
         emoji: Some(LFG_EMOJI),
         role_id: None,
         channel_id: Some(MITSPIELER_SUCHE_CHANNEL_ID),
+        ping_without_sender: false,
     },
     Answer {
         title: "Einen Deadlock-Invite",
@@ -43,6 +45,7 @@ const INTENT_ANSWERS: [Answer; 3] = [
         emoji: Some(INVITE_EMOJI),
         role_id: Some(dl_community::onboarding::ROLE_INVITE_GAST_ID),
         channel_id: Some(dl_community::invite_lounge::CHECK_IN_CHANNEL_ID),
+        ping_without_sender: false,
     },
     Answer {
         title: "Hilfe beim Einstieg",
@@ -50,6 +53,7 @@ const INTENT_ANSWERS: [Answer; 3] = [
         emoji: Some(HELP_EMOJI),
         role_id: Some(dl_community::concierge::FRESHLING_ROLE_ID),
         channel_id: Some(dl_activity::lfg::NEW_PLAYER_LANE_ID),
+        ping_without_sender: false,
     },
 ];
 
@@ -60,6 +64,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: None,
         role_id: Some(dl_community::onboarding::ROLE_SPIELER_SUCHE_PING_ID),
         channel_id: None,
+        ping_without_sender: true,
     },
     Answer {
         title: "Patchnotes",
@@ -67,6 +72,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: None,
         role_id: Some(dl_community::onboarding::ROLE_PATCHNOTES_PING_ID),
         channel_id: None,
+        ping_without_sender: false,
     },
     Answer {
         title: "Streams",
@@ -74,6 +80,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: None,
         role_id: Some(dl_community::onboarding::ROLE_STREAMS_PING_ID),
         channel_id: None,
+        ping_without_sender: true,
     },
     Answer {
         title: "Scrims",
@@ -81,6 +88,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: Some(dl_voice::router::ROUTER_EMOJI_RANKED),
         role_id: Some(dl_community::reaction_roles::SCRIM_SIGNUP_ROLE_ID),
         channel_id: None,
+        ping_without_sender: false,
     },
     Answer {
         title: "Custom Games",
@@ -88,6 +96,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: Some(dl_voice::router::ROUTER_EMOJI_BRAWL),
         role_id: Some(dl_community::onboarding::ROLE_CUSTOM_GAMES_ID),
         channel_id: None,
+        ping_without_sender: true,
     },
     Answer {
         title: "Turniere",
@@ -95,6 +104,7 @@ const INTEREST_ANSWERS: [Answer; 6] = [
         emoji: Some(dl_voice::router::ROUTER_EMOJI_CROWN),
         role_id: Some(dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID),
         channel_id: None,
+        ping_without_sender: false,
     },
 ];
 
@@ -128,6 +138,59 @@ impl Answer {
             extra: BTreeMap::new(),
         }
     }
+}
+
+fn approved_answers() -> impl Iterator<Item = &'static Answer> {
+    INTENT_ANSWERS.iter().chain(&INTEREST_ANSWERS)
+}
+
+pub(super) fn unsent_ping_problems(config: &NativeOnboardingConfig) -> Vec<String> {
+    approved_answers()
+        .filter(|answer| answer.ping_without_sender)
+        .filter(|answer| {
+            config
+                .prompts
+                .iter()
+                .flat_map(|prompt| &prompt.options)
+                .any(|option| answer.covers(option))
+        })
+        .map(|answer| {
+            format!(
+                "Antwort `{}` verspricht einen Ping, den derzeit nichts verschickt",
+                answer.title
+            )
+        })
+        .collect()
+}
+
+fn dropped_targets_warning(option: &NativeOnboardingOption) -> Option<String> {
+    let answers: Vec<&Answer> = approved_answers()
+        .filter(|answer| answer.covers(option))
+        .collect();
+    if answers.is_empty() {
+        return None;
+    }
+    let roles = option.role_ids.iter().filter(|raw| {
+        !answers
+            .iter()
+            .any(|answer| answer.role_id.map(|id| id.to_string()).as_ref() == Some(*raw))
+    });
+    let channels = option.channel_ids.iter().filter(|raw| {
+        !answers
+            .iter()
+            .any(|answer| answer.channel_id.map(|id| id.to_string()).as_ref() == Some(*raw))
+    });
+    let dropped: Vec<String> = roles
+        .map(|id| format!("Rolle {id}"))
+        .chain(channels.map(|id| format!("Kanal {id}")))
+        .collect();
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "Antwort `{}` verliert beim Übernehmen: {}",
+            option.title,
+            dropped.join(", ")
+        )
+    })
 }
 
 fn approved_prompt(
@@ -196,6 +259,7 @@ pub(super) fn build_welle2b_onboarding_config(
     if let Err(err) = validate_onboarding_references(model, &config) {
         blockers.push(err);
     }
+    blockers.extend(unsent_ping_problems(&config));
     Ok(OnboardingBuildOutput {
         config,
         blockers,
@@ -235,12 +299,11 @@ fn review_replaced_prompts(
         if rank_id.is_some() && prompt.id.as_deref() == rank_id {
             continue;
         }
-        let covered = prompt.options.iter().all(|option| {
-            INTENT_ANSWERS
-                .iter()
-                .chain(&INTEREST_ANSWERS)
-                .any(|answer| answer.covers(option))
-        });
+        warnings.extend(prompt.options.iter().filter_map(dropped_targets_warning));
+        let covered = prompt
+            .options
+            .iter()
+            .all(|option| approved_answers().any(|answer| answer.covers(option)));
         let retired = prompt.options.iter().any(|option| {
             option
                 .role_ids
@@ -370,6 +433,14 @@ mod tests {
     use super::*;
     use crate::serversync::{ensure_live_onboarding_unchanged, DEFAULT_ONBOARDING_CHANNELS};
 
+    fn unsent_pings() -> Vec<String> {
+        ["Spielersuche", "Streams", "Custom Games"]
+            .map(|title| {
+                format!("Antwort `{title}` verspricht einen Ping, den derzeit nichts verschickt")
+            })
+            .to_vec()
+    }
+
     fn build(live: &Value, model: &GuildModel) -> OnboardingBuildOutput {
         build_welle2b_onboarding_config(live, model).expect("build")
     }
@@ -396,7 +467,7 @@ mod tests {
         let live = rank_live_onboarding_config();
         let built = build(&live, &onboarding_model());
 
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
+        assert_eq!(built.blockers, unsent_pings());
         let prompts = &built.config.prompts;
         assert_eq!(
             prompts.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(),
@@ -451,12 +522,38 @@ mod tests {
 
         let second = build(&applied, &model);
 
-        assert!(
-            second.blockers.is_empty(),
-            "blockers: {:?}",
-            second.blockers
-        );
+        assert_eq!(second.blockers, unsent_pings());
         assert_eq!(second.config, first);
+    }
+
+    #[test]
+    fn ping_without_a_sender_blocks_the_apply_and_stays_in_the_preview() {
+        let built = build(&rank_live_onboarding_config(), &onboarding_model());
+
+        assert_eq!(unsent_ping_problems(&built.config), unsent_pings());
+        assert_eq!(
+            built.config.prompts[2].options.len(),
+            INTEREST_ANSWERS.len()
+        );
+    }
+
+    #[test]
+    fn extra_role_and_channel_of_a_covered_answer_are_named() {
+        let mut live = rank_live_onboarding_config();
+        live["prompts"][0]["options"][0]["channel_ids"] =
+            json!([MITSPIELER_SUCHE_CHANNEL_ID.to_string()]);
+        live["prompts"][0]["options"][1]["role_ids"] = json!([
+            dl_community::onboarding::ROLE_INVITE_GAST_ID.to_string(),
+            "424242"
+        ]);
+        live["prompts"][0]["options"][1]["channel_ids"] = json!(["434343"]);
+
+        let built = build(&live, &onboarding_model());
+
+        assert!(built
+            .warnings
+            .iter()
+            .any(|w| w.ends_with("verliert beim Übernehmen: Rolle 424242, Kanal 434343")));
     }
 
     #[test]

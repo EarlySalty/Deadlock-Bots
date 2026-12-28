@@ -174,6 +174,29 @@ mod lane_panel_service {
     }
 
     #[tokio::test]
+    async fn a_waiting_lane_survives_a_failed_restore() {
+        let (_db, engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        let rename = |from: &str, to: &str| format!("ALTER TABLE voice.{from} RENAME TO {to}");
+        sqlx::query(&rename("tempvoice_interface", "tempvoice_interface_away"))
+            .execute(&engine.store.pool)
+            .await
+            .expect("hide table");
+        members(&port, LANE, &[OWNER]);
+        queue(&panels).await;
+
+        panels.sync().await;
+        assert_eq!(panel_port.posts(), 0);
+
+        sqlx::query(&rename("tempvoice_interface_away", "tempvoice_interface"))
+            .execute(&engine.store.pool)
+            .await
+            .expect("restore table");
+        panels.sync().await;
+
+        assert_eq!(panel_port.posts(), 1);
+    }
+
+    #[tokio::test]
     async fn a_slow_edit_never_overwrites_a_newer_state() {
         let (_db, _engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
         queue(&panels).await;

@@ -169,6 +169,9 @@ impl LanePanels {
 
     async fn post_waiting(&self, lane_id: u64) {
         let mut panels = self.panels.lock().await;
+        if !panels.restored {
+            return;
+        }
         let Some((guild_id, attempts)) = panels.waiting.get(&lane_id).copied() else {
             return;
         };
@@ -404,13 +407,16 @@ impl LanePanels {
         let Ok(lane_id) = i64::try_from(lane_id) else {
             return false;
         };
-        sqlx::query_scalar::<_, bool>(
+        let open = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts WHERE lane_id = $1 AND status = 'open')",
         )
         .bind(lane_id)
         .fetch_one(&self.engine.store.pool)
-        .await
-        .unwrap_or(false)
+        .await;
+        open.unwrap_or_else(|err| {
+            tracing::warn!(%err, lane_id, "Lane-Panel: offene Gesuche nicht lesbar");
+            false
+        })
     }
 }
 

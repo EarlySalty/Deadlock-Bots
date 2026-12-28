@@ -151,14 +151,3 @@ fn lane_action_ids_reject_incomplete_input() {
         assert_eq!(parse_lane_action(custom_id), None, "{custom_id}");
     }
 }
-
-#[test]
-fn print_panel_samples() {
-    for view in [
-        LanePanelView::Owned(owned_lane()),
-        LanePanelView::Free { claim_ready: true },
-    ] {
-        let body = post_body(lane_panel_components(&state(view)));
-        println!("{}", serde_json::to_string(&body).expect("json"));
-    }
-}

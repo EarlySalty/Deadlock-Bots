@@ -142,14 +142,14 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
             buttons.button("Limit", ACTION_LIMIT, router::ROUTER_EMOJI_LIMIT, true),
             buttons.button("Modus", ACTION_MODE, router::ROUTER_EMOJI_MODE, true),
         ]),
-        kit::text("#### Owner\nIst der Owner weg, kannst du übernehmen."),
+        kit::text("#### Owner\nGeht der Owner, übernimmt automatisch, wer am längsten im Kanal ist."),
         kit::action_row(vec![buttons.button(
             "Übernehmen",
             ACTION_CLAIM,
             router::ROUTER_EMOJI_CROWN,
             false,
         )]),
-        kit::text("#### Moderation\nSpieler rauswerfen oder für diesen Kanal sperren."),
+        kit::text("#### Moderation\nSpieler rauswerfen oder sperren. Eine Sperre gilt für alle Kanäle des Owners, bis sie aufgehoben wird."),
         kit::action_row(vec![
             buttons.button(
                 "Kick",

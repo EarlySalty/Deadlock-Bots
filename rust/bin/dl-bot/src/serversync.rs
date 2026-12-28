@@ -101,7 +101,9 @@ const DEFAULT_ONBOARDING_CHANNELS: [(&str, u64); 9] = [
     ("server-support", support_publish::SUPPORT_CHANNEL_ID),
 ];
 
-use onboarding_build::{build_welle2b_onboarding_config, validate_onboarding_references};
+use onboarding_build::{
+    build_welle2b_onboarding_config, unsent_ping_problems, validate_onboarding_references,
+};
 use serverguide_build::{build_server_guide_config, validate_server_guide_config};
 
 pub type SharedServerSync = Arc<dyn ServerSyncOps>;
@@ -3447,6 +3449,13 @@ impl ServerSyncOps for ServerSyncService {
         ensure_live_onboarding_unchanged(&preview.live_at_preview, &live_onboarding)?;
         validate_onboarding_references(&live, &preview.config)
             .map_err(ServerSyncError::bad_request)?;
+        let unsent = unsent_ping_problems(&preview.config);
+        if !unsent.is_empty() {
+            return Err(ServerSyncError::bad_request(format!(
+                "Native-Onboarding-Apply blockiert:\n- {}",
+                unsent.join("\n- ")
+            )));
+        }
 
         if !confirm {
             let details = json!({
