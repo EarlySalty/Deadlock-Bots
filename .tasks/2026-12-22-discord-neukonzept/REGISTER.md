@@ -29,3 +29,9 @@ Support panel published again with the lighter banner; a dry run afterwards is a
 
 Three choices shown to the owner: current direction, test 1 (gold frame with a painted city), test 2 (slim art deco frame). Nothing replaced; waiting for the choice.
 The Codex image tool answers 403 for every prompt since 2026-12-28, so Gemini painted the plates.
+
+## Finding 2026-12-28: two ping roles without a sender
+
+The onboarding options "Streams" (role 1522384962207088773) and "Spielersuche" (role 1411798947936342097) promise a ping. Checked live: neither role is mentioned in the newest 100 messages of deadlock-streamer (1304169815505637458) or of the two mitspieler-suche text channels (1376335502919335936, 1563950781441384458). Control: the role "Patchnotes" shows 17 mentions in patchnotes (1326973956825284628). Both roles are not mentionable. The gap already exists with the current onboarding. Not checked: forum posts (LFG forum) and older messages.
+
+Open decision for the owner, to be asked with the onboarding preview: send the pings, or change the wording. Sending pings reaches real members, so it is not decided here.
