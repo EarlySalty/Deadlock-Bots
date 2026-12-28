@@ -13,6 +13,7 @@
 | Brain | Knows the whole server and can explain it. |
 | Clips | Submissions and admin dashboard go to another agent. |
 | Compass (2026-12-28) | Approved for publishing, together with deleting the four old messages below it and putting the new banner into server-support. The owner is not promoted personally: the button "Twitch: EarlySalty" goes, both Dach Lock buttons stay. |
+| Banner field (2026-12-28) | Lighter: the owner found the dark brown too dark and picked the middle of three steps ("Das mittlere", asked in the voice panel thread). `FIELD_LIFT` in `rust/scripts/welcome-banners/generate.py` lifts only the plate; logo and lettering are drawn afterwards and keep their colours. Replaces the dark brown field approved on 2026-12-22. |
 
 ## Asked on 2026-12-22, open
 
