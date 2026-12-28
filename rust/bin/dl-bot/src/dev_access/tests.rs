@@ -876,12 +876,16 @@ fn latest(h: &Harness) -> i64 {
 }
 
 fn intent_service(h: &Harness, answer: ExtractedIntent) -> Arc<DevAccess> {
+    let discord = discord_with(&h.log, &h.bodies, vec![DEV_ROLE], false);
+    if let (Ok(source), Ok(mut copy)) = (h.discord.role_error.lock(), discord.role_error.lock()) {
+        *copy = *source;
+    }
     let target_has_role = Harness {
         service: h.service.clone(),
         log: h.log.clone(),
         bodies: h.bodies.clone(),
         store: h.store.clone(),
-        discord: discord_with(&h.log, &h.bodies, vec![DEV_ROLE], false),
+        discord,
         github: h.github.clone(),
         tailscale: h.tailscale.clone(),
         gate: h.gate.clone(),
