@@ -157,6 +157,22 @@ impl DiscordAdapter {
     }
 
     #[allow(clippy::result_large_err)]
+    pub async fn rest_until<'a, F, Fut, T>(
+        &'a self,
+        deadline: tokio::time::Instant,
+        call: F,
+    ) -> Result<T, serenity::Error>
+    where
+        F: FnOnce(&'a Http) -> Fut,
+        Fut: std::future::Future<Output = Result<T, serenity::Error>> + Send + 'a,
+    {
+        let limit = deadline.min(tokio::time::Instant::now() + self.call_timeout);
+        tokio::time::timeout_at(limit, call(self.http.as_ref()))
+            .await
+            .map_err(|_| serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))?
+    }
+
+    #[allow(clippy::result_large_err)]
     pub async fn rest_upload<'a, F, Fut, T>(&'a self, call: F) -> Result<T, serenity::Error>
     where
         F: FnOnce(&'a Http) -> Fut,
@@ -1709,6 +1725,13 @@ mod tests {
             adapter.rest(|http| http.get_message(ChannelId::new(42), MessageId::new(55))),
         )
         .await?;
+        let rest_until_call = tokio::time::timeout(
+            limit,
+            adapter.rest_until(tokio::time::Instant::now() + limit, |http| {
+                http.get_message(ChannelId::new(42), MessageId::new(55))
+            }),
+        )
+        .await?;
         let rest_upload = tokio::time::timeout(
             limit,
             adapter.rest_upload(|http| http.get_message(ChannelId::new(42), MessageId::new(55))),
@@ -1744,6 +1767,10 @@ mod tests {
         assert_eq!(history.err().as_deref(), Some(DISCORD_CALL_TIMEOUT_MESSAGE));
         assert!(matches!(
             rest_call.err(),
+            Some(serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))
+        ));
+        assert!(matches!(
+            rest_until_call.err(),
             Some(serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))
         ));
         assert!(matches!(

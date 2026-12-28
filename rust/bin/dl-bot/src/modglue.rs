@@ -18,6 +18,9 @@ use serenity::http::HttpError;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 
+#[path = "brain_followup.rs"]
+mod brain_followup;
+
 pub(crate) mod build_receipt;
 
 const INVITE_CACHE_TTL_SECONDS: i64 = 3600;
@@ -310,13 +313,19 @@ fn format_review_build_receipt(
     )
 }
 
+const MAX_FOLLOWUP_DECISIONS: usize = 4096;
+
 pub struct BrainHandler {
     pub adapter: Arc<DiscordAdapter>,
     pub config: Arc<dl_brain::BrainConfig>,
     pub daily_limit: Arc<dl_community::brain_daily_limit::BrainDailyLimit>,
+    pub privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate>,
+    pub privacy_budget: Duration,
+    pub followup_budget: Duration,
     pub privacy_notices: Arc<dl_community::brain_privacy::PrivacyNotices>,
     pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
+    pub followup_classifier: Option<Arc<dyn dl_ai::TextGenerator>>,
     pub build_publish_enabled: bool,
     pub build_receipts: Option<sqlx::PgPool>,
     pub channel_allowlist: Option<HashSet<u64>>,
@@ -324,6 +333,7 @@ pub struct BrainHandler {
     pub emoji_index: Arc<BrainEmojiIndex>,
     pub guide_pending: tokio::sync::Mutex<Option<(u64, u64)>>,
     pub conversations: Mutex<BrainConversations>,
+    pub followup_decisions: Mutex<HashMap<(u64, u64), (Instant, bool)>>,
     pub reply_owners: Arc<BrainReplyOwners>,
     pub asker_scope: crate::asker_scope::AskerScopeLimits,
     pub dev_access: Option<Arc<crate::dev_access::DevAccess>>,
@@ -377,6 +387,7 @@ pub struct BrainConversations {
 struct BrainTurn {
     reply_id: u64,
     question: String,
+    quoted_author_id: Option<u64>,
     answer: String,
     origin: dl_brain::TextOrigin,
 }
@@ -385,6 +396,7 @@ struct BrainQuestion {
     text: String,
     images: dl_brain::AttachedImages,
     origin: dl_brain::TextOrigin,
+    quoted_author_id: Option<u64>,
 }
 
 impl BrainQuestion {
@@ -393,6 +405,7 @@ impl BrainQuestion {
             text: text.to_owned(),
             images: event_images(event),
             origin: dl_brain::TextOrigin::AuthorOnly,
+            quoted_author_id: None,
         }
     }
 }
@@ -408,7 +421,18 @@ fn turns_origin(turns: &[BrainTurn]) -> dl_brain::TextOrigin {
 struct BrainConversation {
     turns: Vec<BrainTurn>,
     last_reply: Instant,
-    implicit_closed_at: Option<u64>,
+    bare_mention_suppressed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConversationQuestion {
+    Directed(String),
+    Unaddressed {
+        text: String,
+        previous_question: String,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: Vec<u64>,
+    },
 }
 
 impl BrainConversations {
@@ -418,11 +442,28 @@ impl BrainConversations {
         });
     }
 
-    fn implicit_open(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
+    fn bare_mention_suppressed(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
         self.prune(now);
         self.entries
             .get(&key)
-            .is_some_and(|entry| entry.implicit_closed_at.is_none())
+            .is_some_and(|conversation| conversation.bare_mention_suppressed)
+    }
+
+    fn clear_bare_mention_suppressed(
+        &mut self,
+        key: (u64, u64, u64),
+        expected_last_reply_id: Option<u64>,
+        now: Instant,
+    ) {
+        self.prune(now);
+        if let Some(conversation) = self.entries.get_mut(&key) {
+            let matches_turn = expected_last_reply_id.is_none_or(|reply_id| {
+                conversation.turns.last().map(|turn| turn.reply_id) == Some(reply_id)
+            });
+            if matches_turn {
+                conversation.bare_mention_suppressed = false;
+            }
+        }
     }
 
     fn branch(&mut self, event: &dl_discord::MessageEvent, now: Instant) -> Option<&[BrainTurn]> {
@@ -472,44 +513,89 @@ impl BrainConversations {
         &mut self,
         event: &dl_discord::MessageEvent,
         now: Instant,
-    ) -> Option<(String, BrainAsk)> {
+    ) -> Option<ConversationQuestion> {
         self.prune(now);
         let key = (event.guild_id?, event.channel_id, event.author_id);
         let conversation = self.entries.get_mut(&key)?;
         let text = event.content.trim();
-        let has_image = !event.image_attachment_urls.is_empty();
-        if text.is_empty() && !has_image {
-            return None;
-        }
-        let addressed = event.reply_message_id.is_some_and(|reply| {
-            event
-                .reply_channel_id
-                .is_none_or(|channel| channel == event.channel_id)
-                && conversation.turns.iter().any(|turn| turn.reply_id == reply)
-        });
         let is_reply =
             event.is_reply || event.reply_message_id.is_some() || event.reply_channel_id.is_some();
-        if addressed && !brain_followup_acknowledgment(text) {
-            return dl_brain::question_or_image_default(text, has_image)
-                .map(|question| (question, BrainAsk::Addressed));
+        if brain_followup_acknowledgment(text) {
+            conversation.bare_mention_suppressed = false;
+            return None;
         }
-        let is_question = !is_reply && implicit_brain_question(text);
-        if is_question && conversation.implicit_closed_at.is_none() {
-            return Some((text.to_owned(), BrainAsk::Implicit));
+        if is_reply {
+            let Some(reply) = event.reply_message_id else {
+                conversation.bare_mention_suppressed = false;
+                return None;
+            };
+            if event
+                .reply_channel_id
+                .is_some_and(|id| id != event.channel_id)
+                || !conversation.turns.iter().any(|turn| turn.reply_id == reply)
+            {
+                conversation.bare_mention_suppressed = false;
+                return None;
+            }
+            return dl_brain::question_or_image_default(
+                text,
+                !event.image_attachment_urls.is_empty(),
+            )
+            .map(ConversationQuestion::Directed);
         }
-        if !is_question {
-            let previous = conversation.implicit_closed_at.unwrap_or_default();
-            conversation.implicit_closed_at = Some(previous.max(event.message_id));
+        if text.is_empty() {
+            if !event.image_attachment_urls.is_empty() {
+                conversation.bare_mention_suppressed = false;
+            }
+            return None;
         }
-        None
+        if text.contains("<@") {
+            conversation.bare_mention_suppressed = false;
+            return None;
+        }
+        let previous = conversation.turns.last()?;
+        let brain_reply_ids = conversation
+            .turns
+            .iter()
+            .map(|turn| turn.reply_id)
+            .collect();
+        Some(ConversationQuestion::Unaddressed {
+            text: text.to_owned(),
+            previous_question: previous.question.clone(),
+            previous_question_quoted_author_id: previous.quoted_author_id,
+            brain_reply_ids,
+        })
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         event: &dl_discord::MessageEvent,
         message_id: u64,
         (question, origin): (&str, dl_brain::TextOrigin),
         answer: &str,
+        now: Instant,
+    ) {
+        self.record_turn(
+            event,
+            message_id,
+            (question, origin),
+            None,
+            answer,
+            true,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_turn(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        message_id: u64,
+        (question, origin): (&str, dl_brain::TextOrigin),
+        quoted_author_id: Option<u64>,
+        answer: &str,
+        is_public: bool,
         now: Instant,
     ) {
         self.prune(now);
@@ -522,19 +608,14 @@ impl BrainConversations {
             let mut conversation = self.entries.remove(&key).unwrap_or(BrainConversation {
                 turns: Vec::new(),
                 last_reply: now,
-                implicit_closed_at: None,
+                bare_mention_suppressed: false,
             });
-            if conversation
-                .implicit_closed_at
-                .is_some_and(|closed| event.message_id > closed)
-            {
-                conversation.implicit_closed_at = None;
-            }
             conversation.turns.truncate(kept.unwrap_or_default());
             let origin = origin.with(turns_origin(&conversation.turns));
             conversation.turns.push(BrainTurn {
                 reply_id: message_id,
                 question: question.to_owned(),
+                quoted_author_id,
                 answer: answer.to_owned(),
                 origin,
             });
@@ -549,6 +630,7 @@ impl BrainConversations {
                 characters -= conversation.turns.remove(0).question.chars().count();
             }
             conversation.last_reply = now;
+            conversation.bare_mention_suppressed = is_public;
             self.entries.insert(key, conversation);
         }
     }
@@ -611,69 +693,6 @@ impl BrainAsk {
             Self::AddressedPublication | Self::Proactive => None,
         }
     }
-}
-
-fn implicit_brain_question(text: &str) -> bool {
-    if text.is_empty()
-        || text.starts_with(['>', '*', '`'])
-        || text.contains("<@")
-        || brain_followup_acknowledgment(text)
-    {
-        return false;
-    }
-    if text.ends_with('?') {
-        return true;
-    }
-    let lower = text.to_lowercase();
-    let question = lower.trim_start_matches("okay,").trim_start();
-    let question = question
-        .strip_prefix("und ")
-        .or_else(|| question.strip_prefix("and "));
-    if let Some(continuation) = question {
-        return continuation == "danach"
-            || ["ab minute ", "bei minute ", "at minute ", "für ", "mit "]
-                .iter()
-                .any(|prefix| continuation.starts_with(prefix))
-            || question_prefix(continuation);
-    }
-    question_prefix(lower.trim_start_matches("okay,").trim_start())
-}
-
-fn question_prefix(text: &str) -> bool {
-    [
-        "wie viele ",
-        "wieviel ",
-        "wie viel ",
-        "wie kann ",
-        "wie mache ",
-        "wie geht ",
-        "wie ist ",
-        "wie lange ",
-        "was ",
-        "warum ",
-        "wo ",
-        "wann ",
-        "wer ",
-        "welche ",
-        "welcher ",
-        "welches ",
-        "kann ich ",
-        "kannst du ",
-        "kann man ",
-        "hast du ",
-        "gibt es ",
-        "ab minute ",
-        "how ",
-        "what ",
-        "why ",
-        "when ",
-        "where ",
-        "which ",
-        "can i ",
-        "can you ",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -772,9 +791,16 @@ trait BrainDirectReplyPort: Send + Sync {
         &self,
         _event: &dl_discord::MessageEvent,
         _bot_id: u64,
+        _deadline: tokio::time::Instant,
     ) -> Option<ReferencedMessage> {
         None
     }
+    async fn followup_context(
+        &self,
+        event: &dl_discord::MessageEvent,
+        brain_reply_ids: &[u64],
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<brain_followup::Line>>;
     async fn reaction(
         &self,
         event: &dl_discord::MessageEvent,
@@ -859,6 +885,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
+        deadline: tokio::time::Instant,
     ) -> Option<ReferencedMessage> {
         let message_id = event.reply_message_id?;
         if event
@@ -867,7 +894,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         {
             return None;
         }
-        let message = fetch_message(self, event.channel_id, message_id).await?;
+        let message = fetch_message(self, event.channel_id, message_id, Some(deadline)).await?;
         if message.author.id.get() == bot_id {
             return None;
         }
@@ -877,10 +904,20 @@ impl BrainDirectReplyPort for DiscordAdapter {
             GetMessages::new()
                 .after(MessageId::new(message_id))
                 .limit(REFERENCED_FOLLOW_UP_SCAN),
+            Some(deadline),
         )
         .await
         .unwrap_or_default();
         Some(referenced_run(&message, &later, event.message_id))
+    }
+
+    async fn followup_context(
+        &self,
+        event: &dl_discord::MessageEvent,
+        brain_reply_ids: &[u64],
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<brain_followup::Line>> {
+        brain_followup::recent_lines(self, event, brain_reply_ids, deadline).await
     }
 
     fn is_public(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -1211,22 +1248,39 @@ async fn fetch_message(
     adapter: &DiscordAdapter,
     channel_id: u64,
     message_id: u64,
+    deadline: Option<tokio::time::Instant>,
 ) -> Option<Message> {
-    adapter
-        .rest(|http| ChannelId::new(channel_id).message(http, MessageId::new(message_id)))
-        .await
-        .ok()
+    let channel = ChannelId::new(channel_id);
+    let message = MessageId::new(message_id);
+    match deadline {
+        Some(limit) => adapter
+            .rest_until(limit, |http| channel.message(http, message))
+            .await
+            .ok(),
+        None => adapter
+            .rest(|http| channel.message(http, message))
+            .await
+            .ok(),
+    }
 }
 
 async fn fetch_messages(
     adapter: &DiscordAdapter,
     channel_id: u64,
     request: GetMessages,
+    deadline: Option<tokio::time::Instant>,
 ) -> Option<Vec<Message>> {
-    adapter
-        .rest(|http| ChannelId::new(channel_id).messages(http, request))
-        .await
-        .ok()
+    let channel = ChannelId::new(channel_id);
+    match deadline {
+        Some(limit) => adapter
+            .rest_until(limit, |http| channel.messages(http, request))
+            .await
+            .ok(),
+        None => adapter
+            .rest(|http| channel.messages(http, request))
+            .await
+            .ok(),
+    }
 }
 
 fn guide_channel(event: &dl_discord::MessageEvent) -> bool {
@@ -1300,9 +1354,9 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
-    ) -> Option<(String, BrainAsk)> {
+    ) -> Option<ConversationQuestion> {
         if let Some(question) = direct_brain_question(event, bot_id) {
-            return Some((question, BrainAsk::Addressed));
+            return Some(ConversationQuestion::Directed(question));
         }
         if bot_id == 0
             || event.author_id == 0
@@ -1331,13 +1385,37 @@ impl BrainHandler {
         }
         let proactive =
             guide_channel(event) && guide_question(event, bot_id) && replies.is_human(event).await;
-        proactive || self.answers_unprompted_path(event, bot_id).await
+        if proactive {
+            return true;
+        }
+        match self.conversation_question(event, bot_id).await {
+            Some(ConversationQuestion::Directed(_)) => true,
+            Some(ConversationQuestion::Unaddressed {
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            }) => {
+                self.followup_is_for_brain(
+                    event,
+                    replies,
+                    &text,
+                    &previous_question,
+                    previous_question_quoted_author_id,
+                    &brain_reply_ids,
+                )
+                .await
+            }
+            None => self.is_brain_command(event),
+        }
     }
 
     async fn answers_unprompted_path(&self, event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
-        self.conversation_question(event, bot_id).await.is_some()
-            || (self.channel_allowed(event.channel_id)
-                && parse_brain_question(&event.content).is_some())
+        self.conversation_question(event, bot_id).await.is_some() || self.is_brain_command(event)
+    }
+
+    fn is_brain_command(&self, event: &dl_discord::MessageEvent) -> bool {
+        self.channel_allowed(event.channel_id) && parse_brain_question(&event.content).is_some()
     }
 
     fn channel_allowed(&self, channel_id: u64) -> bool {
@@ -1627,11 +1705,9 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        if self
-            .reply_owners
-            .owned_by_other(BrainReplier::Mention, event)
-            .await
-        {
+        let deadline = self.answer_deadline();
+        let owner = self.reply_owners.owner(event).await;
+        if owner.is_some_and(|owner| owner != BrainReplier::Mention) {
             tracing::debug!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1646,9 +1722,8 @@ impl BrainHandler {
                 return;
             }
         }
-        let deadline = self.answer_deadline();
         if self
-            .handle_direct_message_event(event, bot_id, replies, deadline)
+            .handle_direct_message_event(event, bot_id, replies, deadline, owner)
             .await
         {
             return;
@@ -1708,36 +1783,246 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
         deadline: tokio::time::Instant,
+        owner: Option<BrainReplier>,
     ) -> bool {
-        let Some((question, ask)) = self.conversation_question(event, bot_id).await else {
+        let Some(question) = self.conversation_question(event, bot_id).await else {
             return false;
         };
-        let (question, ask) = if self.build_publish_enabled
-            && ask == BrainAsk::Addressed
-            && own_addressed_build_command(&event.content, bot_id, &question)
-        {
-            if !event.guild_id.is_some_and(|id| id != 0)
-                || !replies.is_public(event)
-                || !replies.is_human(event).await
-            {
-                return true;
+        let (question, ask) = match question {
+            ConversationQuestion::Directed(question) => {
+                if self.build_publish_enabled
+                    && own_addressed_build_command(&event.content, bot_id, &question)
+                {
+                    if !event.guild_id.is_some_and(|id| id != 0)
+                        || !replies.is_public(event)
+                        || !replies.is_human(event).await
+                    {
+                        return true;
+                    }
+                    (
+                        BrainQuestion {
+                            images: Default::default(),
+                            ..BrainQuestion::own(event, &question)
+                        },
+                        BrainAsk::AddressedPublication,
+                    )
+                } else {
+                    let question = self
+                        .with_referenced_message(event, bot_id, replies, question, deadline)
+                        .await;
+                    (question, BrainAsk::Addressed)
+                }
             }
-            (
-                BrainQuestion {
-                    images: Default::default(),
-                    ..BrainQuestion::own(event, &question)
-                },
-                BrainAsk::AddressedPublication,
-            )
-        } else {
-            let question = self
-                .with_referenced_message(event, bot_id, replies, question)
-                .await;
-            (question, ask)
+            ConversationQuestion::Unaddressed {
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            } => {
+                let addressed = if owner == Some(BrainReplier::Mention) {
+                    true
+                } else {
+                    self.followup_is_for_brain(
+                        event,
+                        replies,
+                        &text,
+                        &previous_question,
+                        previous_question_quoted_author_id,
+                        &brain_reply_ids,
+                    )
+                    .await
+                };
+                if !addressed {
+                    if let Some(guild_id) = event.guild_id {
+                        self.conversations
+                            .lock()
+                            .await
+                            .clear_bare_mention_suppressed(
+                                (guild_id, event.channel_id, event.author_id),
+                                brain_reply_ids.last().copied(),
+                                Instant::now(),
+                            );
+                    }
+                    return true;
+                }
+                (BrainQuestion::own(event, &text), BrainAsk::Implicit)
+            }
         };
         self.answer_discord_event(event, replies, question, ask, deadline)
             .await;
         true
+    }
+
+    async fn member_withheld_by(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
+        let checked = tokio::time::timeout_at(deadline, self.privacy_gate.withheld(user_id))
+            .await
+            .unwrap_or_else(|_| Err("Frist für die Datenschutzprüfung abgelaufen".into()));
+        match checked {
+            Ok(false) => false,
+            Ok(true) => true,
+            Err(error) => {
+                tracing::warn!(
+                    user_id,
+                    %error,
+                    "brain_followup_privacy_unreadable_fail_closed"
+                );
+                true
+            }
+        }
+    }
+
+    async fn cached_followup_decision(&self, message_id: u64, last_reply_id: u64) -> Option<bool> {
+        if message_id == 0 || last_reply_id == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut cache = self.followup_decisions.lock().await;
+        cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < BRAIN_CONVERSATION_TTL);
+        cache
+            .get(&(message_id, last_reply_id))
+            .map(|(_, decision)| *decision)
+    }
+
+    async fn store_followup_decision(&self, message_id: u64, last_reply_id: u64, decision: bool) {
+        if message_id == 0 || last_reply_id == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.followup_decisions.lock().await;
+        cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < BRAIN_CONVERSATION_TTL);
+        if cache.len() >= MAX_FOLLOWUP_DECISIONS
+            && !cache.contains_key(&(message_id, last_reply_id))
+        {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert((message_id, last_reply_id), (now, decision));
+    }
+
+    async fn followup_is_for_brain(
+        &self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+        text: &str,
+        previous_question: &str,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: &[u64],
+    ) -> bool {
+        let last_reply_id = brain_reply_ids.last().copied().unwrap_or(0);
+        if let Some(cached) = self
+            .cached_followup_decision(event.message_id, last_reply_id)
+            .await
+        {
+            return cached;
+        }
+        let decision = self
+            .evaluate_followup_for_brain(
+                event,
+                replies,
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            )
+            .await;
+        self.store_followup_decision(event.message_id, last_reply_id, decision)
+            .await;
+        if !decision {
+            if let Some(guild_id) = event.guild_id {
+                self.conversations
+                    .lock()
+                    .await
+                    .clear_bare_mention_suppressed(
+                        (guild_id, event.channel_id, event.author_id),
+                        brain_reply_ids.last().copied(),
+                        Instant::now(),
+                    );
+            }
+        }
+        decision
+    }
+
+    async fn evaluate_followup_for_brain(
+        &self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+        text: &str,
+        previous_question: &str,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: &[u64],
+    ) -> bool {
+        let Some(classifier) = self.followup_classifier.as_deref() else {
+            return false;
+        };
+        if !replies.is_public(event) || !replies.can_reply(event).await {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.followup_budget;
+        let privacy_deadline = deadline.min(now + self.privacy_budget);
+        if self
+            .member_withheld_by(event.author_id, privacy_deadline)
+            .await
+        {
+            return false;
+        }
+        let Some(mut recent_chat) = tokio::time::timeout_at(
+            deadline,
+            replies.followup_context(event, brain_reply_ids, deadline),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return false;
+        };
+        let mut checked_authors = HashMap::new();
+        let member_privacy_deadline =
+            deadline.min(tokio::time::Instant::now() + self.privacy_budget);
+        let previous_question = match previous_question_quoted_author_id {
+            Some(author_id) => {
+                let withheld = self
+                    .member_withheld_by(author_id, member_privacy_deadline)
+                    .await;
+                checked_authors.insert(author_id, withheld);
+                if withheld {
+                    "[entfernt]"
+                } else {
+                    previous_question
+                }
+            }
+            None => previous_question,
+        };
+        for line in &mut recent_chat {
+            let Some(author_id) = line.author_id else {
+                continue;
+            };
+            let withheld = match checked_authors.get(&author_id) {
+                Some(&cached) => cached,
+                None => {
+                    let result = self
+                        .member_withheld_by(author_id, member_privacy_deadline)
+                        .await;
+                    checked_authors.insert(author_id, result);
+                    result
+                }
+            };
+            if withheld {
+                line.text = "[entfernt]".to_owned();
+            }
+        }
+        brain_followup::is_addressed_to_brain(
+            classifier,
+            text,
+            previous_question,
+            &recent_chat,
+            deadline,
+        )
+        .await
     }
 
     async fn with_referenced_message(
@@ -1746,6 +2031,7 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
         question: String,
+        deadline: tokio::time::Instant,
     ) -> BrainQuestion {
         if event.guild_id.is_none()
             || event.reply_message_id.is_none()
@@ -1753,7 +2039,13 @@ impl BrainHandler {
         {
             return BrainQuestion::own(event, &question);
         }
-        let Some(referenced) = replies.referenced_message(event, bot_id).await else {
+        let Some(referenced) = tokio::time::timeout_at(
+            deadline,
+            replies.referenced_message(event, bot_id, deadline),
+        )
+        .await
+        .ok()
+        .flatten() else {
             return BrainQuestion::own(event, &question);
         };
         let images = if referenced.image_urls.is_empty() {
@@ -1767,10 +2059,14 @@ impl BrainHandler {
                     .cloned(),
             )
         };
+        let quoted_author_id = (!referenced.text.trim().is_empty()
+            && referenced.author_id != event.author_id)
+            .then_some(referenced.author_id);
         BrainQuestion {
             text: reply_question(&question, &referenced.text, self.config.max_question_len),
             images,
             origin: dl_brain::TextOrigin::written_by(referenced.author_id, event.author_id),
+            quoted_author_id,
         }
     }
 
@@ -1786,6 +2082,7 @@ impl BrainHandler {
             text: question,
             images,
             origin,
+            quoted_author_id,
         } = question;
         let question = question.as_str();
         let proactive = ask.proactive();
@@ -1800,20 +2097,22 @@ impl BrainHandler {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
+        let is_public = replies.is_public(event);
         if let Some(guild_id) = event.guild_id.filter(|_| !proactive) {
             let empty = question.trim().is_empty() && images.is_empty();
             let key = (guild_id, event.channel_id, event.author_id);
             if empty
+                && is_public
+                && self.followup_classifier.is_some()
                 && self
                     .conversations
                     .lock()
                     .await
-                    .implicit_open(key, Instant::now())
+                    .bare_mention_suppressed(key, Instant::now())
             {
                 return;
             }
         }
-        let is_public = replies.is_public(event);
         if publication && !is_public {
             return;
         }
@@ -2054,11 +2353,13 @@ impl BrainHandler {
                     let question =
                         dl_brain::question_or_image_default(question, !context.images.is_empty())
                             .unwrap_or_default();
-                    self.conversations.lock().await.record(
+                    self.conversations.lock().await.record_turn(
                         event,
                         message_id,
                         (&question, sent_origin),
+                        quoted_author_id,
                         &text,
+                        is_public,
                         Instant::now(),
                     );
                 }
@@ -2709,6 +3010,7 @@ impl dl_moderation::ModPort for ModGlue {
             GetMessages::new()
                 .before(MessageId::new(before_message_id))
                 .limit(fetch_limit),
+            None,
         )
         .await
         else {
@@ -2760,7 +3062,7 @@ impl dl_moderation::ModPort for ModGlue {
     ) -> Option<dl_moderation::ReplyContext> {
         let message_id = reply_message_id?;
         let channel_id = reply_channel_id.unwrap_or(channel_id);
-        let message = fetch_message(&self.adapter, channel_id, message_id).await?;
+        let message = fetch_message(&self.adapter, channel_id, message_id, None).await?;
         let mut content = strip_mentions(&message.content);
         if content.is_empty() {
             content = if message.attachments.is_empty() {
@@ -6283,6 +6585,15 @@ mod tests {
         ))
     }
 
+    struct OpenPrivacyGate;
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_privacy::BrainPrivacyGate for OpenPrivacyGate {
+        async fn withheld(&self, _user_id: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
     fn test_brain_handler(
         channel_allowlist: Option<HashSet<u64>>,
         retriever_calls: Arc<AtomicUsize>,
@@ -6294,12 +6605,16 @@ mod tests {
                 max_question_len: 300,
             }),
             daily_limit: memory_daily_limit(50),
+            privacy_gate: Arc::new(OpenPrivacyGate),
+            privacy_budget: Duration::from_secs(2),
+            followup_budget: Duration::from_secs(5),
             privacy_notices: Default::default(),
             answer_timeout: Duration::from_secs(30),
             answerer: Arc::new(CountingBrainAnswerer {
                 calls: answerer_calls,
                 retrieval_calls: retriever_calls,
             }),
+            followup_classifier: None,
             build_publish_enabled: false,
             build_receipts: None,
             channel_allowlist,
@@ -6307,6 +6622,7 @@ mod tests {
             emoji_index: Arc::new(BrainEmojiIndex::default()),
             guide_pending: Default::default(),
             conversations: Default::default(),
+            followup_decisions: Default::default(),
             reply_owners: BrainReplyOwners::new(),
             asker_scope: crate::asker_scope::AskerScopeLimits::default(),
             dev_access: None,
@@ -6362,7 +6678,10 @@ mod tests {
 
     const OWN: dl_brain::TextOrigin = dl_brain::TextOrigin::AuthorOnly;
 
-    fn test_message_event(guild_id: Option<u64>, content: &str) -> dl_discord::MessageEvent {
+    pub(super) fn test_message_event(
+        guild_id: Option<u64>,
+        content: &str,
+    ) -> dl_discord::MessageEvent {
         dl_discord::MessageEvent {
             guild_id,
             channel_id: 1,
@@ -6473,6 +6792,9 @@ mod tests {
         fail_reactions: bool,
         delivered: tokio::sync::Notify,
         referenced: Option<ReferencedMessage>,
+        hang_referenced: bool,
+        hang_followup_context: bool,
+        recent_chat: Vec<brain_followup::Line>,
         askers_set: Option<std::collections::BTreeSet<u64>>,
         scope_lookups: AtomicUsize,
         dm_member: bool,
@@ -6545,8 +6867,24 @@ mod tests {
             &self,
             _event: &dl_discord::MessageEvent,
             _bot_id: u64,
+            _deadline: tokio::time::Instant,
         ) -> Option<ReferencedMessage> {
+            if self.hang_referenced {
+                std::future::pending::<()>().await;
+            }
             self.referenced.clone()
+        }
+
+        async fn followup_context(
+            &self,
+            _event: &dl_discord::MessageEvent,
+            _brain_reply_ids: &[u64],
+            _deadline: tokio::time::Instant,
+        ) -> Option<Vec<brain_followup::Line>> {
+            if self.hang_followup_context {
+                std::future::pending::<()>().await;
+            }
+            Some(self.recent_chat.clone())
         }
 
         async fn reaction(
@@ -6598,6 +6936,28 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestFollowupClassifier {
+        responses: Mutex<std::collections::VecDeque<Option<&'static str>>>,
+        seen: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_ai::TextGenerator for TestFollowupClassifier {
+        async fn generate_text(&self, request: dl_ai::GenerateRequest) -> Option<String> {
+            self.seen
+                .lock()
+                .await
+                .push(serde_json::from_str(&request.prompt).expect("Structured follow-up prompt"));
+            self.responses
+                .lock()
+                .await
+                .pop_front()
+                .unwrap_or(Some(r#"{"for_brain":true}"#))
+                .map(str::to_owned)
+        }
+    }
+
     fn direct_test_handler() -> (BrainHandler, Arc<RecordingDiscordAnswerer>) {
         let answerer = Arc::new(RecordingDiscordAnswerer::default());
         let mut handler = test_brain_handler(
@@ -6606,6 +6966,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         handler.answerer = answerer.clone();
+        handler.followup_classifier = Some(Arc::new(TestFollowupClassifier::default()));
         (handler, answerer)
     }
 
@@ -8582,6 +8943,12 @@ mod tests {
                 handler
                     .handle_message_event_with_replies(&event, 42, &replies)
                     .await;
+                if private && !reply {
+                    assert!(replies.reactions.lock().await.is_empty());
+                    assert!(replies.sent.lock().await.is_empty());
+                    assert!(answerer.calls.lock().await.is_empty());
+                    continue;
+                }
                 let expected = if private {
                     vec![
                         (event.channel_id, event.message_id, "👀".into(), true),
@@ -8755,24 +9122,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_brain_chat_stops_after_a_handoff_and_reopens_on_bot_reply() {
-        let (handler, answerer) = direct_test_handler();
-        let replies = RecordingBrainReplies::default();
+    async fn followup_addressee_is_decided_per_message_and_chatter_uses_no_quota() {
+        use brain_followup::{Line, Speaker};
+
+        struct OptOutBystanderGate(u64);
+
+        #[async_trait::async_trait]
+        impl dl_community::brain_privacy::BrainPrivacyGate for OptOutBystanderGate {
+            async fn withheld(&self, user_id: u64) -> Result<bool, String> {
+                Ok(user_id == self.0)
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        handler.daily_limit = memory_daily_limit(4);
+        handler.privacy_gate = Arc::new(OptOutBystanderGate(5));
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":true}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    None,
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":"true"}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        handler.followup_classifier = Some(classifier.clone());
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies {
+            recent_chat: vec![
+                Line {
+                    speaker: Speaker::OtherMember,
+                    author_id: Some(4),
+                    reply_to: Some(Speaker::Requester),
+                    text: "Game ID? Also Steam Name oder wie? https://tracklock.gg/players/123"
+                        .into(),
+                },
+                Line {
+                    speaker: Speaker::OtherMember,
+                    author_id: Some(5),
+                    reply_to: None,
+                    text: "Geheimer Text eines abgemeldeten Mitglieds".into(),
+                },
+            ],
+            ..Default::default()
+        });
+        assert!(handler
+            .reply_owners
+            .install(vec![MentionOwner::with_replies(&handler, replies.clone())])
+            .is_ok());
         let first = test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
         handler
-            .handle_message_event_with_replies(&first, 42, &replies)
+            .handle_message_event_with_replies(&first, 42, replies.as_ref())
             .await;
         let mut event = test_message_event(Some(1), "Und ab Minute 10");
         event.message_id = 3;
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
 
         event.message_id = 4;
         event.content = "Kannst du mir die Match-ID schicken?".into();
         event.reply_message_id = Some(900);
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         event.reply_message_id = None;
         for (id, text) in [
@@ -8791,23 +9209,23 @@ mod tests {
                 Vec::new()
             };
             handler
-                .handle_message_event_with_replies(&event, 42, &replies)
+                .handle_message_event_with_replies(&event, 42, replies.as_ref())
                 .await;
+            assert_eq!(handler.reply_owners.owner(&event).await, None);
         }
         assert_eq!(answerer.calls.lock().await.len(), 2);
         assert_eq!(replies.sent.lock().await.len(), 2);
 
         event.message_id = 11;
-        event.reply_message_id = Some(1002);
-        event.content = "Und pro Trooper?".into();
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        event.message_id = 12;
-        event.reply_message_id = None;
         event.content = "Und bei Minute 20".into();
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
+            .await;
+        event.message_id = 12;
+        event.reply_message_id = Some(1003);
+        event.content = "Und pro Trooper?".into();
+        handler
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         assert_eq!(
             answerer
@@ -8820,10 +9238,373 @@ mod tests {
             [
                 "Wie viele Seelen gibt eine Welle?",
                 "Und ab Minute 10",
-                "Und pro Trooper?",
-                "Und bei Minute 20"
+                "Und bei Minute 20",
+                "Und pro Trooper?"
             ]
         );
+        assert_eq!(
+            answerer.histories.lock().await[2],
+            ["Wie viele Seelen gibt eine Welle?", "Und ab Minute 10"]
+        );
+        assert_eq!(replies.sent.lock().await.len(), 4);
+        assert!(replies.reactions.lock().await.is_empty());
+        let seen = classifier.seen.lock().await;
+        assert_eq!(
+            seen.iter()
+                .map(|request| {
+                    request["current_message_from_requester"]
+                        .as_str()
+                        .expect("Requester message in classifier prompt")
+                })
+                .collect::<Vec<_>>(),
+            [
+                "Und ab Minute 10",
+                "Dann kann ich dir das zeigen",
+                "Da oben rechts hast du so ne ID",
+                "*wir reden nicht über meine Yamato-Performance*",
+                "Wo finde ich die Match-ID?",
+                "Und bei Minute 20",
+            ]
+        );
+        assert_eq!(seen[5]["previous_question_to_brain"], "Und ab Minute 10");
+        assert_eq!(seen[5]["recent_chat"][0]["speaker"], "other_member");
+        assert_eq!(seen[5]["recent_chat"][0]["reply_to"], "requester");
+        assert_eq!(
+            seen[5]["recent_chat"][0]["text"],
+            "Game ID? Also Steam Name oder wie? [entfernt]"
+        );
+        assert_eq!(seen[5]["recent_chat"][1]["speaker"], "other_member");
+        assert_eq!(seen[5]["recent_chat"][1]["text"], "[entfernt]");
+    }
+
+    #[tokio::test]
+    async fn queued_followup_arriving_while_first_answer_is_in_flight_still_gets_answered() {
+        struct NonClaimingConciergeOwner;
+
+        #[async_trait::async_trait]
+        impl BrainMessageOwner for NonClaimingConciergeOwner {
+            fn replier(&self) -> BrainReplier {
+                BrainReplier::Concierge
+            }
+
+            async fn claims_message(&self, _event: &dl_discord::MessageEvent) -> bool {
+                false
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":true}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        handler.followup_classifier = Some(classifier.clone());
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies::default());
+        assert!(handler
+            .reply_owners
+            .install(vec![
+                Arc::new(NonClaimingConciergeOwner),
+                MentionOwner::with_replies(&handler, replies.clone()),
+            ])
+            .is_ok());
+
+        let mut first = test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
+        first.message_id = 100;
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 101;
+
+        assert!(
+            !handler
+                .reply_owners
+                .may_reply(BrainReplier::Concierge, &followup)
+                .await
+        );
+        assert_eq!(handler.reply_owners.owner(&followup).await, None);
+        assert!(classifier.seen.lock().await.is_empty());
+
+        handler
+            .handle_message_event_with_replies(&first, 42, replies.as_ref())
+            .await;
+        let recorded_reply_id = handler.conversations.lock().await.entries[&(1, 1, 3)]
+            .turns
+            .last()
+            .expect("Recorded first turn")
+            .reply_id;
+        assert!(recorded_reply_id > followup.message_id);
+
+        handler
+            .handle_message_event_with_replies(&followup, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 1);
+        assert_eq!(answerer.calls.lock().await.len(), 2);
+        assert_eq!(replies.sent.lock().await.len(), 2);
+
+        let mut chatter = test_message_event(Some(1), "Kommst du gleich ins Voice?");
+        chatter.message_id = 102;
+        assert_eq!(handler.reply_owners.owner(&chatter).await, None);
+        assert_eq!(classifier.seen.lock().await.len(), 2);
+        handler
+            .handle_message_event_with_replies(&chatter, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 2);
+        assert_eq!(answerer.calls.lock().await.len(), 2);
+
+        let mut second_question = test_message_event(Some(1), "<@42> Was macht Urn?");
+        second_question.message_id = 103;
+        let mut second_followup = test_message_event(Some(1), "Und wie viele Seelen gibt sie?");
+        second_followup.message_id = 104;
+        assert_eq!(handler.reply_owners.owner(&second_followup).await, None);
+        assert_eq!(classifier.seen.lock().await.len(), 3);
+
+        handler
+            .handle_message_event_with_replies(&second_question, 42, replies.as_ref())
+            .await;
+        handler
+            .handle_message_event_with_replies(&second_followup, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 4);
+        assert_eq!(answerer.calls.lock().await.len(), 4);
+        assert_eq!(replies.sent.lock().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bare_mention_asks_again_in_private_channels_and_after_public_chatter() {
+        let (private_handler, _) = direct_test_handler();
+        let private_replies = RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        };
+        let mut first_private = test_message_event(Some(1), "<@42> Erste Frage?");
+        first_private.message_id = 10;
+        private_handler
+            .handle_message_event_with_replies(&first_private, 42, &private_replies)
+            .await;
+        for id in [11, 12] {
+            let mut bare = test_message_event(Some(1), "<@42>");
+            bare.message_id = id;
+            private_handler
+                .handle_message_event_with_replies(&bare, 42, &private_replies)
+                .await;
+        }
+        let private_sent = private_replies.sent.lock().await;
+        assert_eq!(private_sent.len(), 3);
+        assert_eq!(brain_v2_text(&private_sent[1].2), "Was möchtest du wissen?");
+        assert_eq!(brain_v2_text(&private_sent[2].2), "Was möchtest du wissen?");
+
+        let (mut public_handler, public_answerer) = direct_test_handler();
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        public_handler.followup_classifier = Some(classifier);
+        let public_replies = RecordingBrainReplies::default();
+
+        let mut first_public =
+            test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
+        first_public.message_id = 20;
+        public_handler
+            .handle_message_event_with_replies(&first_public, 42, &public_replies)
+            .await;
+        let mut bare = test_message_event(Some(1), "<@42>");
+        bare.message_id = 21;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 1);
+
+        let mut classified_chatter = test_message_event(Some(1), "Wo finde ich die Match-ID?");
+        classified_chatter.message_id = 22;
+        public_handler
+            .handle_message_event_with_replies(&classified_chatter, 42, &public_replies)
+            .await;
+        bare.message_id = 23;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 2);
+        assert_eq!(
+            brain_v2_text(&public_replies.sent.lock().await[1].2),
+            "Was möchtest du wissen?"
+        );
+        bare.message_id = 24;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 2);
+
+        let mut reply_other = test_message_event(Some(1), "Schau mal hier");
+        reply_other.message_id = 25;
+        reply_other.is_reply = true;
+        reply_other.reply_message_id = Some(900);
+        public_handler
+            .handle_message_event_with_replies(&reply_other, 42, &public_replies)
+            .await;
+        bare.message_id = 26;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 3);
+
+        let mut ack = test_message_event(Some(1), "danke");
+        ack.message_id = 27;
+        public_handler
+            .handle_message_event_with_replies(&ack, 42, &public_replies)
+            .await;
+        bare.message_id = 28;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 4);
+
+        let mut other_mention = test_message_event(Some(1), "<@99> komm mal");
+        other_mention.message_id = 29;
+        public_handler
+            .handle_message_event_with_replies(&other_mention, 42, &public_replies)
+            .await;
+        bare.message_id = 30;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 5);
+
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 31;
+        public_handler
+            .handle_message_event_with_replies(&followup, 42, &public_replies)
+            .await;
+        assert_eq!(public_answerer.calls.lock().await.len(), 2);
+        assert_eq!(public_replies.sent.lock().await.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn direct_reply_to_brain_with_member_mention_keeps_working_and_quoted_optout_is_redacted()
+    {
+        struct OptOutGate(u64);
+
+        #[async_trait::async_trait]
+        impl dl_community::brain_privacy::BrainPrivacyGate for OptOutGate {
+            async fn withheld(&self, user_id: u64) -> Result<bool, String> {
+                Ok(user_id == self.0)
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        handler.privacy_gate = Arc::new(OptOutGate(5));
+        let classifier = Arc::new(TestFollowupClassifier::default());
+        handler.followup_classifier = Some(classifier.clone());
+        let replies = RecordingBrainReplies {
+            referenced: Some(ReferencedMessage {
+                author_id: 5,
+                text: "Geheimer Text von Mitglied B".into(),
+                image_urls: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let mut quoted = test_message_event(Some(1), "<@42> stimmt das?");
+        quoted.is_reply = true;
+        quoted.reply_message_id = Some(99);
+        handler
+            .handle_message_event_with_replies(&quoted, 42, &replies)
+            .await;
+
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 3;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &replies)
+            .await;
+        let seen = classifier.seen.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["previous_question_to_brain"], "[entfernt]");
+
+        let mut reply_with_mention =
+            test_message_event(Some(1), "Und was soll <@99> dagegen bauen?");
+        reply_with_mention.message_id = 4;
+        reply_with_mention.is_reply = true;
+        reply_with_mention.reply_message_id = Some(1001);
+        reply_with_mention.reply_channel_id = Some(1);
+        handler
+            .handle_message_event_with_replies(&reply_with_mention, 42, &replies)
+            .await;
+        assert_eq!(answerer.calls.lock().await.len(), 3);
+        assert_eq!(
+            answerer.calls.lock().await[2].0,
+            "Und was soll <@99> dagegen bauen?"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_followup_history_classifier_and_referenced_fetch_finish_within_budget() {
+        struct HangingClassifier;
+
+        #[async_trait::async_trait]
+        impl dl_ai::TextGenerator for HangingClassifier {
+            async fn generate_text(&self, _request: dl_ai::GenerateRequest) -> Option<String> {
+                std::future::pending::<Option<String>>().await
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        let short_budget = Duration::from_millis(50);
+        handler.followup_budget = short_budget;
+        handler.answer_timeout = short_budget;
+        let first = test_message_event(Some(1), "<@42> Erste Frage?");
+        let open = RecordingBrainReplies::default();
+        handler
+            .handle_message_event_with_replies(&first, 42, &open)
+            .await;
+
+        let hanging_history = RecordingBrainReplies {
+            hang_followup_context: true,
+            ..Default::default()
+        };
+        let mut followup = test_message_event(Some(1), "Und danach?");
+        followup.message_id = 3;
+        let started = Instant::now();
+        handler
+            .handle_message_event_with_replies(&followup, 42, &hanging_history)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+
+        handler.followup_classifier = Some(Arc::new(HangingClassifier));
+        let started = Instant::now();
+        followup.message_id = 4;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &open)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+
+        let hanging_ref = RecordingBrainReplies {
+            hang_referenced: true,
+            ..Default::default()
+        };
+        let mut quoted = test_message_event(Some(1), "<@42> Kurze Frage");
+        quoted.message_id = 5;
+        quoted.is_reply = true;
+        quoted.reply_message_id = Some(99);
+        let started = Instant::now();
+        handler
+            .handle_message_event_with_replies(&quoted, 42, &hanging_ref)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(hanging_ref.sent.lock().await.len() <= 1);
     }
 
     #[tokio::test]
@@ -8926,6 +9707,7 @@ mod tests {
             toggle.clone(),
             Arc::new(NoMemberRoles),
         ));
+        handler.privacy_gate = toggle.clone();
         handler.answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
             answerer.clone(),
             toggle.clone(),
@@ -8939,7 +9721,9 @@ mod tests {
     #[tokio::test]
     async fn abgemeldete_mitglieder_bekommen_den_hinweis_nur_privat_und_folgefragen_bleiben_still()
     {
-        let (handler, answerer, toggle) = privacy_toggled_handler();
+        let (mut handler, answerer, toggle) = privacy_toggled_handler();
+        let classifier = Arc::new(TestFollowupClassifier::default());
+        handler.followup_classifier = Some(classifier.clone());
         let replies = RecordingBrainReplies::default();
         let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
         handler
@@ -8973,6 +9757,7 @@ mod tests {
             .await;
 
         assert_eq!(answerer.calls.lock().await.len(), 1);
+        assert!(classifier.seen.lock().await.is_empty());
         assert_eq!(replies.sent.lock().await.len(), 1);
         assert!(replies.reactions.lock().await.is_empty());
         {
@@ -9287,7 +10072,12 @@ mod tests {
         conversations.record(&event, 1001, (&event.content, OWN), "Antwort", now);
         assert_eq!(
             conversations.question(&event, now + Duration::from_secs(599)),
-            Some(("Und wie geht das?".into(), BrainAsk::Implicit))
+            Some(ConversationQuestion::Unaddressed {
+                text: event.content.clone(),
+                previous_question: event.content.clone(),
+                previous_question_quoted_author_id: None,
+                brain_reply_ids: vec![1001],
+            })
         );
         conversations.record(
             &event,
@@ -10327,8 +11117,11 @@ mod tests {
             .handle_message_event_with_replies(&event, 42, &private)
             .await;
         event.content = "Und für neue Spieler?".into();
+        event.is_reply = true;
+        event.reply_channel_id = Some(event.channel_id);
         for message_id in 3..=51 {
             event.message_id = message_id;
+            event.reply_message_id = Some(1000 + message_id - 2);
             handler
                 .handle_message_event_with_replies(&event, 42, &private)
                 .await;
