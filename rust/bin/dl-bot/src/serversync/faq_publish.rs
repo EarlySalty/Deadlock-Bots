@@ -11,7 +11,7 @@ pub const FAQ_CHANNEL_NAME: &str = "server-faq";
 pub const FAQ_TEXTS_FILE: &str = "assets/faq_texts.toml";
 pub const FAQ_BANNER_DIR: &str = "assets/welcome-banners";
 pub const FAQ_HERO_FILENAME: &str = "faq-hero.png";
-pub const FAQ_PAYLOAD_FORMAT: &str = "2";
+pub const FAQ_PAYLOAD_FORMAT: &str = "3";
 pub const FAQ_PAYLOAD_FORMAT_KEY: &str = "faq_v2_payload_format";
 pub const FAQ_PAYLOAD_HASH_KEY: &str = "faq_v2_payload_hash";
 pub const FAQ_MESSAGE_ID_PREFIX: &str = "faq_v2_message_id_";
@@ -41,33 +41,32 @@ pub const FAQ_ATTACHMENT_BUDGET: usize = 9;
 const MESSAGE_TEXT_DISPLAY_CHAR_LIMIT: usize = 4000;
 
 pub const FAQ_SELECT_CUSTOM_ID: &str = "faq:show";
-pub const FAQ_MAIN_TITLE: &str = "**❓ Server-FAQ · Deutsche Deadlock Community**";
+pub const FAQ_MAIN_TITLE: &str = "### Server-FAQ · Deutsche Deadlock Community";
 pub const FAQ_MAIN_BODY: &str = "Wähl unten deine Frage aus. Die Antwort siehst nur du.\nNichts Passendes dabei? Server-, Bot- und Concierge-Fragen stellst du in <#1491953161747955853>. Für Support oder Moderation öffnest du ein Ticket in <#1459628609705738539>.";
 pub const FAQ_SELECT_PLACEHOLDER: &str = "Wähl deine Frage …";
 pub const FAQ_UNKNOWN_VALUE_MESSAGE: &str =
     "Diese Frage kenne ich nicht mehr. Das Panel wird gleich aktualisiert.";
 
-pub const FAQ_ANSWER_F1: &str = "**🔑 Wie bekomme ich einen Deadlock-Invite?**\nDer Weg ist kurz: Verknüpf deinen Steam-Account in <#1398021105339334666> (der Guide dort führt dich durch) und nimm danach die Freundschaftsanfrage unseres Steam-Bots an. Dein Invite kommt dann automatisch. Alternativ frag einfach in <#1464736918951432222> nach einem Invite. Pack am besten direkt deinen Steam-Freundescode dazu, dann kann dich der Bot oder jemand aus der Community einladen.";
-pub const FAQ_ANSWER_F2: &str = "**🤝 Muss ich dem Bot eine Steam-Freundschaftsanfrage schicken?**\nNormalerweise nicht. Nach dem Verknüpfen schickt unser Bot **dir** eine Anfrage, du musst sie auf Steam nur annehmen. Kam nichts an? Dann geh den Weg selbst: Steam → Freunde → „Freund hinzufügen\" → Freundescode **820142646** eingeben. Damit findest du unseren Bot eindeutig, unabhängig vom Anzeigenamen. Sobald die Freundschaft steht, läuft dein Invite automatisch weiter.";
-pub const FAQ_ANSWER_F3: &str = "**⏳ Wie lange dauert mein Invite?**\nSobald deine Steam-Freundschaft mit dem Bot bestätigt ist, dauert es in der Regel nur ein paar Stunden, oft schneller. Unsicher, ob alles durch ist? Über das Panel in <#1398021105339334666> kannst du deine Verknüpfung jederzeit neu prüfen lassen. Wenn es deutlich länger hängt, schau in „Mein Invite hängt: was tun?\".";
-pub const FAQ_ANSWER_F4: &str = "**🛠️ Mein Invite hängt: was tun?**\nFast immer liegt es an einem von drei Punkten: Steam ist noch nicht verknüpft (<#1398021105339334666>), die Freundschaftsanfrage des Bots wurde auf Steam noch nicht angenommen, oder dein Steam-Account ist „limited\" (siehe die Frage dazu). Geh die drei kurz durch. Wenn es dann immer noch klemmt, frag in <#1464736918951432222> nach. Bei einem konkreten technischen Problem öffnest du ein Ticket in <#1459628609705738539>.";
-pub const FAQ_ANSWER_F5: &str = "**💌 Kann mich ein Mensch direkt einladen?**\nJa, Mitglieder mit verknüpftem Steam-Account können Freunde persönlich einladen. Frag am besten direkt die Person, die dich hergeholt hat, oder schreib in <#1464736918951432222>. Ist dein Steam-Account nicht verknüpft, häng deinen Steam-Freundescode an. Kennt der Bot deinen Code, fragt er nach einer halben Stunde nach, ob du schon eine Einladung hast. Hat dich unser Steam-Bot bis dahin schon eingeladen, spart er sich die Frage, und läuft gerade noch eine Einladung, wartet er sie ab. Antwortest du mit „nein“, lädt er dich direkt ein, wenn ihr schon Steam-Freunde seid. Sonst schickt er dir erst eine Freundschaftsanfrage, und sobald du sie annimmst, kommt die Einladung.";
-pub const FAQ_ANSWER_F6: &str = "**🚧 Steam sagt „limited account\": warum kein Invite?**\nDas ist eine Beschränkung von Valve, kein Fehler bei uns: „Limited\" sind Steam-Accounts, die noch nie mindestens 5 $ im Steam-Store ausgegeben haben. Solche Accounts können über unseren Weg keine Playtest-Einladung erhalten. Sobald du einmalig für 5 $ irgendwas auf Steam gekauft hast, fällt die Sperre weg. Wenn du unsicher bist, mach ein Ticket in <#1459628609705738539> auf. Das Team geht die Optionen mit dir durch.";
-pub const FAQ_ANSWER_F7: &str = "**🔗 Wie verknüpfe ich meinen Steam-Account?**\nGeh in <#1398021105339334666>. Der Guide dort führt dich Schritt für Schritt durch: Button klicken, auf der offiziellen Steam-Seite einloggen, Freundschaftsanfrage des Bots annehmen, fertig. Über dasselbe Panel kannst du den Stand jederzeit neu prüfen lassen.";
-pub const FAQ_ANSWER_F8: &str = "**🛡️ Was passiert bei der Verifizierung mit meinen Daten?**\nWas du davon hast: deine echte Rang-Rolle (hält sich ab dann von selbst aktuell), Zugang zu den Ranked-Funktionen (Ranked-Lanes öffnen und Ranked-Gesuchen beitreten) und du kannst Freunde per Invite reinholen. Zur Technik: Die Verknüpfung läuft über den offiziellen Steam-Login (OpenID). Wir sehen nie dein Passwort und haben keinerlei Zugriff auf deinen Account, wir bekommen nur deine Steam-ID. Deine Daten kannst du jederzeit exportieren oder löschen lassen.";
-pub const FAQ_ANSWER_F9: &str = "**🏆 Wie bekomme oder ändere ich meine Rang-Rolle?**\nZwei Stufen: Beim Onboarding gibst du deinen Rang selbst an und bekommst die passende Rolle. Das kannst du jederzeit im „Kanäle & Rollen\"-Tab ändern. Verknüpfst du zusätzlich deinen Steam-Account in <#1398021105339334666>, bekommst du deine echte Rang-Rolle aus dem Spiel, die sich ab dann automatisch aktuell hält. Da musst du nie wieder etwas anfassen.";
-pub const FAQ_ANSWER_F10: &str = "**🌱 Ich bin ganz neu. Hilft mir jemand?**\nJa, genau dafür sind wir da: In der Neue-Spieler-Lane erwartet niemand, dass du schon irgendwas kannst. Spring einfach rein. Dazu gibt's unser komplett kostenloses Coaching (siehe die Frage dazu), und in <#1426220702054355077> ist keine Frage zu einfach. Sag dazu, dass du neu bist, dann holen dich alle da ab, wo du stehst.";
-pub const FAQ_ANSWER_F11: &str = "**🎓 Wie funktioniert das kostenlose Coaching?**\nKomplett kostenlos: Erfahrene Spieler aus der Community nehmen sich Zeit für dich, von den Grundlagen bis zum Rang-Aufstieg. Anmelden kannst du dich über den Coaching-Bereich auf unserer Website (https://deutsche-deadlock-community.de/coaching); deine Anfrage landet direkt beim Coach-Team hier im Discord und ein Coach übernimmt sie.";
-pub const FAQ_ANSWER_F12: &str = "**🎯 Wo finde ich Mitspieler?**\nZwei Wege: Poste ein Gesuch in <#1522769149208821881>. Modus, Rang-Bereich und Spielzeit wählst du einfach per Klick, und mit 🔔 kannst du dich benachrichtigen lassen, sobald ein passendes Gesuch reinkommt. Oder spring direkt in eine Voice-Lane: Über das Panel in <#1513468476365209670> öffnest du eine Lane für Normale Lane, Ranked oder Street Brawl (für Ranked brauchst du die Steam-Verknüpfung). Reinsetzen ist ausdrücklich erlaubt, du musst niemanden um Erlaubnis fragen.";
-pub const FAQ_ANSWER_F13: &str = "**🎙️ Wie funktionieren die Voice-Lanes?**\nDu darfst in jede rein. Unsere Lanes haben keine Türsteher. Wer eine Lane öffnet, wählt den Modus; bei Ranked ist der Rang-Bereich eine Ansage, kein Schloss. Die Regel dahinter ist einfach: Der Lane-Ersteller entscheidet, wer bleibt. Bei Streit entscheiden die Mods. Die Chill-Lanes sind unser rang-egales Wohnzimmer, die Neue-Spieler-Lane ist für alle, die gerade erst anfangen. Nur zuhören ist übrigens auch völlig okay.";
-pub const FAQ_ANSWER_F14: &str = "**🔔 Pings & Benachrichtigungen einstellen**\nOben links über dem Kanalbaum findest du „Kanäle & Rollen\". Dort schaltest du Benachrichtigungs-Rollen selbst an oder aus und kannst auch deine Onboarding-Angaben jederzeit ändern (das sind reine Angaben über dich, keine Berechtigungen). Für einzelne Kanäle gilt der Discord-Standard: Rechtsklick auf den Kanal → Benachrichtigungen anpassen.";
-pub const FAQ_ANSWER_F15: &str = "**🧭 Wo fange ich an, und wo kann ich fragen?**\nFolg einfach der Server-Guide-Checkliste oben im Kanalbaum: Sag Hallo in <#1426220702054355077>, verknüpf deinen Steam-Account, such dir Mitspieler. Am besten in dieser Reihenfolge, ohne Zeitdruck. Server-, Bot- und Concierge-Fragen stellst du in <#1491953161747955853>. Für offene Community-Fragen passt <#1426220702054355077>, für einen Deadlock-Invite <#1464736918951432222>.";
+pub const FAQ_ANSWER_F1: &str = "**Wie bekomme ich einen Deadlock-Invite?**\nFrag in <#1464736918951432222> nach einem Invite und schreib deinen Steam-Freundescode dazu. Für die Einladung braucht unser Steam-Bot eine Steam-Freundschaft mit dir: Schickt er dir eine Anfrage, nimm sie auf Steam an. Danach kann dich der Bot oder jemand aus der Community einladen.";
+pub const FAQ_ANSWER_F2: &str = "**Muss ich dem Bot eine Steam-Freundschaftsanfrage schicken?**\nNein, selbst schicken musst du keine. Braucht der Bot eine Steam-Freundschaft, etwa für eine Playtest-Einladung, schickt er **dir** die Anfrage und du nimmst sie nur an. Kam nichts an? Dann Steam → Freunde → „Freund hinzufügen“ → Freundescode **820142646** eingeben. Damit findest du unseren Bot eindeutig, unabhängig vom Anzeigenamen.";
+pub const FAQ_ANSWER_F3: &str = "**Wie lange dauert mein Invite?**\nSobald deine Steam-Freundschaft mit dem Bot bestätigt ist, dauert es in der Regel nur ein paar Stunden, oft schneller. Wenn es deutlich länger hängt, schau in „Mein Invite hängt: was tun?“.";
+pub const FAQ_ANSWER_F4: &str = "**Mein Invite hängt: was tun?**\nFast immer liegt es an einem von drei Punkten: Dein Steam-Freundescode fehlt (poste ihn in <#1464736918951432222>), die Freundschaftsanfrage des Bots ist auf Steam noch nicht angenommen, oder dein Steam-Account ist „limited“ (siehe die Frage dazu). Geh die drei kurz durch. Wenn es dann immer noch klemmt, frag dort nach. Bei einem konkreten technischen Problem öffnest du ein Ticket in <#1459628609705738539>.";
+pub const FAQ_ANSWER_F5: &str = "**Kann mich ein Mensch direkt einladen?**\nJa, Mitglieder mit verknüpftem Steam-Account können Freunde persönlich einladen. Frag am besten direkt die Person, die dich hergeholt hat, oder schreib in <#1464736918951432222>. Ist dein Steam-Account nicht verknüpft, häng deinen Steam-Freundescode an. Kennt der Bot deinen Code, fragt er nach einer halben Stunde nach, ob du schon eine Einladung hast. Hat dich unser Steam-Bot bis dahin schon eingeladen, spart er sich die Frage, und läuft gerade noch eine Einladung, wartet er sie ab. Antwortest du mit „nein“, lädt er dich direkt ein, wenn ihr schon Steam-Freunde seid. Sonst schickt er dir erst eine Freundschaftsanfrage, und sobald du sie annimmst, kommt die Einladung.";
+pub const FAQ_ANSWER_F6: &str = "**Steam sagt „limited account\": warum kein Invite?**\nDas ist eine Beschränkung von Valve, kein Fehler bei uns: „Limited\" sind Steam-Accounts, die noch nie mindestens 5 $ im Steam-Store ausgegeben haben. Solche Accounts können über unseren Weg keine Playtest-Einladung erhalten. Sobald du einmalig für 5 $ irgendwas auf Steam gekauft hast, fällt die Sperre weg. Wenn du unsicher bist, mach ein Ticket in <#1459628609705738539> auf. Das Team geht die Optionen mit dir durch.";
+pub const FAQ_ANSWER_F7: &str = "**Wie verknüpfe ich meinen Account?**\nGeh in <#1398021105339334666>, drück dort auf den Knopf zum Verknüpfen und melde dich auf der offiziellen Steam-Seite an. Schickt dir der Bot danach eine Freundschaftsanfrage, nimm sie an. Die Verknüpfung ist freiwillig: Damit können wir deine MMR einschätzen und sehen, wo du gut hinpasst.";
+pub const FAQ_ANSWER_F8: &str = "**Was passiert beim Verknüpfen mit meinen Daten?**\nDie Verknüpfung ist freiwillig. Damit können wir deine MMR einschätzen und sehen, wo du gut hinpasst. Sie läuft über den offiziellen Steam-Login (OpenID): Wir sehen nie dein Passwort und haben keinen Zugriff auf deinen Account. Gespeichert werden deine Discord-ID, deine SteamID, dein Steam-Anzeigename und deine Rang-Daten. Für den Rang kann deine Steam-Kontonummer an die Deadlock-API gehen. Deine Daten kannst du jederzeit exportieren oder löschen lassen.";
+pub const FAQ_ANSWER_F9: &str = "**Wie bekomme oder ändere ich meine Rang-Rolle?**\nDeinen Rang gibst du selbst an: beim Onboarding oder jederzeit im „Kanäle & Rollen“-Tab. Dafür brauchst du keine Verknüpfung. Hast du früher verknüpft und bist mit unserem Steam-Bot befreundet, hält er deine Rang-Rolle weiter aktuell.";
+pub const FAQ_ANSWER_F10: &str = "**Ich bin ganz neu. Hilft mir jemand?**\nJa, genau dafür sind wir da: In der Neue-Spieler-Lane erwartet niemand, dass du schon irgendwas kannst. Spring einfach rein. Dazu gibt's unser komplett kostenloses Coaching (siehe die Frage dazu), und in <#1426220702054355077> ist keine Frage zu einfach. Sag dazu, dass du neu bist, dann holen dich alle da ab, wo du stehst.";
+pub const FAQ_ANSWER_F11: &str = "**Wie funktioniert das kostenlose Coaching?**\nKomplett kostenlos: Erfahrene Spieler aus der Community nehmen sich Zeit für dich, von den Grundlagen bis zum Rang-Aufstieg. Anmelden kannst du dich über den Coaching-Bereich auf unserer Website (https://deutsche-deadlock-community.de/coaching); deine Anfrage landet direkt beim Coach-Team hier im Discord und ein Coach übernimmt sie.";
+pub const FAQ_ANSWER_F12: &str = "**Wo finde ich Mitspieler?**\nZwei Wege: Schreib in <#1376335502919335936>, dass du Mitspieler suchst, zum Beispiel „Suche Leute für Ranked“. Der Bot antwortet mit passenden Lanes. Oder öffne über <#1513468476365209670> eine Lane für Normale Lane, Ranked oder Street Brawl. Reinsetzen ist ausdrücklich erlaubt, du musst niemanden um Erlaubnis fragen.";
+pub const FAQ_ANSWER_F13: &str = "**Wie funktionieren die Voice-Lanes?**\nDu darfst in jede rein. Unsere Lanes haben keine Türsteher. Wer eine Lane öffnet, wählt den Modus; bei Ranked ist der Rang-Bereich eine Ansage, kein Schloss. Die Regel dahinter ist einfach: Der Lane-Ersteller entscheidet, wer bleibt. Bei Streit entscheiden die Mods. Die Chill-Lanes sind unser rang-egales Wohnzimmer, die Neue-Spieler-Lane ist für alle, die gerade erst anfangen. Nur zuhören ist übrigens auch völlig okay.";
+pub const FAQ_ANSWER_F14: &str = "**Pings & Benachrichtigungen einstellen**\nOben links über dem Kanalbaum findest du „Kanäle & Rollen\". Dort schaltest du Benachrichtigungs-Rollen selbst an oder aus und kannst auch deine Onboarding-Angaben jederzeit ändern (das sind reine Angaben über dich, keine Berechtigungen). Für einzelne Kanäle gilt der Discord-Standard: Rechtsklick auf den Kanal → Benachrichtigungen anpassen.";
+pub const FAQ_ANSWER_F15: &str = "**Wo fange ich an, und wo kann ich fragen?**\nFolg einfach der Server-Guide-Checkliste oben im Kanalbaum: Sag Hallo in <#1426220702054355077>, such dir Mitspieler und verknüpf, wenn du magst, deinen Account. Am besten in dieser Reihenfolge, ohne Zeitdruck. Server-, Bot- und Concierge-Fragen stellst du in <#1491953161747955853>. Für offene Community-Fragen passt <#1426220702054355077>, für einen Deadlock-Invite <#1464736918951432222>.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaqDefaultEntry {
     pub value: &'static str,
     pub label: &'static str,
-    pub emoji: &'static str,
     pub answer: &'static str,
 }
 
@@ -75,91 +74,76 @@ pub const FAQ_DEFAULT_ENTRIES: &[FaqDefaultEntry] = &[
     FaqDefaultEntry {
         value: "f1",
         label: "Wie bekomme ich einen Deadlock-Invite?",
-        emoji: "🔑",
         answer: FAQ_ANSWER_F1,
     },
     FaqDefaultEntry {
         value: "f2",
         label: "Muss ich dem Bot eine Steam-Freundschaftsanfrage schicken?",
-        emoji: "🤝",
         answer: FAQ_ANSWER_F2,
     },
     FaqDefaultEntry {
         value: "f3",
         label: "Wie lange dauert mein Invite?",
-        emoji: "⏳",
         answer: FAQ_ANSWER_F3,
     },
     FaqDefaultEntry {
         value: "f4",
         label: "Mein Invite hängt: was tun?",
-        emoji: "🛠️",
         answer: FAQ_ANSWER_F4,
     },
     FaqDefaultEntry {
         value: "f5",
         label: "Kann mich ein Mensch direkt einladen?",
-        emoji: "💌",
         answer: FAQ_ANSWER_F5,
     },
     FaqDefaultEntry {
         value: "f6",
         label: "Steam sagt „limited account\": warum kein Invite?",
-        emoji: "🚧",
         answer: FAQ_ANSWER_F6,
     },
     FaqDefaultEntry {
         value: "f7",
-        label: "Wie verknüpfe ich meinen Steam-Account?",
-        emoji: "🔗",
+        label: "Wie verknüpfe ich meinen Account?",
         answer: FAQ_ANSWER_F7,
     },
     FaqDefaultEntry {
         value: "f8",
-        label: "Was passiert bei der Verifizierung mit meinen Daten?",
-        emoji: "🛡️",
+        label: "Was passiert beim Verknüpfen mit meinen Daten?",
         answer: FAQ_ANSWER_F8,
     },
     FaqDefaultEntry {
         value: "f9",
         label: "Wie bekomme oder ändere ich meine Rang-Rolle?",
-        emoji: "🏆",
         answer: FAQ_ANSWER_F9,
     },
     FaqDefaultEntry {
         value: "f10",
         label: "Ich bin ganz neu. Hilft mir jemand?",
-        emoji: "🌱",
         answer: FAQ_ANSWER_F10,
     },
     FaqDefaultEntry {
         value: "f11",
         label: "Wie funktioniert das kostenlose Coaching?",
-        emoji: "🎓",
         answer: FAQ_ANSWER_F11,
     },
     FaqDefaultEntry {
         value: "f12",
         label: "Wo finde ich Mitspieler?",
-        emoji: "🎯",
         answer: FAQ_ANSWER_F12,
     },
     FaqDefaultEntry {
         value: "f13",
         label: "Wie funktionieren die Voice-Lanes?",
-        emoji: "🎙️",
         answer: FAQ_ANSWER_F13,
     },
     FaqDefaultEntry {
         value: "f14",
         label: "Pings & Benachrichtigungen einstellen",
-        emoji: "🔔",
         answer: FAQ_ANSWER_F14,
     },
     FaqDefaultEntry {
         value: "f15",
         label: "Wo fange ich an, und wo kann ich fragen?",
-        emoji: "🧭",
         answer: FAQ_ANSWER_F15,
     },
 ];
@@ -174,13 +158,12 @@ pub struct FaqPublishOutput {
     pub stored_payload_format: Option<String>,
     pub payload_hash: String,
     pub stored_payload_hash: Option<String>,
-    pub repost_required: bool,
     pub warnings: Vec<String>,
     pub messages: Vec<FaqMessageOutput>,
     pub stored_message_ids: Vec<u64>,
     pub posted_message_ids: Vec<u64>,
     pub edited_message_ids: Vec<u64>,
-    pub deleted_message_ids: Vec<u64>,
+    pub surplus_message_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -248,7 +231,6 @@ struct ResolvedFaqTexts {
 struct ResolvedFaqOption {
     value: String,
     label: String,
-    emoji: String,
     answer: String,
 }
 
@@ -274,7 +256,6 @@ struct FaqBodyTextsToml {
 struct FaqOptionToml {
     value: String,
     label: Option<String>,
-    emoji: Option<String>,
     answer: Option<String>,
 }
 
@@ -307,7 +288,7 @@ pub fn build_faq_publish_output(
             message_index,
             message_key: faq_message_key(message_index),
             action: if dry_run {
-                planned_faq_action(stored_message_id, false, false)
+                planned_faq_action(stored_message_id, false)
             } else {
                 "pending".to_string()
             },
@@ -323,13 +304,10 @@ pub fn build_faq_publish_output(
     }
 
     let payload_hash = faq_payload_hash(&messages)?;
-    let repost_required =
-        !faq_storage_matches(stored_payload_format, stored_message_ids, messages.len());
     let hash_matches = stored_payload_hash == Some(payload_hash.as_str());
     if dry_run {
         for message in &mut messages {
-            message.action =
-                planned_faq_action(message.stored_message_id, repost_required, hash_matches);
+            message.action = planned_faq_action(message.stored_message_id, hash_matches);
         }
     }
 
@@ -342,23 +320,13 @@ pub fn build_faq_publish_output(
         stored_payload_format: stored_payload_format.map(str::to_string),
         payload_hash,
         stored_payload_hash: stored_payload_hash.map(str::to_string),
-        repost_required,
         warnings,
         messages,
         stored_message_ids: stored_message_ids.to_vec(),
         posted_message_ids: Vec::new(),
         edited_message_ids: Vec::new(),
-        deleted_message_ids: Vec::new(),
+        surplus_message_ids: Vec::new(),
     })
-}
-
-pub fn faq_storage_matches(
-    stored_payload_format: Option<&str>,
-    stored_message_ids: &[u64],
-    expected_message_count: usize,
-) -> bool {
-    stored_payload_format == Some(FAQ_PAYLOAD_FORMAT)
-        && stored_message_ids.len() == expected_message_count
 }
 
 pub fn faq_payload_is_unchanged(output: &FaqPublishOutput) -> bool {
@@ -559,7 +527,6 @@ impl ResolvedFaqConfig {
                 .map(|entry| ResolvedFaqOption {
                     value: entry.value.to_string(),
                     label: entry.label.to_string(),
-                    emoji: entry.emoji.to_string(),
                     answer: entry.answer.to_string(),
                 })
                 .collect(),
@@ -590,7 +557,6 @@ impl ResolvedFaqConfig {
                 ));
             };
             apply_optional(&mut target.label, option.label);
-            apply_optional(&mut target.emoji, option.emoji);
             apply_optional(&mut target.answer, option.answer);
         }
         Ok(self)
@@ -610,10 +576,10 @@ fn faq_messages(
 ) -> Result<Vec<FaqBuiltMessage>, String> {
     let loaded = optional_faq_banner(repo_root, FAQ_HERO_FILENAME, warnings)?;
     let banner = loaded.as_ref().map(|loaded| loaded.output.clone());
-    let mut components = Vec::new();
+    let mut children = Vec::new();
     let mut attachments = Vec::new();
     if let Some(loaded) = loaded {
-        components.push(media_gallery(
+        children.push(media_gallery(
             FAQ_COMPONENT_ID_HERO_MEDIA,
             &loaded.output.filename,
         ));
@@ -624,24 +590,20 @@ fn faq_messages(
         });
     }
 
-    components.push(container(
-        FAQ_COMPONENT_ID_MAIN_CONTAINER,
-        vec![
-            text_display(
-                FAQ_COMPONENT_ID_MAIN_TEXT,
-                section_text(&config.texts.title, &config.texts.body),
-            ),
-            action_row(
-                FAQ_COMPONENT_ID_ACTION_ROW,
-                vec![string_select(
-                    FAQ_COMPONENT_ID_SELECT,
-                    FAQ_SELECT_CUSTOM_ID,
-                    &config.texts.placeholder,
-                    &config.options,
-                )],
-            ),
-        ],
+    children.push(text_display(
+        FAQ_COMPONENT_ID_MAIN_TEXT,
+        section_text(&config.texts.title, &config.texts.body),
     ));
+    children.push(action_row(
+        FAQ_COMPONENT_ID_ACTION_ROW,
+        vec![string_select(
+            FAQ_COMPONENT_ID_SELECT,
+            FAQ_SELECT_CUSTOM_ID,
+            &config.texts.placeholder,
+            &config.options,
+        )],
+    ));
+    let components = vec![container(FAQ_COMPONENT_ID_MAIN_CONTAINER, children)];
 
     Ok(vec![FaqBuiltMessage {
         banner,
@@ -688,20 +650,13 @@ fn optional_faq_banner(
     }))
 }
 
-fn planned_faq_action(
-    stored_message_id: Option<u64>,
-    repost_required: bool,
-    hash_matches: bool,
-) -> String {
-    if repost_required && stored_message_id.is_some() {
-        "planned_repost".to_string()
-    } else if stored_message_id.is_some() && hash_matches {
-        "planned_no_op".to_string()
-    } else if stored_message_id.is_some() {
-        "planned_edit".to_string()
-    } else {
-        "planned_post".to_string()
+fn planned_faq_action(stored_message_id: Option<u64>, hash_matches: bool) -> String {
+    match stored_message_id {
+        Some(_) if hash_matches => "planned_no_op",
+        Some(_) => "planned_edit",
+        None => "planned_post",
     }
+    .to_string()
 }
 
 fn faq_message_key(message_index: usize) -> String {
@@ -860,9 +815,6 @@ fn select_option(option: &ResolvedFaqOption) -> Value {
     json!({
         "label": option.label.as_str(),
         "value": option.value.as_str(),
-        "emoji": {
-            "name": option.emoji.as_str(),
-        },
     })
 }
 
@@ -909,7 +861,6 @@ answer = "Runtime Answer"
         assert_eq!(config.options.len(), 15);
         assert_eq!(config.options[6].value, "f7");
         assert_eq!(config.options[6].label, "Runtime Label");
-        assert_eq!(config.options[6].emoji, "🔗");
         assert_eq!(config.options[6].answer, "Runtime Answer");
         assert_eq!(config.options[0].answer, FAQ_ANSWER_F1);
     }
@@ -973,7 +924,6 @@ label = "Nope"
         for (resolved, expected) in config.options.iter().zip(FAQ_DEFAULT_ENTRIES) {
             assert_eq!(resolved.value, expected.value);
             assert_eq!(resolved.label, expected.label);
-            assert_eq!(resolved.emoji, expected.emoji);
             assert_eq!(resolved.answer, expected.answer);
         }
     }
@@ -991,20 +941,22 @@ label = "Nope"
         assert!(payload.allowed_mentions.parse.is_empty());
         assert_eq!(payload.attachments.len(), 1);
         assert_eq!(payload.attachments[0].filename, FAQ_HERO_FILENAME);
-        assert_eq!(payload.components[0]["type"], json!(12));
+        assert_eq!(payload.components.len(), 1);
         assert_eq!(
-            payload.components[0]["items"][0]["media"]["url"],
+            payload.components[0]["accent_color"],
+            json!(FAQ_ACCENT_GOLD)
+        );
+        let children = &payload.components[0]["components"];
+        assert_eq!(children[0]["type"], json!(12));
+        assert_eq!(
+            children[0]["items"][0]["media"]["url"],
             format!("attachment://{FAQ_HERO_FILENAME}")
         );
         assert_eq!(
-            payload.components[1]["accent_color"],
-            json!(FAQ_ACCENT_GOLD)
-        );
-        assert_eq!(
-            payload.components[1]["components"][0]["content"],
+            children[1]["content"],
             format!("{FAQ_MAIN_TITLE}\n{FAQ_MAIN_BODY}")
         );
-        let select = &payload.components[1]["components"][1]["components"][0];
+        let select = &children[2]["components"][0];
         assert_eq!(select["type"], json!(3));
         assert_eq!(select["custom_id"], FAQ_SELECT_CUSTOM_ID);
         assert_eq!(select["placeholder"], FAQ_SELECT_PLACEHOLDER);
@@ -1015,7 +967,7 @@ label = "Nope"
         for (option, expected) in options.iter().zip(FAQ_DEFAULT_ENTRIES) {
             assert_eq!(option["value"], expected.value);
             assert_eq!(option["label"], expected.label);
-            assert_eq!(option["emoji"]["name"], expected.emoji);
+            assert!(option.get("emoji").is_none());
         }
         assert_eq!(
             collect_component_custom_ids(&payload.components),

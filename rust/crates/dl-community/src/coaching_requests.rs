@@ -23,6 +23,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use chrono_tz::Europe::Berlin;
 use dl_ai::TextGenerator;
 use dl_central_db::kv;
+use dl_discord::components_v2;
 use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
@@ -68,7 +69,7 @@ pub const CLAIM_RESERVATION_HOURS: i64 = 24;
 pub const ROLE_EXPIRY_HOURS: i64 = 168;
 const VOICE_SEPARATION_SECS: i64 = 600;
 pub const COACHING_WEBSITE_URL: &str = "https://deutsche-deadlock-community.de/coaching";
-pub const COACHING_WEBSITE_CTA_TEXT: &str = "👉 **Bereit loszulegen?** Stell deine Coaching-Anfrage direkt über den Button unten auf unserer Website — dort füllst du in einer Minute alles aus, der Rest läuft von selbst.";
+pub const COACHING_WEBSITE_CTA_TEXT: &str = "**Bereit loszulegen?** Stell deine Coaching-Anfrage direkt über den Button unten auf unserer Website. Dort füllst du in einer Minute alles aus, der Rest läuft von selbst.";
 pub const COACHING_WEBSITE_BUTTON_LABEL: &str = "Coaching-Anfrage starten";
 pub const COACHING_WEBSITE_OPEN_BUTTON_LABEL: &str = "Auf der Website öffnen";
 const PANEL_KV_NS: &str = "coaching";
@@ -946,32 +947,10 @@ pub fn cancel_components(session_id: &str, author_id: u64) -> Value {
     }]}])
 }
 
-pub fn build_panel_embed() -> Value {
-    json!({
-        "title": "🎮  Deadlock Coaching",
-        "description": format!(
-            "Du willst besser werden? Unsere Coaches helfen dir, dein Spiel gezielt zu verbessern.\n\n\
-             **⚠️ Wichtige Regeln:**\n\
-             • Die Kommunikation findet **ausschließlich** im Coaching-Chat statt.\n\
-             • Bitte sende **keine** Freundschaftsanfragen (FAs) oder DMs an die Coaches.\n\
-             • Sei bereit zu antworten, wenn sich ein Coach meldet.\n\n\
-             {COACHING_WEBSITE_CTA_TEXT}"
-        ),
-        "color": 0x3498DB,
-        "fields": [
-            {
-                "name": "📋 Ablauf",
-                "value": "1. Formular ausfüllen\n2. Du bekommst die Coaching-Rolle\n3. Ein Coach meldet sich bei dir",
-                "inline": false,
-            },
-            {
-                "name": "❓ Fragen nach dem Coaching?",
-                "value": "Hau sie einfach in <#1426220702054355077> raus statt per DM an deinen Coach. Dann sehen alle die Antwort und andere mit dem gleichen Thema lesen direkt mit.",
-                "inline": false,
-            },
-        ],
-    })
-}
+const PANEL_INTRO_TEXT: &str = "### Deadlock Coaching\nDu willst besser werden? Unsere Coaches helfen dir, dein Spiel gezielt zu verbessern.";
+const PANEL_STEPS_TEXT: &str = "**Ablauf**\n1. Formular ausfüllen\n2. Du bekommst die Coaching-Rolle\n3. Ein Coach meldet sich bei dir";
+const PANEL_RULES_TEXT: &str = "**Wichtige Regeln**\n• Die Kommunikation findet **ausschließlich** im Coaching-Chat statt.\n• Bitte sende **keine** Freundschaftsanfragen oder DMs an die Coaches.\n• Sei bereit zu antworten, wenn sich ein Coach meldet.";
+const PANEL_QUESTIONS_TEXT: &str = "**Fragen nach dem Coaching?**\nStell sie in <#1426220702054355077> statt per DM an deinen Coach. Dann sehen alle die Antwort und andere mit dem gleichen Thema lesen direkt mit.";
 
 pub fn panel_components() -> Value {
     json!([{ "type": 1, "components": [{
@@ -982,10 +961,27 @@ pub fn panel_components() -> Value {
     }]}])
 }
 
+fn panel_container() -> Value {
+    let mut children = vec![
+        components_v2::text(PANEL_INTRO_TEXT),
+        components_v2::text(PANEL_STEPS_TEXT),
+        components_v2::text(PANEL_RULES_TEXT),
+        components_v2::text(PANEL_QUESTIONS_TEXT),
+        components_v2::separator(),
+        components_v2::text(COACHING_WEBSITE_CTA_TEXT),
+    ];
+    if let Some(rows) = panel_components().as_array() {
+        children.extend(rows.iter().cloned());
+    }
+    components_v2::container(children)
+}
+
 fn panel_body() -> Map<String, Value> {
     let mut body = Map::new();
-    body.insert("embeds".into(), json!([build_panel_embed()]));
-    body.insert("components".into(), panel_components());
+    body.insert("flags".into(), json!(components_v2::COMPONENTS_V2_FLAG));
+    body.insert("content".into(), Value::Null);
+    body.insert("embeds".into(), json!([]));
+    body.insert("components".into(), json!([panel_container()]));
     body
 }
 
@@ -3601,6 +3597,20 @@ mod tests {
                 .any(|c| c["type"] == 1),
             "Endzustand darf keine Buttons mehr tragen"
         );
+    }
+
+    #[test]
+    fn panel_is_one_v2_card_that_replaces_the_old_embed() {
+        let body = panel_body();
+        assert_eq!(body["flags"], components_v2::COMPONENTS_V2_FLAG);
+        assert_eq!(body["content"], Value::Null);
+        assert_eq!(body["embeds"], json!([]));
+        let components = body["components"].as_array().expect("components").clone();
+        assert_eq!(components.len(), 1);
+        assert!(components_v2::validate_limits(&components).is_ok());
+        assert!(body["components"]
+            .to_string()
+            .contains(COACHING_WEBSITE_URL));
     }
 
     /// Regression: `coaching_complete_{id}` wurde von `on_prefix("coach_")`

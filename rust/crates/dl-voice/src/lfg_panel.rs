@@ -79,7 +79,6 @@ pub const LFG_SLOTS_PLACEHOLDER: &str = "Wie viele Plätze frei?";
 pub const LFG_RANK_ANY_LABEL: &str = "Rang egal";
 pub const LFG_RANK_ANY_VALUE: &str = "egal";
 pub const LFG_BTN_POSTEN: &str = "Suche veröffentlichen";
-pub const LFG_ERR_KEIN_RANKED_RANG: &str = "Für Ranked brauchst du einen verifizierten Rang. Verknüpf dein Steam-Konto in <#1398021105339334666>, dann geht's hier weiter.";
 pub const LFG_ERR_RANG_UNBEKANNT: &str =
     "Wähl deinen Rang oben aus der Liste — oder lass ihn auf „Rang egal“.";
 pub const LFG_ERR_PLAETZE_UNGUELTIG: &str =
@@ -108,7 +107,6 @@ pub const LFG_BTN_BEITRETEN: &str = "➡️ Beitreten";
 pub const LFG_ERR_JOIN_LANE_TOT: &str =
     "Die Lane gibt's nicht mehr — das Gesuch wird gerade geschlossen.";
 pub const LFG_ERR_JOIN_LANE_VOLL: &str = "Die Lane ist gerade voll.";
-pub const LFG_ERR_JOIN_KEIN_RANG: &str = "Für Ranked-Lanes brauchst du einen verifizierten Rang. Verknüpf dein Steam-Konto in <#1398021105339334666>.";
 pub const LFG_ERR_JOIN_NICHT_IN_VOICE: &str =
     "Geh erst in irgendeinen Voice-Kanal — dann können wir dich direkt rüberziehen.";
 pub const LFG_ERR_JOIN_EIGENER_POST: &str =
@@ -1834,16 +1832,6 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 }
 
 impl LfgPanelInterface {
-    async fn ranked_allowed(
-        &self,
-        interaction: &BridgeInteraction,
-        guild_id: u64,
-        mode: LfgMode,
-    ) -> bool {
-        let _ = (interaction, guild_id, mode);
-        true
-    }
-
     async fn handle_start(&self) -> BridgeReply {
         BridgeReply {
             content: Some(LFG_MODE_PROMPT.to_string()),
@@ -1867,15 +1855,7 @@ impl LfgPanelInterface {
         interaction: BridgeInteraction,
         selected_mode: Option<LfgMode>,
     ) -> BridgeReply {
-        let guild_id = if interaction.guild_id == 0 {
-            LFG_GUILD_ID
-        } else {
-            interaction.guild_id
-        };
         if let Some(mode) = selected_mode {
-            if !self.ranked_allowed(&interaction, guild_id, mode).await {
-                return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
-            }
             let mut drafts = self.pending_watch_drafts.lock().await;
             let Some(draft) = drafts.get_mut(&interaction.user_id) else {
                 return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
@@ -1937,9 +1917,6 @@ impl LfgPanelInterface {
         } else {
             interaction.guild_id
         };
-        if !self.ranked_allowed(&interaction, guild_id, mode).await {
-            return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
-        }
         let Some(range) = lfg_rank_range_from_watch_draft(&draft) else {
             return BridgeReply::ephemeral_text(LFG_ERR_RANG_UNBEKANNT);
         };
@@ -2023,14 +2000,6 @@ impl LfgPanelInterface {
     }
 
     async fn handle_mode(&self, interaction: BridgeInteraction, mode: LfgMode) -> BridgeReply {
-        let guild_id = if interaction.guild_id == 0 {
-            LFG_GUILD_ID
-        } else {
-            interaction.guild_id
-        };
-        if !self.ranked_allowed(&interaction, guild_id, mode).await {
-            return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
-        }
         let draft = self.load_user_preset_draft(interaction.user_id, mode).await;
         self.pending_drafts
             .lock()
@@ -2115,9 +2084,6 @@ impl LfgPanelInterface {
         } else {
             interaction.guild_id
         };
-        if !self.ranked_allowed(&interaction, guild_id, mode).await {
-            return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
-        }
         let owner_id = if let Some(lane_id) = draft.lane_id {
             let Ok(Some((owner_id, current_mode))) = self.lane_owner_and_mode(lane_id).await else {
                 return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
@@ -2651,9 +2617,6 @@ impl LfgPanelInterface {
         let Some(mode) = self.lane_mode(guild_id, lane_id).await else {
             return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
         };
-        if !self.ranked_allowed(&interaction, guild_id, mode).await {
-            return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
-        }
         let draft = LfgDraft::new(mode, Some(lane_id));
         self.pending_drafts
             .lock()
@@ -2775,12 +2738,6 @@ impl LfgPanelInterface {
         let capacity = rendered_capacity(post.mode, post.requested_slots, Some(occupancy));
         if capacity.full {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_VOLL);
-        }
-        if !self
-            .ranked_allowed(&interaction, post.guild_id, post.mode)
-            .await
-        {
-            return BridgeReply::ephemeral_text(LFG_ERR_JOIN_KEIN_RANG);
         }
         if let Err(err) = self
             .port

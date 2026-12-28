@@ -616,7 +616,7 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: 
         "Router-VC-Join: Der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual)."
     };
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1376335502919335936>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         ROUTER_PANEL_GUIDE_CREATE,
         router_join_line,
         ROUTER_PANEL_GUIDE_OWNER,
