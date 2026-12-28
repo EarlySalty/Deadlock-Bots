@@ -286,6 +286,7 @@ struct StoreState {
     fail_writes: bool,
     cancel_answer_lost: bool,
     claim_answer_lost: bool,
+    revoke_answer_lost: bool,
 }
 
 #[derive(Default)]
@@ -539,6 +540,9 @@ impl DevAccessStore for FakeStore {
                 return Err("Datenbank weg".to_owned());
             }
             state.grants.remove(&(target, resource.to_owned()));
+            if state.revoke_answer_lost {
+                return Err("Verbindung weg".to_owned());
+            }
             Ok(())
         })?
     }
@@ -1623,7 +1627,7 @@ async fn failed_database_writes_are_not_reported_as_success() {
     let id = open_grant(&h, OWNER).await;
     h.store.fail_writes(true);
     let reply = press(&h, &h.service, id).await;
-    assert!(reply.contains("nicht gespeichert"));
+    assert!(reply.contains("nicht bestätigt"));
     assert_eq!(calls(&h, "tailscale.delete_invite").len(), 2);
     assert!(calls(&h, "discord.send_dm").is_empty());
     assert_eq!(h.store.status(id), "partial");
@@ -1639,8 +1643,23 @@ async fn failed_database_writes_are_not_reported_as_success() {
     );
     let revoke = latest(&h);
     let reply = press(&h, &service, revoke).await;
-    assert!(reply.contains("nicht gespeichert"));
+    assert!(reply.contains("nicht bestätigt"));
     assert_eq!(h.store.status(revoke), "partial");
+}
+
+#[tokio::test]
+async fn a_stored_revocation_with_a_lost_answer_is_complete() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    let _ = h.store.with(|state| state.revoke_answer_lost = true);
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(!reply.contains("nicht bestätigt"), "{reply}");
+    assert!(
+        !reply.contains("keine vom Bot erstellte Freigabe"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]

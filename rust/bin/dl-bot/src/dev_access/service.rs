@@ -1272,13 +1272,25 @@ impl DevAccess {
     }
 
     async fn close_grant(&self, request: &Request, key: &str, record: StepRecord) -> StepRecord {
-        if self.forget_grant(request, key).await.is_err() {
+        if self.forget_grant(request, key).await.is_err()
+            && !self.grant_is_closed(request, key).await
+        {
             return failed(
                 key,
-                "bearbeitet, aber nicht gespeichert, bitte erneut versuchen",
+                "bearbeitet, aber das Speichern ist nicht bestätigt, bitte erneut versuchen",
             );
         }
         record
+    }
+
+    async fn grant_is_closed(&self, request: &Request, key: &str) -> bool {
+        match self.store.active_grants(request.target_user_id).await {
+            Ok(grants) => !grants.iter().any(|grant| grant.resource == key),
+            Err(err) => {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_revoke_unconfirmed");
+                false
+            }
+        }
     }
 
     async fn revoke_tailscale(
