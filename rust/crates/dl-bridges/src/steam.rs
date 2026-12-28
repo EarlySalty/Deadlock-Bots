@@ -609,7 +609,7 @@ impl SteamPanelStore {
 
     async fn clear(&self) {
         if let Err(err) = kv::delete(&self.pool, STEAM_PANEL_KV_NS, STEAM_PANEL_KV_KEY).await {
-            tracing::debug!(%err, "Steam-Panel-Referenz konnte nicht gelöscht werden");
+            tracing::warn!(%err, "Steam-Panel-Referenz konnte nicht gelöscht werden");
         }
     }
 }

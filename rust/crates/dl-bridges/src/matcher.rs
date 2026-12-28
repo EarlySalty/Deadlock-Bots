@@ -41,6 +41,10 @@ const MSG_SLM_REJECTED: &str =
     "Die Verknüpfung wurde vom Twitch-Bot abgelehnt. Es wurde nichts geändert.";
 const MSG_SLM_UNKNOWN: &str = "Ob die Verknüpfung geklappt hat, ist nicht bekannt. Der Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den Streamer im Dashboard, bevor du es noch einmal versuchst.";
 
+fn manual_guard_key(login_key: &str) -> String {
+    format!("manual:{login_key}")
+}
+
 #[derive(Debug, Clone)]
 struct MatcherCompleted {
     channel_id: Option<u64>,
@@ -287,9 +291,22 @@ pub struct LinkState {
 
 impl LinkState {
     pub fn load(path: PathBuf) -> Self {
-        let (processed, pending, manual_pending) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => Some(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand nicht lesbar");
+                None
+            }
+        };
+        let (processed, pending, manual_pending) = raw
+            .and_then(|raw| match serde_json::from_str::<Value>(&raw) {
+                Ok(data) => Some(data),
+                Err(err) => {
+                    tracing::error!(%err, path = %path.display(), "Matcher: gespeicherter Stand ist kein gültiges JSON");
+                    None
+                }
+            })
             .map(|data| {
                 let get = |key: &str| {
                     data.get(key)
@@ -314,12 +331,15 @@ impl LinkState {
             "pending": self.pending,
             "manual_pending": self.manual_pending,
         });
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let tmp = self.path.with_extension("tmp");
-        if std::fs::write(&tmp, payload.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
+        let result = self
+            .path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&tmp, payload.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(err) = result {
+            tracing::error!(%err, path = %self.path.display(), "Matcher: Stand konnte nicht gespeichert werden");
         }
     }
 
@@ -991,6 +1011,8 @@ impl Matcher {
             "label": "Discord eingeben",
             "custom_id": format!("slm:manual:{login}"),
         }]}]);
+        self.action_guard
+            .forget_completed(&manual_guard_key(&login.to_lowercase()));
         let posted = self.notifier.notify(embed, Some(components)).await;
         let (channel_val, message_val) = match posted {
             Some((ch, msg)) => (json!(ch), json!(msg)),
@@ -1027,7 +1049,7 @@ impl Matcher {
         }
 
         let login_key = login.to_lowercase();
-        let guard_key = format!("manual:{login_key}");
+        let guard_key = manual_guard_key(&login_key);
         let mut guard = match self.action_guard.try_claim(guard_key.clone()) {
             ActionClaim::Acquired(guard) => guard,
             ActionClaim::AlreadyInFlight => {
@@ -2215,5 +2237,58 @@ mod tests {
 
         stalled_server.abort();
         discord_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_new_manual_prompt_allows_linking_the_same_streamer_again() {
+        let app = axum::Router::new().route(
+            "/internal/twitch/v1/streamers/{login}/discord-profile",
+            axum::routing::post(|| async {
+                axum::Json(json!({ "ok": true, "login": "dragskope", "message": "updated" }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind twitch mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let notifier = Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        });
+        let (_dir, matcher) = matcher_for_test(
+            format!("http://{addr}"),
+            std::time::Duration::from_secs(5),
+            vec![MemberLite {
+                user_id: 42,
+                name: "drag".to_string(),
+                ..MemberLite::default()
+            }],
+            notifier,
+        );
+        let submit = BridgeInteraction {
+            user_id: 7,
+            author_can_manage_roles: true,
+            options: std::collections::HashMap::from([("discord_input".to_string(), json!("42"))]),
+            ..BridgeInteraction::default()
+        };
+
+        let first = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(first.content.expect("first answer").contains("verknüpft."));
+        let repeated = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(repeated
+            .content
+            .expect("repeated answer")
+            .contains(MSG_SLM_MANUAL_ALREADY_DONE));
+
+        matcher.post_manual_link_prompt("DragSkope").await;
+        let again = matcher.handle_manual_submit("DragSkope", &submit).await;
+        assert!(!again
+            .content
+            .expect("answer after new prompt")
+            .contains(MSG_SLM_MANUAL_ALREADY_DONE));
+        server.abort();
     }
 }
