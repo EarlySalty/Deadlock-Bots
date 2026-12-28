@@ -33,3 +33,11 @@
 
 ## D7: Image preparation limit
 - Choice: `dl-brain` prepares images for at most four turns at once. Before, the admission permit gave the same limit; the preparation now runs before that permit.
+
+## D8: Merge of `origin/main` moves the Discord client factory into `dl-discord` (2026-12-28, supersedes D4)
+- Finding: `main` made `reqwest` a normal dependency of `dl-discord` and added its own factory there.
+- Choice: one factory in `dl-discord/src/adapter.rs` with the limits of this branch (60 s total, 5 s connect, 90 s pool idle) plus a second client without a total limit for uploads. `dl-bot/src/discord_http.rs` is removed. The upload client also gets the application id, which file followups need.
+
+## D9: Clip erasure statements are not cached (2026-12-28)
+- Finding: the clip test `replayed_erasure_removes_a_restored_reason_contract` failed with `08P01`. `REMOVE_REASONS` is one SQL text in both `ERASE_STEPS` (3 binds) and `REPLAY_STEPS` (4 binds). sqlx caches prepared statements by SQL text per connection, so whichever ran second on a connection failed. The code is identical on `origin/main`; it stayed unnoticed because it depends on connection reuse. The other step lists of the workspace have no shared statement.
+- Choice: both step loops run with `persistent(false)`.

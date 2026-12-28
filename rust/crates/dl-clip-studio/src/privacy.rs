@@ -274,6 +274,7 @@ pub async fn has_data(pool: &PgPool, discord_id: i64) -> Result<bool> {
 
 async fn count(tx: &mut Transaction<'_, Postgres>, sql: &str, subjects: &Subjects) -> Result<i64> {
     let done = sqlx::query(sql)
+        .persistent(false)
         .bind(subjects.discord_id)
         .bind(&subjects.twitch)
         .bind(&subjects.discord)
@@ -649,6 +650,7 @@ pub async fn replay_erasures(pool: &PgPool) -> Result<BTreeMap<String, i64>> {
         };
         for (label, sql) in REPLAY_STEPS {
             let done = sqlx::query(sql)
+                .persistent(false)
                 .bind(subject.discord_id)
                 .bind(&subject.twitch_id)
                 .bind(&subject.discord)

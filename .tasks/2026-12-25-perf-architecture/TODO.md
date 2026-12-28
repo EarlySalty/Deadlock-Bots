@@ -16,3 +16,5 @@ State: all waves done and pushed, every point of W4-FINAL done, merge gate ALLOW
 - `.sqlx/query-13acbf8a04149d86eb6c04aa3328c0de691ba0dc35dc8fc43e7b222d571d9363.json` is orphaned.
 - No test for the cached MCP role path and none for `post_card_for` with a single connection.
 - `mcp/public.rs`: parallel misses of the facts cache each compute the facts. Results stay correct, only extra Discord load.
+
+Branch clean-up 2026-12-28: local branch `chore/discord-pr-493-open-items` (`bb0e2a586`) deleted. It was the start branch of the integrator worktree, had no remote and is an ancestor of `perf/discord-bot-optimization`.
