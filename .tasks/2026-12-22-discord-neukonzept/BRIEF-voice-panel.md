@@ -2,6 +2,8 @@
 
 Read `TASK.md`, `DECISIONS.md` and the first section of `konzept.html` (approved mockup, exact German wording) in this folder first. You are a leaf worker: do the work yourself, start no agents.
 
+Base: branch `discord-neukonzept/umbau` (package 1, not on main yet). Work on a new branch `discord-neukonzept/voice-panel` from the commit you start on, and use that commit as the base for diffs and reports, not `origin/main`.
+
 ## Goal
 Every new TempVoice lane carries one calm panel in its own voice text chat, showing that lane's real state. The channel `sprachkanal-verwalten` keeps one panel "Sprachkanal öffnen".
 
@@ -21,6 +23,11 @@ Every new TempVoice lane carries one calm panel in its own voice text chat, show
 7. Rename modal "Kanal umbenennen" with "Neuer Name", replies "Name geändert" and "Das hat nicht geklappt" as in the mockup. No raw error text to users. The throttle sentence only when Discord really throttled.
 8. `sprachkanal-verwalten`: one panel "Sprachkanal öffnen" (Casual, Ranked, Street Brawl, Voreinstellungen, Anleitung). `router.rs` or a new small module owns it; the panel part of `voice_ux_publish.rs` is retired, the forum part and the readers in `mcp/public.rs` keep working. The existing first message is edited. The surplus second message is only reported, never deleted: that needs the owner's yes.
 9. The lane panel and the new open panel sit behind one switch in `config/bot.toml`, off by default. While it is off, live behaviour does not change. The owner turns it on.
+
+10. Target of a click: today `lane_of` in `interface.rs` takes the voice channel the clicker sits in. Someone in lane A who opens the chat of lane B would rename A. A click on a lane panel, including its modals and select menus, acts on the lane that panel belongs to, and refuses anyone who is not in that lane right now. Panels in other channels keep today's behaviour. Test this.
+11. Way back for lanes without a panel (older than the switch, failed post, deleted message): "Sprachkanal öffnen" gets one more button that posts the panel of the clicker's own lane once, on that click only, and answers with a link if a panel already exists. Suggested label: "Mein Kanal". This is the only way a second post can happen.
+12. Creation paths: router entry, staging channel, `lfg:open_lane` and any other caller of the engine's create functions (`create_lane_inner` and the second `upsert_lane` site near engine.rs:1141) share one hook. The owner backfill in `on_join` and outage recovery post nothing by themselves; button 11 covers them. List the paths you found in the report.
+13. Every viewer sees the same message, so a button can be disabled only by lane state, never by who looks at it. Permission checks stay in the handlers.
 
 ## Must keep working
 - Every `custom_id` that is live today: `router_spawn_*`, `tv_*`, `tv_prefs_open`, `voice:guide:detail`, `lfg:*`. Old panels must stay clickable.
