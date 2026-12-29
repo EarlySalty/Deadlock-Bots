@@ -92,3 +92,49 @@ fn dangerous_invalid_or_secret_runtime_fields_fail_before_clients() {
         );
     }
 }
+
+#[test]
+fn every_path_setting_refuses_empty_values_and_files_refuse_folders() {
+    let files = [
+        "start.pid_file",
+        "dashboard.repostats_out",
+        "dashboard.repostats_bin",
+        "community.recording_rclone_path",
+        "ai.brain_bin",
+        "clip_studio.clamd_socket",
+        "clip_studio.ytdlp_path",
+        "clip_studio.ffprobe_path",
+        "clip_studio.ffmpeg_path",
+    ];
+    let folders = [
+        "start.mcp_export_dir",
+        "dashboard.data_dir",
+        "dashboard.repostats_base",
+        "dashboard.insights_archive_dir",
+        "web.static_dir",
+        "community.recording_state_dir",
+        "clip_studio.storage_root",
+    ];
+    let parse = |key: &str, value: &str| {
+        BotConfig::parse(&format!("schema_version=1\nruntime.{key}='{value}'\n"))
+    };
+    for key in files.into_iter().chain(folders) {
+        assert!(parse(key, "").is_err(), "{key}");
+        assert!(parse(key, "  ").is_err(), "{key}");
+        assert!(parse(key, "/var/lib/beispiel").is_ok(), "{key}");
+    }
+    for key in files {
+        assert!(parse(key, "/var/lib/beispiel/").is_err(), "{key}");
+    }
+    for key in folders {
+        assert!(parse(key, "/var/lib/beispiel/").is_ok(), "{key}");
+    }
+}
+
+#[test]
+fn the_retired_matcher_state_file_setting_still_loads() {
+    BotConfig::parse(
+        "schema_version=1\n[runtime.bridges]\nmatcher_enabled=false\nmatcher_state_path='/var/lib/beispiel/'\n",
+    )
+    .expect("stillgelegter Schlüssel");
+}

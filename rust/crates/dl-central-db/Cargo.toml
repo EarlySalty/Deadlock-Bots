@@ -12,7 +12,8 @@ testing = []
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
-sqlx.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["json"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
