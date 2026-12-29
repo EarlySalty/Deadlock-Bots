@@ -2393,6 +2393,7 @@ mod tests {
         faq
     }
 
+    #[cfg(feature = "testing")]
     async fn evidence_server(
         status: u16,
         body: &'static str,
