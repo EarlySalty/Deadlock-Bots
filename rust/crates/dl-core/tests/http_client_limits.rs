@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 
 fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -14,53 +16,98 @@ fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-fn production_source(source: &str) -> String {
-    let mut kept = String::new();
-    let mut lines = source.lines();
-    while let Some(line) = lines.next() {
-        if line.trim() != "#[cfg(test)]" {
-            kept.push_str(line);
-            kept.push('\n');
-            continue;
+struct TestItems(Vec<(usize, usize)>);
+
+impl TestItems {
+    fn mark<T: Spanned>(&mut self, attrs: &[syn::Attribute], node: &T) -> bool {
+        let test_only = attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|flag| flag == "test")
+        });
+        if test_only {
+            let span = node.span();
+            self.0.push((span.start().line, span.end().line));
         }
-        let indent = &line[..line.len() - line.trim_start().len()];
-        skip_item(&mut lines, indent);
+        test_only
     }
-    kept
 }
 
-fn skip_item<'a>(lines: &mut impl Iterator<Item = &'a str>, indent: &str) {
-    let Some(head) = lines.find(|line| !line.trim_start().starts_with("#[")) else {
-        return;
-    };
-    if head.ends_with(';') || head.ends_with(',') || head.ends_with('}') {
-        return;
+impl<'ast> Visit<'ast> for TestItems {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !self.mark(&node.attrs, node) {
+            visit::visit_item_mod(self, node);
+        }
     }
-    if head.trim_start().starts_with("mod ") {
-        lines.by_ref().for_each(drop);
-        return;
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !self.mark(&node.attrs, node) {
+            visit::visit_item_fn(self, node);
+        }
     }
-    let closing = format!("{indent}}}");
-    lines.find(|line| *line == closing || *line == format!("{closing};"));
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if !self.mark(&node.attrs, node) {
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if !self.mark(&node.attrs, node) {
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+}
+
+fn production_source(source: &str) -> String {
+    let file = syn::parse_file(source).expect("parseable Rust source");
+    let mut test_items = TestItems(Vec::new());
+    test_items.visit_file(&file);
+    source
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| {
+            let line = index + 1;
+            !test_items
+                .0
+                .iter()
+                .any(|(start, end)| (*start..=*end).contains(&line))
+        })
+        .map(|(_, text)| format!("{text}\n"))
+        .collect()
 }
 
 fn lacks_connect_limit(source: &str) -> usize {
-    let unbounded_builders = ["Client::builder()", "client_builder(&"]
-        .iter()
-        .flat_map(|start| source.match_indices(start))
-        .filter(|(at, _)| {
-            let chain = &source[*at..];
-            let end = [".build(", ";", "\n}"]
-                .iter()
-                .filter_map(|stop| chain.find(stop))
-                .min()
-                .unwrap_or(chain.len());
-            !chain[..end].contains("connect_timeout(")
-        })
-        .count();
+    let unbounded_builders = [
+        "Client::builder()",
+        "ClientBuilder::new()",
+        "client_builder(&",
+    ]
+    .iter()
+    .flat_map(|start| source.match_indices(start))
+    .filter(|(at, _)| {
+        let chain = &source[*at..];
+        let end = [".build(", ";", "\n}"]
+            .iter()
+            .filter_map(|stop| chain.find(stop))
+            .min()
+            .unwrap_or(chain.len());
+        !chain[..end].contains("connect_timeout(")
+    })
+    .count();
     let bare_clients = source
         .lines()
-        .filter(|line| line.contains("Client::new()") && !line.contains("unwrap_or"))
+        .filter(|line| {
+            [
+                "Client::new()",
+                "reqwest::Client::default()",
+                "reqwest::get(",
+            ]
+            .iter()
+            .any(|unlimited| line.contains(unlimited))
+                && !line.contains("unwrap_or")
+        })
         .count();
     unbounded_builders + bare_clients
 }
@@ -88,4 +135,24 @@ fn every_production_http_client_sets_a_connect_limit() {
         offenders.is_empty(),
         "HTTP clients without connect limit: {offenders:#?}"
     );
+}
+
+#[test]
+fn the_guard_reads_past_an_inline_test_module() {
+    let source = r##"
+#[cfg(test)]
+mod early_tests {
+    const RAW: &str = r#"
+}
+"#;
+    fn client() {
+        reqwest::Client::builder().build();
+    }
+}
+
+fn client() {
+    reqwest::Client::builder().timeout(limit).build();
+}
+"##;
+    assert_eq!(lacks_connect_limit(&production_source(source)), 1);
 }
