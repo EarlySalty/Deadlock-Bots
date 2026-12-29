@@ -970,7 +970,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 glue.clone(),
                 glue,
                 scorer,
+                Arc::new(dl_bridges::matcher::PgLinkStore::new(central_pool.clone())),
             );
+            matcher.log_loaded_state().await;
             Some(matcher)
         }
         None => {

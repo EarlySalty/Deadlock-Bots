@@ -448,9 +448,6 @@ pub(crate) mod test_brain {
             request: &DiscordConversationRequest,
         ) -> Result<ConversationReply, BrainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if request.message.is_some() {
-                dl_brain::mark_identified_request_sent();
-            }
             let body = serde_json::json!({ "question": joined_question(&request.task) });
             self.bodies
                 .lock()

@@ -8,6 +8,7 @@
 pub mod card_action;
 pub mod glue;
 pub mod matcher;
+mod matcher_store;
 pub mod scam_revoke;
 pub mod steam;
 pub mod steam_operating;
