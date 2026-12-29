@@ -171,3 +171,25 @@ Count: 3 values, 2 fixed, 1 exempt.
 - Lurker plus or minus one combined with a mode switch that resets the limit (same on `origin/main`).
 - The 404 mapping has no unit test of its own.
 - If the seat raise fails and deleting the new lurker row fails too, the row stays and the next lurker end lowers a seat that was never raised. The same holds if lowering fails and restoring the row fails.
+
+## Integrator twin sweep before gate round 3 (2026-12-29)
+
+Run over the whole branch diff after merging `origin/main` (`02e3d3561`), not only the fix commits. Pattern: added lines with `let _ =`, `.ok()`, `unwrap_or`, `unwrap_or_default`, `if let Err`, `Err(_)`, early `return Ok(())`, `is_err()`.
+
+Count: 74 hits, 13 of them in tests. Each production hit read in context.
+
+| Group | Members | Verdict |
+|---|---|---|
+| Parsing of stored ids | `serversync.rs` 1177, `lfg_panel.rs` 921, `open_panel.rs` 93, `lane_panel.rs` 58 | exempt: the read error is returned, only an unusable stored value counts as absent |
+| Unreadable history | `open_panel.rs` 120, 147 | exempt: the error is a warning in the output and `publish_open_panel` refuses to post without history |
+| Real defaults | `main.rs` 838, `rank.rs` 354, 406, 927, `tracker.rs` 305, `engine.rs` 738, 881, 1815, `service.rs` 462, `voice_surfaces.rs` 43, `router.rs` 2194, `lane_clicks.rs` 22 | exempt: missing row or label after a successful read |
+| Unreadable setting shown to a moderator | `rank.rs` 1224 | exempt: answered as "Gerade nicht lesbar" |
+| Channel send to the own task | `engine.rs` 469, 474 | exempt: the periodic sync picks up a lost lane |
+| Owner transfer on leave | `engine.rs` 1024 | exempt: failure leaves store and memory unchanged |
+| Early `Ok(())` in owner bans | `engine.rs` 2685, 2688, 2698, 2719 | exempt: owner changed or nothing to write |
+| Early `Ok(())` in the lurker seat | `engine.rs` 2241, 2244, 2247 | exempt: another path removed the row, the channel is gone or has no limit |
+| Interface record of a lane panel | `service.rs` 305, 374 | exempt: kept as unconfirmed and retried, or read again on start |
+| LFG close on a dead lane | `lfg_panel.rs` 2914 | exempt: the reply says the lane is gone, which is true |
+| All other `if let Err` | see `SWEEP-voice-panel-split-members.md`, section "Round 2" | as listed there |
+
+Class 2 (cleanup blocked by a gone target): 4 functions, no further member found. Class 3 (remembered outward value without confirmation): `tracked.shown`, `last_render_hash`, `last_rename` with `rename_pending`; no further member found.
