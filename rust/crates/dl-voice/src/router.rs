@@ -1894,7 +1894,7 @@ impl LaneRouter {
 
     /// Wie `_smart_route`: Ranked-Gate → Co-Spieler-Lane → erste passende
     /// → neue Lane über die TempVoice-Engine.
-    pub async fn smart_route(self: &Arc<Self>, guild_id: u64, user_id: u64, mode: &str) {
+    pub async fn smart_route(self: &Arc<Self>, guild_id: u64, user_id: u64, mode: &str) -> bool {
         if self.auto_move.lobby_fill_enabled {
             let category_id = mode_to_category(mode);
             let co_player_ids: std::collections::HashSet<u64> = match &self.analyzer {
@@ -1910,13 +1910,22 @@ impl LaneRouter {
             if let Some(lane_id) = pick_lane(&lanes, &co_player_ids) {
                 if let Err(err) = self.port.move_member(guild_id, user_id, lane_id).await {
                     tracing::warn!(%err, user_id, lane_id, "Router: Move fehlgeschlagen");
+                    return false;
                 }
-                return;
+                return true;
             }
         }
-        self.engine
-            .create_router_lane(guild_id, user_id, mode, ROUTER_VC_ID)
-            .await;
+        match self
+            .engine
+            .try_create_router_lane(guild_id, user_id, mode, ROUTER_VC_ID)
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(%err, user_id, mode, "Router: Lane nicht erstellt");
+                false
+            }
+        }
     }
 }
 
@@ -2172,25 +2181,20 @@ impl InteractionHandler for RouterPanelHandler {
             // Fertig baut dann keine zweite, sondern stellt diese auf den
             // gewählten Modus um.
             if let RouterSpawnOutcome::AlreadyOwnLane { lane_id } = outcome {
-                let switch_error = self
+                let switched = self
                     .router
                     .engine
                     .switch_lane_mode(guild_id, lane_id, interaction.user_id, &default.mode)
                     .await;
-                if switch_error.is_none() {
-                    let label = router_mode(&default.mode)
-                        .map(|mode| mode.label)
-                        .unwrap_or(ROUTER_BUTTON_CASUAL);
-                    return router_dm_reply(format!(
-                        "Passt: <#{lane_id}> läuft jetzt als **{label}**, und das bleibt dein Standard. Viel Spaß."
-                    ));
+                if let Some(failure) = switched.error_text() {
+                    return router_dm_hint(format!("Dein Standard ist gespeichert. {failure}"));
                 }
-                tracing::warn!(
-                    user_id = interaction.user_id,
-                    lane_id,
-                    mode = %default.mode,
-                    "Router: Modus-Umstellung der Fallback-Lane fehlgeschlagen"
-                );
+                let label = router_mode(&default.mode)
+                    .map(|mode| mode.label)
+                    .unwrap_or(ROUTER_BUTTON_CASUAL);
+                return router_dm_reply(format!(
+                    "Passt: <#{lane_id}> läuft jetzt als **{label}**, und das bleibt dein Standard. Viel Spaß."
+                ));
             }
             return router_dm_done_reply(&outcome, self.router.auto_move.lobby_fill_enabled);
         }
@@ -2294,9 +2298,15 @@ impl InteractionHandler for RouterPanelHandler {
             .await
             == Some(ROUTER_VC_ID)
         {
-            self.router
+            if !self
+                .router
                 .smart_route(interaction.guild_id, interaction.user_id, &mode)
-                .await;
+                .await
+            {
+                return BridgeReply::ephemeral_text(format!(
+                    "Modus **{mode}** gespeichert, ich konnte dich aber gerade nicht in eine Lane bringen. Wähl den Modus bitte gleich nochmal."
+                ));
+            }
             if self.router.auto_move.lobby_fill_enabled {
                 return BridgeReply::ephemeral_text(format!(
                     "Modus **{mode}** gespeichert, ich sortiere dich ein."

@@ -41,6 +41,19 @@ const FORBIDDEN_INHERITED_ALLOW: u64 = Permissions::MUTE_MEMBERS.bits()
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const SERENITY_429_RETRY_AFTER_FALLBACK_SECONDS: f64 = 1.0;
 
+fn gone_is_done(err: serenity::Error) -> Result<(), String> {
+    match err {
+        serenity::Error::Http(err)
+            if err
+                .status_code()
+                .is_some_and(|status| status.as_u16() == 404) =>
+        {
+            Ok(())
+        }
+        err => Err(err.to_string()),
+    }
+}
+
 pub fn merge_connect_overwrite(
     existing_allow: u64,
     existing_deny: u64,
@@ -1304,7 +1317,7 @@ impl LanePort for CacheSnapshot {
                 Some(reason),
             )
             .await
-            .map_err(|e| e.to_string())
+            .or_else(gone_is_done)
     }
 
     async fn set_nick(
@@ -2071,7 +2084,7 @@ impl crate::rank::RankPort for RankGlue {
             )
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .or_else(gone_is_done)
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {

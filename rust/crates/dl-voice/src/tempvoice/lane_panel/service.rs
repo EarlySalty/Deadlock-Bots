@@ -362,6 +362,7 @@ impl LanePanels {
             Err(err) => {
                 tracing::warn!(%err, lane_id, message_id, "Lane-Panel konnte nicht editiert werden");
                 if let Some(tracked) = panels.tracked.get_mut(&lane_id) {
+                    tracked.shown = None;
                     tracked.retry_at = Some(Instant::now() + EDIT_RETRY_DELAY);
                 }
             }

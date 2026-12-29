@@ -545,21 +545,15 @@ impl StatusStore {
         &self,
         steam_ids: Vec<String>,
         now: i64,
-    ) -> Vec<PartyRow> {
+    ) -> crate::db::VoiceDbResult<Vec<PartyRow>> {
         if steam_ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let cutoff = match unix_to_utc(
+        let cutoff = unix_to_utc(
             "deadlock_party_members.seen_at",
             now - PARTY_MEMBER_STALE_SECONDS,
-        ) {
-            Ok(cutoff) => cutoff,
-            Err(err) => {
-                tracing::warn!(%err, "VoiceStatus: Party-Cutoff ungueltig");
-                return Vec::new();
-            }
-        };
-        let rows = match sqlx::query!(
+        )?;
+        let rows = sqlx::query!(
             r#"
             SELECT party_id, steam_id, party_size, seen_at
               FROM voice.deadlock_party_members
@@ -570,44 +564,32 @@ impl StatusStore {
             cutoff,
         )
         .fetch_all(&self.pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(%err, "VoiceStatus: Party-Zeilen konnten nicht geladen werden");
-                return Vec::new();
-            }
-        };
+        .await?;
 
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .map(|row| PartyRow {
                 party_id: row.party_id,
                 steam_id: row.steam_id,
                 party_size: row.party_size.map(i64::from),
                 seen_at: row.seen_at.timestamp(),
             })
-            .collect()
+            .collect())
     }
 
     pub async fn party_rows_for_party_ids(
         &self,
         party_ids: Vec<String>,
         now: i64,
-    ) -> Vec<PartyRow> {
+    ) -> crate::db::VoiceDbResult<Vec<PartyRow>> {
         if party_ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let cutoff = match unix_to_utc(
+        let cutoff = unix_to_utc(
             "deadlock_party_members.seen_at",
             now - PARTY_MEMBER_STALE_SECONDS,
-        ) {
-            Ok(cutoff) => cutoff,
-            Err(err) => {
-                tracing::warn!(%err, "VoiceStatus: Party-Cutoff ungueltig");
-                return Vec::new();
-            }
-        };
-        let rows = match sqlx::query!(
+        )?;
+        let rows = sqlx::query!(
             r#"
             SELECT party_id, steam_id, party_size, seen_at
               FROM voice.deadlock_party_members
@@ -618,23 +600,17 @@ impl StatusStore {
             cutoff,
         )
         .fetch_all(&self.pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(%err, "VoiceStatus: Party-Zeilen konnten nicht geladen werden");
-                return Vec::new();
-            }
-        };
+        .await?;
 
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .map(|row| PartyRow {
                 party_id: row.party_id,
                 steam_id: row.steam_id,
                 party_size: row.party_size.map(i64::from),
                 seen_at: row.seen_at.timestamp(),
             })
-            .collect()
+            .collect())
     }
 
     /// `deadlock_voice_watch` synchronisieren (Voice-Standorte je Steam-ID).
@@ -938,9 +914,16 @@ impl VoiceStatusWorker {
             .iter()
             .filter_map(|m| chosen_steam.get(m).cloned())
             .collect();
-        let player_count = self
+        let player_count = match self
             .effective_player_count(members, steam_map, &cohort_steam_ids, raw_count, now)
-            .await;
+            .await
+        {
+            Ok(player_count) => player_count,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "VoiceStatus: Party nicht lesbar, Status bleibt unverändert");
+                return;
+            }
+        };
         let localized_slots = self
             .localized_voice_slots(channel_id, &cohort_steam_ids, presence_map, now)
             .await;
@@ -1021,9 +1004,9 @@ impl VoiceStatusWorker {
         cohort_steam_ids: &HashSet<String>,
         raw_count: i64,
         now: i64,
-    ) -> i64 {
+    ) -> crate::db::VoiceDbResult<i64> {
         if raw_count <= 0 || cohort_steam_ids.is_empty() {
-            return raw_count;
+            return Ok(raw_count);
         }
         let member_count = members.len() as i64;
         let unlinked = members
@@ -1031,19 +1014,19 @@ impl VoiceStatusWorker {
             .filter(|m| steam_map.get(m).map(|v| v.is_empty()).unwrap_or(true))
             .count() as i64;
         if raw_count >= 6 || unlinked == 0 || member_count <= raw_count {
-            return raw_count.min(6);
+            return Ok(raw_count.min(6));
         }
         let rows = self
             .store
             .party_rows_for_steam_ids(cohort_steam_ids.iter().cloned().collect(), now)
-            .await;
+            .await?;
         let Some(party_id) = select_best_party(cohort_steam_ids, &rows) else {
-            return raw_count;
+            return Ok(raw_count);
         };
         let full_rows = self
             .store
             .party_rows_for_party_ids(vec![party_id], now)
-            .await;
+            .await?;
         let visible: HashSet<&String> = full_rows.iter().map(|r| &r.steam_id).collect();
         let reported = full_rows
             .iter()
@@ -1055,7 +1038,7 @@ impl VoiceStatusWorker {
             .max(0)
             .min(unlinked)
             .min((member_count - raw_count).max(0));
-        (raw_count + inferred).min(6)
+        Ok((raw_count + inferred).min(6))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1884,13 +1867,15 @@ mod tests {
                 vec!["steam-a".to_string(), "steam-b".to_string()],
                 now.timestamp(),
             )
-            .await;
+            .await
+            .expect("party");
         assert_eq!(party_rows.len(), 2);
         assert!(party_rows.iter().all(|row| row.party_id == "party-1"));
 
         let full_party = store
             .party_rows_for_party_ids(vec!["party-1".to_string()], now.timestamp())
-            .await;
+            .await
+            .expect("party");
         assert_eq!(full_party.len(), 2);
 
         store

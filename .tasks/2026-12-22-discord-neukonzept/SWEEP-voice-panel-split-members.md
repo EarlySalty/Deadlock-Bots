@@ -368,3 +368,7 @@ One line per pattern hit on a Result in the production code of the branch (`line
 - dl-voice/src/tempvoice/interface.rs 2183 `handle`: fixed: failed write answers with an error sentence
 - dl-voice/src/tempvoice/lane_panel/service.rs 373 `forget`: exempt: warns, the record stays and is read again on the next start
 - dl-voice/src/tracker.rs 611 `finalize`: fixed: the error is logged, returned or answered
+
+## Round 2 (2026-12-29)
+
+The rows above marked "Discord write only" or "fire and forget" are superseded where a reply, saved state or panel claimed the effect (`apply_tag_filter`, `set_tag_block`, `toggle_lurker`, `cleanup_lurker_on_leave`, `switch_lane_mode`). Verdicts per class and member: section "Round 2" in `SWEEP-voice-panel-split.md`. All other rows keep their verdict.

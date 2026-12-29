@@ -3013,12 +3013,14 @@ impl LfgPanelInterface {
                 message_id
             }
         };
-        self.port
-            .edit_forum_starter_message(thread_id, starter_message_id, body)
-            .await?;
-        self.port
-            .edit_forum_post_tags(thread_id, post.forum_tag_ids(post.lane_id.is_some()))
-            .await?;
+        let tags = post.forum_tag_ids(post.lane_id.is_some());
+        if let Err(err) = self
+            .edit_lfg_starter_and_tags(thread_id, starter_message_id, body, tags)
+            .await
+        {
+            self.forget_render_hash(post.id).await;
+            return Err(err);
+        }
         sqlx::query(
             "UPDATE voice.lfg_posts
                 SET last_render_hash = $2,
@@ -3032,6 +3034,30 @@ impl LfgPanelInterface {
         .await
         .map_err(|err| LfgEditError::Other(err.to_string()))?;
         Ok(true)
+    }
+
+    async fn edit_lfg_starter_and_tags(
+        &self,
+        thread_id: u64,
+        starter_message_id: u64,
+        body: String,
+        tags: Vec<u64>,
+    ) -> Result<(), LfgEditError> {
+        self.port
+            .edit_forum_starter_message(thread_id, starter_message_id, body)
+            .await?;
+        self.port.edit_forum_post_tags(thread_id, tags).await
+    }
+
+    async fn forget_render_hash(&self, post_id: i64) {
+        if let Err(err) =
+            sqlx::query("UPDATE voice.lfg_posts SET last_render_hash = NULL WHERE id = $1")
+                .bind(post_id)
+                .execute(&self.pool)
+                .await
+        {
+            tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht zurückgesetzt");
+        }
     }
 
     pub async fn render_update_once(&self, post_id: i64) -> Result<bool, String> {

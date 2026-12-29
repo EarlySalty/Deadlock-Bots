@@ -80,3 +80,85 @@ Own pattern run over every changed production file: `let _ =`, `.ok()`, `if let 
 | `category_id.unwrap_or(0)`, `lane_owner(...).unwrap_or(0)`, KV number parsers | exempt: in-memory or stored value without a number, the read error was returned before |
 | reply and log sends (3) | exempt: fire and forget messages |
 | `glue.rs` member and DM lookups | exempt: failure is the restrictive branch |
+
+## Round 2 (after gate round 2, 2026-12-29)
+
+Gate round 2 blocked on the calls Round 1 had exempted as "Discord only" or "fire and forget". New rule: such an exemption only holds when no reply, saved state or panel claims the effect.
+
+### Class 1: success claimed without effect
+
+Pattern: every ignored or only logged Result of a port, Discord or database call, every early `Ok(())`, `None` or `true` that means "nothing done", every caller that only logs an error text it got back. All changed production files of the branch.
+
+| Member | Verdict |
+|---|---|
+| `engine.rs` `claim_owner` | fixed: returns whether an owner was set, loads an unknown lane first |
+| `engine.rs` `switch_lane_mode` (category, store, limit, name, rename) | fixed: returns `ModeSwitch` (`#[must_use]`), partial failures are named |
+| `engine.rs` `toggle_lurker`, `end_lurker` (role, row, seat, nickname) | fixed: a failed step is undone or answered |
+| `engine.rs` `apply_tag_filter`, `set_tag_block`, `save_tag_filter` | fixed: partial result reaches the reply |
+| `interface.rs` preset and mode choice (lane creation, switch, saving) | fixed: saved default and applied lane are answered separately |
+| `router.rs` DM "done", own lane and `router_mode_` | fixed: no "already in your lane" after a failed switch, retry buttons stay |
+| `rank.rs` `enable`, `disable`, `force`, empty channel reset, queued rename | fixed: partial result answered, pending rename and anchor kept for a retry |
+| `status.rs` party reads | fixed: a failed read leaves the status unchanged |
+| `lfg_panel.rs` post edits | fixed: a failed edit forgets the render hash, the next run edits again |
+| `switch_lane_mode` for a lane the engine does not know (moderator) | exempt: channel effects happen, nothing else is claimed |
+| `smart_route` join fallback, background callers of `create_router_lane` | exempt: no reply |
+| `ensure_default_mode_if_missing` false | exempt: only omits a hint |
+| `refresh_name`, claim name rename | exempt: no reply names the channel name, failure is logged |
+| `apply_owner_settings`, owner bans | exempt: background, logged, bans have a bounded retry |
+| `glue.rs` `send_log`, `delete_feedback_prompt`; `tags.rs` events; status `write!`; rank sender | exempt: no reply claims them |
+| `router/open_panel.rs`, `serversync/voice_ux_publish.rs`, `dl-bot/main.rs` | checked: errors propagated or retried |
+
+### Class 2: cleanup blocked by a target that is gone
+
+Pattern: every cleanup Round 1 made stop on errors.
+
+| Member | Verdict |
+|---|---|
+| `glue.rs` `remove_role`, `apply_overwrites` | fixed: HTTP 404 counts as done |
+| `engine.rs` `cleanup_lurker_on_leave`, `release_lurker_seat` | fixed: missing channel counts as done, the seat is lowered exactly once, only after it was raised |
+
+### Class 3: unconfirmed outward write
+
+Pattern: every remembered "last shown" value.
+
+| Member | Verdict |
+|---|---|
+| `lane_panel/service.rs` `tracked.shown` | fixed: cleared after a failed edit |
+| `lfg_panel.rs` `last_render_hash` | fixed, see class 1 |
+| `status.rs` status text | exempt: `apply` keeps no last rename value |
+
+### Lows
+
+`tags.rs` `rehydrate` holds the cache lock across both reads (readers wait during the load). `status.rs` party reads: see class 1.
+
+### New German texts
+
+- „Deinen Nicknamen konnte ich nicht ändern.“ / „Deinen Nicknamen konnte ich nicht zurücksetzen.“
+- „Dein Lurker-Status konnte gerade nicht beendet werden. Versuch es bitte gleich nochmal.“
+- „Der Modus konnte gerade nicht gewechselt werden. Versuch es bitte gleich nochmal.“
+- „Deine Lane ist schon verschoben, aber der Modus wurde nicht gespeichert. Versuch es bitte gleich nochmal.“
+- „Der Modus ist umgestellt, Limit und Name wurden aber nicht übernommen. Versuch es bitte gleich nochmal.“ (also only limit, only name)
+- „Der Modus ist umgestellt, aber Name und Limit wurden nicht vollständig übernommen. Versuch es bitte gleich nochmal.“
+- „Deine Lane konnte aber gerade nicht erstellt werden. Versuch es bitte gleich nochmal.“
+- „Deine Lane hat den neuen Modus, aber deine Voreinstellung konnte nicht gespeichert werden. Versuch es bitte gleich nochmal.“
+- „Die Lane war gerade nicht geladen, du bist noch nicht Owner. Versuch es bitte gleich nochmal.“
+- „Dein Standard ist gespeichert. {Grund}“
+- „Modus **{mode}** gespeichert, ich konnte dich aber gerade nicht in eine Lane bringen. Wähl den Modus bitte gleich nochmal.“
+- „{Bestätigung} Bei einigen in der Lane konnte ich das gerade nicht übernehmen. Wähl es bitte gleich nochmal aus.“
+- „⚠️ Aktiviert: **{name}**. Rechte oder Name wurden nicht vollständig übernommen, der nächste Voice-Wechsel holt das nach.“
+- „⚠️ Deaktiviert: **{name}**. Die Rang-Rechte konnten noch nicht entfernt werden. Zum Wiederholen erst `!rrang toggle ein` und danach `!rrang toggle aus` ausführen.“
+- „⚠️ Kanal **{name}** ist nur teilweise aktualisiert, Rechte oder Name wurden nicht übernommen. Versuch es bitte gleich nochmal.“
+- „❌ Kanal **{name}** konnte gerade nicht aktualisiert werden. Versuch es bitte gleich nochmal.“
+
+### Behaviour changes
+
+- A lurker whose extra seat cannot be set is not made lurker.
+- A kept lurker row is retried on the member's next toggle or leave, not periodically.
+- A rank anchor kept in an empty channel and a pending rank rename are retried on the next voice event or startup.
+- `set_limit` and rename results of a mode switch reach the user.
+
+### Not changed
+
+- The footer „Gespeichert. Sitzt du gerade in deiner Lane, läuft sie ab sofort so.“ also shows after saves that never touch the current lane (same on `origin/main`).
+- Lurker plus or minus one combined with a mode switch that resets the limit (same on `origin/main`).
+- The 404 mapping has no unit test of its own.

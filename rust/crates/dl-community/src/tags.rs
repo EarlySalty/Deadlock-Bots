@@ -121,6 +121,7 @@ impl TagService {
     /// Cache aus der DB füllen (cog_load-Äquivalent) + abgelaufene räumen.
     #[allow(clippy::type_complexity)]
     pub async fn rehydrate(&self) -> Result<(), sqlx::Error> {
+        let mut cache = self.cache.lock().await;
         let user_rows = sqlx::query!(
             r#"
             SELECT user_id, tag_key, tag_value
@@ -138,7 +139,6 @@ impl TagService {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut cache = self.cache.lock().await;
         cache.loaded = true;
         cache.user_tags.clear();
         cache.mod_tags.clear();

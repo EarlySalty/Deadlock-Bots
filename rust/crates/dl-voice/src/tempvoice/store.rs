@@ -405,10 +405,10 @@ impl TempVoiceStore {
         Ok(row.map(|row| row.original_nick))
     }
 
-    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<()> {
+    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<bool> {
         let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
         let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
-        sqlx::query!(
+        let removed = sqlx::query!(
             r#"
             DELETE FROM voice.tempvoice_lurkers
              WHERE channel_id = $1
@@ -419,7 +419,7 @@ impl TempVoiceStore {
         )
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(removed.rows_affected() > 0)
     }
 
     // ── Region-Präferenz (DE/EU) ───────────────────────────────────────────

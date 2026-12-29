@@ -487,6 +487,7 @@ pub struct RankVoiceManager {
     anchors: tokio::sync::Mutex<HashMap<u64, Anchor>>,
     anchors_loaded: std::sync::atomic::AtomicBool,
     last_rename: tokio::sync::Mutex<HashMap<u64, std::time::Instant>>,
+    rename_pending: tokio::sync::Mutex<HashSet<u64>>,
 }
 
 impl RankVoiceManager {
@@ -502,6 +503,7 @@ impl RankVoiceManager {
             anchors: tokio::sync::Mutex::new(HashMap::new()),
             anchors_loaded: std::sync::atomic::AtomicBool::new(false),
             last_rename: tokio::sync::Mutex::new(HashMap::new()),
+            rename_pending: tokio::sync::Mutex::new(HashSet::new()),
         })
     }
 
@@ -583,9 +585,9 @@ impl RankVoiceManager {
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
-    ) -> crate::db::VoiceDbResult<()> {
+    ) -> crate::db::VoiceDbResult<bool> {
         if !self.store.is_enabled(channel_id).await? {
-            return Ok(());
+            return Ok(true);
         }
         self.load_anchors_once().await?;
         let members = self
@@ -646,20 +648,25 @@ impl RankVoiceManager {
         let Some((user_id, rank_name, rank_value, subrank)) = chosen else {
             // Kanal leer → Anker weg, Rechte zurücksetzen
             if existing.is_some() {
-                self.store.delete_anchor(channel_id).await?;
-                self.anchors.lock().await.remove(&channel_id);
                 let removes: HashSet<u64> = self
                     .port
                     .current_role_overwrites(guild_id, channel_id)
                     .await
                     .into_iter()
                     .collect();
-                let _ = self
+                if let Err(err) = self
                     .port
                     .apply_overwrites(guild_id, channel_id, &HashSet::new(), &removes)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%err, channel_id, "RankVoice: Rechte im leeren Kanal nicht zurückgesetzt, Anker bleibt für den nächsten Versuch");
+                    return Ok(false);
+                }
+                self.store.delete_anchor(channel_id).await?;
+                self.anchors.lock().await.remove(&channel_id);
+                self.rename_pending.lock().await.remove(&channel_id);
             }
-            return Ok(());
+            return Ok(true);
         };
 
         let (score_min, score_max, allowed_min, allowed_max) = anchor_range(rank_value, subrank);
@@ -702,31 +709,43 @@ impl RankVoiceManager {
                 is_rank_role && !allowed.contains(role_id)
             })
             .collect();
+        let mut applied = true;
         if let Err(err) = self
             .port
             .apply_overwrites(guild_id, channel_id, &allowed, &removes)
             .await
         {
             tracing::warn!(%err, channel_id, "RankVoice: Overwrite-Batch fehlgeschlagen");
+            applied = false;
         }
 
         // Name: "Rank Sub", Rename-Cooldown 60s lokal
         let name = desired_channel_name(Some((&rank_name, subrank)), None);
         let should_rename = {
+            let wanted = changed || self.rename_pending.lock().await.contains(&channel_id);
             let mut renames = self.last_rename.lock().await;
             let fresh = renames
                 .get(&channel_id)
                 .map(|t| t.elapsed().as_secs() >= 60)
                 .unwrap_or(true);
-            if fresh && changed {
+            if fresh && wanted {
                 renames.insert(channel_id, std::time::Instant::now());
             }
-            fresh && changed
+            fresh && wanted
         };
         if should_rename {
-            let _ = self.port.rename(channel_id, &name).await;
+            match self.port.rename(channel_id, &name).await {
+                Ok(()) => {
+                    self.rename_pending.lock().await.remove(&channel_id);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, channel_id, "RankVoice: Umbenennen fehlgeschlagen");
+                    self.rename_pending.lock().await.insert(channel_id);
+                    applied = false;
+                }
+            }
         }
-        Ok(())
+        Ok(applied)
     }
 
     // ── Admin-Operationen (`!rrang`) ────────────────────────────────────────
@@ -752,7 +771,7 @@ impl RankVoiceManager {
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
-    ) -> crate::db::VoiceDbResult<crate::db::VoiceDbResult<()>> {
+    ) -> crate::db::VoiceDbResult<crate::db::VoiceDbResult<bool>> {
         self.store.set_enabled(channel_id, guild_id, true).await?;
         // Erneutes Initialisieren erzwingen: lokalen Rename-Cooldown lösen,
         // damit reconcile Rechte + Namen frisch setzt.
@@ -768,14 +787,14 @@ impl RankVoiceManager {
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
-    ) -> crate::db::VoiceDbResult<crate::db::VoiceDbResult<()>> {
+    ) -> crate::db::VoiceDbResult<(crate::db::VoiceDbResult<()>, bool)> {
         self.store.set_enabled(channel_id, guild_id, false).await?;
         let removed = self.store.delete_anchor(channel_id).await;
         if removed.is_ok() {
             self.anchors.lock().await.remove(&channel_id);
         }
-        self.clear_rank_overwrites(guild_id, channel_id).await;
-        Ok(removed)
+        let cleared = self.clear_rank_overwrites(guild_id, channel_id).await;
+        Ok((removed, cleared))
     }
 
     /// `!rrang aktualisieren`: alten Anker verwerfen und frisch reconcilen
@@ -784,7 +803,7 @@ impl RankVoiceManager {
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
-    ) -> crate::db::VoiceDbResult<()> {
+    ) -> crate::db::VoiceDbResult<bool> {
         self.store.delete_anchor(channel_id).await?;
         self.anchors.lock().await.remove(&channel_id);
         self.last_rename.lock().await.remove(&channel_id);
@@ -792,7 +811,7 @@ impl RankVoiceManager {
     }
 
     /// Entfernt alle Rang-Rollen-Overwrites (Haupt- + Sub-Rang) vom Kanal.
-    async fn clear_rank_overwrites(&self, guild_id: u64, channel_id: u64) {
+    async fn clear_rank_overwrites(&self, guild_id: u64, channel_id: u64) -> bool {
         let guild_roles = self.port.guild_roles(guild_id).await;
         let majors: HashSet<u64> = major_rank_roles().keys().copied().collect();
         let current: HashSet<u64> = self
@@ -811,7 +830,7 @@ impl RankVoiceManager {
             })
             .collect();
         if removes.is_empty() {
-            return;
+            return true;
         }
         if let Err(err) = self
             .port
@@ -819,7 +838,9 @@ impl RankVoiceManager {
             .await
         {
             tracing::warn!(%err, channel_id, "RankVoice: Overwrite-Räumung fehlgeschlagen");
+            return false;
         }
+        true
     }
 
     async fn rank_tuple(
@@ -1058,7 +1079,8 @@ impl RankCommands {
                     return RankReply::text(format!("ℹ️ Bereits aktiviert für **{name}**."));
                 }
                 match self.manager.enable_channel(guild_id, channel_id).await {
-                    Ok(Ok(())) => RankReply::text(format!("✅ Aktiviert: **{name}**")),
+                    Ok(Ok(true)) => RankReply::text(format!("✅ Aktiviert: **{name}**")),
+                    Ok(Ok(false)) => RankReply::text(format!("⚠️ Aktiviert: **{name}**. Rechte oder Name wurden nicht vollständig übernommen, der nächste Voice-Wechsel holt das nach.")),
                     Ok(Err(err)) => {
                         tracing::warn!(%err, channel_id, "RankVoice: Abgleich nach dem Aktivieren abgebrochen");
                         RankReply::text(format!("⚠️ Aktiviert: **{name}**. Rechte und Name konnten noch nicht aktualisiert werden, der nächste Voice-Wechsel holt das nach."))
@@ -1074,8 +1096,9 @@ impl RankCommands {
                     return RankReply::text(format!("ℹ️ Bereits deaktiviert für **{name}**."));
                 }
                 match self.manager.disable_channel(guild_id, channel_id).await {
-                    Ok(Ok(())) => RankReply::text(format!("❌ Deaktiviert: **{name}**")),
-                    Ok(Err(err)) => {
+                    Ok((Ok(()), true)) => RankReply::text(format!("❌ Deaktiviert: **{name}**")),
+                    Ok((_, false)) => RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Die Rang-Rechte konnten noch nicht entfernt werden. Zum Wiederholen erst `!rrang toggle ein` und danach `!rrang toggle aus` ausführen.")),
+                    Ok((Err(err), true)) => {
                         tracing::warn!(%err, channel_id, "RankVoice: Anker nach dem Deaktivieren nicht gelöscht");
                         RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Der alte Anker konnte noch nicht entfernt werden, bitte später `!rrang aktualisieren` ausführen."))
                     }
@@ -1325,11 +1348,14 @@ impl RankCommands {
         if !self.manager.is_monitored(guild_id, channel_id).await {
             return RankReply::text("❌ Dieser Kanal wird nicht überwacht.");
         }
-        if let Err(err) = self.manager.force_reconcile(guild_id, channel_id).await {
-            tracing::warn!(%err, channel_id, "RankVoice: Aktualisieren abgebrochen");
-            return RankReply::text(format!("❌ Kanal **{name}** konnte gerade nicht aktualisiert werden. Versuch es bitte gleich nochmal."));
+        match self.manager.force_reconcile(guild_id, channel_id).await {
+            Ok(true) => RankReply::text(format!("✅ Kanal **{name}** aktualisiert.")),
+            Ok(false) => RankReply::text(format!("⚠️ Kanal **{name}** ist nur teilweise aktualisiert, Rechte oder Name wurden nicht übernommen. Versuch es bitte gleich nochmal.")),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "RankVoice: Aktualisieren abgebrochen");
+                RankReply::text(format!("❌ Kanal **{name}** konnte gerade nicht aktualisiert werden. Versuch es bitte gleich nochmal."))
+            }
         }
-        RankReply::text(format!("✅ Kanal **{name}** aktualisiert."))
     }
 
     /// `rollen` — konfigurierte Rang-Rollen + Mitgliederzahl.
@@ -1675,6 +1701,8 @@ mod tests {
         guild_member_role_calls: StdMutex<Vec<u64>>,
         apply_calls: StdMutex<Vec<ApplyCall>>,
         rename_calls: StdMutex<Vec<(u64, String)>>,
+        fail_apply: std::sync::atomic::AtomicBool,
+        fail_rename: std::sync::atomic::AtomicBool,
         overwrites_cleared: StdMutex<bool>,
     }
 
@@ -1708,6 +1736,9 @@ mod tests {
                 allowed: allowed.clone(),
                 removes: removes.clone(),
             });
+            if self.fail_apply.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
             Ok(())
         }
         async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
@@ -1715,6 +1746,9 @@ mod tests {
                 .lock()
                 .expect("lock")
                 .push((channel_id, name.to_string()));
+            if self.fail_rename.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
             Ok(())
         }
         async fn channel_category(&self, _g: u64, _c: u64) -> Option<u64> {
@@ -1800,6 +1834,8 @@ mod tests {
             guild_member_role_calls: StdMutex::new(Vec::new()),
             apply_calls: StdMutex::new(Vec::new()),
             rename_calls: StdMutex::new(Vec::new()),
+            fail_apply: std::sync::atomic::AtomicBool::new(false),
+            fail_rename: std::sync::atomic::AtomicBool::new(false),
             overwrites_cleared: StdMutex::new(false),
         }
     }
@@ -1862,6 +1898,37 @@ mod tests {
         let (_dir, cmds, _m, _p) = rank_setup(port).await;
         let reply = cmds.reply_for("!rrang toggle ein", 1, 9).await.unwrap();
         assert!(reply.content.unwrap().contains("nicht überwacht"));
+    }
+
+    #[tokio::test]
+    async fn failed_rank_rename_is_retried_without_an_anchor_change() {
+        use std::sync::atomic::Ordering;
+        let mut port = monitored_port();
+        port.guild_member_roles
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+        let (_db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
+        port.fail_rename.store(true, Ordering::SeqCst);
+
+        assert!(!manager.reconcile_channel(1, 500).await.expect("reconcile"));
+
+        port.fail_rename.store(false, Ordering::SeqCst);
+        manager.last_rename.lock().await.clear();
+        assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
+        assert_eq!(port.rename_calls.lock().expect("lock").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rank_rights_that_stay_are_not_answered_as_removed() {
+        let (_db, cmds, _manager, port) = rank_setup(monitored_port()).await;
+        port.fail_apply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let reply = cmds.reply_for("!rrang toggle aus", 1, 9).await.unwrap();
+
+        assert!(reply
+            .content
+            .unwrap()
+            .contains("konnten noch nicht entfernt werden"));
     }
 
     #[tokio::test]
