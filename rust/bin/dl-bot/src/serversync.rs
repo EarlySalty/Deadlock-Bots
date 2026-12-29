@@ -2189,10 +2189,14 @@ impl ServerSyncService {
         let stored_payload_hash = self
             .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await?;
+        let stored_text_hash = self
+            .load_serversync_kv(support_publish::SUPPORT_TEXT_HASH_KEY)
+            .await?;
         let stored = support_publish::SupportStoredState {
             message_ids: &stored_message_ids,
             payload_format: stored_payload_format.as_deref(),
             payload_hash: stored_payload_hash.as_deref(),
+            text_hash: stored_text_hash.as_deref(),
         };
         let snapshot = support_publish::load_support_snapshot(&self.rang_guide_repo_root)
             .map_err(ServerSyncError::internal)?;
@@ -2207,7 +2211,7 @@ impl ServerSyncService {
         if current.messages.len() != stored_message_ids.len() {
             return Ok(FundingRefresh::Skipped("Panel-Nachrichten fehlen"));
         }
-        if !support_publish::support_payload_is_unchanged(&current) {
+        if !support_publish::support_text_is_unchanged(&current) {
             return Ok(FundingRefresh::Skipped(
                 "Panel-Text weicht vom veröffentlichten Stand ab",
             ));
@@ -2258,6 +2262,7 @@ impl ServerSyncService {
                 support_publish::SUPPORT_PAYLOAD_HASH_KEY,
                 &next.payload_hash,
             ),
+            (support_publish::SUPPORT_TEXT_HASH_KEY, &next.text_hash),
             (support_publish::SUPPORT_FUNDING_LIVE_KEY, &funding.to_kv()),
             (support_publish::SUPPORT_PANEL_OPTIONS_KEY, &options_kv),
         ])
@@ -4025,12 +4030,16 @@ impl ServerSyncOps for ServerSyncService {
         let stored_payload_hash = self
             .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await?;
+        let stored_text_hash = self
+            .load_serversync_kv(support_publish::SUPPORT_TEXT_HASH_KEY)
+            .await?;
         let mut output = support_publish::build_support_publish_output(
             &self.rang_guide_repo_root,
             &support_publish::SupportStoredState {
                 message_ids: &stored_message_ids,
                 payload_format: stored_payload_format.as_deref(),
                 payload_hash: stored_payload_hash.as_deref(),
+                text_hash: stored_text_hash.as_deref(),
             },
             funding,
             &options,
@@ -4112,6 +4121,7 @@ impl ServerSyncOps for ServerSyncService {
             tracing::warn!(%warning, "Support-Publish-Warnung");
         }
         let payload_hash = output.payload_hash.clone();
+        let text_hash = output.text_hash.clone();
         let funding_kv = output.funding.to_kv();
         let published_state = [
             (
@@ -4122,6 +4132,7 @@ impl ServerSyncOps for ServerSyncService {
                 support_publish::SUPPORT_PAYLOAD_HASH_KEY,
                 payload_hash.as_str(),
             ),
+            (support_publish::SUPPORT_TEXT_HASH_KEY, text_hash.as_str()),
             (
                 support_publish::SUPPORT_FUNDING_LIVE_KEY,
                 funding_kv.as_str(),
@@ -9544,6 +9555,7 @@ title = "**📜 Regelwerk · Deutsche Deadlock Community**"
                 message_ids,
                 payload_format,
                 payload_hash,
+                text_hash: None,
             },
             FixedFundingSource::standard_funding(),
             &FixedFundingSource::standard_options(),
@@ -13261,6 +13273,40 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(restored, FundingRefresh::Updated);
         assert!(!patches_since(&fake, before).is_empty());
         assert_eq!(support_perks_shown(&fake, 9801), Some(true));
+
+        std::fs::write(
+            repo.path().join(format!(
+                "{}/{}",
+                support_publish::SUPPORT_BANNER_DIR,
+                support_publish::SUPPORT_HERO_FILENAME
+            )),
+            b"support-banner-neu",
+        )
+        .expect("replace banner");
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Unchanged
+        );
+        let calls_before = fake.state.patch_calls.lock().expect("patch calls").len();
+        let mut other_tiers = changed_tiers.clone();
+        other_tiers.tiers_eur = vec![4, 14];
+        for options in [other_tiers, changed_tiers.clone()] {
+            let before = patch_count(&fake);
+            source.set(Ok(with_new_goal), options);
+            assert_eq!(
+                service.support_funding_refresh().await.expect("refresh"),
+                FundingRefresh::Updated
+            );
+            assert!(!patches_since(&fake, before).is_empty());
+        }
+        assert!(
+            fake.state.patch_calls.lock().expect("patch calls")[calls_before..].contains(&9801)
+        );
+        let settled = service.support_apply(true).await.expect("settled apply");
+        assert!(settled
+            .messages
+            .iter()
+            .all(|message| message.action == "no_op"));
 
         std::fs::write(
             repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
