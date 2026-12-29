@@ -17,4 +17,4 @@ Release `6148f1c7b` replaced `412102941` (rollback: `install.sh rollback` plus r
 The voice panel 1523272810825252944 has the new banner and no rank gate button.
 Compass dry run without warnings; draft in the internal log channel, message 1587158255245721842. Waiting for the owner's yes:
 1. publish the compass and delete the four old compass messages 1522493015132995594, 1522493017980665996, 1522493020694384661, 1522493032270925875
-2. publish the support panel again with the new banner (text and buttons identical). Until then the monthly goal bar does not update, because its refresh compares banner bytes. The cause goes to package 3b.
+2. publish the support panel again with the new banner (text and buttons identical). Until then the monthly goal bar does not update, because its refresh compares banner bytes. The cause is fixed on the category banner branch: the refresh now compares only the published text (`support_v2_text_hash`), a changed banner no longer stops it. The key is written by the first support-apply after the deploy, so that apply is part of this deploy; the owner approved the new banners in the existing messages on 2026-12-29.
