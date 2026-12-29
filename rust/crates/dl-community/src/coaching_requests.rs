@@ -629,6 +629,12 @@ pub enum DmOutcome {
     Uncertain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelTextOutcome {
+    Sent,
+    Uncertain,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrecheckSummary {
     pub matches: u32,
@@ -1022,7 +1028,11 @@ pub trait CoachingPort: Send + Sync {
         body: Map<String, Value>,
         files: Vec<RequestAttachment>,
     ) -> Result<(), String>;
-    async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<(), String>;
+    async fn send_channel_text(
+        &self,
+        channel_id: u64,
+        content: &str,
+    ) -> Result<ChannelTextOutcome, String>;
     async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String>;
     async fn add_role(
         &self,
@@ -1160,6 +1170,17 @@ const LEGACY_CANCEL_DM_UNCLEAR: &str =
     " Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken.";
 const LEGACY_CANCEL_DM_UNREAD: &str =
     " Ob die DM an den Spieler ankam, konnte nicht geprüft werden, bitte im Channel kurz nachhaken.";
+
+const LEGACY_CHANNEL_NOTICE_FAILED: &str = "Hinweis im Channel kam nicht an";
+const LEGACY_CHANNEL_NOTICE_UNCLEAR: &str =
+    "ob der Hinweis im Channel ankam, ist unklar, bitte kurz nachsehen";
+const LEGACY_CHANNEL_NOTICE_UNREAD: &str =
+    "ob der Hinweis im Channel ankam, konnte nicht geprüft werden, bitte kurz nachsehen";
+
+struct LegacyChannelNotice {
+    attempted: bool,
+    note: Option<&'static str>,
+}
 
 enum LegacyClaimCommit {
     Claimed {
@@ -2494,7 +2515,7 @@ impl CoachingRequests {
             {
                 Ok(Some(Some(id))) => match pg_i64_to_u64(id, "discord_thread_id") {
                     Ok(tid) => {
-                        if let Err(err) = self
+                        match self
                             .port
                             .send_channel_text(
                                 tid,
@@ -2503,7 +2524,13 @@ impl CoachingRequests {
                             )
                             .await
                         {
-                            tracing::warn!(%err, request_id = row.bot_request_id, thread_id = tid, "Ablaufhinweis konnte nicht im Thread gesendet werden");
+                            Ok(ChannelTextOutcome::Sent) => {}
+                            Ok(ChannelTextOutcome::Uncertain) => {
+                                tracing::warn!(request_id = row.bot_request_id, thread_id = tid, "Ablaufhinweis im Thread: Zustellung unklar, wird nicht wiederholt");
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, request_id = row.bot_request_id, thread_id = tid, "Ablaufhinweis konnte nicht im Thread gesendet werden");
+                            }
                         }
                     }
                     Err(err) => {
@@ -3389,11 +3416,11 @@ impl CoachingRequests {
         }
     }
 
-    async fn record_legacy_dm_unclear(&self, session_id: &str, column: &'static str) {
+    async fn record_legacy_send_unclear(&self, session_id: &str, column: &'static str) {
         tracing::warn!(
             session_id,
             marker = column,
-            "Coaching-DM an den Spieler: Zustellung unklar, wird nicht wiederholt"
+            "Coaching-Nachricht: Zustellung unklar, wird nicht wiederholt"
         );
         if let Err(err) = sqlx::query(&format!(
             "UPDATE coaching.sessions SET {column} = $1 WHERE id = $2"
@@ -3407,12 +3434,12 @@ impl CoachingRequests {
                 %err,
                 session_id,
                 marker = column,
-                "Unklare DM-Zustellung nicht speicherbar"
+                "Unklare Zustellung nicht speicherbar"
             );
         }
     }
 
-    async fn legacy_dm_unclear(
+    async fn legacy_send_unclear(
         &self,
         session_id: &str,
         column: &'static str,
@@ -3424,6 +3451,52 @@ impl CoachingRequests {
         .fetch_one(&self.pool)
         .await
         .map_err(|err| err.to_string())
+    }
+
+    async fn send_legacy_channel_notice(
+        &self,
+        session_id: &str,
+        channel_id: u64,
+        marker: LegacyFollowupMarker,
+        unclear_column: &'static str,
+        content: &str,
+    ) -> LegacyChannelNotice {
+        match self.claim_legacy_followup(session_id, marker).await {
+            Ok(true) => LegacyChannelNotice {
+                attempted: true,
+                note: match self.port.send_channel_text(channel_id, content).await {
+                    Ok(ChannelTextOutcome::Sent) => None,
+                    Ok(ChannelTextOutcome::Uncertain) => {
+                        self.record_legacy_send_unclear(session_id, unclear_column)
+                            .await;
+                        Some(LEGACY_CHANNEL_NOTICE_UNCLEAR)
+                    }
+                    Err(err) => {
+                        self.release_legacy_followup(session_id, marker).await;
+                        tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Hinweis fehlgeschlagen");
+                        Some(LEGACY_CHANNEL_NOTICE_FAILED)
+                    }
+                },
+            },
+            Ok(false) => LegacyChannelNotice {
+                attempted: false,
+                note: match self.legacy_send_unclear(session_id, unclear_column).await {
+                    Ok(true) => Some(LEGACY_CHANNEL_NOTICE_UNCLEAR),
+                    Ok(false) => None,
+                    Err(err) => {
+                        tracing::warn!(%err, session_id, marker = marker.column(), "Stand des Channel-Hinweises nicht lesbar");
+                        Some(LEGACY_CHANNEL_NOTICE_UNREAD)
+                    }
+                },
+            },
+            Err(err) => {
+                tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Marker nicht speicherbar");
+                LegacyChannelNotice {
+                    attempted: false,
+                    note: Some(LEGACY_CHANNEL_NOTICE_FAILED),
+                }
+            }
+        }
     }
 
     async fn active_legacy_claim_session(
@@ -3639,7 +3712,7 @@ impl CoachingRequests {
                 {
                     Ok(DmOutcome::Sent) => "",
                     Ok(DmOutcome::Uncertain) => {
-                        self.record_legacy_dm_unclear(session_id, "claim_player_dm_unclear_at")
+                        self.record_legacy_send_unclear(session_id, "claim_player_dm_unclear_at")
                             .await;
                         LEGACY_CLAIM_DM_UNCLEAR
                     }
@@ -3664,7 +3737,7 @@ impl CoachingRequests {
                 }
             },
             Ok(false) => match self
-                .legacy_dm_unclear(session_id, "claim_player_dm_unclear_at")
+                .legacy_send_unclear(session_id, "claim_player_dm_unclear_at")
                 .await
             {
                 Ok(true) => LEGACY_CLAIM_DM_UNCLEAR,
@@ -3679,37 +3752,19 @@ impl CoachingRequests {
                 LEGACY_CLAIM_DM_FAILED
             }
         };
-        match self
-            .claim_legacy_followup(session_id, LegacyFollowupMarker::ClaimChannelNotice)
-            .await
-        {
-            Ok(true) => {
-                if let Err(err) = self
-                    .port
-                    .send_channel_text(
-                        channel_id,
-                        &format!(
-                            "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
-                            request.user_id
-                        ),
-                    )
-                    .await
-                {
-                    self.release_legacy_followup(
-                        session_id,
-                        LegacyFollowupMarker::ClaimChannelNotice,
-                    )
-                    .await;
-                    tracing::warn!(%err, request_id = request.id, "Channel-Hinweis nach Claim fehlgeschlagen");
-                    failed_notes.push("Hinweis im Channel kam nicht an");
-                }
-            }
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(%err, session_id, "Channel-Marker nach Claim nicht speicherbar");
-                failed_notes.push("Hinweis im Channel kam nicht an");
-            }
-        }
+        let notice = self
+            .send_legacy_channel_notice(
+                session_id,
+                channel_id,
+                LegacyFollowupMarker::ClaimChannelNotice,
+                "claim_channel_notice_unclear_at",
+                &format!(
+                    "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
+                    request.user_id
+                ),
+            )
+            .await;
+        failed_notes.extend(notice.note);
         if let Some(message_id) = message_id {
             let _message_guard = self.lock_request_message(request.id).await;
             if let Err(err) = self
@@ -3897,7 +3952,7 @@ impl CoachingRequests {
                     {
                         Ok(DmOutcome::Sent) => {}
                         Ok(DmOutcome::Uncertain) => {
-                            self.record_legacy_dm_unclear(session_id, "cancel_player_dm_unclear_at")
+                            self.record_legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
                                 .await;
                             unclear_note = LEGACY_CANCEL_DM_UNCLEAR;
                         }
@@ -3926,7 +3981,7 @@ impl CoachingRequests {
                 }
             }
             Ok(false) => match self
-                .legacy_dm_unclear(session_id, "cancel_player_dm_unclear_at")
+                .legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
                 .await
             {
                 Ok(true) => unclear_note = LEGACY_CANCEL_DM_UNCLEAR,
@@ -3941,37 +3996,17 @@ impl CoachingRequests {
                 failed_notes.push("DM an den Spieler kam nicht an");
             }
         }
-        match self
-            .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelChannelNotice)
-            .await
-        {
-            Ok(true) => {
-                did_catchup = true;
-                if let Err(err) = self
-                    .port
-                    .send_channel_text(
-                        channel_id,
-                        &format!(
-                            "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."
-                        ),
-                    )
-                    .await
-                {
-                    self.release_legacy_followup(
-                        session_id,
-                        LegacyFollowupMarker::CancelChannelNotice,
-                    )
-                    .await;
-                    tracing::warn!(%err, %session_id, "Channel-Hinweis bei Abbruch fehlgeschlagen");
-                    failed_notes.push("Hinweis im Channel kam nicht an");
-                }
-            }
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(%err, %session_id, "Channel-Marker bei Abbruch nicht speicherbar");
-                failed_notes.push("Hinweis im Channel kam nicht an");
-            }
-        }
+        let notice = self
+            .send_legacy_channel_notice(
+                session_id,
+                channel_id,
+                LegacyFollowupMarker::CancelChannelNotice,
+                "cancel_channel_notice_unclear_at",
+                &format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
+            )
+            .await;
+        did_catchup |= notice.attempted;
+        failed_notes.extend(notice.note);
         if let Err(err) = self
             .update_request_message_terminal(
                 request_id,
@@ -5696,6 +5731,7 @@ mod pg_tests {
         edit_request_fails: std::sync::atomic::AtomicBool,
         card_edit_fails: std::sync::atomic::AtomicBool,
         channel_text_fails: std::sync::atomic::AtomicBool,
+        channel_text_unclear: std::sync::atomic::AtomicBool,
         dm_text_fails: std::sync::atomic::AtomicBool,
         panel_posts: Mutex<Vec<u64>>,
     }
@@ -5847,7 +5883,11 @@ mod pg_tests {
             Ok(())
         }
 
-        async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
+        async fn send_channel_text(
+            &self,
+            channel_id: u64,
+            content: &str,
+        ) -> Result<ChannelTextOutcome, String> {
             if self
                 .channel_text_fails
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -5858,7 +5898,13 @@ mod pg_tests {
                 .lock()
                 .expect("channel_texts lock")
                 .push((channel_id, content.to_string()));
-            Ok(())
+            if self
+                .channel_text_unclear
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(ChannelTextOutcome::Uncertain);
+            }
+            Ok(ChannelTextOutcome::Sent)
         }
 
         async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String> {
@@ -10043,6 +10089,61 @@ mod pg_tests {
 
     #[tokio::test]
     #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+    async fn legacy_claim_unclear_channel_notice_is_recorded_and_never_repeated() {
+        let (db, port, coaching) = test_coaching().await;
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-claim-notice-unclear", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'analyzed', message_id = 8841, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed analyzed request");
+        port.channel_text_unclear
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let click = || BridgeInteraction {
+            custom_id: format!("coach_claim_{request_id}"),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            role_ids: vec![COACH_ROLE_ID],
+            ..BridgeInteraction::default()
+        };
+
+        let first = handler.handle(click()).await;
+        assert_eq!(
+            first.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet! Hinweis: ob der Hinweis im Channel ankam, ist unklar, bitte kurz nachsehen.")
+        );
+        port.channel_text_unclear
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let second = handler.handle(click()).await;
+        assert_eq!(second.content, first.content);
+
+        assert_eq!(
+            port.channel_texts.lock().expect("channel_texts lock").len(),
+            1
+        );
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT claim_channel_notice_at IS NOT NULL, claim_channel_notice_unclear_at IS NOT NULL FROM coaching.sessions WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
     async fn legacy_cancel_unclear_dm_is_recorded_and_never_repeated() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
@@ -10100,6 +10201,72 @@ mod pg_tests {
         assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
         let (marked, unclear): (bool, bool) = sqlx::query_as(
             "SELECT cancel_player_dm_at IS NOT NULL, cancel_player_dm_unclear_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-cancel-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+    async fn legacy_cancel_unclear_channel_notice_is_recorded_and_never_repeated() {
+        let (db, port, coaching) = test_coaching().await;
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((100, vec![COACHING_ACTIVE_ROLE_ID]));
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-notice-unclear", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'matched', message_id = 8843, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed matched request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, discord_username, discord_channel_id, status, created_at) VALUES ('sess-cancel-unclear', $1, '200', 100, 'Player100', 500, 'active', now())",
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed active session");
+        port.channel_text_unclear
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let click = || BridgeInteraction {
+            custom_id: "coach_cancel_sess-cancel-unclear_100".to_string(),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            ..BridgeInteraction::default()
+        };
+
+        let first = handler.handle(click()).await;
+        let text = first.content.as_deref().unwrap_or_default();
+        assert!(
+            text.ends_with("ob der Hinweis im Channel ankam, ist unklar, bitte kurz nachsehen."),
+            "{text}"
+        );
+        assert!(!text.contains("kam nicht an"), "{text}");
+        port.channel_text_unclear
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let second = handler.handle(click()).await;
+        assert_eq!(second.content, first.content);
+
+        assert_eq!(
+            port.channel_texts.lock().expect("channel_texts lock").len(),
+            1
+        );
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT cancel_channel_notice_at IS NOT NULL, cancel_channel_notice_unclear_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-cancel-unclear'",
         )
         .fetch_one(db.pool())
         .await

@@ -6053,16 +6053,30 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .await
     }
 
-    async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
+    async fn send_channel_text(
+        &self,
+        channel_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
+        use dl_community::coaching_requests::ChannelTextOutcome;
         self.recipients.posts_allowed()?;
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        self.adapter
-            .send_raw_public(channel_id, &body)
-            .await
-            .map(|_| ())
+        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelTextOutcome::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Coaching: Channel-Hinweis unklar zugestellt");
+                        Ok(ChannelTextOutcome::Uncertain)
+                    }
+                }
+            }
+        }
     }
 
     async fn send_dm(
