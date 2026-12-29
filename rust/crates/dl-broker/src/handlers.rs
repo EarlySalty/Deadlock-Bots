@@ -3009,6 +3009,15 @@ pub(crate) mod tests {
         use std::net::TcpStream;
         use std::time::Duration;
 
+        if std::env::var("DL_LIVE_ACTION").as_deref()
+            != Ok("coaching_nudge_live_ueber_privaten_launcher")
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT RUN: coaching_nudge_live_ueber_privaten_launcher ruft den laufenden Broker auf; Freigabe mit DL_LIVE_ACTION=coaching_nudge_live_ueber_privaten_launcher"
+            );
+            return;
+        }
         dl_core::token_snapshot::load(std::path::Path::new(
             "/home/nathanael/.config/deadlock-bots/bot.toml",
         ))
