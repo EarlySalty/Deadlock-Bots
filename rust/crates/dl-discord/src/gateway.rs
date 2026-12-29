@@ -1026,7 +1026,7 @@ pub async fn build_loopback_gateway(
     adapter: Arc<DiscordAdapter>,
     router: Arc<InteractionRouter>,
     pool: sqlx::PgPool,
-) -> serenity::Result<serenity::Client> {
+) -> Result<serenity::Client, Box<serenity::Error>> {
     assert!(addr.ip().is_loopback());
     let http = serenity::http::HttpBuilder::new("fixture-only-not-a-token")
         .proxy(format!("http://{addr}"))
