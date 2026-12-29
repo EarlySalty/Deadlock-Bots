@@ -30,7 +30,7 @@ markiert). Es gibt drei Sorten, je nachdem was du spielen willst:
 | Einstiegs-Kanal | Wofür | Plätze (Standard) | Rang-Gate möglich |
 |---|---|---|---|
 | **Chill** | Locker zocken, Quatschen, gemischte Ränge | 8 | nein |
-| **Ranked / Comp** | Ranked-Runden, optional mit Rang-Gate | 6 | ja |
+| **Ranked / Comp** | Ranked-Runden | 6 | zurzeit nein (`RANK_GATE_ENABLED`, Standard und Stand: `false`, `rust/crates/dl-voice/src/tempvoice/mod.rs:16`) |
 | **Street Brawl** | Genau dieser Spielmodus | 4 (fest) | nein |
 
 **Alle Lanes landen in einer gemeinsamen Kategorie** — egal über welchen
@@ -57,11 +57,11 @@ starten mit 6 Plätzen.
 
 Das Einsortieren in offene Lanes hängt am Schalter
 `runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`). Standard
-ist aus (`rust/bin/dl-bot/src/main.rs:989`), Wirkung nach Neustart. Ist er an,
+ist aus (`rust/bin/dl-bot/src/main.rs:992`), Wirkung nach Neustart. Ist er an,
 setzt der Router dich in eine passende offene Lane, und du bekommst eine eigene,
 wenn keine passt, wenn du direkt aus einem anderen Sprachkanal kommst oder
 innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
-(`rust/crates/dl-voice/src/router.rs:1175` bis `1277`).
+(`rust/crates/dl-voice/src/router.rs:1183` bis `1311`).
 
 ## 3. Das Steuerungs-Panel
 
@@ -99,7 +99,7 @@ Knöpfe — welche genau, hängt vom Lane-Typ ab (Ranked hat mehr als Chill).
 
 | Knopf | Was er macht |
 |---|---|
-| 🔓 **Rang-Gate** | Macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (nur Owner). Ein Klick öffnet eine Erklärung mit zwei Auswahlfeldern — Mindestrang und Toleranz, vorbefüllt mit deinem Rang ±1,5 Ränge. Erst nach dem Bestätigen ist das Gate aktiv; ab dann sehen alle außerhalb des Fensters ein 🔒 an der Lane und können nicht mehr joinen. **Niemand wird entfernt** — das Gate wirkt nur auf neue Joins. Nochmal drücken schaltet es wieder aus. |
+| 🔓 **Rang-Gate** (zurzeit abgeschaltet) | Macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (nur Owner). Ein Klick öffnet eine Erklärung mit zwei Auswahlfeldern — Mindestrang und Toleranz, vorbefüllt mit deinem Rang ±1,5 Ränge. Erst nach dem Bestätigen ist das Gate aktiv; ab dann sehen alle außerhalb des Fensters ein 🔒 an der Lane und können nicht mehr joinen. **Niemand wird entfernt** — das Gate wirkt nur auf neue Joins. Nochmal drücken schaltet es wieder aus. |
 | 💾 **Preset speichern** | Merkt sich die aktuelle Lane-Konfiguration (siehe Abschnitt 5). |
 | 🗂 **Preset laden** | Stellt eine gespeicherte Konfiguration wieder her. |
 
