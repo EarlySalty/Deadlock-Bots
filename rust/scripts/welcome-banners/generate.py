@@ -7,116 +7,105 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parents[2] / "assets" / "welcome-banners"
 SIZE = (1100, 300)
-CENTER_Y = 249
-TEXT_X = 175
-TEXT_WIDTH = 720
-LOGO_X = 1105
-LOGO_WIDTH = 222
-LOGO_TINT = (0.84, 0.76, 0.62)
-FIELD_LIFT = (34, 24, 15)
-GOLD = [
-    (0, (250, 222, 160)),
-    (0.42, (222, 172, 92)),
-    (0.55, (168, 115, 48)),
-    (0.72, (218, 165, 84)),
-    (1, (132, 86, 32)),
-]
-BANNERS = {
-    "hero": ("DEUTSCHE DEADLOCK", "COMMUNITY"),
-    "router-hero": ("DEADLOCK", "ROUTER"),
-    "regelwerk-hero": ("COMMUNITY", "REGELWERK"),
-    "support-hero": ("SERVER", "UNTERSTÜTZEN"),
-    "faq-hero": ("SERVER", "FAQ"),
-    "divider-anleitung": ("", "ANLEITUNG"),
-    "divider-coaching": ("", "COACHING"),
-    "divider-lane-erstellen": ("LANE", "ERSTELLEN"),
-    "divider-lane-verwalten": ("LANE", "VERWALTEN"),
-    "divider-mitspieler-finden": ("MITSPIELER", "FINDEN"),
-    "rang-guide-hero": ("ACCOUNT", "VERKNÜPFEN"),
-    "rang-guide-schritt-1": ("SCHRITT 1", "STEAM ANMELDEN"),
-    "rang-guide-hilfe": ("HILFE", "WENN'S MAL HAKT"),
+LOGO_SIZE = 190
+LOGO_CENTER = (820, 130)
+LOGO_COLOR = (228, 204, 152)
+TITLE_WIDTH = 490
+TITLE_SIZE = 80
+LINE_GAP = 62
+STYLES = {
+    "geist": {"font": "Metamorphous-Regular.ttf", "top": (236, 255, 238), "bottom": (128, 214, 176), "shadow": (0, 18, 18), "glow": (60, 220, 160)},
+    "code": {"font": "Federo-Regular.ttf", "top": (252, 232, 184), "bottom": (204, 156, 86), "shadow": (0, 14, 12)},
+    "bar": {"font": "Federo-Regular.ttf", "top": (255, 230, 170), "bottom": (214, 152, 70), "shadow": (0, 12, 16), "dim": True},
+    "laden": {"font": "Cinzel.ttf", "top": (252, 226, 166), "bottom": (204, 142, 62), "shadow": (16, 7, 0)},
+    "ubahn": {"font": "Federo-Regular.ttf", "top": (250, 228, 176), "bottom": (206, 154, 82), "shadow": (0, 14, 10)},
 }
-
-
-def lift_field(image):
-    pixels = np.asarray(image, float).copy()
-    lift = np.array(FIELD_LIFT, float)
-    pixels[..., :3] = lift + pixels[..., :3] * (1 - lift / 255)
-    return Image.fromarray(pixels.round().astype("uint8"), "RGBA")
-
-
-def load_font(size, weight):
-    font = ImageFont.truetype(str(HERE / "Cinzel.ttf"), size)
-    font.set_variation_by_axes([weight])
-    return font
+BANNERS = {
+    "hero": ("code", "DEUTSCHE DEADLOCK", "COMMUNITY"),
+    "regelwerk-hero": ("code", "COMMUNITY", "REGELWERK"),
+    "support-hero": ("code", "SERVER", "UNTERSTÜTZEN"),
+    "rang-guide-hero": ("code", "ACCOUNT", "VERKNÜPFEN"),
+    "router-hero": ("geist", "DEADLOCK", "ROUTER"),
+    "divider-anleitung": ("geist", "SO GEHT'S", "ANLEITUNG"),
+    "divider-lane-erstellen": ("geist", "SPRACHKANAL", "ERSTELLEN"),
+    "divider-lane-verwalten": ("geist", "SPRACHKANAL", "VERWALTEN"),
+    "divider-mitspieler-finden": ("bar", "MITSPIELER", "FINDEN"),
+    "divider-coaching": ("laden", "DEADLOCK", "COACHING"),
+    "faq-hero": ("ubahn", "SERVER", "FAQ"),
+}
 
 
 def text_width(text, font, spacing):
     return sum(font.getlength(char) + spacing for char in text) - spacing
 
 
-def draw_spaced(draw, x, y, text, font, spacing):
+def fit_font(name, text, size, spacing):
+    font = ImageFont.truetype(str(HERE / "fonts" / name), size)
+    while text_width(text, font, spacing) > TITLE_WIDTH:
+        size -= 2
+        font = ImageFont.truetype(str(HERE / "fonts" / name), size)
+    return font
+
+
+def text_mask(x, y, text, font, spacing):
+    mask = Image.new("L", SIZE, 0)
+    draw = ImageDraw.Draw(mask)
     for char in text:
         draw.text((x, y), char, font=font, fill=255, anchor="ls")
         x += font.getlength(char) + spacing
+    return mask
 
 
-def gradient(width, height):
-    steps = np.linspace(0, 1, height)
-    stops = [stop for stop, _ in GOLD]
-    column = np.stack(
-        [np.interp(steps, stops, [rgb[c] for _, rgb in GOLD]) for c in range(3)], 1
-    )
-    return Image.fromarray(np.repeat(column[:, None, :], width, 1).astype("uint8"), "RGB")
+def overlay(image, color, mask):
+    layer = Image.new("RGBA", SIZE, color + (0,))
+    layer.putalpha(mask)
+    image.alpha_composite(layer)
 
 
-def emboss(base, mask):
-    left, top, right, bottom = mask.getbbox()
-    shadow = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    shadow.putalpha(mask.filter(ImageFilter.GaussianBlur(5)).point(lambda v: int(v * 0.95)))
-    base.alpha_composite(ImageChops.offset(shadow, 2, 5))
-    fill = Image.new("RGB", base.size)
-    fill.paste(gradient(right - left, bottom - top), (left, top))
-    soft = np.asarray(mask.filter(ImageFilter.GaussianBlur(1.6)), float) / 255
-    dy, dx = np.gradient(soft)
-    light = np.clip((dy * 0.8 + dx * 0.5) * 3.2, -0.55, 0.6)[..., None]
-    color = np.asarray(fill, float)
-    color = np.where(light > 0, color + (255 - color) * light, color * (1 + light))
-    letters = Image.fromarray(color.astype("uint8"), "RGB").convert("RGBA")
-    letters.putalpha(mask)
-    base.alpha_composite(letters)
+def add_text(image, mask, style):
+    if "glow" in style:
+        overlay(image, style["glow"], mask.filter(ImageFilter.GaussianBlur(14)).point(lambda v: int(v * 0.75)))
+    overlay(image, style["shadow"], ImageChops.offset(mask, 2, 5).filter(ImageFilter.GaussianBlur(4)))
+    _, top, _, bottom = mask.getbbox()
+    steps = np.clip((np.arange(SIZE[1]) - top) / max(1, bottom - top), 0, 1)[:, None]
+    column = np.array(style["top"]) * (1 - steps) + np.array(style["bottom"]) * steps
+    fill = Image.fromarray(np.repeat(column[:, None, :], SIZE[0], 1).astype("uint8"), "RGB").convert("RGBA")
+    fill.putalpha(mask)
+    image.alpha_composite(fill)
 
 
-def add_logo(image):
-    logo = Image.open(HERE / "logo.png").convert("RGBA")
-    logo = logo.resize((LOGO_WIDTH, round(LOGO_WIDTH * logo.height / logo.width)), Image.LANCZOS)
-    pixels = np.asarray(logo, float).copy()
-    pixels[..., :3] *= LOGO_TINT
-    logo = Image.fromarray(pixels.astype("uint8"), "RGBA")
-    image.alpha_composite(logo, (LOGO_X - LOGO_WIDTH // 2, CENTER_Y - logo.height // 2))
+def add_logo(image, style):
+    logo = Image.open(HERE / "logo.png").convert("RGBA").getchannel("A")
+    logo = logo.crop(logo.getbbox())
+    logo.thumbnail((LOGO_SIZE, LOGO_SIZE), Image.LANCZOS)
+    x, y = LOGO_CENTER
+    mask = Image.new("L", SIZE, 0)
+    mask.paste(logo, (x - logo.width // 2, y - logo.height // 2))
+    if style.get("dim"):
+        area = Image.new("L", SIZE, 0)
+        ImageDraw.Draw(area).ellipse((x - 95, y - 95, x + 95, y + 95), fill=185)
+        overlay(image, style["shadow"], area.filter(ImageFilter.GaussianBlur(42)))
+    overlay(image, style["shadow"], mask.filter(ImageFilter.GaussianBlur(9)).point(lambda v: min(255, int(v * 1.5))))
+    overlay(image, LOGO_COLOR, mask)
 
 
-def add_title(image, small, large):
-    size = 80
-    while text_width(large, load_font(size, 800), 3) > TEXT_WIDTH:
-        size -= 1
-    large_font, small_font = load_font(size, 800), load_font(33, 600)
-    cap = size * 0.7
-    offset = 57 if small else 0
-    top = CENTER_Y - (offset + cap) / 2
-    mask = Image.new("L", image.size, 0)
-    draw = ImageDraw.Draw(mask)
-    draw_spaced(draw, TEXT_X + 3, top + 23, small, small_font, 9)
-    draw_spaced(draw, TEXT_X, top + offset + cap, large, large_font, 3)
-    emboss(image, mask)
+def round_corners(image):
+    mask = Image.new("L", SIZE, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, SIZE[0] - 1, SIZE[1] - 1), 18, fill=255)
+    image.putalpha(mask)
 
 
 def render(name):
-    image = lift_field(Image.open(HERE / "base.png").convert("RGBA"))
-    add_logo(image)
-    add_title(image, *BANNERS[name])
-    visible = image.getchannel("A").point(lambda v: 255 * (v > 25)).getbbox()
-    image = image.crop(visible).resize(SIZE, Image.LANCZOS)
+    key, small, large = BANNERS[name]
+    style = STYLES[key]
+    image = Image.open(HERE / "plates" / f"{key}.png").convert("RGBA")
+    title = fit_font(style["font"], large, TITLE_SIZE, 3)
+    cap = -title.getbbox("H", anchor="ls")[1]
+    top = (SIZE[1] - cap - LINE_GAP) / 2
+    add_text(image, text_mask(62, round(top + 26), small, fit_font(style["font"], small, 36, 7), 7), style)
+    add_text(image, text_mask(58, round(top + LINE_GAP + cap), large, title, 3), style)
+    add_logo(image, style)
+    round_corners(image)
     image.save(OUT / f"{name}.png", optimize=True)
 
 

@@ -16,6 +16,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::runtime_config::PathKind;
+
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 pub const DISCORD_GUILD_INVITE_LIMIT: u16 = 1000;
 pub const TWITCH_INVITE_LINKS_RANGE: RangeInclusive<u16> = 0..=DISCORD_GUILD_INVITE_LIMIT;
@@ -440,7 +442,11 @@ impl Default for TwitchInvitesConfig {
 
 const RETIRED_KEYS: &[&[&str]] = &[
     &["runtime", "community", "lane_pairing"],
+    &["runtime", "bridges", "matcher_state_path"],
     &["runtime", "ai", "brain_retrieval_url"],
+    &["runtime", "ai", "brain_discord_build_publish_enabled"],
+    &["runtime", "ai", "brain_bin"],
+    &["runtime", "ai", "brain_open_test_mode"],
 ];
 
 pub(crate) fn strip_retired_keys(document: &mut toml_edit::DocumentMut) -> bool {
@@ -589,13 +595,16 @@ impl BotConfig {
         {
             return Err(invalid("Dienstports müssen positiv und verschieden sein"));
         }
-        let snapshot = self.storage.legacy_snapshot_path.to_string_lossy();
-        if snapshot.trim().is_empty()
-            || snapshot.chars().any(char::is_control)
-            || snapshot.contains("://")
-        {
+        let snapshot = &self.storage.legacy_snapshot_path;
+        if !PathKind::File.accepts(snapshot) || snapshot.to_string_lossy().contains("://") {
             return Err(invalid(
                 "storage.legacy_snapshot_path muss ein lokaler Dateipfad sein",
+            ));
+        }
+        let socket = &self.agent_access.socket_path;
+        if !socket.is_empty() && !PathKind::File.accepts(Path::new(socket)) {
+            return Err(invalid(
+                "agent_access.socket_path muss leer oder ein Dateipfad sein",
             ));
         }
         if !CONCIERGE_TIMEOUT_SECONDS_RANGE.contains(&self.concierge.timeout_seconds) {
@@ -787,6 +796,19 @@ mod tests {
         )
         .expect("retired key tolerated");
         assert_eq!(config.runtime.ai.brain_command_enabled, Some(false));
+        for retired in [
+            "brain_discord_build_publish_enabled = true",
+            "brain_discord_build_publish_enabled = false",
+            "brain_open_test_mode = true",
+            "brain_open_test_mode = false",
+            "brain_bin = '/usr/local/bin/brain'",
+        ] {
+            let config = BotConfig::parse(&format!(
+                "schema_version = 1\n[runtime.ai]\n{retired}\nbrain_command_enabled = false\n",
+            ))
+            .expect("retired key tolerated");
+            assert_eq!(config.runtime.ai.brain_command_enabled, Some(false));
+        }
         rejected("schema_version = 1\n[runtime.ai]\nbrain_retrieval_url_x = 'x'\n");
         rejected("schema_version = 1\n[runtime.community]\nlane_pairing_x = false\n");
         rejected("schema_version = 1\n[runtime.start]\nlane_pairing = false\n");
@@ -902,10 +924,16 @@ mod tests {
             "",
             "   ",
             "postgres://SYNTHETIC_SENSITIVE_VALUE@localhost/db",
+            "/srv/SYNTHETIC_SENSITIVE_VALUE/",
         ] {
             let text = format!("schema_version = 1\n[storage]\nlegacy_snapshot_path = '{value}'");
             let error = BotConfig::parse(&text).err().expect("invalid");
             assert!(!format!("{error:?} {error}").contains("SYNTHETIC_SENSITIVE_VALUE"));
+        }
+        for value in ["   ", "/run/agent/", "/"] {
+            rejected(&format!(
+                "schema_version = 1\n[agent_access]\nsocket_path = '{value}'"
+            ));
         }
         rejected("schema_version = 1\n[storage]\nlegacy_snapshot_path = \"bad\\u0000path\"");
         rejected("schema_version = 1\n[storage]\nlegacy_snaphot_path = 'data/db'");

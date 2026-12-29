@@ -362,8 +362,6 @@ pub(crate) mod test_brain {
             | DiscordConversation::Faq {
                 question, history, ..
             } => (question, history.as_slice()),
-            DiscordConversation::PublishBuild { question, .. } => (question, [].as_slice()),
-            DiscordConversation::BuildPublishStatus { .. } => return "build status".to_owned(),
             DiscordConversation::PassiveHelp { message, .. }
             | DiscordConversation::VoiceHint { message } => (message, [].as_slice()),
             DiscordConversation::InviteTurn { turn } => (&turn.message, [].as_slice()),
@@ -379,23 +377,6 @@ pub(crate) mod test_brain {
             .chain([question.as_str()])
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn joined_build_publication_question_has_no_context() {
-        let question =
-            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-        let task = DiscordConversation::PublishBuild {
-            deadline: tokio::time::Instant::now(),
-            question: question.into(),
-            origin: dl_brain::DiscordBuildPublishOrigin {
-                message_id: 1,
-                channel_id: 2,
-                user_id: 3,
-                mode: Default::default(),
-            },
-        };
-        assert_eq!(joined_question(&task), question);
     }
 
     #[async_trait]
@@ -448,9 +429,6 @@ pub(crate) mod test_brain {
             request: &DiscordConversationRequest,
         ) -> Result<ConversationReply, BrainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if request.message.is_some() {
-                dl_brain::mark_identified_request_sent();
-            }
             let body = serde_json::json!({ "question": joined_question(&request.task) });
             self.bodies
                 .lock()

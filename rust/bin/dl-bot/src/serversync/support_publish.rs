@@ -14,6 +14,7 @@ pub const SUPPORT_HERO_FILENAME: &str = "support-hero.png";
 pub const SUPPORT_PAYLOAD_FORMAT: &str = "4";
 pub const SUPPORT_PAYLOAD_FORMAT_KEY: &str = "support_v2_payload_format";
 pub const SUPPORT_PAYLOAD_HASH_KEY: &str = "support_v2_payload_hash";
+pub const SUPPORT_TEXT_HASH_KEY: &str = "support_v2_text_hash";
 pub const SUPPORT_MESSAGE_ID_PREFIX: &str = "support_v2_message_id_";
 pub const SUPPORT_FUNDING_LIVE_KEY: &str = "support_v3_funding_live";
 pub const SUPPORT_PANEL_OPTIONS_KEY: &str = "support_v3_panel_options";
@@ -210,6 +211,8 @@ pub struct SupportPublishOutput {
     pub stored_payload_format: Option<String>,
     pub payload_hash: String,
     pub stored_payload_hash: Option<String>,
+    pub text_hash: String,
+    pub stored_text_hash: Option<String>,
     pub funding: SupportFunding,
     pub funding_template: String,
     pub warnings: Vec<String>,
@@ -415,6 +418,7 @@ pub struct SupportStoredState<'a> {
     pub message_ids: &'a [u64],
     pub payload_format: Option<&'a str>,
     pub payload_hash: Option<&'a str>,
+    pub text_hash: Option<&'a str>,
 }
 
 pub struct SupportSnapshot {
@@ -489,6 +493,7 @@ pub fn build_support_output_from(
     }
 
     let payload_hash = support_payload_hash(&messages)?;
+    let text_hash = support_text_hash(&messages)?;
     let hash_matches = stored.payload_hash == Some(payload_hash.as_str());
     if dry_run {
         for message in &mut messages {
@@ -505,6 +510,8 @@ pub fn build_support_output_from(
         stored_payload_format: stored.payload_format.map(str::to_string),
         payload_hash,
         stored_payload_hash: stored.payload_hash.map(str::to_string),
+        text_hash,
+        stored_text_hash: stored.text_hash.map(str::to_string),
         funding,
         funding_template: snapshot.config.texts.funding.clone(),
         warnings,
@@ -521,12 +528,16 @@ pub fn changed_messages<'a>(
     next: &'a SupportPublishOutput,
     message_ids: &[u64],
 ) -> Vec<(u64, &'a SupportMessageOutput)> {
+    let banner_changed = !support_payload_is_unchanged(current);
     current
         .messages
         .iter()
         .zip(&next.messages)
         .zip(message_ids)
-        .filter(|((left, right), _)| left.payload != right.payload)
+        .filter(|((left, right), _)| {
+            left.payload != right.payload
+                || (banner_changed && !right.payload.attachments.is_empty())
+        })
         .map(|((_, right), message_id)| (*message_id, right))
         .collect()
 }
@@ -563,6 +574,11 @@ pub fn replace_funding_text(components: &mut [Value], content: &str) -> bool {
             .and_then(Value::as_array_mut)
             .is_some_and(|children| replace_funding_text(children, content))
     })
+}
+
+pub fn support_text_is_unchanged(output: &SupportPublishOutput) -> bool {
+    output.stored_text_hash.as_deref() == Some(output.text_hash.as_str())
+        || support_payload_is_unchanged(output)
 }
 
 fn funding_block(template: &str, funding: SupportFunding) -> SupportBlock<'_> {
@@ -650,7 +666,19 @@ fn support_payload_hash(messages: &[SupportMessageOutput]) -> Result<String, Str
             }
         })
         .collect::<Vec<_>>();
-    let raw = serde_json::to_vec(&payloads)
+    json_hash(&payloads)
+}
+
+fn support_text_hash(messages: &[SupportMessageOutput]) -> Result<String, String> {
+    let payloads = messages
+        .iter()
+        .map(|message| &message.payload)
+        .collect::<Vec<_>>();
+    json_hash(&payloads)
+}
+
+fn json_hash(value: &impl Serialize) -> Result<String, String> {
+    let raw = serde_json::to_vec(value)
         .map_err(|err| format!("Support-Payload konnte nicht serialisiert werden: {err}"))?;
     Ok(format!("{:x}", Sha256::digest(raw)))
 }
@@ -1387,6 +1415,7 @@ mod tests {
             message_ids: ids,
             payload_format: Some(SUPPORT_PAYLOAD_FORMAT),
             payload_hash: hash,
+            text_hash: None,
         }
     }
 
