@@ -846,9 +846,17 @@ mod tests {
     }
 
     #[cfg(feature = "testing")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Deferred {
+        No,
+        IntentRead,
+        PrivacyRead,
+    }
+
+    #[cfg(feature = "testing")]
     async fn late_read(
         refused_first: bool,
-        failed_read_first: bool,
+        deferred: Deferred,
         erase_first: bool,
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let (db, store) = mk().await?;
@@ -857,23 +865,34 @@ mod tests {
         if refused_first {
             dl_central_db::testing::block_member(db.pool(), 1, false).await?;
         }
-        store.record_intent(1, "vvvvvvvv".into(), now).await?;
+        let first_name = if deferred == Deferred::PrivacyRead {
+            "beispiel"
+        } else {
+            "vvvvvvvv"
+        };
+        store.record_intent(1, first_name.into(), now).await?;
         store
             .record_intent(42, "wwwwwwww".into(), now + 1800)
             .await?;
         let mut watch = polled_at(now + 3500);
-        if failed_read_first {
+        let broken = match deferred {
+            Deferred::No => None,
+            Deferred::IntentRead => Some(("bot", "streamer_link_intents")),
+            Deferred::PrivacyRead => Some(("core", "user_privacy")),
+        };
+        if let Some((schema, table)) = broken {
             sql(
                 db.pool(),
-                "ALTER TABLE bot.streamer_link_intents RENAME TO away",
+                &format!("ALTER TABLE {schema}.{table} RENAME TO away"),
             )
             .await?;
             run_watch(&store, &client, "beispiel", &mut watch, now + 3580).await;
             sql(
                 db.pool(),
-                "ALTER TABLE bot.away RENAME TO streamer_link_intents",
+                &format!("ALTER TABLE {schema}.away RENAME TO {table}"),
             )
             .await?;
+            link_new_streamers(&store, &client, Vec::new(), &mut watch, now + 3650).await;
         }
         store.expire_old(now + 3700).await;
         if erase_first {
@@ -892,7 +911,10 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn block_that_ended_before_the_retry_still_counts(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(late_read(true, true, false).await?, Vec::<String>::new());
+        assert_eq!(
+            late_read(true, Deferred::IntentRead, false).await?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -901,7 +923,10 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn intent_that_expired_before_the_retry_still_counts(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(late_read(false, true, false).await?, Vec::<String>::new());
+        assert_eq!(
+            late_read(false, Deferred::IntentRead, false).await?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -910,7 +935,10 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn block_that_ended_between_connect_and_poll_still_counts(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(late_read(true, false, false).await?, Vec::<String>::new());
+        assert_eq!(
+            late_read(true, Deferred::No, false).await?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -919,7 +947,22 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn intent_that_expired_between_connect_and_poll_still_counts(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(late_read(false, false, false).await?, Vec::<String>::new());
+        assert_eq!(
+            late_read(false, Deferred::No, false).await?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn login_deferred_by_the_privacy_check_keeps_its_window(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            late_read(false, Deferred::PrivacyRead, false).await?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -928,7 +971,10 @@ mod tests {
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn erased_expired_intent_still_blocks_time_only_linking(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(late_read(false, true, true).await?, Vec::<String>::new());
+        assert_eq!(
+            late_read(false, Deferred::IntentRead, true).await?,
+            Vec::<String>::new()
+        );
         Ok(())
     }
 
@@ -1035,7 +1081,7 @@ mod tests {
     #[cfg(feature = "testing")]
     #[tokio::test]
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
-    async fn marker_is_only_raised_by_deleted_pending_intents(
+    async fn marker_is_only_raised_by_deleted_unlinked_intents(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (db, store) = mk().await?;
         let now = 1_000_000_000;
