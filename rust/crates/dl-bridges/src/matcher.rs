@@ -23,7 +23,7 @@ use crate::card_action::{
     MSG_UNAUTHORIZED,
 };
 pub use crate::matcher_store::{
-    Bucket, Change, Claim, LinkState, LinkStore, PgLinkStore, StoreError,
+    Bucket, Change, Claim, LinkState, LinkStore, MemberPrivacy, PgLinkStore, StoreError,
 };
 use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
 
@@ -828,10 +828,23 @@ impl Matcher {
     ) -> (bool, bool) {
         match self
             .client
-            .link_discord_profile_checked(login, member.user_id, member.display())
+            .link_discord_profile_checked(
+                self.store.as_ref(),
+                login,
+                member.user_id,
+                member.display(),
+            )
             .await
         {
             DiscordProfileLinkOutcome::Done => {}
+            DiscordProfileLinkOutcome::OptedOut
+            | DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => {
+                tracing::warn!(
+                    login,
+                    "Matcher: Auto-Link wegen Datenschutz nicht ausgeführt"
+                );
+                return (false, true);
+            }
             outcome => {
                 tracing::error!(
                     ?outcome,
@@ -853,7 +866,9 @@ impl Matcher {
                         member.user_id
                     ),
                     DiscordProfileLinkOutcome::Unknown { .. }
-                    | DiscordProfileLinkOutcome::Done => format!(
+                    | DiscordProfileLinkOutcome::Done
+                    | DiscordProfileLinkOutcome::OptedOut
+                    | DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => format!(
                         "Auto-Link für **{login}** → <@{}>: Ausgang unbekannt (Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet). Bitte im Dashboard prüfen.",
                         member.user_id
                     ),
@@ -1077,9 +1092,16 @@ impl Matcher {
 
         match self
             .client
-            .link_discord_profile_checked(&login, user_id, &display_name)
+            .link_discord_profile_checked(self.store.as_ref(), &login, user_id, &display_name)
             .await
         {
+            DiscordProfileLinkOutcome::OptedOut => {
+                return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT);
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, "Matcher: Privacy-Stand nicht lesbar");
+                return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
+            }
             DiscordProfileLinkOutcome::Done => {}
             DiscordProfileLinkOutcome::NotFound => {
                 tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Streamer im Twitch-Bot nicht gefunden");
@@ -1283,9 +1305,16 @@ impl Matcher {
 
         match self
             .client
-            .link_discord_profile_checked(login, user_id, &display)
+            .link_discord_profile_checked(self.store.as_ref(), login, user_id, &display)
             .await
         {
+            DiscordProfileLinkOutcome::OptedOut => {
+                return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT);
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, "Matcher: Privacy-Stand nicht lesbar");
+                return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
+            }
             DiscordProfileLinkOutcome::Done => {}
             DiscordProfileLinkOutcome::NotFound => {
                 tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Manueller Link nicht gefunden");

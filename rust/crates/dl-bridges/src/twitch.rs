@@ -27,6 +27,7 @@ use crate::card_action::{
     ActionClaim, ActionGuardState, CardEditor, TwitchWriteHttpResult, MSG_CARD_UPDATE_FAILED,
     MSG_NOT_CONFIGURED, MSG_UNAUTHORIZED,
 };
+use crate::matcher_store::MemberPrivacy;
 
 pub const TWITCH_INTERNAL_API_BASE_PATH: &str = "/internal/twitch/v1";
 pub const TRACKING_PREFIX: &str = dl_discord::TWITCH_LIVE_TRACKING_PREFIX;
@@ -77,6 +78,8 @@ pub enum DiscordProfileLinkOutcome {
     Unauthorized,
     Rejected { status: u16, detail: String },
     Unknown { detail: String },
+    OptedOut,
+    PrivacyUnavailable { detail: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -265,32 +268,24 @@ impl TwitchApiClient {
         Ok(entries.iter().filter(|e| e.is_object()).cloned().collect())
     }
 
-    pub async fn link_discord_profile(
+    pub async fn link_discord_profile_checked<P: MemberPrivacy + ?Sized>(
         &self,
-        login: &str,
-        discord_user_id: u64,
-        discord_display_name: &str,
-    ) -> Result<Value, TwitchBridgeError> {
-        let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
-        self.request(
-            reqwest::Method::POST,
-            &path,
-            Some(&json!({
-                "discord_user_id": discord_user_id.to_string(),
-                "discord_display_name": discord_display_name,
-                "mark_member": true,
-            })),
-            None,
-        )
-        .await
-    }
-
-    pub async fn link_discord_profile_checked(
-        &self,
+        privacy: &P,
         login: &str,
         discord_user_id: u64,
         discord_display_name: &str,
     ) -> DiscordProfileLinkOutcome {
+        match privacy.hidden_members(&[discord_user_id]).await {
+            Ok(hidden) if hidden.contains(&discord_user_id) => {
+                return DiscordProfileLinkOutcome::OptedOut;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return DiscordProfileLinkOutcome::PrivacyUnavailable {
+                    detail: err.to_string(),
+                };
+            }
+        }
         let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
         let payload = json!({
             "discord_user_id": discord_user_id.to_string(),

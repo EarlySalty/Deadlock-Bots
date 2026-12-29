@@ -9,10 +9,12 @@
 
 use std::collections::HashSet;
 use std::num::TryFromIntError;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dl_central_db::lock_user_privacy_and_is_opted_out;
 use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
@@ -20,7 +22,7 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 
 use crate::matcher::{norm_key, similarity};
-use crate::twitch::TwitchApiClient;
+use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
 
 /// Website, auf der der Streamer seinen Twitch-Account verbindet.
 pub const STREAMER_ONBOARDING_URL: &str =
@@ -60,11 +62,25 @@ pub struct StreamerIntent {
 #[derive(Clone)]
 pub struct StreamerIntents {
     pool: PgPool,
+    unattributable_until: Arc<AtomicI64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentRecord {
+    Recorded,
+    OptedOut,
 }
 
 impl StreamerIntents {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            unattributable_until: Arc::default(),
+        }
+    }
+
+    fn time_only_allowed(&self, now: i64) -> bool {
+        now > self.unattributable_until.load(Ordering::SeqCst)
     }
 
     /// Prüft, dass die zentrale Migration die Tabelle bereitgestellt hat.
@@ -89,10 +105,29 @@ impl StreamerIntents {
         discord_id: u64,
         discord_name: String,
         now: i64,
-    ) -> Result<(), StreamerIntentError> {
+    ) -> Result<IntentRecord, StreamerIntentError> {
+        let outcome = self.store_intent(discord_id, discord_name, now).await;
+        if !matches!(outcome, Ok(IntentRecord::Recorded)) {
+            self.unattributable_until
+                .fetch_max(now.saturating_add(INTENT_TTL_SECS), Ordering::SeqCst);
+        }
+        outcome
+    }
+
+    async fn store_intent(
+        &self,
+        discord_id: u64,
+        discord_name: String,
+        now: i64,
+    ) -> Result<IntentRecord, StreamerIntentError> {
         let discord_id = discord_id_to_i64(discord_id)?;
         let created_at = utc_from_unix_seconds(now)?;
         let expires_at = expires_at_from(now)?;
+
+        let mut tx = self.pool.begin().await?;
+        if lock_user_privacy_and_is_opted_out(&mut tx, discord_id).await? {
+            return Ok(IntentRecord::OptedOut);
+        }
 
         sqlx::query!(
             r#"
@@ -111,10 +146,11 @@ impl StreamerIntents {
             created_at,
             expires_at,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
-        Ok(())
+        Ok(IntentRecord::Recorded)
     }
 
     /// Noch offene Absichten im Fenster (jüngste zuerst — wer gerade `/streamer`
@@ -220,22 +256,38 @@ impl InteractionHandler for StreamerHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         if interaction.command == "streamer" {
             let now = chrono::Utc::now().timestamp();
-            if let Err(err) = self
+            let recorded = self
                 .intents
                 .record_intent(interaction.user_id, interaction.author_name.clone(), now)
                 .await
-            {
-                tracing::warn!(%err, "Streamer-Intent konnte nicht gespeichert werden");
-            }
-            return BridgeReply::ephemeral_text(format!(
-                "🎥 **Streamer-Partner werden**\n\n\
-                 Verbinde deinen Twitch-Account hier:\n{STREAMER_ONBOARDING_URL}\n\n\
-                 Sobald du dich in der nächsten **Stunde** dort verbindest, verknüpfen wir \
-                 deinen Discord- und Twitch-Account **automatisch** — du musst nichts weiter tun."
-            ));
+                .inspect_err(
+                    |err| tracing::warn!(%err, "Streamer-Intent konnte nicht gespeichert werden"),
+                );
+            return BridgeReply::ephemeral_text(streamer_reply(recorded.ok()));
         }
         BridgeReply::ephemeral_text("Unbekannte Aktion.")
     }
+}
+
+fn streamer_reply(recorded: Option<IntentRecord>) -> String {
+    let follow_up = match recorded {
+        Some(IntentRecord::Recorded) => {
+            "Sobald du dich in der nächsten **Stunde** dort verbindest, verknüpfen wir \
+             deinen Discord- und Twitch-Account **automatisch**, du musst nichts weiter tun."
+        }
+        Some(IntentRecord::OptedOut) => {
+            "Bei dir ist der Datenschutz-Opt-out aktiv, deshalb verknüpfen wir deinen \
+             Discord- und Twitch-Account **nicht** automatisch."
+        }
+        None => {
+            "Wir konnten deine Anfrage gerade nicht speichern, deshalb verknüpfen wir nicht \
+             automatisch. Versuch `/streamer` später noch einmal."
+        }
+    };
+    format!(
+        "🎥 **Streamer-Partner werden**\n\n\
+         Verbinde deinen Twitch-Account hier:\n{STREAMER_ONBOARDING_URL}\n\n{follow_up}"
+    )
 }
 
 /// Registriert die `/streamer`-Slash-Command.
@@ -260,7 +312,12 @@ pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
 /// es keinen Namens-Treffer über der Schwelle, greift die reine Zeit-Korrelation
 /// nur, wenn GENAU eine Absicht offen ist — bei mehreren wäre eine Zuordnung zu
 /// unsicher (→ `None`, der 6-h-Matcher übernimmt später per Namensabgleich).
-pub fn correlate(login: &str, pending: &[StreamerIntent], fuzzy_floor: f64) -> Option<u64> {
+pub fn correlate(
+    login: &str,
+    pending: &[StreamerIntent],
+    fuzzy_floor: f64,
+    time_only_allowed: bool,
+) -> Option<u64> {
     let login_key = norm_key(login);
     let best = pending
         .iter()
@@ -275,7 +332,7 @@ pub fn correlate(login: &str, pending: &[StreamerIntent], fuzzy_floor: f64) -> O
     if let Some((discord_id, _)) = best {
         return Some(discord_id);
     }
-    if pending.len() == 1 {
+    if time_only_allowed && pending.len() == 1 {
         return Some(pending[0].discord_id);
     }
     None
@@ -317,38 +374,7 @@ pub fn spawn_watcher(
                         seen.extend(logins);
                         baselined = true;
                     } else {
-                        let mut pending = intents.pending_intents(now).await;
-                        for login in logins {
-                            if !seen.insert(login.clone()) {
-                                continue; // schon bekannt
-                            }
-                            if pending.is_empty() {
-                                continue;
-                            }
-                            let Some(discord_id) = correlate(&login, &pending, FUZZY_FLOOR) else {
-                                continue;
-                            };
-                            let name = pending
-                                .iter()
-                                .find(|i| i.discord_id == discord_id)
-                                .map(|i| i.discord_name.clone())
-                                .unwrap_or_default();
-                            match client.link_discord_profile(&login, discord_id, &name).await {
-                                Ok(_) => {
-                                    intents.mark_linked(discord_id, &login).await;
-                                    pending.retain(|i| i.discord_id != discord_id);
-                                    tracing::info!(
-                                        login = %login,
-                                        discord_id,
-                                        "Streamer-Absicht automatisch verknüpft"
-                                    );
-                                }
-                                Err(err) => tracing::warn!(
-                                    %err, login = %login,
-                                    "Streamer-Verknüpfung fehlgeschlagen"
-                                ),
-                            }
-                        }
+                        link_new_streamers(&intents, &client, logins, &mut seen, now).await;
                     }
                 }
                 Err(err) => {
@@ -358,6 +384,55 @@ pub fn spawn_watcher(
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     })
+}
+
+async fn link_new_streamers(
+    intents: &StreamerIntents,
+    client: &TwitchApiClient,
+    logins: Vec<String>,
+    seen: &mut HashSet<String>,
+    now: i64,
+) {
+    let mut pending = intents.pending_intents(now).await;
+    for login in logins {
+        if !seen.insert(login.clone()) {
+            continue; // schon bekannt
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        let Some(discord_id) = correlate(
+            &login,
+            &pending,
+            FUZZY_FLOOR,
+            intents.time_only_allowed(now),
+        ) else {
+            continue;
+        };
+        let name = pending
+            .iter()
+            .find(|i| i.discord_id == discord_id)
+            .map(|i| i.discord_name.clone())
+            .unwrap_or_default();
+        match client
+            .link_discord_profile_checked(&intents.pool, &login, discord_id, &name)
+            .await
+        {
+            DiscordProfileLinkOutcome::Done => {
+                intents.mark_linked(discord_id, &login).await;
+                pending.retain(|i| i.discord_id != discord_id);
+                tracing::info!(
+                    login = %login,
+                    discord_id,
+                    "Streamer-Absicht automatisch verknüpft"
+                );
+            }
+            outcome => tracing::warn!(
+                ?outcome, login = %login,
+                "Streamer-Verknüpfung fehlgeschlagen"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +569,138 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "testing")]
+    type Posted = Arc<std::sync::Mutex<Vec<String>>>;
+
+    #[cfg(feature = "testing")]
+    async fn twitch_mock() -> Result<(Arc<TwitchApiClient>, Posted), Box<dyn std::error::Error>> {
+        let posted = Posted::default();
+        let sink = posted.clone();
+        let app = axum::Router::new().route(
+            "/internal/twitch/v1/streamers/{login}/discord-profile",
+            axum::routing::post(move |body: axum::Json<Value>| {
+                let sink = sink.clone();
+                async move {
+                    if let Ok(mut sent) = sink.lock() {
+                        let id = body.0["discord_user_id"].as_str().unwrap_or_default();
+                        sent.push(id.to_string());
+                    }
+                    axum::Json(json!({ "ok": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client =
+            TwitchApiClient::new(format!("http://{address}"), "tok", Duration::from_secs(5));
+        Ok((client, posted))
+    }
+
+    #[cfg(feature = "testing")]
+    fn sent(posted: &Posted) -> Vec<String> {
+        posted.lock().map(|sent| sent.clone()).unwrap_or_default()
+    }
+
+    #[cfg(feature = "testing")]
+    async fn run_step(store: &StreamerIntents, client: &TwitchApiClient, login: &str, now: i64) {
+        link_new_streamers(
+            store,
+            client,
+            vec![login.to_string()],
+            &mut HashSet::new(),
+            now,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn watcher_links_nothing_for_an_opted_out_intent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "beispiel".into(), now).await?;
+        dl_central_db::testing::block_member(db.pool(), 42, false).await?;
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn opted_out_member_stores_no_intent_and_nobody_else_gets_the_login_by_time(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(1, "wwwwwwww".into(), now).await?;
+        dl_central_db::testing::block_member(db.pool(), 42, false).await?;
+        assert_eq!(
+            store.record_intent(42, "vvvvvvvv".into(), now).await?,
+            IntentRecord::OptedOut
+        );
+        assert_eq!(store.pending_intents(now).await.len(), 1);
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn chosen_opted_out_intent_does_not_fall_through_to_another(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(1, "wwwwwwww".into(), now).await?;
+        store.record_intent(42, "beispiel".into(), now).await?;
+        dl_central_db::testing::block_member(db.pool(), 42, true).await?;
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        assert_eq!(store.pending_intents(now).await.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn failed_privacy_read_stores_and_links_nothing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "beispiel".into(), now).await?;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_away")
+            .execute(db.pool())
+            .await?;
+        assert!(store.record_intent(7, "zweite".into(), now).await.is_err());
+        assert_eq!(store.pending_intents(now).await.len(), 1);
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn watcher_links_a_visible_intent() -> Result<(), Box<dyn std::error::Error>> {
+        let (_db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "beispiel".into(), now).await?;
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), vec!["42".to_string()]);
+        assert!(store.pending_intents(now).await.is_empty());
+        Ok(())
+    }
+
     fn intent(id: u64, name: &str) -> StreamerIntent {
         StreamerIntent {
             discord_id: id,
@@ -506,24 +713,24 @@ mod tests {
     fn correlate_einzelne_absicht_greift_per_zeit() {
         // Kein Namens-Bezug, aber genau eine offene Absicht → Zeit-Korrelation.
         let pending = vec![intent(1, "wwwwwwww")];
-        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR), Some(1));
+        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR, true), Some(1));
     }
 
     #[test]
     fn correlate_mehrere_disambiguiert_per_name() {
         let pending = vec![intent(1, "wwwwwwww"), intent(2, "dragskope")];
-        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR), Some(2));
+        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR, true), Some(2));
     }
 
     #[test]
     fn correlate_mehrere_ohne_namenstreffer_ist_none() {
         let pending = vec![intent(1, "wwwwwwww"), intent(2, "vvvvvvvv")];
-        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR), None);
+        assert_eq!(correlate("dragskope", &pending, FUZZY_FLOOR, true), None);
     }
 
     #[test]
     fn correlate_ohne_absicht_ist_none() {
-        assert_eq!(correlate("dragskope", &[], FUZZY_FLOOR), None);
+        assert_eq!(correlate("dragskope", &[], FUZZY_FLOOR, true), None);
     }
 
     #[test]
