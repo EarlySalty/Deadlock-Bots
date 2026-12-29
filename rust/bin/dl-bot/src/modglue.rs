@@ -4163,13 +4163,18 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
         coaches
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        text: String,
+    ) -> Result<dl_community::coaching::CoachingDmOutcome, String> {
+        use dl_community::coaching::CoachingDmOutcome;
         if !self.recipients.dm_allowed(user_id) {
             tracing::warn!(
                 user_id,
                 "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
             );
-            return Ok(false);
+            return Ok(CoachingDmOutcome::Blocked);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
@@ -4178,10 +4183,15 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
             .deliver_dm(user_id, DmIntent::Proactive("coaching_notification"), &body)
             .await
         {
-            Ok(_) => Ok(true),
-            Err(DmError::OptedOut) => Ok(false),
-            Err(err) if err.to_string().contains("50007") => Ok(false),
-            Err(err) => Err(err.to_string()),
+            Ok(_) => Ok(CoachingDmOutcome::Sent),
+            Err(DmError::OptedOut) => Ok(CoachingDmOutcome::Blocked),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => {
+                Ok(CoachingDmOutcome::Blocked)
+            }
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => Ok(CoachingDmOutcome::Uncertain(err.to_string())),
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 }
@@ -4201,6 +4211,15 @@ fn is_channel_not_found(err: &serenity::Error) -> bool {
         err,
         serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
             if response.status_code.as_u16() == 404 || response.error.code == 10003
+    )
+}
+
+fn is_member_or_role_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404
+                || matches!(response.error.code, 10007 | 10011)
     )
 }
 
@@ -4546,17 +4565,19 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
-        let sent =
+    ) -> Result<dl_voice::nudge::NudgeDmOutcome, String> {
+        let outcome =
             dl_voice::nudge::NudgePort::send_dm(&self.inner, user_id, embeds, components).await?;
-        record_concierge_system_dm(
-            &self.concierge_store,
-            self.concierge_guild_id,
-            user_id,
-            dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
-        )
-        .await;
-        Ok(sent)
+        if matches!(outcome, dl_voice::nudge::NudgeDmOutcome::Sent { .. }) {
+            record_concierge_system_dm(
+                &self.concierge_store,
+                self.concierge_guild_id,
+                user_id,
+                dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
+            )
+            .await;
+        }
+        Ok(outcome)
     }
 
     async fn send_log(&self, text: String) {
@@ -5154,8 +5175,14 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(err) if err.to_string().contains("50007") => Ok(()),
-            Err(err) => Err(err.to_string()),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => Ok(()),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(%err, user_id, "Feedback-DM-Zustellung unklar");
+                    Ok(())
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 
@@ -5202,19 +5229,26 @@ fn reaction_role_port_err(err: serenity::Error) -> dl_community::reaction_roles:
     dl_community::reaction_roles::PortErr::Discord(err.to_string())
 }
 
-fn reaction_role_dm_err(err: serenity::Error) -> dl_community::reaction_roles::DmErr {
-    let permanent = matches!(
-        &err,
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
-            if resp.status_code.as_u16() == 403
-                || resp.status_code.as_u16() == 404
-                || matches!(resp.error.code, 50007 | 10013)
-    );
+fn reaction_role_dm_err(err: DmError) -> dl_community::reaction_roles::DmErr {
+    let kind = err.failure_kind();
     let text = err.to_string();
-    if permanent {
-        dl_community::reaction_roles::DmErr::Permanent(text)
-    } else {
-        dl_community::reaction_roles::DmErr::Transient(text)
+    match (kind, err) {
+        (DmFailureKind::Unclear, _) => dl_community::reaction_roles::DmErr::Uncertain(text),
+        (DmFailureKind::NotSent, DmError::Discord { source, .. }) => {
+            let permanent = matches!(
+                source.as_ref(),
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
+                    if resp.status_code.as_u16() == 403
+                        || resp.status_code.as_u16() == 404
+                        || matches!(resp.error.code, 50007 | 10013)
+            );
+            if permanent {
+                dl_community::reaction_roles::DmErr::Permanent(text)
+            } else {
+                dl_community::reaction_roles::DmErr::Transient(text)
+            }
+        }
+        (DmFailureKind::NotSent, _) => dl_community::reaction_roles::DmErr::Permanent(text),
     }
 }
 
@@ -5265,7 +5299,8 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         user_id: u64,
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.remove_member_role(
                     GuildId::new(guild_id),
@@ -5275,7 +5310,11 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
                 )
             })
             .await
-            .map_err(reaction_role_port_err)
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_member_or_role_not_found(&err) => Ok(()),
+            Err(err) => Err(reaction_role_port_err(err)),
+        }
     }
 
     async fn send_dm(
@@ -5291,10 +5330,7 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(DmError::Discord { source, .. }) => Err(reaction_role_dm_err(*source)),
-            Err(err) => Err(dl_community::reaction_roles::DmErr::Permanent(
-                err.to_string(),
-            )),
+            Err(err) => Err(reaction_role_dm_err(err)),
         }
     }
 
@@ -5699,17 +5735,23 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
             .unwrap_or(false)
     }
 
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 
-    async fn post_text(&self, channel_id: u64, content: &str) {
+    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -6027,19 +6069,30 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        if let Err(err) = self.adapter.send_raw_public(channel_id, &body).await {
+            tracing::warn!(%err, channel_id, "Coaching: Kanaltext konnte nicht gesendet werden");
+        }
     }
 
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
         if !self.recipients.dm_allowed(user_id) {
-            return false;
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        self.adapter
-            .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
-            .await
-            .is_ok()
+        let outcome = crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
+                .await,
+        );
+        if let Err(err) = &outcome {
+            tracing::warn!(%err, user_id, "Coaching: DM konnte nicht zugestellt werden");
+        }
+        outcome
     }
 
     async fn add_role(
@@ -12870,5 +12923,657 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    struct StagedDmSimulator {
+        addr: std::net::SocketAddr,
+        open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl StagedDmSimulator {
+        async fn start(open_fail_first_for: &[u64], send_fail_first_for: &[u64]) -> Self {
+            use axum::{http::StatusCode, routing::any, Json, Router};
+
+            let open_fail: Arc<HashSet<u64>> =
+                Arc::new(open_fail_first_for.iter().copied().collect());
+            let send_fail: Arc<HashSet<u64>> =
+                Arc::new(send_fail_first_for.iter().copied().collect());
+            let open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+            let open_calls_srv = open_calls.clone();
+            let send_calls_srv = send_calls.clone();
+            let open_fail_srv = open_fail.clone();
+            let send_fail_srv = send_fail.clone();
+
+            let app = Router::new().fallback(any(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      body: axum::body::Bytes| {
+                    let open_calls = open_calls_srv.clone();
+                    let send_calls = send_calls_srv.clone();
+                    let open_fail = open_fail_srv.clone();
+                    let send_fail = send_fail_srv.clone();
+                    async move {
+                        let path = uri.path().trim_start_matches("/api/v10").to_string();
+                        if method == axum::http::Method::POST && path == "/users/@me/channels" {
+                            let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let user_id = parsed
+                                .as_object()
+                                .and_then(|map| map.values().next())
+                                .and_then(Value::as_str)
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let attempt = {
+                                let mut counts = open_calls.lock().expect("open_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if open_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            let channel_id = user_id * 10;
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": channel_id.to_string(),
+                                    "type": 1,
+                                    "recipients": [{
+                                        "id": user_id.to_string(),
+                                        "username": format!("user{user_id}"),
+                                        "discriminator": "0000"
+                                    }]
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::POST && path.ends_with("/messages") {
+                            let channel_id = path
+                                .strip_prefix("/channels/")
+                                .and_then(|rest| rest.strip_suffix("/messages"))
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let user_id = channel_id / 10;
+                            let attempt = {
+                                let mut counts = send_calls.lock().expect("send_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if send_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": format!("{}", channel_id + attempt as u64),
+                                    "channel_id": channel_id.to_string(),
+                                    "content": "",
+                                    "author": {
+                                        "id": "1",
+                                        "username": "bot",
+                                        "discriminator": "0000"
+                                    },
+                                    "timestamp": "2026-12-29T12:00:00Z",
+                                    "edited_timestamp": null,
+                                    "tts": false,
+                                    "mention_everyone": false,
+                                    "mentions": [],
+                                    "mention_roles": [],
+                                    "attachments": [],
+                                    "embeds": [],
+                                    "pinned": false,
+                                    "type": 0
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::PUT && path.contains("/roles/") {
+                            return (StatusCode::NO_CONTENT, Json(json!({})));
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8001") {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                            );
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8002") {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                            );
+                        }
+                        if method == axum::http::Method::GET && path.contains("/members/") {
+                            let id = path.rsplit('/').next().unwrap_or("0");
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "user": {
+                                        "id": id,
+                                        "username": format!("user{id}"),
+                                        "discriminator": "0000"
+                                    },
+                                    "nick": format!("Coach{id}"),
+                                    "roles": [],
+                                    "joined_at": "2026-12-01T12:00:00Z",
+                                    "deaf": false,
+                                    "mute": false,
+                                    "flags": 0
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "code": 0, "message": format!("unexpected {method} {path}") })),
+                        )
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                addr,
+                open_calls,
+                send_calls,
+                server,
+            }
+        }
+
+        fn open_count(&self, user_id: u64) -> usize {
+            self.open_calls
+                .lock()
+                .expect("open_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn send_count(&self, user_id: u64) -> usize {
+            self.send_calls
+                .lock()
+                .expect("send_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn abort(self) {
+            self.server.abort();
+        }
+    }
+
+    async fn setup_dm_gate_db() -> dl_central_db::testing::TestDb {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+        db
+    }
+
+    #[tokio::test]
+    async fn reaction_role_unclear_send_keeps_reservation_and_unopened_retries() {
+        use dl_community::reaction_roles::{ReactionRolePort as _, ReactionRoleService};
+
+        const USER_UNCLEAR: u64 = 9301;
+        const USER_UNOPENED: u64 = 9302;
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let glue = ReactionRoleGlue {
+            adapter: adapter.clone(),
+        };
+        assert!(glue.remove_role(1, 42, 8001).await.is_ok());
+        assert!(glue.remove_role(1, 42, 8002).await.is_err());
+
+        let mapping_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO bot.reaction_role_mappings(
+                guild_id, source_channel_id, message_id, emoji, role_id,
+                dm_enabled, dm_text, remove_on_unreact, backfill_pending,
+                active, created_at, updated_at
+            )
+            VALUES (42, 43, 7001, '✅', 5001, TRUE, 'Willkommen!', TRUE, FALSE, TRUE, now(), now())
+            RETURNING id
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("insert mapping");
+
+        let emoji = ReactionType::Unicode("✅".to_string());
+        let service_first = ReactionRoleService::new(
+            db.pool().clone(),
+            Arc::new(ReactionRoleGlue {
+                adapter: adapter.clone(),
+            }),
+        );
+
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("first unclear add");
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("first unopened add");
+
+        let unclear_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNCLEAR as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear dm_log");
+        let unopened_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log");
+        assert_eq!(
+            unclear_logged, 1,
+            "unclear send must keep dm_log reservation"
+        );
+        assert_eq!(
+            unopened_logged, 0,
+            "unopened channel must release dm_log reservation"
+        );
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+
+        let service_restarted =
+            ReactionRoleService::new(db.pool().clone(), Arc::new(ReactionRoleGlue { adapter }));
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("second unclear add");
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("second unopened add");
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear reaction-role DM must not repeat"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened reaction-role DM must retry and deliver once"
+        );
+        let unopened_logged_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log after retry");
+        assert_eq!(unopened_logged_after, 1);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_notification_unclear_send_acks_and_unopened_retries() {
+        use dl_community::coaching::{CoachingPlatformClient, CoachingSync};
+
+        const USER_UNCLEAR: u64 = 9401;
+        const USER_UNOPENED: u64 = 9402;
+
+        struct QueuePlatformClient {
+            pending: tokio::sync::Mutex<Vec<Value>>,
+            acked: tokio::sync::Mutex<Vec<Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CoachingPlatformClient for QueuePlatformClient {
+            async fn sync_coaches(&self, _coaches: &[Value]) -> bool {
+                true
+            }
+            async fn due_notifications(&self) -> Vec<Value> {
+                self.pending.lock().await.clone()
+            }
+            async fn ack_notifications(&self, items: &[Value]) -> bool {
+                let mut pending = self.pending.lock().await;
+                let mut acked = self.acked.lock().await;
+                for item in items {
+                    pending.retain(|candidate| candidate != item);
+                    acked.push(item.clone());
+                }
+                true
+            }
+            async fn ack_request_created_notifications(&self, _request_ids: &[String]) -> bool {
+                true
+            }
+        }
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let client = Arc::new(QueuePlatformClient {
+            pending: tokio::sync::Mutex::new(vec![
+                json!({
+                    "id": 1,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNCLEAR,
+                    "coach_display": "CoachA",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+                json!({
+                    "id": 2,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNOPENED,
+                    "coach_display": "CoachB",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+            ]),
+            acked: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let recipients =
+            crate::coaching_seam::RecipientPolicy::new(Some(vec![USER_UNCLEAR, USER_UNOPENED]));
+
+        let sync_first = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter: adapter.clone(),
+                guild_id: 1,
+                recipients: recipients.clone(),
+            }),
+            request_sink: None,
+        };
+        sync_first.process_notifications().await;
+
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+        assert_eq!(
+            client.acked.lock().await.len(),
+            1,
+            "unclear coaching notification must be acknowledged"
+        );
+        assert_eq!(
+            client.pending.lock().await.len(),
+            1,
+            "unopened coaching notification must remain pending"
+        );
+
+        let sync_restarted = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter,
+                guild_id: 1,
+                recipients,
+            }),
+            request_sink: None,
+        };
+        sync_restarted.process_notifications().await;
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear coaching notification must not repeat on second pass"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened coaching notification must retry and deliver once"
+        );
+        assert!(client.pending.lock().await.is_empty());
+        assert_eq!(client.acked.lock().await.len(), 2);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_survey_embed_unclear_send_stops_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const PLAYER_UNCLEAR: u64 = 9501;
+        const PLAYER_UNOPENED: u64 = 9502;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+        sqlx::query(
+            "UPDATE coaching.launch_steps SET started_at = now() - INTERVAL '2 hours', done_at = now() - INTERVAL '2 hours'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("backdate launch anchor");
+
+        for (req_id, session_id, user_id) in [
+            (9501_i32, "sess-survey-unclear", PLAYER_UNCLEAR as i64),
+            (9502_i32, "sess-survey-unopened", PLAYER_UNOPENED as i64),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.requests(
+                    request_uid, bot_request_id, discord_user_id, discord_username,
+                    rank, subrank, hero, status, created_at
+                )
+                VALUES (
+                    $1, $2, $3, 'player',
+                    'Oracle 3', '3', 'Haze', 'completed',
+                    now() - INTERVAL '1 hour'
+                )
+                "#,
+            )
+            .bind(format!("uid-{req_id}"))
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed request");
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.sessions(
+                    id, bot_request_id, discord_user_id, status, end_reason, created_at,
+                    completed_at, reward_role_granted_at, reward_role_expires_at
+                )
+                VALUES (
+                    $1, $2, $3, 'completed', 'completed',
+                    now() - INTERVAL '1 hour',
+                    now() - INTERVAL '10 minutes',
+                    now() - INTERVAL '10 minutes',
+                    now() + INTERVAL '7 days'
+                )
+                "#,
+            )
+            .bind(session_id)
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed session");
+        }
+
+        let sim = StagedDmSimulator::start(&[PLAYER_UNOPENED], &[PLAYER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.run_deadline_tick().await;
+
+        assert_eq!(sim.send_count(PLAYER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(PLAYER_UNOPENED), 0);
+        let unclear_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear gave_up");
+        let unopened_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened gave_up");
+        assert!(
+            unclear_gave_up,
+            "unclear survey send must persist gave_up_at"
+        );
+        assert!(
+            !unopened_gave_up,
+            "unopened survey send must stay retryable"
+        );
+
+        sqlx::query(
+            "UPDATE coaching.effect_attempts SET next_attempt_at = now() - INTERVAL '1 minute' WHERE effect = 'survey_dm'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("make retry due");
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.run_deadline_tick().await;
+
+        assert_eq!(
+            sim.send_count(PLAYER_UNCLEAR),
+            1,
+            "unclear survey DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(PLAYER_UNOPENED),
+            1,
+            "unopened survey DM must retry and succeed"
+        );
+        let unopened_sent: bool = sqlx::query_scalar(
+            "SELECT survey_sent_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened survey_sent_at");
+        assert!(unopened_sent);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_welcome_dm_unclear_send_keeps_marker_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const COACH_UNCLEAR: u64 = 9601;
+        const COACH_UNOPENED: u64 = 9602;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+
+        let sim = StagedDmSimulator::start(&[COACH_UNOPENED], &[COACH_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_first.on_coach_role_gained(COACH_UNOPENED).await;
+
+        assert_eq!(sim.send_count(COACH_UNCLEAR), 1);
+        assert_eq!(sim.send_count(COACH_UNOPENED), 0);
+        let unclear_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNCLEAR.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear onboarding row");
+        assert_eq!(unclear_row, (true, Some("sending".to_string())));
+
+        let unopened_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row");
+        assert_eq!(unopened_row, (false, None));
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_restarted
+            .on_coach_role_gained(COACH_UNOPENED)
+            .await;
+
+        assert_eq!(
+            sim.send_count(COACH_UNCLEAR),
+            1,
+            "unclear welcome DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(COACH_UNOPENED),
+            1,
+            "unopened welcome DM must retry and succeed"
+        );
+        assert!(sim.open_count(COACH_UNOPENED) >= 2);
+        let unopened_after: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row after retry");
+        assert_eq!(unopened_after, (true, Some("dm".to_string())));
+
+        sim.abort();
     }
 }
