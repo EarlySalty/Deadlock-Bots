@@ -30,7 +30,7 @@ README "Deploy" uses `systemctl --user` for the bot unit, which is a system unit
 - Migration `20261229180000_dev_access_link_uncertain` applied, success true.
 - Gate: ALLOW. First verdict on `257197e0b` (HIGH 0, MEDIUM 0, 4 LOW), carried over to `78ebfdbb` as the same diff.
 - Clippy workspace, all targets, `-D warnings`: exit 0. Release build: exit 0.
-- DB test run on `78ebfdbb`: no test-db slot within 30 minutes after ALLOW, merged without it.
+- DB test run on `78ebfdbb`: no test-db slot within 30 minutes after ALLOW, merged without it. It finished later with exit 0: 1971 passed, 0 failed, 21 ignored (dl-discord, dl-voice, dl-activity, dl-community, dl-bridges, dl-changelog, dl-broker, dl-dashboard, dl-bot).
 - Proof: all three processes run the release binaries (hashes match), gateway READY with `guilds=1`, voice worker ready, broker on 127.0.0.1:8770 answers, command sync `failed=0`.
 - `member-access` for the dashboard owner, with the home guild id and without a guild id: found, administrator, 15 roles.
 - No "foreign guild" warning. Log warnings and errors since the restart also occur before it.
