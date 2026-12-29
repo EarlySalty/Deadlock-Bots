@@ -67,3 +67,9 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 ## 2026-12-29 03:10, gate round 3: BLOCK, one rebuild round permitted
 
 - Two medium findings, no high. Causes: instance 2. Brief for the fresh fixer: `BRIEF-gate-fix-4.md`. A further BLOCK splits the voice panel into its own branch.
+
+## 2026-12-29, rebuild for gate round 4
+
+- Fresh fixer (Sonnet 5.6, high) rebuilt surface ownership and the lane permission rules, member lists in `SWEEP-gate-4.md`; thread settled.
+- Integrator commit `a583d8145`: with the switch off only serversync writes the central panel.
+- Merged origin/main (docs sync, migration `20261229120000`, already applied live).

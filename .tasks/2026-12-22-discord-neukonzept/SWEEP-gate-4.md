@@ -96,3 +96,13 @@ Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, 
 | `post_waiting` | lane stays in the list until the post worked, three attempts, a vanished lane is dropped |
 | post accepted by Discord after the local timeout | before a repeat the lane chat (50 messages) is searched for the lane's own panel. A second panel stays possible if the message shows up later than the retry, if more than 50 messages follow, or after a restart |
 | "Modus" label, off-topic constant, "Übernehmen" hint, doc drift | fixed. The test cited twice in `WORKFLOW.md` no longer exists and is marked so |
+
+## Integrator sweep before gate round 4
+
+Range `git diff origin/main...HEAD` after merging main `40805c00c`, `a0fc14d8a`. Same patterns as above plus every added `unwrap_or`, `.ok()`, `Err(_)`, `let _ =` in Rust files.
+
+| Pattern | Members | Result |
+|---|---|---|
+| surface ownership (section A) | `main.rs`, `serversync.rs`, `router.rs`, `voice_surfaces.rs` | every write path asks the declaration, no further member |
+| lane permission (section B) | all `owned_lane_of`, `can_manage_lane`, `may_post_lane_search` calls | entry and final check use the same function, no further member |
+| swallowed values in added production lines | 13 | 9 parse, config default or channel send. Exempt with reason: `serverguide_build.rs` turns the failed parse into a blocker; a stored panel id that is no number counts as missing, then the history search adopts the panel before anything is posted; an unreadable history stops a post, after an edit of the stored panel it only leaves out the surplus report |
