@@ -5538,6 +5538,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn erasing_a_pending_streamer_intent_leaves_only_an_anonymous_marker() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO bot.streamer_link_intents
+                (discord_id, discord_name, created_at, expires_at)
+             VALUES (42, 'Anzeigename', to_timestamp(1700000000), to_timestamp(1700003600))",
+        )
+        .execute(pool)
+        .await
+        .expect("intent");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bot.streamer_link_intents")
+            .fetch_one(pool)
+            .await
+            .expect("count");
+        assert_eq!(intents, 0);
+        let markers: Vec<(String, String)> =
+            sqlx::query_as("SELECT k, v FROM bot.kv_store WHERE ns = 'streamer_intent'")
+                .fetch_all(pool)
+                .await
+                .expect("marker");
+        assert_eq!(
+            markers,
+            vec![("unattributable_until".to_string(), "1700003600".to_string())]
+        );
+    }
+
+    #[tokio::test]
     async fn pug_anfragen_und_pick_pool_werden_exportiert_und_geloescht() {
         let db = mk_db().await;
         let pool = db.pool();
