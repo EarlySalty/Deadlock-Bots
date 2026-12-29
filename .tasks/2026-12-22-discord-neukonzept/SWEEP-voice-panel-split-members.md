@@ -2,7 +2,7 @@
 
 One line per pattern hit on a Result in the production code of the branch (`line function: verdict`). Option fallbacks on in-memory values are counted in SWEEP-voice-panel-split.md and are not listed here.
 
-## bot/main.rs (19)
+## bot/main.rs (20)
 
 - 152 `env_u64_default`: exempt: parser or validator of input or stored text, no database or Discord result is dropped
 - 186 `lfg_channel_id_from_value`: exempt: parser or validator of input or stored text, no database or Discord result is dropped
@@ -20,9 +20,10 @@ One line per pattern hit on a Result in the production code of the branch (`line
 - 995 `main`: exempt: startup step that warns and is retried, or environment parsing
 - 1510 `main`: exempt: startup step that warns and is retried, or environment parsing
 - 1572 `main`: exempt: startup step that warns and is retried, or environment parsing
-- 2144 `main`: exempt: startup step that warns and is retried, or environment parsing
-- 2205 `main`: exempt: startup step that warns and is retried, or environment parsing
-- 2396 `main`: exempt: startup step that warns and is retried, or environment parsing
+- 2002 `main`: exempt: startup step that warns and is retried, or environment parsing
+- 2150 `main`: exempt: startup step that warns and is retried, or environment parsing
+- 2211 `main`: exempt: startup step that warns and is retried, or environment parsing
+- 2402 `main`: exempt: startup step that warns and is retried, or environment parsing
 
 ## bot/serversync.rs (29)
 
@@ -178,21 +179,21 @@ One line per pattern hit on a Result in the production code of the branch (`line
 - 1621 `lane_owner_or_actor`: exempt: in-memory value or lock, no database or Discord read
 - 1742 `status_base_name`: fixed: read error is returned; role fallback only for no chosen rank
 - 1789 `handle_category_changed`: fixed: returns on a failed write and warns
-- 2010 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
-- 2015 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
-- 2039 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
-- 2112 `cleanup_lurker_on_leave`: fixed: stops when the delete fails
-- 2362 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
-- 2371 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
-- 2378 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
-- 2380 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
-- 2441 `refresh_name`: exempt: unknown creation time counts as old, no rename
-- 2595 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
-- 2611 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
-- 2642 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
-- 2649 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
-- 2676 `claimed_owner_lane_base`: fixed: rank read error is returned
-- 2726 `spawn_tag_listener`: exempt: a filter read error proceeds to apply_tag_filter, which reads again
+- 2009 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
+- 2014 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
+- 2038 `toggle_lurker`: fixed: failed read or write is reported; name and limit reads are Discord cache
+- 2111 `cleanup_lurker_on_leave`: fixed: stops when the delete fails
+- 2361 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
+- 2370 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
+- 2377 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
+- 2379 `switch_lane_mode`: fixed: failed writes answer with an error sentence; the user limit is Discord only
+- 2440 `refresh_name`: exempt: unknown creation time counts as old, no rename
+- 2594 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
+- 2610 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
+- 2641 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
+- 2648 `apply_owner_default_preset`: fixed: failed reads and writes return or warn
+- 2675 `claimed_owner_lane_base`: fixed: rank read error is returned
+- 2725 `spawn_tag_listener`: exempt: a filter read error proceeds to apply_tag_filter, which reads again
 
 ## dl-voice/src/tempvoice/engine/reconcile.rs (7)
 
@@ -269,3 +270,101 @@ One line per pattern hit on a Result in the production code of the branch (`line
 - 398 `visible_co_players`: fixed: read error is returned, the arms convert ids
 - 418 `update_channel`: exempt: reconcile error is logged and retried; name is a display fallback
 - 435 `update_channel`: exempt: reconcile error is logged and retried; name is a display fallback
+
+## Statements `let _ =` and `if let Err(` not listed above (95)
+
+- bot/serversync.rs 2134 `write_static_v2_messages`: fixed: the error is logged, returned or answered
+- bot/serversync.rs 6045 `build_server_guide_config`: exempt: the validation error is returned
+- bot/serversync.rs 6143 `build_welle2b_onboarding_config`: exempt: the validation error is returned
+- bot/serversync.rs 6220 `build_welle2b_onboarding_config`: exempt: the validation error is returned
+- bot/serversync.rs 8227 `http_snapshot`: exempt: the request is rejected
+- bot/serversync.rs 8241 `http_rollback_export`: exempt: the request is rejected
+- bot/serversync.rs 8265 `http_diff`: exempt: the request is rejected
+- bot/serversync.rs 8285 `http_restore`: exempt: the request is rejected
+- bot/serversync.rs 8307 `http_onboarding_preview`: exempt: the request is rejected
+- bot/serversync.rs 8321 `http_serverguide_preview`: exempt: the request is rejected
+- bot/serversync.rs 8335 `http_archive_enable`: exempt: the request is rejected
+- bot/serversync.rs 8349 `http_archive_disable`: exempt: the request is rejected
+- bot/serversync.rs 8370 `http_regelwerk_publish`: exempt: the request is rejected
+- bot/serversync.rs 8393 `http_regelwerk_apply`: exempt: the request is rejected
+- bot/serversync.rs 8416 `http_support_apply`: exempt: the request is rejected
+- bot/serversync.rs 8439 `http_faq_apply`: exempt: the request is rejected
+- bot/serversync.rs 8461 `http_welcome_preview`: exempt: the request is rejected
+- bot/serversync.rs 8476 `http_welcome_apply`: exempt: the request is rejected
+- bot/serversync.rs 8499 `http_rang_guide_apply`: exempt: the request is rejected
+- bot/serversync.rs 8522 `http_router_apply`: exempt: the request is rejected
+- bot/serversync.rs 8545 `http_lfg_panel_apply`: exempt: the request is rejected
+- bot/serversync.rs 8568 `http_onboarding_apply`: exempt: the request is rejected
+- bot/serversync.rs 8591 `http_serverguide_apply`: exempt: the request is rejected
+- bot/serversync.rs 8622 `http_apply`: exempt: the request is rejected
+- dl-community/src/tags.rs 221 `set_user_tag`: exempt: channel send or once cell, no database or Discord result
+- dl-community/src/tags.rs 258 `clear_user_tag`: exempt: channel send or once cell, no database or Discord result
+- dl-community/src/tags.rs 326 `add_mod_tag`: exempt: channel send or once cell, no database or Discord result
+- dl-community/src/tags.rs 368 `remove_mod_tag`: exempt: channel send or once cell, no database or Discord result
+- dl-community/src/tags.rs 448 `cleanup_expired`: fixed: failed delete returns, cache and events stay unchanged
+- dl-community/src/tags.rs 470 `cleanup_expired`: exempt: channel send or once cell, no database or Discord result
+- dl-voice/src/glue.rs 1688 `send_log`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/glue.rs 1703 `delete_message`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/glue.rs 2246 `forward_to_owner`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/glue.rs 2263 `delete_feedback_prompt`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/glue.rs 2427 `send_dm`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/lfg_panel.rs 940 `store_panel_metadata`: exempt: format marker only, a failure republishes the panel
+- dl-voice/src/lfg_panel.rs 1912 `ranked_allowed`: exempt: unused value, no result involved
+- dl-voice/src/lfg_panel.rs 2022 `handle_watch_activate`: fixed: failed write answers with a failure
+- dl-voice/src/lfg_panel.rs 2082 `save_user_preset`: exempt: silent memory of the last draft, warns, no reply claims it was saved
+- dl-voice/src/lfg_panel.rs 2510 `delete_lfg_reservation`: exempt: logs, the reconcile removes the stale reservation
+- dl-voice/src/lfg_panel.rs 2828 `handle_open_lane`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/lfg_panel.rs 2929 `handle_join`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/lfg_panel.rs 3111 `close_post`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/lfg_panel.rs 3169 `reconcile_once`: exempt: warns, the next reconcile retries
+- dl-voice/src/rank.rs 657 `reconcile_channel`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/rank.rs 705 `reconcile_channel`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/rank.rs 816 `clear_rank_overwrites`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/router.rs 644 `store_panel_metadata`: exempt: format marker only, a failure republishes the panel
+- dl-voice/src/router.rs 1592 `maybe_send_intro_dm_with_placement`: fixed: transaction abandoned, the DM is taken back or marked uncertain
+- dl-voice/src/router.rs 1731 `persist_intro_uncertain`: exempt: logs and returns
+- dl-voice/src/router.rs 1790 `spawn_lane_from_current_voice_with_role_ids`: exempt: unused value, no result involved
+- dl-voice/src/router.rs 2253 `handle`: fixed: failed write answers with an error sentence
+- dl-voice/src/router.rs 2282 `handle`: fixed: failed write answers with an error sentence
+- dl-voice/src/status.rs 698 `persist_voice_watch`: fixed: the error is logged, returned or answered
+- dl-voice/src/status.rs 1177 `trace_reply`: exempt: unused value, no result involved
+- dl-voice/src/status.rs 1187 `snapshot_reply`: exempt: unused value, no result involved
+- dl-voice/src/tempvoice/engine.rs 434 `announce_new_lanes_to`: exempt: channel send or once cell, no database or Discord result
+- dl-voice/src/tempvoice/engine.rs 439 `announce_new_lane`: exempt: channel send or once cell, no database or Discord result
+- dl-voice/src/tempvoice/engine.rs 726 `rehydrate`: exempt: warns, the next start writes the source again
+- dl-voice/src/tempvoice/engine.rs 838 `backfill_owner`: fixed: returns before memory changes
+- dl-voice/src/tempvoice/engine.rs 1054 `create_lane_from`: fixed: the error is logged, returned or answered
+- dl-voice/src/tempvoice/engine.rs 1226 `create_router_lane_inner`: fixed: lane is removed and the error returned
+- dl-voice/src/tempvoice/engine.rs 1252 `create_router_lane_inner`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 1375 `create_lane_inner`: fixed: lane is removed and the error returned
+- dl-voice/src/tempvoice/engine.rs 1405 `create_lane_inner`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 1905 `apply_tag_filter`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 1927 `set_tag_block`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2025 `toggle_lurker`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2042 `toggle_lurker`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2052 `toggle_lurker`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2061 `toggle_lurker`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2069 `toggle_lurker`: fixed: role is taken back and the failure answered
+- dl-voice/src/tempvoice/engine.rs 2075 `toggle_lurker`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2089 `toggle_lurker`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2094 `toggle_lurker`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2115 `cleanup_lurker_on_leave`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2119 `cleanup_lurker_on_leave`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2130 `cleanup_lurker_on_leave`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2326 `switch_lane_mode`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2341 `switch_lane_mode`: fixed: failed write answers with an error sentence
+- dl-voice/src/tempvoice/engine.rs 2383 `switch_lane_mode`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2454 `refresh_name`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2548 `apply_owner_settings`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/engine.rs 2627 `apply_owner_default_preset`: exempt: Discord write only, fire and forget, no database write or read result is dropped
+- dl-voice/src/tempvoice/interface.rs 286 `remove_interface_message`: exempt: orphaned panel record, the next refresh tries again
+- dl-voice/src/tempvoice/interface.rs 322 `refresh_global_interface_messages`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/interface.rs 352 `global_panel_body_for_cutover`: exempt: unused value, no result involved
+- dl-voice/src/tempvoice/interface.rs 1574 `handle`: fixed: the error is logged, returned or answered
+- dl-voice/src/tempvoice/interface.rs 1591 `handle`: fixed: the error is logged, returned or answered
+- dl-voice/src/tempvoice/interface.rs 1619 `handle`: fixed: the error is logged, returned or answered
+- dl-voice/src/tempvoice/interface.rs 1826 `handle`: exempt: Discord write only, the failure is logged, returned or answered, no database write or read result is dropped
+- dl-voice/src/tempvoice/interface.rs 2139 `handle`: fixed: the error is logged, returned or answered
+- dl-voice/src/tempvoice/interface.rs 2183 `handle`: fixed: failed write answers with an error sentence
+- dl-voice/src/tempvoice/lane_panel/service.rs 373 `forget`: exempt: warns, the record stays and is read again on the next start
+- dl-voice/src/tracker.rs 611 `finalize`: fixed: the error is logged, returned or answered

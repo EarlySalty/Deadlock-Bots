@@ -32,7 +32,9 @@ Each hit on a Result has its own verdict in `SWEEP-voice-panel-split-members.md`
 | `dl-bot/src/serversync/voice_ux_publish.rs`, `supporter/roles.rs` | 5 | none | in-memory maps, a timeout counts as error |
 | `dl-core/src/runtime_config.rs` | 14 | none | configuration parsing |
 
-Low findings of round 1: lanes are rechecked once the tag service is set (`engine.rs` `set_tag_service`), missing Discord messages are detected by `HTTP 404:` or `Unknown Message` instead of any `404` in the text, two open panel tests use the mock switches, the category source keeps `source_staging_id`.
+Low findings of round 1: when the first tag load fails, lanes are rechecked after the late load (`main.rs`, `recheck_tag_filters`); a successful first load behaves as on main, missing Discord messages are detected by `HTTP 404:` or `Unknown Message` instead of any `404` in the text, two open panel tests use the mock switches, the category source keeps `source_staging_id`.
+
+Deleted messages on the serenity path (`interface.rs` `edit_rich` through `adapter.rest`): `serenity::Error` renders an HTTP error as the Discord message text (serenity 0.12.5 `src/http/error.rs`, `Display for HttpError`), so a deleted message reads `Unknown Message`; the raw request paths format `HTTP 404:`. Both are matched.
 
 Behaviour changes: while the database is unreachable no temporary lane is created (before: a lane with default values); the router entry does nothing if the preset is unreadable.
 

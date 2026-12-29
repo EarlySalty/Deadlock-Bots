@@ -1796,10 +1796,9 @@ impl TempVoiceEngine {
 
     pub async fn set_tag_service(&self, tags: Arc<dl_community::tags::TagService>) {
         *self.tags.write().await = Some(tags);
-        self.recheck_tag_filters().await;
     }
 
-    async fn recheck_tag_filters(&self) {
+    pub async fn recheck_tag_filters(&self) {
         let lanes = match self.store.all_lanes().await {
             Ok(lanes) => lanes,
             Err(err) => {

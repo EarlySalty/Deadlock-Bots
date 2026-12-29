@@ -1999,14 +1999,20 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         );
         dl_voice::tempvoice::engine::spawn(tempvoice.clone(), &dispatcher);
         // Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung
-        tokio::spawn({
-            let tags = tag_service.clone();
-            let tempvoice = tempvoice.clone();
-            async move {
-                tags.load_until_ready().await;
-                tempvoice.set_tag_service(tags).await;
-            }
-        });
+        if let Err(err) = tag_service.rehydrate().await {
+            tracing::warn!(%err, "Tags nicht lesbar, neuer Versuch folgt");
+            tokio::spawn({
+                let tags = tag_service.clone();
+                let tempvoice = tempvoice.clone();
+                async move {
+                    tags.load_until_ready().await;
+                    tempvoice.set_tag_service(tags).await;
+                    tempvoice.recheck_tag_filters().await;
+                }
+            });
+        } else {
+            tempvoice.set_tag_service(tag_service.clone()).await;
+        }
         dl_community::tags::spawn_cleanup(tag_service.clone());
         dl_voice::tempvoice::engine::spawn_tag_listener(tempvoice.clone(), tag_service.clone());
 
