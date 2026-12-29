@@ -10207,6 +10207,8 @@ mod pg_tests {
         assert!(port.dm_texts.lock().expect("dm lock").is_empty());
         assert!(port.channel_texts.lock().expect("channel lock").is_empty());
         assert_eq!(port.request_edits.lock().expect("edits lock").len(), 1);
+        let old_mirror = wait_website_payload(&website, 4).await;
+        assert_eq!(old_mirror["status"], "cancelled");
 
         let nf = coaching
             .upsert_request_created_notification(&notification("new-flow-unknown-mirror", 103))
@@ -10244,7 +10246,7 @@ mod pg_tests {
             ),
             "{nf_reply:?}"
         );
-        let nf_mirror = wait_website_payload(&website, 4).await;
+        let nf_mirror = wait_website_payload(&website, 5).await;
         assert_eq!(nf_mirror["status"], "matched");
         assert_eq!(nf_mirror["session_status"], "active");
         assert_eq!(nf_mirror["coach_discord_id"], 200);
