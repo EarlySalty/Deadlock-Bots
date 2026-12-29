@@ -63,3 +63,20 @@ New German texts:
 ## Left open, outside the files of this branch
 
 `feedback.rs` privacy purge; twins from the gate backlog: `dl-voice/src/nudge.rs:130`, `dl-voice/src/stats.rs:368`.
+
+## Integrator sweep before gate round 2 (2026-12-29)
+
+Own pattern run over every changed production file: `let _ =`, `.ok()`, `if let Ok(`, `let Ok(`, `unwrap_or_default()`, `unwrap_or_else(|_`, `Err(_)`, `.is_ok()`, `.unwrap_or(<default>)`, kept only where the statement awaits a store, pool, KV or Discord port. 41 hits in `glue.rs`, `lfg_panel.rs`, `rank.rs`, `router.rs`, `open_panel.rs`, `status.rs`, `engine.rs`, `interface.rs`, `service.rs`, `tracker.rs`; `main.rs`, `serversync*` and `runtime_config.rs` were read as a diff.
+
+| Members | Verdict |
+|---|---|
+| `engine.rs` `cleanup_lurker_on_leave` | fixed: the role is removed first, a failure keeps the stored lurker row, so the role is not left behind without a record |
+| `panel_payload_format` in `router.rs` and `lfg_panel.rs` | exempt: only printed in the apply output, no decision reads it |
+| `lfg_panel.rs` `lane_owner_and_mode` (2) | exempt: a read error answers with the failure sentence |
+| `lfg_panel.rs` last edit time | exempt: throttle only, a failed read edits at once |
+| `rank.rs` rename and overwrites at the end of the reconcile | exempt: Discord only, the next voice event reconciles again |
+| `engine.rs` nickname, user limit, renames (12) | exempt: Discord only, nothing is stored or answered from them; renames go through the rename queue |
+| `engine.rs` tag filter disconnect | exempt: the deny stays set, the next join checks again |
+| `category_id.unwrap_or(0)`, `lane_owner(...).unwrap_or(0)`, KV number parsers | exempt: in-memory or stored value without a number, the read error was returned before |
+| reply and log sends (3) | exempt: fire and forget messages |
+| `glue.rs` member and DM lookups | exempt: failure is the restrictive branch |

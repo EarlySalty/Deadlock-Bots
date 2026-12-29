@@ -237,14 +237,14 @@ fn command_spec() -> CommandSpec {
 // Rollen-Kontext bekommt (kein main.rs-Eingriff).
 
 /// MANAGE_MESSAGES (0x2000) als Discord-Permission-Bitstring.
+const MANAGE_MESSAGES: &str = "8192";
+
 fn mod_tags_unreadable(err: &str, target: u64) -> BridgeReply {
     tracing::warn!(%err, user_id = target, "Mod-Tags nicht lesbar");
     BridgeReply::ephemeral_text(format!(
         "Die Mod-Tags von <@{target}> sind gerade nicht lesbar. Versuch es bitte gleich nochmal."
     ))
 }
-
-const MANAGE_MESSAGES: &str = "8192";
 
 #[derive(Clone, Copy)]
 enum ModAction {

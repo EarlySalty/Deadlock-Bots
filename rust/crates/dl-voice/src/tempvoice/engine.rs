@@ -2108,14 +2108,18 @@ impl TempVoiceEngine {
                 return;
             }
         };
+        if let Err(err) = self
+            .port
+            .remove_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Lurker left")
+            .await
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht entfernt, Lurker bleibt bestehen");
+            return;
+        }
         if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
             tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Ende nicht gespeichert, Lurker bleibt bestehen");
             return;
         }
-        let _ = self
-            .port
-            .remove_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Lurker left")
-            .await;
         let _ = self
             .port
             .set_nick(
