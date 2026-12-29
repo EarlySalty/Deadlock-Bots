@@ -81,7 +81,7 @@ Das ist eine Beschränkung von Valve, kein Fehler bei uns: „Limited" sind Stea
 value = 'f7'
 label = 'Wie verknüpfe ich meinen Account?'
 answer = '''**Wie verknüpfe ich meinen Account?**
-Geh in <#1398021105339334666>, drück dort auf den Knopf zum Verknüpfen und melde dich auf der offiziellen Steam-Seite an. Schickt dir der Bot danach eine Freundschaftsanfrage, nimm sie an. Die Verknüpfung ist freiwillig: Damit können wir deine MMR einschätzen und sehen, wo du gut hinpasst.'''
+Geh in <#1398021105339334666>, drück dort auf den Knopf zum Verknüpfen und melde dich auf der offiziellen Steam-Seite an. Mehr ist nicht nötig, du bekommst dabei keine Freundschaftsanfrage. Die Verknüpfung ist freiwillig: Damit können wir deine MMR einschätzen und sehen, wo du gut hinpasst.'''
 
 [[options]]
 value = 'f8'
