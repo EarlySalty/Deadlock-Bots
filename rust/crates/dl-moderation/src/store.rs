@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgRow, Decode, PgPool, Postgres, Row, Transaction, Type};
 
 use crate::action_policy::MemberTrustProfile;
+use crate::case_facts::{CaseFacts, FactState};
 use crate::image_hash::ScamImageHashRecord;
 
 const RAGEBAIT_HITS_ID_LOCK_KEY: i64 = 0x5241_4745_4241_4954;
@@ -33,6 +34,7 @@ pub struct CaseDraft {
     pub ai_raw_json: String,
     pub timeout_minutes: Option<i64>,
     pub escalated_with_context: bool,
+    pub facts: CaseFacts,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,14 @@ pub struct CaseRecord {
     pub image_urls: Vec<String>,
     pub mod_review_message_id: Option<u64>,
     pub matched_hash_id: Option<i64>,
+    pub facts: Option<CaseFacts>,
+}
+
+impl CaseRecord {
+    pub fn effective_facts(&self) -> CaseFacts {
+        self.facts
+            .unwrap_or_else(|| CaseFacts::from_legacy_action(&self.action))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,12 +122,14 @@ impl ModerationStore {
             INSERT INTO moderation.ai_moderation_cases(
                 case_id, guild_id, channel_id, message_id, user_id, user_tag,
                 original_content, attachments, ai_category, ai_confidence,
-                ai_reason, ai_raw, escalated_with_context, action, source, trigger_type, created_at
+                ai_reason, ai_raw, escalated_with_context, action, source, trigger_type,
+                messages_fact, ban_fact, timeout_fact, created_at
             )
             VALUES(
                 $1, $2, $3, $4, $5, $6,
                 $7, $8::text::jsonb, $9, $10,
-                $11, $12::text::jsonb, $13, $14, $15, $16, now()
+                $11, $12::text::jsonb, $13, $14, $15, $16,
+                $17, $18, $19, now()
             )
             "#,
         )
@@ -137,6 +149,9 @@ impl ModerationStore {
         .bind(draft.action)
         .bind(draft.source)
         .bind(draft.trigger_type)
+        .bind(draft.facts.messages.as_str())
+        .bind(draft.facts.ban.as_str())
+        .bind(draft.facts.timeout.as_str())
         .execute(&self.pool)
         .await;
 
@@ -149,11 +164,11 @@ impl ModerationStore {
         }
     }
 
-    pub async fn set_review_message(&self, case_id: &str, message_id: u64) {
+    pub async fn set_review_message(&self, case_id: &str, message_id: u64) -> Result<(), String> {
         let Some(message_id) = discord_id_to_i64(message_id, "mod_review_message_id") else {
-            return;
+            return Err("invalid mod_review_message_id".to_string());
         };
-        if let Err(err) = sqlx::query!(
+        let done = sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET mod_review_message_id = $1
@@ -164,16 +179,18 @@ impl ModerationStore {
         )
         .execute(&self.pool)
         .await
-        {
+        .map_err(|err| {
             tracing::warn!(%err, case_id, "Moderation: Review-Message konnte nicht gespeichert werden");
-        }
+            err.to_string()
+        })?;
+        ensure_row_updated(done.rows_affected(), case_id, "set_review_message")
     }
 
-    pub async fn set_log_message(&self, case_id: &str, message_id: u64) {
+    pub async fn set_log_message(&self, case_id: &str, message_id: u64) -> Result<(), String> {
         let Some(message_id) = discord_id_to_i64(message_id, "log_message_id") else {
-            return;
+            return Err("invalid log_message_id".to_string());
         };
-        if let Err(err) = sqlx::query!(
+        let done = sqlx::query!(
             r#"
             UPDATE moderation.ai_moderation_cases
             SET log_message_id = $1
@@ -184,85 +201,148 @@ impl ModerationStore {
         )
         .execute(&self.pool)
         .await
-        {
+        .map_err(|err| {
             tracing::warn!(%err, case_id, "Moderation: Log-Message konnte nicht gespeichert werden");
-        }
+            err.to_string()
+        })?;
+        ensure_row_updated(done.rows_affected(), case_id, "set_log_message")
     }
 
-    pub async fn update_case_action(&self, case_id: &str, action: &str) {
-        if let Err(err) = sqlx::query!(
+    pub async fn update_case_facts(&self, case_id: &str, facts: CaseFacts) -> Result<(), String> {
+        let done = sqlx::query(
             r#"
             UPDATE moderation.ai_moderation_cases
-            SET action = $1
-            WHERE case_id = $2
+            SET messages_fact = $1,
+                ban_fact = $2,
+                timeout_fact = $3
+            WHERE case_id = $4
             "#,
-            action,
-            case_id,
         )
+        .bind(facts.messages.as_str())
+        .bind(facts.ban.as_str())
+        .bind(facts.timeout.as_str())
+        .bind(case_id)
         .execute(&self.pool)
         .await
-        {
-            tracing::warn!(%err, case_id, action, "Moderation: Case-Action konnte nicht aktualisiert werden");
-        }
+        .map_err(|err| {
+            tracing::warn!(%err, case_id, "Moderation: Case-Facts konnten nicht aktualisiert werden");
+            err.to_string()
+        })?;
+        ensure_row_updated(done.rows_affected(), case_id, "update_case_facts")
     }
 
-    pub async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool {
-        let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return false;
-        };
-        match sqlx::query!(
+    pub async fn update_case_state(
+        &self,
+        case_id: &str,
+        action: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
+        let done = sqlx::query(
             r#"
             UPDATE moderation.ai_moderation_cases
-            SET action = $1, mod_id = $2, mod_action_at = now()
-            WHERE case_id = $3
+            SET action = $1,
+                messages_fact = $2,
+                ban_fact = $3,
+                timeout_fact = $4
+            WHERE case_id = $5
             "#,
-            action,
-            mod_id,
-            case_id,
         )
+        .bind(action)
+        .bind(facts.messages.as_str())
+        .bind(facts.ban.as_str())
+        .bind(facts.timeout.as_str())
+        .bind(case_id)
         .execute(&self.pool)
         .await
-        {
-            Ok(_) => true,
-            Err(err) => {
-                tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
-                false
-            }
-        }
+        .map_err(|err| {
+            tracing::warn!(%err, case_id, action, "Moderation: Case-Status konnte nicht aktualisiert werden");
+            err.to_string()
+        })?;
+        ensure_row_updated(done.rows_affected(), case_id, "update_case_state")
     }
 
-    /// Wie `resolve_case`, aber mit Pflicht-Begründung (`mod_deny_reason`) -
-    /// für den Deny-Flow (Original: `_mark_case_denied_sync`).
-    pub async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool {
+    pub async fn resolve_case_with_facts(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
         let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
-            return false;
+            return Err("invalid mod_id".to_string());
         };
-        match sqlx::query!(
+        let done = sqlx::query(
             r#"
             UPDATE moderation.ai_moderation_cases
-            SET action = 'denied',
-                mod_id = $1,
+            SET action = $1,
+                mod_id = $2,
                 mod_action_at = now(),
-                mod_deny_reason = $2
-            WHERE case_id = $3
+                messages_fact = $3,
+                ban_fact = $4,
+                timeout_fact = $5
+            WHERE case_id = $6
             "#,
-            mod_id,
-            reason,
-            case_id,
         )
+        .bind(action)
+        .bind(mod_id)
+        .bind(facts.messages.as_str())
+        .bind(facts.ban.as_str())
+        .bind(facts.timeout.as_str())
+        .bind(case_id)
         .execute(&self.pool)
         .await
-        {
-            Ok(_) => true,
-            Err(err) => {
-                tracing::warn!(%err, case_id, "Moderation: Case-Deny konnte nicht gespeichert werden");
-                false
-            }
-        }
+        .map_err(|err| {
+            tracing::warn!(%err, case_id, action, "Moderation: Case konnte nicht resolved werden");
+            err.to_string()
+        })?;
+        ensure_row_updated(done.rows_affected(), case_id, "resolve_case_with_facts")
     }
 
-    /// Case laden (für den Review-Flow). None, wenn nicht vorhanden.
-    pub async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord> {
+    pub async fn resolve_case_denied_with_facts(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        reason: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
+        let Some(mod_id) = discord_id_to_i64(mod_id, "mod_id") else {
+            return Err("invalid mod_id".to_string());
+        };
+        let done = sqlx::query(
+            r#"
+            UPDATE moderation.ai_moderation_cases
+            SET action = $1,
+                mod_id = $2,
+                mod_action_at = now(),
+                mod_deny_reason = $3,
+                messages_fact = $4,
+                ban_fact = $5,
+                timeout_fact = $6
+            WHERE case_id = $7
+            "#,
+        )
+        .bind(action)
+        .bind(mod_id)
+        .bind(reason)
+        .bind(facts.messages.as_str())
+        .bind(facts.ban.as_str())
+        .bind(facts.timeout.as_str())
+        .bind(case_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::warn!(%err, case_id, action, "Moderation: Case-Deny konnte nicht gespeichert werden");
+            err.to_string()
+        })?;
+        ensure_row_updated(
+            done.rows_affected(),
+            case_id,
+            "resolve_case_denied_with_facts",
+        )
+    }
+
+    pub async fn fetch_case(&self, case_id: &str) -> Result<Option<CaseRecord>, String> {
         let row = match sqlx::query(
             r#"
             SELECT
@@ -279,7 +359,10 @@ impl ModerationStore {
                 attachments::text AS attachments,
                 trigger_type,
                 mod_review_message_id,
-                action
+                action,
+                messages_fact,
+                ban_fact,
+                timeout_fact
             FROM moderation.ai_moderation_cases
             WHERE case_id = $1
             "#,
@@ -288,31 +371,56 @@ impl ModerationStore {
         .fetch_optional(&self.pool)
         .await
         {
-            Ok(row) => row?,
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(None),
             Err(err) => {
                 tracing::warn!(%err, case_id, "Moderation: Case konnte nicht geladen werden");
-                return None;
+                return Err(err.to_string());
             }
         };
 
-        let case_id: String = row_get(&row, "case_id")?;
-        let guild_id = db_id_to_u64(row_get::<i64>(&row, "guild_id")?, "guild_id")?;
-        let channel_id = db_id_to_u64(row_get::<i64>(&row, "channel_id")?, "channel_id")?;
-        let message_id = db_id_to_u64(row_get::<i64>(&row, "message_id")?, "message_id")?;
-        let user_id = db_id_to_u64(row_get::<i64>(&row, "user_id")?, "user_id")?;
-        let ai_raw: Option<String> = row_get(&row, "ai_raw")?;
+        let decode_err = || format!("Moderation case {case_id} row could not be decoded");
+        let case_id: String = row_get(&row, "case_id").ok_or_else(decode_err)?;
+        let guild_id = db_id_to_u64(
+            row_get::<i64>(&row, "guild_id").ok_or_else(decode_err)?,
+            "guild_id",
+        )
+        .ok_or_else(decode_err)?;
+        let channel_id = db_id_to_u64(
+            row_get::<i64>(&row, "channel_id").ok_or_else(decode_err)?,
+            "channel_id",
+        )
+        .ok_or_else(decode_err)?;
+        let message_id = db_id_to_u64(
+            row_get::<i64>(&row, "message_id").ok_or_else(decode_err)?,
+            "message_id",
+        )
+        .ok_or_else(decode_err)?;
+        let user_id = db_id_to_u64(
+            row_get::<i64>(&row, "user_id").ok_or_else(decode_err)?,
+            "user_id",
+        )
+        .ok_or_else(decode_err)?;
+        let ai_raw: Option<String> = row_get(&row, "ai_raw").ok_or_else(decode_err)?;
         let attachments_raw: Option<String> = row_get(&row, "attachments").unwrap_or_default();
         let trigger_type: Option<String> = row_get(&row, "trigger_type").unwrap_or_default();
-        let mod_review_message_id = row
-            .try_get::<Option<i64>, _>("mod_review_message_id")
-            .ok()
+        let mod_review_message_id = row_get::<Option<i64>>(&row, "mod_review_message_id")
             .flatten()
             .and_then(|value| db_id_to_u64(value, "mod_review_message_id"));
         let wave_messages = wave_messages_from_ai_raw(ai_raw.as_deref(), channel_id, message_id);
         let image_urls = image_urls_from_case_json(ai_raw.as_deref(), attachments_raw.as_deref());
         let matched_hash_id = matched_hash_id_from_ai_raw(ai_raw.as_deref());
+        let action = row_get::<Option<String>>(&row, "action")
+            .unwrap_or_default()
+            .unwrap_or_default();
+        let messages_raw =
+            row_get::<Option<String>>(&row, "messages_fact").ok_or_else(decode_err)?;
+        let ban_raw = row_get::<Option<String>>(&row, "ban_fact").ok_or_else(decode_err)?;
+        let timeout_raw = row_get::<Option<String>>(&row, "timeout_fact").ok_or_else(decode_err)?;
+        let facts = decode_case_facts(&action, messages_raw, ban_raw, timeout_raw)
+            .ok_or_else(decode_err)?;
 
-        Some(CaseRecord {
+        Ok(Some(CaseRecord {
             case_id,
             guild_id,
             channel_id,
@@ -330,16 +438,15 @@ impl ModerationStore {
             reason: row_get::<Option<String>>(&row, "ai_reason")
                 .unwrap_or_default()
                 .unwrap_or_default(),
-            action: row_get::<Option<String>>(&row, "action")
-                .unwrap_or_default()
-                .unwrap_or_default(),
+            action,
             timeout_minutes: timeout_minutes_from_ai_raw(ai_raw.as_deref()),
             trigger_type,
             wave_messages,
             image_urls,
             mod_review_message_id,
             matched_hash_id,
-        })
+            facts,
+        }))
     }
 
     pub async fn fetch_member_trust_profile(
@@ -437,25 +544,28 @@ impl ModerationStore {
 
         match result {
             Ok(row) => {
-                let privacy_hidden = row.try_get::<bool, _>("privacy_hidden").unwrap_or(false);
-                let prior_confirmed_offenses = row
-                    .try_get::<i64, _>("prior_confirmed_offenses")
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
+                let Some(privacy_hidden) = row_get::<bool>(&row, "privacy_hidden") else {
+                    return MemberTrustProfile::unknown();
+                };
+                let Some(prior_confirmed_offenses) =
+                    row_get::<i64>(&row, "prior_confirmed_offenses")
+                        .and_then(|v| db_nonnegative_u64(v, "prior_confirmed_offenses"))
+                else {
+                    return MemberTrustProfile::unknown();
+                };
                 if privacy_hidden {
                     return MemberTrustProfile::activity_hidden(prior_confirmed_offenses);
                 }
-                let total_messages = row
-                    .try_get::<i64, _>("total_messages")
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
-                let voice_seconds = row
-                    .try_get::<i64, _>("voice_seconds")
-                    .ok()
-                    .and_then(|v| u64::try_from(v).ok())
-                    .unwrap_or(0);
+                let Some(total_messages) = row_get::<i64>(&row, "total_messages")
+                    .and_then(|v| db_nonnegative_u64(v, "total_messages"))
+                else {
+                    return MemberTrustProfile::unknown();
+                };
+                let Some(voice_seconds) = row_get::<i64>(&row, "voice_seconds")
+                    .and_then(|v| db_nonnegative_u64(v, "voice_seconds"))
+                else {
+                    return MemberTrustProfile::unknown();
+                };
                 MemberTrustProfile::known(total_messages, voice_seconds, prior_confirmed_offenses)
             }
             Err(err) => {
@@ -712,6 +822,43 @@ async fn next_ragebait_hit_id(tx: &mut Transaction<'_, Postgres>) -> Result<i64,
     Ok(row.next_id)
 }
 
+fn ensure_row_updated(rows_affected: u64, case_id: &str, op: &'static str) -> Result<(), String> {
+    if rows_affected == 0 {
+        tracing::warn!(
+            case_id,
+            op,
+            "Moderation: Case-Zeile beim Update nicht gefunden"
+        );
+        return Err(format!("Moderation case {case_id} not found during {op}"));
+    }
+    Ok(())
+}
+
+fn decode_case_facts(
+    action: &str,
+    messages_raw: Option<String>,
+    ban_raw: Option<String>,
+    timeout_raw: Option<String>,
+) -> Option<Option<CaseFacts>> {
+    if messages_raw.is_none() && ban_raw.is_none() && timeout_raw.is_none() {
+        return Some(None);
+    }
+    let fallback = CaseFacts::from_legacy_action(action);
+    let messages = match messages_raw {
+        Some(raw) => FactState::parse(&raw)?,
+        None => fallback.messages,
+    };
+    let ban = match ban_raw {
+        Some(raw) => FactState::parse(&raw)?,
+        None => fallback.ban,
+    };
+    let timeout = match timeout_raw {
+        Some(raw) => FactState::parse(&raw)?,
+        None => fallback.timeout,
+    };
+    Some(Some(CaseFacts::new(messages, ban, timeout)))
+}
+
 fn discord_id_to_i64(value: u64, field: &'static str) -> Option<i64> {
     match i64::try_from(value) {
         Ok(value) => Some(value),
@@ -727,6 +874,16 @@ fn db_id_to_u64(value: i64, field: &'static str) -> Option<u64> {
         Ok(value) => Some(value),
         Err(err) => {
             tracing::warn!(%err, field, value, "PostgreSQL BIGINT ist keine gueltige Discord-ID");
+            None
+        }
+    }
+}
+
+fn db_nonnegative_u64(value: i64, field: &'static str) -> Option<u64> {
+    match u64::try_from(value) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!(%err, field, value, "Moderation: Negativer DB-Zaehler");
             None
         }
     }
@@ -923,6 +1080,7 @@ mod tests {
             ai_raw_json: "{\"response_text\":\"raw\"}".into(),
             timeout_minutes: None,
             escalated_with_context: true,
+            facts: CaseFacts::default(),
         }
     }
 
@@ -931,11 +1089,51 @@ mod tests {
     async fn case_lifecycle() -> TestResult {
         let (db, store) = store().await?;
         let case_id = store.insert_case(draft()).await.expect("case insert");
-        store.set_review_message(&case_id, 999).await;
         store
-            .update_case_action(&case_id, "auto_delete_failed")
-            .await;
-        store.resolve_case(&case_id, "accepted", 777).await;
+            .set_review_message(&case_id, 999)
+            .await
+            .expect("review msg");
+        store
+            .update_case_state(
+                &case_id,
+                "auto_delete_failed",
+                CaseFacts::new(FactState::Uncertain, FactState::None, FactState::None),
+            )
+            .await
+            .expect("update state");
+        store
+            .resolve_case_with_facts(
+                &case_id,
+                "accepted",
+                777,
+                CaseFacts::new(FactState::Done, FactState::None, FactState::Done),
+            )
+            .await
+            .expect("resolve");
+        assert!(store.set_review_message("missing-case", 999).await.is_err());
+        assert!(store.set_log_message("missing-case", 999).await.is_err());
+        assert!(store
+            .update_case_state("missing-case", "denied", CaseFacts::default())
+            .await
+            .is_err());
+        assert!(store
+            .update_case_facts("missing-case", CaseFacts::default())
+            .await
+            .is_err());
+        assert!(store
+            .resolve_case_with_facts("missing-case", "accepted", 777, CaseFacts::default())
+            .await
+            .is_err());
+        assert!(store
+            .resolve_case_denied_with_facts(
+                "missing-case",
+                "denied",
+                777,
+                "x",
+                CaseFacts::default()
+            )
+            .await
+            .is_err());
 
         let row = sqlx::query!(
             r#"
@@ -1000,7 +1198,11 @@ mod tests {
         draft.escalated_with_context = false;
 
         let case_id = store.insert_case(draft).await.expect("case insert");
-        let case = store.fetch_case(&case_id).await.expect("case");
+        let case = store
+            .fetch_case(&case_id)
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(case.action, "proposed");
         assert_eq!(
             (case.channel_id, case.message_id, case.user_id),
@@ -1008,9 +1210,20 @@ mod tests {
         );
 
         store
-            .resolve_case_denied(&case_id, 777, "kein Verstoss")
-            .await;
-        let denied = store.fetch_case(&case_id).await.expect("case");
+            .resolve_case_denied_with_facts(
+                &case_id,
+                "denied",
+                777,
+                "kein Verstoss",
+                CaseFacts::default(),
+            )
+            .await
+            .expect("resolve denied");
+        let denied = store
+            .fetch_case(&case_id)
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(denied.action, "denied");
 
         let row = sqlx::query!(
@@ -1025,7 +1238,136 @@ mod tests {
         .await?;
         assert_eq!(row.mod_deny_reason.as_deref(), Some("kein Verstoss"));
 
-        assert!(store.fetch_case("gibtsnicht").await.is_none());
+        assert!(store
+            .fetch_case("gibtsnicht")
+            .await
+            .expect("fetch ok")
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn legacy_null_fact_rows_derive_facts_for_every_production_action() -> TestResult {
+        let (db, store) = store().await?;
+        let production_actions = [
+            (
+                "ignored",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "proposed",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "ragebait_escalated",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "denied",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "auto_timeout",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::Done),
+            ),
+            (
+                "auto_delete",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::None),
+            ),
+            (
+                "auto_deleted",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::None),
+            ),
+            (
+                "auto_ban",
+                CaseFacts::new(FactState::Done, FactState::Done, FactState::None),
+            ),
+            (
+                "accepted",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::Done),
+            ),
+            (
+                "banned",
+                CaseFacts::new(FactState::Done, FactState::Done, FactState::None),
+            ),
+            (
+                "timeout_reversed",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::Lifted),
+            ),
+            (
+                "unbanned",
+                CaseFacts::new(FactState::Done, FactState::Lifted, FactState::None),
+            ),
+            (
+                "auto_ban_failed",
+                CaseFacts::new(FactState::Uncertain, FactState::Uncertain, FactState::None),
+            ),
+            (
+                "auto_timeout_failed",
+                CaseFacts::new(FactState::Uncertain, FactState::None, FactState::Uncertain),
+            ),
+            (
+                "auto_delete_failed",
+                CaseFacts::new(FactState::Uncertain, FactState::None, FactState::None),
+            ),
+            (
+                "auto_execute",
+                CaseFacts::new(
+                    FactState::Uncertain,
+                    FactState::Uncertain,
+                    FactState::Uncertain,
+                ),
+            ),
+            (
+                "auto_execute_shadow",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "decision_unresolved",
+                CaseFacts::new(FactState::None, FactState::None, FactState::None),
+            ),
+            (
+                "untimeout_pending_hash_revoke",
+                CaseFacts::new(FactState::Done, FactState::None, FactState::Lifted),
+            ),
+            (
+                "unban_pending_hash_revoke",
+                CaseFacts::new(FactState::Done, FactState::Lifted, FactState::None),
+            ),
+        ];
+
+        for (index, (action, expected)) in production_actions.iter().enumerate() {
+            let case_id = format!("legacy-{index}-{action}");
+            sqlx::query(
+                r#"
+                INSERT INTO moderation.ai_moderation_cases(
+                    case_id, guild_id, channel_id, message_id, user_id, action, created_at
+                )
+                VALUES ($1, 1, 2, $2, 100, $3, now())
+                "#,
+            )
+            .bind(&case_id)
+            .bind(50_000_i64 + index as i64)
+            .bind(*action)
+            .execute(db.pool())
+            .await?;
+
+            let loaded = store
+                .fetch_case(&case_id)
+                .await
+                .expect("fetch ok")
+                .expect("legacy case exists");
+            assert_eq!(
+                loaded.facts, None,
+                "legacy row {action} must have NULL facts"
+            );
+            assert_eq!(
+                loaded.effective_facts(),
+                *expected,
+                "legacy row {action} derived facts mismatch"
+            );
+        }
         Ok(())
     }
 
