@@ -36,3 +36,5 @@
 - Voice panel package (2026-12-28): one switch in `config/bot.toml`, off until the owner says yes; lanes that already exist get no automatic panel but a button "Mein Kanal"; a click on a panel acts on the channel of that panel; the surplus second message in sprachkanal-verwalten is only reported.
 - Account linking (2026-12-28): the Steam bot stores where a link came from, so a voluntary link stays without a friend request, and the privacy sentence on the linking page is corrected to match.
 - Rank gate off (2026-12-28): the lane presets show and offer no rank any more. Stored ranks stay untouched, and everything returns with the switch.
+- Panel in the chat of "➕Sprachkanal erstellen" (integrator, 2026-12-29): with `voice_lane_panel_enabled` on it stays as it is and serversync keeps publishing it. The concept does not mention this chat. To revert: change the maintainer in the ownership declaration. Name it when the owner is asked about the switch.
+- The `link_origin` migration goes to main on its own branch (2026-12-29), so "Account verknüpfen" does not wait for the voice panel.

@@ -63,3 +63,7 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 ## 2026-12-29 00:33, gate round 2: BLOCK
 
 - Six medium findings, two of them the same line, no high. Causes: instance 2, untested 3. Brief for the fresh fixer: `BRIEF-gate-fix-3.md`.
+
+## 2026-12-29 03:10, gate round 3: BLOCK, one rebuild round permitted
+
+- Two medium findings, no high. Causes: instance 2. Brief for the fresh fixer: `BRIEF-gate-fix-4.md`. A further BLOCK splits the voice panel into its own branch.
