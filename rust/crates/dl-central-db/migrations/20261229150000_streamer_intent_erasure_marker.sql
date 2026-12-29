@@ -25,6 +25,7 @@ END;
 $$;
 
 DROP TRIGGER IF EXISTS streamer_intent_erasure_marker ON bot.streamer_link_intents;
+
 CREATE TRIGGER streamer_intent_erasure_marker
     AFTER DELETE ON bot.streamer_link_intents
     FOR EACH ROW
