@@ -65,6 +65,15 @@ pub struct InterfaceRecord {
     pub lane_id: Option<u64>,
 }
 
+pub const PARKED_LURKER_CHANNEL: u64 = 0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LurkerRow {
+    pub channel_id: u64,
+    pub user_id: u64,
+    pub original_nick: Option<String>,
+}
+
 pub struct TempVoiceStore {
     pub pool: PgPool,
 }
@@ -227,12 +236,6 @@ impl TempVoiceStore {
 
     // ── Lane-Tag-Filter (tempvoice_lane_tag_filter) ─────────────────────────
 
-    pub async fn lane_tag_filter(&self, channel_id: u64) -> LaneTagFilter {
-        self.try_lane_tag_filter(channel_id)
-            .await
-            .unwrap_or_default()
-    }
-
     pub async fn try_lane_tag_filter(&self, channel_id: u64) -> VoiceDbResult<LaneTagFilter> {
         let channel_id = u64_to_i64("tempvoice_lane_tag_filter.channel_id", channel_id)?;
         let row = sqlx::query!(
@@ -359,6 +362,53 @@ impl TempVoiceStore {
 
     // ── Lurker (tempvoice_lurkers) ──────────────────────────────────────────
 
+    pub async fn guild_lurkers(&self, guild_id: u64) -> VoiceDbResult<Vec<LurkerRow>> {
+        let guild = u64_to_i64("tempvoice_lurkers.guild_id", guild_id)?;
+        let rows: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT channel_id, user_id, original_nick FROM voice.tempvoice_lurkers
+              WHERE guild_id = $1 ORDER BY created_at, channel_id, user_id",
+        )
+        .bind(guild)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(channel_id, user_id, original_nick)| {
+                Ok(LurkerRow {
+                    channel_id: i64_to_u64("tempvoice_lurkers.channel_id", channel_id)?,
+                    user_id: i64_to_u64("tempvoice_lurkers.user_id", user_id)?,
+                    original_nick,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn park_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<bool> {
+        let channel = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
+        let user = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
+        let parked = u64_to_i64("tempvoice_lurkers.channel_id", PARKED_LURKER_CHANNEL)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lurkers (guild_id, channel_id, user_id, original_nick)
+             SELECT guild_id, $3, user_id, original_nick FROM voice.tempvoice_lurkers
+              WHERE channel_id = $1 AND user_id = $2
+             ON CONFLICT (channel_id, user_id) DO NOTHING",
+        )
+        .bind(channel)
+        .bind(user)
+        .bind(parked)
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query(
+            "DELETE FROM voice.tempvoice_lurkers WHERE channel_id = $1 AND user_id = $2",
+        )
+        .bind(channel)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(removed.rows_affected() > 0)
+    }
+
     pub async fn add_lurker(
         &self,
         guild_id: u64,
@@ -389,10 +439,14 @@ impl TempVoiceStore {
     }
 
     /// Some(original_nick) wenn der User Lurker in diesem Kanal ist.
-    pub async fn get_lurker(&self, channel_id: u64, user_id: u64) -> Option<Option<String>> {
-        let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id).ok()?;
-        let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id).ok()?;
-        sqlx::query!(
+    pub async fn get_lurker(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+    ) -> VoiceDbResult<Option<Option<String>>> {
+        let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
+        let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT original_nick
               FROM voice.tempvoice_lurkers
@@ -403,16 +457,14 @@ impl TempVoiceStore {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| row.original_nick)
+        .await?;
+        Ok(row.map(|row| row.original_nick))
     }
 
-    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<()> {
+    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<bool> {
         let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
         let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
-        sqlx::query!(
+        let removed = sqlx::query!(
             r#"
             DELETE FROM voice.tempvoice_lurkers
              WHERE channel_id = $1
@@ -423,7 +475,7 @@ impl TempVoiceStore {
         )
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(removed.rows_affected() > 0)
     }
 
     // ── Region-Präferenz (DE/EU) ───────────────────────────────────────────

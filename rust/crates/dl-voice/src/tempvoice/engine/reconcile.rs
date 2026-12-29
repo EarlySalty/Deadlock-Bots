@@ -118,6 +118,48 @@ impl TempVoiceEngine {
         }
     }
 
+    pub(super) async fn retry_lurker_cleanups(&self) {
+        if self.cleanup_snapshot().await.is_none() {
+            return;
+        }
+        let guild_id = self.config.guild_id_hint;
+        let lanes: Vec<u64> = self.pending_seats.lock().await.keys().copied().collect();
+        for channel_id in lanes {
+            self.retry_pending_seat(guild_id, channel_id).await;
+        }
+        let rows = match self.store.guild_lurkers(guild_id).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: offene Lurker-Einträge nicht lesbar, nächster Zyklus versucht erneut");
+                return;
+            }
+        };
+        for row in rows {
+            self.retry_lurker_cleanup(guild_id, row.channel_id, row.user_id)
+                .await;
+        }
+    }
+
+    async fn retry_lurker_cleanup(&self, guild_id: u64, channel_id: u64, user_id: u64) {
+        let _lurker = self.lurker_operations.lock().await;
+        let original_nick = match self.store.get_lurker(channel_id, user_id).await {
+            Ok(Some(original_nick)) => original_nick,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: offener Lurker-Eintrag nicht lesbar");
+                return;
+            }
+        };
+        let row = LurkerRow {
+            channel_id,
+            user_id,
+            original_nick,
+        };
+        if !self.is_active_lurker(guild_id, &row).await {
+            self.finish_lurker(guild_id, &row, true).await;
+        }
+    }
+
     pub(super) async fn lift_rank_gates(&self, lifted: &mut HashSet<u64>) {
         let Some(snapshot) = self.cleanup_snapshot().await else {
             return;
