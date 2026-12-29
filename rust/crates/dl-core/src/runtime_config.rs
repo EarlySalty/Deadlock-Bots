@@ -24,6 +24,7 @@ pub const SUPPORTER_DEFAULT_MAX_REVOKES: u64 = 10;
 pub const SUPPORTER_DEFAULT_SYNC_INTERVAL_SECONDS: u64 = 300;
 pub const SUPPORTER_DEFAULT_FUNDING_GOAL_CENTS: i64 = 25_000;
 pub const SUPPORTER_DEFAULT_TIERS_EUR: &[u64] = &[5, 10, 20, 50];
+pub const STEAM_INVITE_TASK_WAIT_SECS: u64 = 90;
 pub const STEAM_BOT_STRIPE_TIMEOUT_MS: u64 = 10_000;
 pub const SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TIMEOUT_MS);
@@ -129,6 +130,8 @@ pub mod supporter_wire {
     pub const TIER_FIELD: &str = "tier";
     pub const URL_FIELD: &str = "url";
     pub const ERROR_FIELD: &str = "error";
+    pub const STATUS_FIELD: &str = "status";
+    pub const STATUS_INCOMPLETE: &str = "incomplete";
     pub const FUNDING_CENTS_FIELD: &str = "monthly_cents_active";
     pub const NO_SUBSCRIPTION: &str = "no_subscription";
     pub const ALREADY_SUBSCRIBED: &str = "already_subscribed";
