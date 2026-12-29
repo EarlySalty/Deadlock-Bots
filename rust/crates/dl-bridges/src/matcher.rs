@@ -837,12 +837,15 @@ impl Matcher {
             .await
         {
             DiscordProfileLinkOutcome::Done => {}
-            DiscordProfileLinkOutcome::OptedOut
-            | DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => {
+            DiscordProfileLinkOutcome::OptedOut => {
                 tracing::warn!(
                     login,
                     "Matcher: Auto-Link wegen Datenschutz nicht ausgeführt"
                 );
+                return (false, true);
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, login, "Matcher: Privacy-Stand nicht lesbar");
                 return (false, true);
             }
             outcome => {
