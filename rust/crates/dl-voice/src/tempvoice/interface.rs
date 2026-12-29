@@ -1815,7 +1815,16 @@ impl InteractionHandler for PanelHandler {
                         .custom_id("tv_unban_sel"),
                     None => "tv_unban_sel".to_string(),
                 };
-                let bans = engine.store.list_bans(owner_id).await.unwrap_or_default();
+                let bans = match engine.store.list_bans(owner_id).await {
+                    Ok(bans) => bans,
+                    Err(err) => {
+                        return failed_reply(
+                            err,
+                            &interaction,
+                            "Die Bannliste konnte gerade nicht geladen werden. Versuch es gleich noch einmal.",
+                        );
+                    }
+                };
                 if bans.is_empty() {
                     return BridgeReply::ephemeral_text("Auf dieser Bannliste steht niemand.");
                 }
@@ -3590,6 +3599,31 @@ mod tests {
         assert!(reply.ephemeral);
         let bans = handler.engine.store.list_bans(42).await.expect("bans");
         assert_eq!(bans, vec![77]);
+    }
+
+    #[tokio::test]
+    async fn unban_reports_a_failed_ban_list_read() {
+        let (db, handler) = panel_handler_ohne_lane_for_test().await;
+        sqlx::query("DROP TABLE voice.tempvoice_bans")
+            .execute(db.pool())
+            .await
+            .expect("drop bans");
+
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: "tv_unban".to_string(),
+                guild_id: 1,
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+
+        assert_eq!(
+            reply.content.as_deref(),
+            Some(
+                "Die Bannliste konnte gerade nicht geladen werden. Versuch es gleich noch einmal."
+            )
+        );
     }
 
     #[tokio::test]

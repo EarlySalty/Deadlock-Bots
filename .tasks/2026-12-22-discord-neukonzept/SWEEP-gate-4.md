@@ -57,7 +57,7 @@ Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, 
 | Übernehmen | `evaluate_claim` over all members, disabled in the owner view | `lane_of` | `evaluate_claim` | equal, hint added for the grey button |
 | Kick | other members present | `owned_lane_of` | `owned_lane_of` with context | equal |
 | Ban | always | `ban_context_lane` picks lane list or own list | `ban_action_lane` | equal |
-| Entbannen | always | `ban_context_lane` picks lane list or own list, an empty list gets its own answer | `ban_action_lane` | fixed, was enabled by the owner's list only |
+| Entbannen | always | `ban_context_lane` picks lane list or own list, an empty list gets its own answer | `ban_action_lane` | fixed, was enabled by the owner's list only; a failed read of the list now gets its own answer instead of "empty" |
 | Gesuch posten | lane never published, owner without open search, category takes searches, forum configured | `lane_search_refusal` | `handle_post_draft` | fixed: `may_post_lane_search`, `lane_search_conflict` and `category_takes_searches` are shared |
 
 | Member | Result |
@@ -67,6 +67,26 @@ Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, 
 | `LFG_ERR_OPEN_NICHT_DEIN_POST` | kept only for opening a lane for a post; publish has `LFG_ERR_PUBLISH_LANE_NUR_OWNER` |
 | `NOT_OWNER` | unchanged, true for the actions that still send it |
 | off-topic refusal | only on the lane panel path, so the old panel behaves as before with the switch off. Checked before owner and mode are looked up, at entry and at submit, because an off-topic lane may have no mode |
+
+## Failed reads of the ban list
+
+| Member | Result |
+|---|---|
+| `tv_unban` entry (`interface.rs`) | fixed, short reply that the list could not be loaded |
+| `tv_unban_sel` | already answers the error of `remove_owner_ban` |
+| `apply_owner_bans`, `clear_owner_bans` (`engine.rs`) | open, outside the panel: a failed read skips the overwrite silently, unchanged from `origin/main` |
+
+## Required tests
+
+| Brief item | Test |
+|---|---|
+| one maintainer per surface, both states | `every_surface_has_the_declared_maintainer_in_both_states` |
+| switch on: `router_apply` relinks the voice chat panel, open panel untouched | `service_voice_ux_apply_with_open_panel_maintains_only_the_router_voice_chat` |
+| stored id outside the history wins | `open_panel_edits_the_stored_message_even_outside_the_history` |
+| announcement not adopted | `open_panel_never_adopts_an_announcement_with_only_a_guide_button` |
+| streamer guest (not owner, no `manage_channels`) refused at entry with the reason | `lane_publish_refuses_a_guest_at_entry_and_accepts_the_server_team` |
+| `manage_channels` accepted at entry and submit | same test |
+| retry after a failed post | `a_failed_post_is_retried_until_the_lane_has_its_panel` |
 
 ## Alongside
 
