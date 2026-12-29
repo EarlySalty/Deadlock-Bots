@@ -14,7 +14,9 @@ mod streamer_link_state;
 pub mod testing;
 
 pub use core_users::{get_user, upsert_user, CoreUser};
-pub use dm_optout::{clear_dm_opted_out, is_dm_opted_out, set_dm_opted_out};
+pub use dm_optout::{
+    clear_dm_opted_out, is_dm_opted_out, is_global_dm_opted_out, set_dm_opted_out,
+};
 pub use kv::{delete as delete_kv, get as get_kv, set as set_kv};
 pub use locks::{
     hidden_privacy_users, lock_raw_event_retention_erasure, lock_user_privacy,

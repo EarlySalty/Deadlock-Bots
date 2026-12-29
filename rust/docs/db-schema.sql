@@ -1268,7 +1268,7 @@ CREATE TABLE user_retention_messages(
                 guild_id INTEGER NOT NULL,
                 message_type TEXT NOT NULL, -- 'miss_you', 'welcome_back'
                 sent_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
-                delivery_status TEXT NOT NULL DEFAULT 'sent', -- 'sent', 'failed', 'blocked'
+                delivery_status TEXT NOT NULL DEFAULT 'sent', -- 'sent', 'failed', 'blocked', 'uncertain'
                 error_message TEXT
             );
 

@@ -3939,8 +3939,8 @@ pub fn spawn_moderation_content_retention(pool: PgPool) -> tokio::task::JoinHand
     })
 }
 
-pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
-    match sqlx::query!(
+pub async fn read_opted_out(pool: &PgPool, user_id: i64) -> CommunityDbResult<bool> {
+    let row = sqlx::query!(
         r#"
         SELECT opted_out
           FROM core.user_privacy
@@ -3949,13 +3949,15 @@ pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
         user_id,
     )
     .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => {
-            let opted_out = row.is_some_and(|row| row.opted_out);
-            tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
-            opted_out
-        }
+    .await?;
+    let opted_out = row.is_some_and(|row| row.opted_out);
+    tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
+    Ok(opted_out)
+}
+
+pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
+    match read_opted_out(pool, user_id).await {
+        Ok(opted_out) => opted_out,
         Err(err) => {
             tracing::error!(user_id, %err, opted_out = true, "Datenschutz-Opt-out-Status nicht lesbar; fail-closed");
             true
@@ -5563,6 +5565,39 @@ mod tests {
         }
         assert!(remaining.contains("processed vorschlag"));
         assert!(remaining.contains("Fremdgrund"));
+    }
+
+    #[tokio::test]
+    async fn erasing_a_pending_streamer_intent_leaves_only_an_anonymous_marker() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO bot.streamer_link_intents
+                (discord_id, discord_name, created_at, expires_at)
+             VALUES (42, 'Anzeigename', to_timestamp(1700000000), to_timestamp(1700003600))",
+        )
+        .execute(pool)
+        .await
+        .expect("intent");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bot.streamer_link_intents")
+            .fetch_one(pool)
+            .await
+            .expect("count");
+        assert_eq!(intents, 0);
+        let markers: Vec<(String, String)> =
+            sqlx::query_as("SELECT k, v FROM bot.kv_store WHERE ns = 'streamer_intent'")
+                .fetch_all(pool)
+                .await
+                .expect("marker");
+        assert_eq!(
+            markers,
+            vec![("unattributable_until".to_string(), "1700003600".to_string())]
+        );
     }
 
     #[tokio::test]

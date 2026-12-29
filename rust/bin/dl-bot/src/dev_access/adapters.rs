@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::dm_gate::{DmError, DmIntent};
+use dl_discord::dm_gate::{DmError, DmFailureKind, DmIntent};
 use dl_discord::DiscordAdapter;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -566,7 +566,13 @@ impl DiscordAccessPort for DiscordAccess {
             .map_err(|err| match err {
                 DmError::OptedOut => DiscordError::DmOptedOut,
                 DmError::GateUnavailable(_) => DiscordError::Temporary,
-                DmError::Discord(err) => logged(&err, "send_dm"),
+                DmError::Discord { ref source, .. } => match err.failure_kind() {
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, call = "send_dm", "dev_access_discord_dm_unclear");
+                        DiscordError::Uncertain
+                    }
+                    DmFailureKind::NotSent => logged(source, "send_dm"),
+                },
             })
     }
 

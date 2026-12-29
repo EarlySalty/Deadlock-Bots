@@ -186,6 +186,17 @@ pub async fn is_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<bool, Centra
         .fetch_one(pool)
         .await?)
 }
+pub async fn is_global_dm_opted_out(pool: &PgPool, user_id: u64) -> Result<bool, CentralDbError> {
+    let user_id = db_user_id(user_id)?;
+    let keys = KEYS.get().ok_or_else(unavailable)?;
+    let (versions, tags) = keys.tags(user_id);
+    Ok(sqlx::query_scalar(Suppression::DmOnly.query())
+        .bind(user_id)
+        .bind(versions)
+        .bind(tags)
+        .fetch_one(pool)
+        .await?)
+}
 pub async fn claim_dm_send(
     pool: &PgPool,
     user_id: u64,

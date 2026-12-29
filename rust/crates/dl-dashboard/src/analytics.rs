@@ -692,7 +692,7 @@ WITH candidates AS (
           SELECT delivery_status, sent_at FROM activity.user_retention_messages m
            WHERE m.user_id = urt.user_id AND m.guild_id = urt.guild_id
              AND m.message_type = 'miss_you'
-           ORDER BY m.sent_at DESC LIMIT 1
+           ORDER BY m.sent_at DESC, m.id DESC LIMIT 1
       ) msg ON TRUE
       LEFT JOIN LATERAL (
           SELECT status, seen_at FROM (
@@ -1547,6 +1547,64 @@ mod tests {
         assert!(rows[1..]
             .iter()
             .all(|row| row["membership_status"] == "left"));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn retention_candidates_liest_uncertain_legacy_und_neuesten_versuch() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        let inactive = now - Duration::days(20);
+        sqlx::query(
+            "INSERT INTO activity.user_retention_tracking \
+             (user_id, guild_id, first_seen_at, last_active_at, total_active_days, avg_weekly_sessions, last_miss_you_sent_at, miss_you_count, opted_out, updated_at) \
+             VALUES \
+             (101, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2), \
+             (102, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2), \
+             (103, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2)",
+        )
+        .bind(inactive)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("seed tracking");
+        sqlx::query(
+            "INSERT INTO activity.user_retention_messages \
+             (id, user_id, guild_id, message_type, sent_at, delivery_status, error_message) \
+             VALUES \
+             (1, 101, 1, 'miss_you', $1, 'uncertain', NULL), \
+             (2, 103, 1, 'miss_you', $1, 'failed', 'HTTP 503'), \
+             (3, 103, 1, 'miss_you', $1, 'sent', NULL)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("seed messages");
+
+        let rows = sqlx::query_scalar::<_, Value>(RETENTION_CANDIDATES_SQL)
+            .bind(0.5_f64)
+            .bind(3_i32)
+            .bind(now - Duration::days(14))
+            .bind(now)
+            .fetch_all(db.pool())
+            .await
+            .expect("query candidates");
+
+        let status_of = |uid: &str| {
+            rows.iter()
+                .find(|r| r["user_id"] == uid)
+                .expect("user row")
+                .clone()
+        };
+        let row_101 = status_of("101");
+        assert_eq!(row_101["last_message_status"], "uncertain");
+        let row_102 = status_of("102");
+        assert!(row_102["last_message_status"].is_null());
+        assert!(row_102["last_miss_you_sent_at"].is_i64());
+        let row_103 = status_of("103");
+        assert_eq!(row_103["last_message_status"], "sent");
     }
 
     #[cfg(feature = "testing")]
