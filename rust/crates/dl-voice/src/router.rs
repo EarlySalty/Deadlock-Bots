@@ -751,9 +751,12 @@ impl LaneRouter {
         Ok(())
     }
 
-    pub async fn user_pref(&self, user_id: u64) -> Option<(String, bool)> {
-        let user_id = u64_to_i64("router_user_prefs.user_id", user_id).ok()?;
-        sqlx::query!(
+    pub async fn user_pref(
+        &self,
+        user_id: u64,
+    ) -> crate::db::VoiceDbResult<Option<(String, bool)>> {
+        let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT mode, auto_join
               FROM voice.router_user_prefs
@@ -762,10 +765,8 @@ impl LaneRouter {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| (row.mode, row.auto_join))
+        .await?;
+        Ok(row.map(|row| (row.mode, row.auto_join)))
     }
 
     pub async fn set_user_pref(&self, user_id: u64, mode: &str, auto_join: bool) {
@@ -850,7 +851,10 @@ impl LaneRouter {
         user_id: u64,
         origin_channel_id: Option<u64>,
     ) {
-        let default = self.default_preset(user_id).await;
+        let default = self.default_preset(user_id).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, Lane mit Standardwerten");
+            Some(default_preset_for_mode(user_id, ROUTER_FALLBACK_MODE))
+        });
         let target_mode = default
             .as_ref()
             .map(|preset| preset.mode.as_str())
@@ -1400,6 +1404,10 @@ impl LaneRouter {
         let target_mode = self
             .default_preset(user_id)
             .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, Standardmodus");
+                None
+            })
             .map(|preset| preset.mode)
             .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string());
 
@@ -1766,13 +1774,17 @@ impl LaneRouter {
         else {
             return RouterSpawnOutcome::NotInVoice;
         };
-        if self
+        match self
             .user_owns_tempvoice_lane(guild_id, current_channel_id, user_id)
             .await
         {
-            return RouterSpawnOutcome::AlreadyOwnLane {
-                lane_id: current_channel_id,
-            };
+            Some(true) => {
+                return RouterSpawnOutcome::AlreadyOwnLane {
+                    lane_id: current_channel_id,
+                }
+            }
+            Some(false) => {}
+            None => return RouterSpawnOutcome::NotCreated,
         }
         let _ = interaction_role_ids;
         match self
@@ -1816,18 +1828,21 @@ impl LaneRouter {
         entries.push(now);
     }
 
-    pub async fn default_preset(&self, user_id: u64) -> Option<DefaultPresetRecord> {
-        self.engine
-            .store
-            .get_default_preset(user_id)
-            .await
-            .ok()
-            .flatten()
+    pub async fn default_preset(
+        &self,
+        user_id: u64,
+    ) -> crate::db::VoiceDbResult<Option<DefaultPresetRecord>> {
+        self.engine.store.get_default_preset(user_id).await
     }
 
     pub async fn ensure_default_mode_if_missing(&self, user_id: u64, mode: &str) -> bool {
-        if self.default_preset(user_id).await.is_some() {
-            return false;
+        match self.default_preset(user_id).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return false,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, nichts gespeichert");
+                return false;
+            }
         }
         let Some(mode) = router_mode(mode) else {
             return false;
@@ -1845,25 +1860,33 @@ impl LaneRouter {
     async fn current_foreign_lane(&self, guild_id: u64, user_id: u64) -> Option<u64> {
         let lane_id = self.port.member_voice_channel(guild_id, user_id).await?;
         (self.engine.is_managed_lane(guild_id, lane_id).await
-            && !self
+            && self
                 .user_owns_tempvoice_lane(guild_id, lane_id, user_id)
-                .await)
-            .then_some(lane_id)
+                .await
+                == Some(false))
+        .then_some(lane_id)
     }
 
-    async fn user_owns_tempvoice_lane(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
+    async fn user_owns_tempvoice_lane(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> Option<bool> {
         if let Some(owner_id) = self.engine.lane_owner(channel_id).await {
-            return owner_id == user_id;
+            return Some(owner_id == user_id);
         }
         match self.engine.store.all_lanes().await {
-            Ok(lanes) => lanes.iter().any(|lane| {
+            Ok(lanes) => Some(lanes.iter().any(|lane| {
                 lane.guild_id == guild_id
                     && lane.channel_id == channel_id
                     && lane.owner_id == user_id
-            }),
+            })),
             Err(err) => {
                 tracing::warn!(%err, channel_id, user_id, "Router: TempVoice-Lane konnte nicht geprüft werden");
-                false
+                let lane = channel_id != ROUTER_VC_ID
+                    && self.engine.is_managed_lane(guild_id, channel_id).await;
+                (!lane).then_some(false)
             }
         }
     }
@@ -2113,8 +2136,15 @@ impl InteractionHandler for RouterPanelHandler {
             } else {
                 interaction.guild_id
             };
-            let Some(default) = self.router.default_preset(interaction.user_id).await else {
-                return router_dm_hint("Wähl oben zuerst einen Modus, dann klappt Fertig.");
+            let default = match self.router.default_preset(interaction.user_id).await {
+                Ok(Some(default)) => default,
+                Ok(None) => {
+                    return router_dm_hint("Wähl oben zuerst einen Modus, dann klappt Fertig.")
+                }
+                Err(err) => {
+                    tracing::warn!(%err, user_id = interaction.user_id, "Router: Voreinstellung nicht lesbar");
+                    return router_dm_hint(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
+                }
             };
             if let Some(lane_id) = self
                 .router
@@ -2203,8 +2233,15 @@ impl InteractionHandler for RouterPanelHandler {
             };
         }
         if interaction.custom_id == "router_autojoin_toggle" {
-            let Some((mode, auto_join)) = self.router.user_pref(interaction.user_id).await else {
-                return BridgeReply::ephemeral_text(ROUTER_SELECT_MODE_BEFORE_AUTOJOIN);
+            let (mode, auto_join) = match self.router.user_pref(interaction.user_id).await {
+                Ok(Some(pref)) => pref,
+                Ok(None) => return BridgeReply::ephemeral_text(ROUTER_SELECT_MODE_BEFORE_AUTOJOIN),
+                Err(err) => {
+                    tracing::warn!(%err, user_id = interaction.user_id, "Router: User-Pref nicht lesbar");
+                    return BridgeReply::ephemeral_text(
+                        crate::tempvoice::interface::TV_PRESET_UNREADABLE,
+                    );
+                }
             };
             let new_auto = !auto_join;
             self.router
@@ -2223,12 +2260,15 @@ impl InteractionHandler for RouterPanelHandler {
             Some(mode) => mode.id.to_string(),
             None => return BridgeReply::ephemeral_text("Unbekannter Modus."),
         };
-        let auto_join = self
-            .router
-            .user_pref(interaction.user_id)
-            .await
-            .map(|(_, auto)| auto)
-            .unwrap_or(false);
+        let auto_join = match self.router.user_pref(interaction.user_id).await {
+            Ok(pref) => pref.is_some_and(|(_, auto)| auto),
+            Err(err) => {
+                tracing::warn!(%err, user_id = interaction.user_id, "Router: User-Pref nicht lesbar");
+                return BridgeReply::ephemeral_text(
+                    crate::tempvoice::interface::TV_PRESET_UNREADABLE,
+                );
+            }
+        };
         self.router
             .set_user_pref(interaction.user_id, &mode, auto_join)
             .await;
@@ -3199,15 +3239,15 @@ mod tests {
             None,
         );
 
-        assert_eq!(router.user_pref(42).await, None);
+        assert_eq!(router.user_pref(42).await.expect("pref"), None);
         router.set_user_pref(42, "ranked", true).await;
         assert_eq!(
-            router.user_pref(42).await,
+            router.user_pref(42).await.expect("pref"),
             Some(("ranked".to_string(), true))
         );
         router.set_user_pref(42, "casual", false).await;
         assert_eq!(
-            router.user_pref(42).await,
+            router.user_pref(42).await.expect("pref"),
             Some(("casual".to_string(), false))
         );
     }
@@ -3303,6 +3343,7 @@ mod tests {
                 .router
                 .default_preset(42)
                 .await
+                .expect("preset")
                 .expect("default")
                 .mode,
             "casual"
@@ -3415,7 +3456,7 @@ mod tests {
         assert_eq!(port.dm_components.lock().expect("dm").len(), 1);
         assert!(engine.store.router_intro_dm_sent(42).await.expect("marker"));
         // Der Standard bleibt leer, den setzt der User selbst in der DM.
-        assert!(router.default_preset(42).await.is_none());
+        assert!(router.default_preset(42).await.expect("preset").is_none());
     }
 
     #[tokio::test]

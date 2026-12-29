@@ -308,8 +308,8 @@ impl RankStore {
         }
     }
 
-    pub async fn load_anchors(&self) -> HashMap<u64, Anchor> {
-        let rows = match sqlx::query!(
+    pub async fn load_anchors(&self) -> crate::db::VoiceDbResult<HashMap<u64, Anchor>> {
+        let rows = sqlx::query!(
             r#"
             SELECT channel_id, user_id, rank_name, rank_value, allowed_min,
                    allowed_max, COALESCE(anchor_subrank, 3) AS "anchor_subrank!",
@@ -319,14 +319,7 @@ impl RankStore {
             "#
         )
         .fetch_all(&self.pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(%err, "RankVoice: Anchor-Rehydrate fehlgeschlagen");
-                return HashMap::new();
-            }
-        };
+        .await?;
 
         let mut anchors = HashMap::new();
         for row in rows {
@@ -351,14 +344,12 @@ impl RankStore {
                 },
             );
         }
-        anchors
+        Ok(anchors)
     }
 
-    pub async fn is_enabled(&self, channel_id: u64) -> bool {
-        let Ok(channel_id) = u64_to_i64("voice_channel_settings.channel_id", channel_id) else {
-            return true;
-        };
-        sqlx::query_scalar!(
+    pub async fn is_enabled(&self, channel_id: u64) -> crate::db::VoiceDbResult<bool> {
+        let channel_id = u64_to_i64("voice_channel_settings.channel_id", channel_id)?;
+        let enabled = sqlx::query_scalar!(
             r#"
             SELECT enabled
               FROM voice.voice_channel_settings
@@ -367,10 +358,8 @@ impl RankStore {
             channel_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(true)
+        .await?;
+        Ok(enabled.unwrap_or(true))
     }
 
     /// Persistiert den Ein/Aus-Zustand des Rang-Systems je VC
@@ -502,6 +491,7 @@ pub struct RankVoiceManager {
     /// Erstbesitzer-Auskunft der TempVoice-Engine (Anker-Priorität).
     pub initial_owner: Arc<dyn Fn(u64) -> Option<u64> + Send + Sync>,
     anchors: tokio::sync::Mutex<HashMap<u64, Anchor>>,
+    anchors_loaded: std::sync::atomic::AtomicBool,
     last_rename: tokio::sync::Mutex<HashMap<u64, std::time::Instant>>,
 }
 
@@ -516,14 +506,34 @@ impl RankVoiceManager {
             port,
             initial_owner,
             anchors: tokio::sync::Mutex::new(HashMap::new()),
+            anchors_loaded: std::sync::atomic::AtomicBool::new(false),
             last_rename: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
     pub async fn rehydrate(&self) {
-        let anchors = self.store.load_anchors().await;
-        tracing::info!(anchors = anchors.len(), "RankVoice: Anker rehydriert");
-        *self.anchors.lock().await = anchors;
+        self.load_anchors_once().await;
+    }
+
+    async fn load_anchors_once(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.anchors_loaded.load(Ordering::Acquire) {
+            return true;
+        }
+        let stored = match self.store.load_anchors().await {
+            Ok(stored) => stored,
+            Err(err) => {
+                tracing::warn!(%err, "RankVoice: Anker nicht lesbar, Rechte bleiben unverändert");
+                return false;
+            }
+        };
+        tracing::info!(anchors = stored.len(), "RankVoice: Anker rehydriert");
+        let mut anchors = self.anchors.lock().await;
+        for (channel_id, anchor) in stored {
+            anchors.entry(channel_id).or_insert(anchor);
+        }
+        self.anchors_loaded.store(true, Ordering::Release);
+        true
     }
 
     pub async fn startup_reconcile(self: &Arc<Self>, guild_id: u64) {
@@ -574,7 +584,15 @@ impl RankVoiceManager {
 
     /// Kern: Anker prüfen/setzen, Rechte + Name nachziehen.
     pub async fn reconcile_channel(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
-        if !self.store.is_enabled(channel_id).await {
+        match self.store.is_enabled(channel_id).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "RankVoice: Kanal-Einstellung nicht lesbar, Rechte bleiben unverändert");
+                return;
+            }
+        }
+        if !self.load_anchors_once().await {
             return;
         }
         let members = self
@@ -994,7 +1012,15 @@ impl RankCommands {
             return RankReply::text(format!("❌ **{name}** wird nicht überwacht."));
         }
 
-        let current = self.manager.store.is_enabled(channel_id).await;
+        let current = match self.manager.store.is_enabled(channel_id).await {
+            Ok(current) => current,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "RankVoice: Kanal-Einstellung nicht lesbar");
+                return RankReply::text(
+                    "❌ Der Status des Rang-Systems ist gerade nicht erreichbar. Versuch es gleich noch einmal.",
+                );
+            }
+        };
         let Some(action) = action else {
             return RankReply::text(format!(
                 "🔧 Rang-System für **{name}**: {}",
@@ -1117,15 +1143,28 @@ impl RankCommands {
         ];
 
         if is_mon {
-            let sys_en = self.manager.store.is_enabled(channel_id).await;
+            let system_enabled = self
+                .manager
+                .store
+                .is_enabled(channel_id)
+                .await
+                .map_err(|err| {
+                    tracing::warn!(%err, channel_id, "RankVoice: Kanal-Einstellung nicht lesbar")
+                })
+                .ok();
+            let system = match system_enabled {
+                Some(true) => "✅ Aktiviert",
+                Some(false) => "❌ Deaktiviert",
+                None => "⚠️ Gerade nicht lesbar",
+            };
             fields.push(json!({
                 "name": "🔧 Rang-System",
-                "value": if sys_en { "✅ Aktiviert" } else { "❌ Deaktiviert" },
+                "value": system,
                 "inline": true,
             }));
             let anchor = self.manager.anchor_for(channel_id).await;
-            let anchor_value = match (anchor, sys_en) {
-                (Some(anchor), true) => {
+            let anchor_value = match (anchor, system_enabled) {
+                (Some(anchor), Some(true)) => {
                     let user = self
                         .manager
                         .port
@@ -1139,8 +1178,9 @@ impl RankCommands {
                         anchor.rank_name, anchor.subrank, anchor.score_min, anchor.score_max
                     )
                 }
-                (_, true) => "Kein Anker gesetzt".to_string(),
-                (_, false) => "System deaktiviert".to_string(),
+                (_, Some(true)) => "Kein Anker gesetzt".to_string(),
+                (_, Some(false)) => "System deaktiviert".to_string(),
+                (_, None) => "Gerade nicht lesbar".to_string(),
             };
             fields.push(json!({ "name": "🔗 Anker", "value": anchor_value, "inline": false }));
         }
@@ -1770,7 +1810,7 @@ mod tests {
         // Default ist enabled → aus schaltet ab + räumt Overwrites.
         let reply = cmds.reply_for("!rrang toggle aus", 1, 9).await.unwrap();
         assert!(reply.content.unwrap().contains("Deaktiviert"));
-        assert!(!manager.store.is_enabled(500).await);
+        assert!(!manager.store.is_enabled(500).await.expect("enabled"));
         assert!(*port.overwrites_cleared.lock().expect("lock"));
         // Erneut aus → "Bereits deaktiviert".
         let reply = cmds.reply_for("!rrang toggle aus", 1, 9).await.unwrap();
@@ -1784,7 +1824,7 @@ mod tests {
         manager.store.set_enabled(500, 1, false).await;
         let reply = cmds.reply_for("!rrang toggle ein", 1, 9).await.unwrap();
         assert!(reply.content.unwrap().contains("Aktiviert"));
-        assert!(manager.store.is_enabled(500).await);
+        assert!(manager.store.is_enabled(500).await.expect("enabled"));
     }
 
     #[tokio::test]

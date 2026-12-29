@@ -106,6 +106,8 @@ pub const LFG_POST_STATUS_OFFEN: &str =
 pub const LFG_POST_STATUS_VOLL: &str =
     "Aktuell voll — schau später nochmal rein oder mach ein eigenes Gesuch auf.";
 pub const LFG_BTN_BEITRETEN: &str = "➡️ Beitreten";
+pub const LFG_ERR_GESUCH_NICHT_LESBAR: &str =
+    "Das Gesuch ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 pub const LFG_ERR_JOIN_LANE_TOT: &str =
     "Die Lane gibt's nicht mehr — das Gesuch wird gerade geschlossen.";
 pub const LFG_ERR_JOIN_LANE_VOLL: &str = "Die Lane ist gerade voll.";
@@ -728,7 +730,7 @@ impl LfgPanelInterface {
     pub async fn apply_panel(&self, confirm: bool) -> Result<LfgPanelApplyOutput, String> {
         let attachments = lfg_panel_attachments();
         let body = lfg_panel_body_for_attachments(&attachments);
-        let stored_message_id = self.panel_message_id().await;
+        let stored_message_id = self.panel_message_id().await?;
         let stored_payload_format = self.panel_payload_format().await;
         if !self.cutover_active {
             let mut output = LfgPanelApplyOutput {
@@ -910,12 +912,11 @@ impl LfgPanelInterface {
         ))
     }
 
-    async fn panel_message_id(&self) -> Option<u64> {
-        kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+    async fn panel_message_id(&self) -> Result<Option<u64>, String> {
+        let stored = kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
             .await
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map_err(|err| format!("LFG-Panel: gespeicherte Nachricht nicht lesbar: {err}"))?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
     async fn panel_payload_format(&self) -> Option<String> {
@@ -2045,24 +2046,24 @@ impl LfgPanelInterface {
         }
     }
 
-    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> LfgDraft {
+    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> Option<LfgDraft> {
         let key = user_id.to_string();
         let raw = match kv::get(&self.pool, LFG_USER_PREF_KV_NS, &key).await {
             Ok(Some(raw)) => raw,
-            Ok(None) => return LfgDraft::new(mode, None),
+            Ok(None) => return Some(LfgDraft::new(mode, None)),
             Err(err) => {
                 tracing::warn!(%err, user_id, "LFG-Preset konnte nicht geladen werden");
-                return LfgDraft::new(mode, None);
+                return None;
             }
         };
         match serde_json::from_str::<LfgUserPreset>(&raw)
             .ok()
             .and_then(|preset| preset.into_draft(mode))
         {
-            Some(draft) => draft,
+            Some(draft) => Some(draft),
             None => {
                 tracing::warn!(user_id, "LFG-Preset konnte nicht geparst werden");
-                LfgDraft::new(mode, None)
+                Some(LfgDraft::new(mode, None))
             }
         }
     }
@@ -2097,7 +2098,9 @@ impl LfgPanelInterface {
         if !self.ranked_allowed(&interaction, guild_id, mode).await {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
-        let draft = self.load_user_preset_draft(interaction.user_id, mode).await;
+        let Some(draft) = self.load_user_preset_draft(interaction.user_id, mode).await else {
+            return BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
+        };
         self.pending_drafts
             .lock()
             .await
@@ -2790,8 +2793,13 @@ impl LfgPanelInterface {
     }
 
     async fn handle_open_lane(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" || post.owner_id != interaction.user_id {
             return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
@@ -2873,8 +2881,13 @@ impl LfgPanelInterface {
     }
 
     async fn handle_join(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
