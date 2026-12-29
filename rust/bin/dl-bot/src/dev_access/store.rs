@@ -4,7 +4,7 @@ use std::time::Duration;
 use sqlx::{PgPool, Row};
 
 use super::ports::{
-    Action, Claim, DevAccessStore, Grant, NewRequest, Request, StepRecord, StepState,
+    Action, Claim, DevAccessStore, Grant, LinkDelivery, NewRequest, Request, StepRecord, StepState,
 };
 
 pub struct PgDevAccessStore {
@@ -271,7 +271,9 @@ impl DevAccessStore for PgDevAccessStore {
         external_id: &str,
     ) -> Result<(), String> {
         sqlx::query(
-            "UPDATE core.dev_access_grants SET link_sent_at = now()
+            "UPDATE core.dev_access_grants
+                SET link_sent_at = now(),
+                    link_uncertain_request_id = NULL
               WHERE target_user_id = $1 AND resource = $2 AND external_id = $3
                 AND revoked_at IS NULL",
         )
@@ -284,10 +286,61 @@ impl DevAccessStore for PgDevAccessStore {
         .map_err(db)
     }
 
+    async fn mark_link_uncertain(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE core.dev_access_grants
+                SET link_uncertain_request_id = $4
+              WHERE target_user_id = $1 AND resource = $2 AND external_id = $3
+                AND revoked_at IS NULL
+                AND link_sent_at IS NULL",
+        )
+        .bind(id(target_user_id))
+        .bind(resource)
+        .bind(external_id)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
+    async fn clear_link_uncertain(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE core.dev_access_grants
+                SET link_uncertain_request_id = NULL
+              WHERE target_user_id = $1 AND resource = $2 AND external_id = $3
+                AND revoked_at IS NULL
+                AND link_sent_at IS NULL
+                AND link_uncertain_request_id = $4",
+        )
+        .bind(id(target_user_id))
+        .bind(resource)
+        .bind(external_id)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db)
+    }
+
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String> {
         let rows = sqlx::query(
             "SELECT resource, github_login, github_user_id, external_id,
-                    link_sent_at IS NOT NULL AS link_sent, prior_share_unknown
+                    link_sent_at IS NOT NULL AS link_sent,
+                    link_uncertain_request_id,
+                    prior_share_unknown
                FROM core.dev_access_grants
               WHERE target_user_id = $1 AND revoked_at IS NULL
               ORDER BY granted_at DESC",
@@ -298,6 +351,16 @@ impl DevAccessStore for PgDevAccessStore {
         .map_err(db)?;
         rows.iter()
             .map(|row| {
+                let link_sent: bool = row.try_get("link_sent").map_err(db)?;
+                let uncertain_request_id: Option<i64> =
+                    row.try_get("link_uncertain_request_id").map_err(db)?;
+                let link_delivery = if link_sent {
+                    LinkDelivery::Sent
+                } else if let Some(request_id) = uncertain_request_id {
+                    LinkDelivery::Uncertain { request_id }
+                } else {
+                    LinkDelivery::Pending
+                };
                 Ok(Grant {
                     resource: row.try_get("resource").map_err(db)?,
                     github_login: row.try_get("github_login").map_err(db)?,
@@ -306,7 +369,7 @@ impl DevAccessStore for PgDevAccessStore {
                         .map_err(db)?
                         .map(uid),
                     external_id: row.try_get("external_id").map_err(db)?,
-                    link_sent: row.try_get("link_sent").map_err(db)?,
+                    link_delivery,
                     prior_share_unknown: row.try_get("prior_share_unknown").map_err(db)?,
                 })
             })
@@ -331,6 +394,7 @@ impl DevAccessStore for PgDevAccessStore {
                     granted_request_id = EXCLUDED.granted_request_id,
                     granted_at = now(),
                     link_sent_at = NULL,
+                    link_uncertain_request_id = NULL,
                     prior_share_unknown = EXCLUDED.prior_share_unknown
                         OR (core.dev_access_grants.revoked_at IS NULL
                             AND core.dev_access_grants.prior_share_unknown),
