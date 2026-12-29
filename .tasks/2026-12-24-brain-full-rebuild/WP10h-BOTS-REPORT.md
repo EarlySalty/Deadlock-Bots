@@ -5,6 +5,8 @@
 - Every addressed Discord message, including "veröffentliche den Build", takes the one normal path to `/v1/answer` with its message and user headers. The detection, the publish call to `/v1/task`, all `BRAIN_PUBLISH_*` texts and their English variants, the receipt polling and its restart recovery are gone.
 - Kept unchanged: `with_one_repeat` with the same request, the `MessagePlace::asked_by` identity, follow-ups, FAQ and concierge delivery. `PublishFailure` became `outcome_unknown`; the status codes that allow the repeat are the same.
 - The contract pin is unchanged.
+- `/brain` takes the same path and sends its own message identity (the interaction id). Its usage hint and command description no longer promise marked review builds; they say that a build can be built and published in the game.
+- The description of `runtime.ai.brain_voice` no longer lists build publications as always serious: they are normal answers now.
 - An attachment or a private channel no longer ends such a message early: it is answered like any other question.
 
 ## Receipts still open at the switch
@@ -26,9 +28,10 @@
 
 ## Proof
 
-- New wire test `frueherer_veroeffentlichungsbefehl_geht_als_normale_frage_mit_nachricht_ans_brain`: six former command messages (German, polite, English, `<@!id>`, with attachment, private channel) against a local HTTP server. One `/v1/answer` request each with unchanged text, `x-discord-message` and `x-discord-user-id`, none to `/v1/task`, answer delivered unchanged.
+- New wire test `frueherer_veroeffentlichungsbefehl_geht_als_normale_frage_mit_nachricht_ans_brain`: six former command messages (German, polite, English, `<@!id>`, with attachment, private channel) against a local HTTP server. One `/v1/answer` request each with unchanged text, `x-discord-message` and `x-discord-user-id`, none to `/v1/task`, answer delivered unchanged. The same test sends the command text through `/brain` and checks both headers there.
 - New DB test `build_belege_verschwinden_nach_ablauf_und_bei_der_nutzerloeschung`: expiry and erasure.
-- Suites with throwaway database, all green: dl-bot 630 passed, 11 ignored; dl-brain 61 passed; dl-community 727 passed, 40 ignored; dl-core 65 unit and 20 integration tests passed, 2 ignored.
+- Suites with throwaway database, all green: dl-bot 630 passed, 11 ignored; dl-brain 61 passed; dl-community 728 passed, 40 ignored (one more ignored in its integration test); dl-core 65 unit and 22 integration tests passed, 2 ignored.
+- State checked: this branch with origin/main `559b8b7b9` merged in, no conflicts.
 - Clippy, whole workspace, all targets: 64 warning lines on the base commit and the same 64 after the change. It was run without `-D warnings`, because the foreign lints on main would stop it early; with that flag main stays red.
 - `cargo fmt --check` for the four crates, `git diff --check`, gitleaks: clean.
 - Not checked: a live question on Discord. That needs the deploy.
@@ -42,8 +45,3 @@ No sending place was added. One was removed, the periodic edit of old acknowledg
 
 - A periodic expiry purge instead of a one-off delete.
 - Removed the test-only helper `format_review_build_receipt` with its types and test: no production caller, and it matched the grep criterion.
-
-## Limits
-
-- `/brain` keeps two fixed texts that mention review builds: the usage hint `BRAIN_USAGE` and the command description in `modglue.rs`. They belong to the slash command, not to the removed path, so they were left. Whether they still describe the Brain correctly was not checked.
-- The user message of 2026-12-26 15:07 UTC and its image were withheld from this worker, so nothing in it was considered.
