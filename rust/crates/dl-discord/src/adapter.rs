@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::dm_gate::{DmError, DmIntent};
+use crate::guild_scope::GuildScope;
 use crate::invite_tracker::{InviteSnapshotHealth, InviteTracker};
 use dl_broker::port::{
     ChannelReply, DiscordPort, DmPurpose, GuildMemberInfo, GuildRoles, GuildStats, InviteInfo,
@@ -33,6 +34,7 @@ const UNKNOWN_REPLY_TARGET_CODES: [&str; 2] = [
 pub const DISCORD_CALL_TIMEOUT_MESSAGE: &str = "Discord-Anfrage hat das Zeitlimit überschritten";
 
 pub struct DiscordAdapter {
+    guild_scope: GuildScope,
     pub http: Arc<Http>,
     upload_http: Option<Http>,
     /// Gateway-Cache. WICHTIG: serenity erlaubt keine Cache-Injektion und legt
@@ -103,7 +105,14 @@ fn build_http(token: &str, request_timeout: Option<Duration>) -> Http {
 
 impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
-        Self::from_clients(build_bounded_http(token), Some(build_upload_http(token)))
+        Self::scoped(token, GuildScope::default())
+    }
+    pub fn scoped(token: &str, guild_scope: GuildScope) -> Arc<Self> {
+        Self::from_clients(
+            build_bounded_http(token),
+            Some(build_upload_http(token)),
+            guild_scope,
+        )
     }
     #[cfg(any(test, feature = "testing"))]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
@@ -131,10 +140,11 @@ impl DiscordAdapter {
         adapter
     }
     fn from_http(http: Http) -> Arc<Self> {
-        Self::from_clients(http, None)
+        Self::from_clients(http, None, GuildScope::default())
     }
-    fn from_clients(http: Http, upload_http: Option<Http>) -> Arc<Self> {
+    fn from_clients(http: Http, upload_http: Option<Http>, guild_scope: GuildScope) -> Arc<Self> {
         Arc::new(Self {
+            guild_scope,
             http: Arc::new(http),
             upload_http,
             cache: OnceLock::new(),
@@ -349,9 +359,21 @@ impl DiscordAdapter {
         self.gateway_ready.load(Ordering::Relaxed)
     }
 
-    /// Erste Guild (Diagnose-Default wie Python `bot.guilds[0]`).
-    fn first_guild(&self) -> Option<GuildId> {
-        self.cache().guilds().first().copied()
+    pub fn guild_scope(&self) -> &GuildScope {
+        &self.guild_scope
+    }
+
+    pub fn home_guild(&self) -> GuildId {
+        GuildId::new(self.guild_scope.home())
+    }
+
+    pub fn scoped_guild_ids(&self) -> Vec<GuildId> {
+        let cached = self.cache().guilds().into_iter().map(GuildId::get);
+        self.guild_scope
+            .filter(cached)
+            .into_iter()
+            .map(GuildId::new)
+            .collect()
     }
 
     const STREAMER_PARTNER_BUTTON_LABEL: &str = "Streamer-Partner werden";
@@ -1161,7 +1183,7 @@ impl DiscordPort for DiscordAdapter {
                 "gateway not connected (voice members need the cache)".to_string(),
             ));
         }
-        for guild_id in self.cache().guilds() {
+        for guild_id in self.scoped_guild_ids() {
             let Some(guild) = self.cache().guild(guild_id) else {
                 continue;
             };
@@ -1268,7 +1290,7 @@ impl DiscordPort for DiscordAdapter {
     async fn list_roles(&self, guild_id: Option<u64>) -> Result<GuildRoles, PortError> {
         let guild_id = match guild_id {
             Some(id) => GuildId::new(id),
-            None => self.first_guild().ok_or(PortError::GuildNotFound)?,
+            None => self.home_guild(),
         };
         let Some(guild) = self.cache().guild(guild_id) else {
             return Err(PortError::GuildNotFound);
@@ -1304,7 +1326,7 @@ impl DiscordPort for DiscordAdapter {
     ) -> Result<RoleMembers, PortError> {
         let guild_id = match guild_id {
             Some(id) => GuildId::new(id),
-            None => self.first_guild().ok_or(PortError::GuildNotFound)?,
+            None => self.home_guild(),
         };
         let Some(guild) = self.cache().guild(guild_id) else {
             return Err(PortError::GuildNotFound);
@@ -1381,11 +1403,10 @@ impl DiscordPort for DiscordAdapter {
         guild_id: Option<u64>,
         user_id: u64,
     ) -> Result<MemberAccess, PortError> {
-        // Kandidaten-Gilden: eine bestimmte oder alle Bot-Gilden (wie Pythons
-        // Fallback auf bot.guilds, wenn keine konfiguriert sind).
         let guild_ids: Vec<GuildId> = match guild_id {
+            Some(id) if !self.guild_scope.allows(id) => Vec::new(),
             Some(id) => vec![GuildId::new(id)],
-            None => self.cache().guilds(),
+            None => vec![self.home_guild()],
         };
         let target = UserId::new(user_id);
 
@@ -1413,7 +1434,6 @@ impl DiscordPort for DiscordAdapter {
             let Some(guild) = self.cache().guild(gid) else {
                 return Err(PortError::GuildUnavailable);
             };
-            // Admin-Permission wird über ALLE Gilden ge-OR-t.
             if guild.member_permissions(&member).administrator() {
                 access.is_administrator = true;
             }
@@ -1458,7 +1478,7 @@ impl DiscordPort for DiscordAdapter {
     }
 
     async fn resolve_names(&self, user_ids: &[u64]) -> Result<Vec<MemberInfo>, PortError> {
-        let guild_ids = self.cache().guilds();
+        let guild_ids = self.scoped_guild_ids();
         let mut out = Vec::new();
         for &user_id in user_ids {
             let target = UserId::new(user_id);
@@ -1504,9 +1524,7 @@ impl DiscordPort for DiscordAdapter {
                 "gateway not connected (member list needs the cache)".to_string(),
             ));
         }
-        let Some(gid) = self.cache().guilds().first().copied() else {
-            return Err(PortError::GuildNotFound);
-        };
+        let gid = self.home_guild();
         let Some(guild) = self.cache().guild(gid) else {
             return Err(PortError::GuildNotFound);
         };
@@ -1535,7 +1553,7 @@ impl DiscordPort for DiscordAdapter {
     async fn guild_stats(&self, guild_id: Option<u64>) -> Result<GuildStats, PortError> {
         let gid = match guild_id {
             Some(id) => GuildId::new(id),
-            None => self.first_guild().ok_or(PortError::GuildNotFound)?,
+            None => self.home_guild(),
         };
         let Some(guild) = self.cache().guild(gid) else {
             return Err(PortError::GuildNotFound);
@@ -2376,3 +2394,7 @@ mod tests {
 #[cfg(test)]
 #[path = "role_members_tests.rs"]
 mod role_members_tests;
+
+#[cfg(test)]
+#[path = "guild_scope_tests.rs"]
+mod guild_scope_tests;

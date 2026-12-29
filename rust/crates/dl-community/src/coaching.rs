@@ -849,7 +849,7 @@ mod tests {
             request_sink: None,
         });
         let wake = Arc::new(tokio::sync::Notify::new());
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, []));
         spawn(sync, &dispatcher, wake.clone());
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
