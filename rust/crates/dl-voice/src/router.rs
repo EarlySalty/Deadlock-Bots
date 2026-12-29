@@ -150,7 +150,7 @@ pub const ROUTER_PANEL_GUIDE_OWNER: &str = "**Deine Lane gehört dir**\nWer die 
 pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen**: Die Nachfolge läuft automatisch. Der Button hilft nur, wenn der Owner weg ist und niemand nachgerückt ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
 const ROUTER_OPEN_GUIDE_CONTROLS: &str = "**Wo du deine Lane steuerst**\nDie Buttons deiner Lane stehen im Textchat deines Sprachkanals. „Mein Kanal“ im zentralen Panel bringt dich hin.";
 const ROUTER_OPEN_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Übernehmen**: Die Nachfolge läuft automatisch. Der Button hilft nur, wenn der Owner weg ist und niemand nachgerückt ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Entbannen**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
-const ROUTER_GUIDE_RANK_GATE_HINT: &str = " Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).";
+const ROUTER_GUIDE_RANK_GATE_HINT: &str = " Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Account verknüpfen in <#1398021105339334666>).";
 const ROUTER_PANEL_GUIDE_RANK_GATE: &str = "\n🔓 **Rang-Gate** *(nur Ranked, nur Owner)* — macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus, wirkt nur auf neue Joins; nochmal drücken schaltet es aus";
 pub const ROUTER_REPLY_NOT_IN_VOICE: &str =
     "Du bist gerade in keinem Sprachkanal — geh zuerst in Voice, dann klappt's. Einstieg:";
@@ -488,14 +488,14 @@ pub fn voice_guide_detail_text_for(
             format!("\n{ROUTER_OPEN_GUIDE_CONTROLS}"),
             ROUTER_OPEN_GUIDE_BUTTONS,
             String::new(),
-            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 im Info-Post dort benachrichtigt dich bei passenden Gesuchen.",
+            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann), erscheint in <#1376335502919335936>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         )
     } else {
         (
             String::new(),
             ROUTER_PANEL_GUIDE_BUTTONS,
             format!(" 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf."),
-            "Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+            "Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1376335502919335936>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         )
     };
     format!(
