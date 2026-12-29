@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 use super::config::DevAccessConfig;
 use super::ports::{
     Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, DiscordError, ExtractedIntent,
-    GithubInvite, GithubPort, GithubUser, Grant, IntentExtractor, NewRequest, ReminderMailer,
-    Request, StepRecord, StepState, TailscaleInvite, TailscalePort,
+    GithubInvite, GithubPort, GithubUser, Grant, IntentExtractor, LinkDelivery, NewRequest,
+    ReminderMailer, Request, StepRecord, StepState, TailscaleInvite, TailscalePort,
 };
 use super::reminder::{ReminderOutcome, TokenReminder};
 use super::service::{DevAccess, PrivacyCheck};
@@ -43,6 +43,7 @@ struct FakeDiscord {
     log: Log,
     roles: HashMap<u64, Vec<u64>>,
     dm_fails: bool,
+    dm_error: Mutex<Option<DiscordError>>,
     role_error: Mutex<Option<DiscordError>>,
     bodies: Arc<Mutex<Vec<String>>>,
 }
@@ -69,6 +70,9 @@ impl DiscordAccessPort for FakeDiscord {
         push(&self.log, format!("discord.send_dm {user}"));
         if let Ok(mut bodies) = self.bodies.lock() {
             bodies.push(format!("DM:{text}"));
+        }
+        if let Some(err) = self.dm_error.lock().ok().and_then(|error| *error) {
+            return Err(err);
         }
         if self.dm_fails {
             Err(DiscordError::DmClosed)
@@ -477,7 +481,41 @@ impl DevAccessStore for FakeStore {
         self.with(|state| {
             if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
                 if grant.external_id.as_deref() == Some(external_id) {
-                    grant.link_sent = true;
+                    grant.link_delivery = LinkDelivery::Sent;
+                }
+            }
+        })
+    }
+    async fn mark_link_uncertain(
+        &self,
+        target: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
+    ) -> Result<(), String> {
+        self.with(|state| {
+            if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
+                if grant.external_id.as_deref() == Some(external_id)
+                    && grant.link_delivery != LinkDelivery::Sent
+                {
+                    grant.link_delivery = LinkDelivery::Uncertain { request_id };
+                }
+            }
+        })
+    }
+    async fn clear_link_uncertain(
+        &self,
+        target: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
+    ) -> Result<(), String> {
+        self.with(|state| {
+            if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
+                if grant.external_id.as_deref() == Some(external_id)
+                    && grant.link_delivery == (LinkDelivery::Uncertain { request_id })
+                {
+                    grant.link_delivery = LinkDelivery::Pending;
                 }
             }
         })
@@ -568,6 +606,7 @@ fn discord_with(
             (TARGET, target_roles),
         ]),
         dm_fails,
+        dm_error: Mutex::new(None),
         role_error: Mutex::new(None),
         bodies: bodies.clone(),
     })
@@ -1196,7 +1235,7 @@ async fn revoke_covers_recorded_grants_the_config_no_longer_lists() {
             github_login: login.map(str::to_owned),
             github_user_id: user_id,
             external_id: Some(external.into()),
-            link_sent: false,
+            link_delivery: LinkDelivery::Pending,
             prior_share_unknown: false,
         };
         assert!(h.store.record_grant(TARGET, id, &grant).await.is_ok());
@@ -1856,7 +1895,7 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
         github_login: Some("max-dev".into()),
         github_user_id: Some(42),
         external_id: Some("1006".into()),
-        link_sent: false,
+        link_delivery: LinkDelivery::Pending,
         prior_share_unknown: false,
     };
     store.record_grant(TARGET, id, &grant).await?;
@@ -1866,13 +1905,57 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
     store
+        .mark_link_uncertain(TARGET, &grant.resource, "other", id)
+        .await?;
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Pending
+    );
+    store
+        .mark_link_uncertain(TARGET, &grant.resource, "1006", id)
+        .await?;
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Uncertain { request_id: id }
+    );
+    store
+        .clear_link_uncertain(TARGET, &grant.resource, "1006", newer)
+        .await?;
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Uncertain { request_id: id }
+    );
+    store
+        .clear_link_uncertain(TARGET, &grant.resource, "1006", id)
+        .await?;
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Pending
+    );
+    store
+        .mark_link_uncertain(TARGET, &grant.resource, "1006", id)
+        .await?;
+    store
         .mark_link_sent(TARGET, &grant.resource, "other")
         .await?;
-    assert_eq!(store.active_grants(TARGET).await?, vec![grant.clone()]);
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Uncertain { request_id: id }
+    );
     store
         .mark_link_sent(TARGET, &grant.resource, "1006")
         .await?;
-    assert!(store.active_grants(TARGET).await?[0].link_sent);
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Sent
+    );
+    store
+        .mark_link_uncertain(TARGET, &grant.resource, "1006", newer)
+        .await?;
+    assert_eq!(
+        store.active_grants(TARGET).await?[0].link_delivery,
+        LinkDelivery::Sent
+    );
     store.record_grant(TARGET, id, &grant).await?;
     assert_eq!(store.active_grants(TARGET).await?, vec![grant]);
     assert_eq!(store.account_holder(42, TARGET).await?, None);
@@ -2044,4 +2127,240 @@ async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
     }
 
     server.abort();
+}
+
+#[tokio::test]
+async fn new_explicit_grant_request_resends_unclear_links_but_same_request_retry_does_not() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Uncertain);
+    }
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Temporary);
+    }
+    let first_id = open_grant(&h, OWNER).await;
+    let first_reply = press(&h, &h.service, first_id).await;
+    assert!(first_reply.contains("unklar"), "reply: {first_reply}");
+    assert!(
+        !first_reply.contains("ging nicht raus"),
+        "reply: {first_reply}"
+    );
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
+
+    let grants_after_first = h.store.active_grants(TARGET).await.expect("grants");
+    for machine in ["tailscale:v50671-kde", "tailscale:ionos-linux-rdp"] {
+        let grant = grants_after_first
+            .iter()
+            .find(|g| g.resource == machine)
+            .expect("machine grant");
+        assert_eq!(
+            grant.link_delivery,
+            LinkDelivery::Uncertain {
+                request_id: first_id
+            }
+        );
+    }
+
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = None;
+    }
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = None;
+    }
+    let retry_reply = press(&h, &h.service, first_id).await;
+    assert!(
+        retry_reply.contains("nicht vollständig bestätigt"),
+        "retry_reply: {retry_reply}"
+    );
+    assert!(retry_reply.contains("unklar"), "retry_reply: {retry_reply}");
+    assert_eq!(
+        calls(&h, "discord.send_dm").len(),
+        0,
+        "same-request retry must not resend unclear links on its own"
+    );
+
+    let second_id = open_grant(&h, OWNER).await;
+    let second_reply = press(&h, &h.service, second_id).await;
+    assert!(
+        second_reply.contains("Dev-Rechte für") && second_reply.contains("vergeben."),
+        "second_reply: {second_reply}"
+    );
+    assert!(
+        second_reply.contains("Links per DM geschickt"),
+        "second_reply: {second_reply}"
+    );
+    assert_eq!(
+        calls(&h, "discord.send_dm").len(),
+        1,
+        "new explicit grant request must resend unclear links"
+    );
+    let sent_dm = h
+        .bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .rev()
+        .find(|body| body.starts_with("DM:"))
+        .cloned()
+        .expect("dm body");
+    assert!(sent_dm.contains("v50671-kde"), "dm: {sent_dm}");
+    assert!(sent_dm.contains("ionos-linux-rdp"), "dm: {sent_dm}");
+
+    let grants_after_second = h.store.active_grants(TARGET).await.expect("grants");
+    for machine in ["tailscale:v50671-kde", "tailscale:ionos-linux-rdp"] {
+        let grant = grants_after_second
+            .iter()
+            .find(|g| g.resource == machine)
+            .expect("machine grant");
+        assert_eq!(grant.link_delivery, LinkDelivery::Sent);
+    }
+
+    let third_id = open_grant(&h, OWNER).await;
+    let third_reply = press(&h, &h.service, third_id).await;
+    assert!(
+        third_reply.contains("keine neuen Einladungen"),
+        "third_reply: {third_reply}"
+    );
+    assert_eq!(calls(&h, "discord.send_dm").len(), 0);
+}
+
+#[tokio::test]
+async fn retry_sending_new_link_preserves_manual_warning_for_earlier_unclear_link() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut fail_device) = h.tailscale.fail_device.lock() {
+        *fail_device = Some("ionos-linux-rdp".to_owned());
+    }
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Uncertain);
+    }
+
+    let first_id = open_grant(&h, OWNER).await;
+    let first_reply = press(&h, &h.service, first_id).await;
+    assert!(first_reply.contains("unklar"), "first_reply: {first_reply}");
+    assert!(
+        first_reply.contains("v50671-kde"),
+        "first_reply: {first_reply}"
+    );
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
+
+    if let Ok(mut fail_device) = h.tailscale.fail_device.lock() {
+        *fail_device = None;
+    }
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = None;
+    }
+
+    let retry_reply = press(&h, &h.service, first_id).await;
+    assert_eq!(
+        calls(&h, "discord.send_dm").len(),
+        1,
+        "retry should send only the newly created machine link"
+    );
+    let retry_dm = h
+        .bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .rev()
+        .find(|body| body.starts_with("DM:"))
+        .cloned()
+        .expect("retry dm");
+    assert!(retry_dm.contains("ionos-linux-rdp"), "retry_dm: {retry_dm}");
+    assert!(
+        !retry_dm.contains("v50671-kde"),
+        "retry must not resend the earlier unclear link: {retry_dm}"
+    );
+    assert!(
+        retry_reply.contains("nicht vollständig bestätigt"),
+        "manual warning must survive retry when a new link is sent: {retry_reply}"
+    );
+    assert!(
+        retry_reply.contains("v50671-kde") && retry_reply.contains("unklar"),
+        "warning must name the unclear machine: {retry_reply}"
+    );
+    assert!(
+        !retry_reply.contains("vergeben."),
+        "must not claim full grant while an earlier link is unclear: {retry_reply}"
+    );
+
+    let grants_after_retry = h.store.active_grants(TARGET).await.expect("grants");
+    let a_grant = grants_after_retry
+        .iter()
+        .find(|g| g.resource == "tailscale:v50671-kde")
+        .expect("grant A");
+    let b_grant = grants_after_retry
+        .iter()
+        .find(|g| g.resource == "tailscale:ionos-linux-rdp")
+        .expect("grant B");
+    assert_eq!(
+        a_grant.link_delivery,
+        LinkDelivery::Uncertain {
+            request_id: first_id
+        }
+    );
+    assert_eq!(b_grant.link_delivery, LinkDelivery::Sent);
+
+    let second_id = open_grant(&h, OWNER).await;
+    let second_reply = press(&h, &h.service, second_id).await;
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
+    let resend_dm = h
+        .bodies
+        .lock()
+        .expect("bodies")
+        .iter()
+        .rev()
+        .find(|body| body.starts_with("DM:"))
+        .cloned()
+        .expect("resend dm");
+    assert!(resend_dm.contains("v50671-kde"), "resend_dm: {resend_dm}");
+    assert!(
+        !resend_dm.contains("ionos-linux-rdp"),
+        "confirmed link must not be resent: {resend_dm}"
+    );
+    assert!(
+        second_reply.contains("Dev-Rechte für") && second_reply.contains("vergeben."),
+        "second_reply: {second_reply}"
+    );
+}
+
+#[tokio::test]
+async fn retry_clears_unclear_warning_once_tailscale_invite_is_accepted() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut fail_device) = h.tailscale.fail_device.lock() {
+        *fail_device = Some("ionos-linux-rdp".to_owned());
+    }
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Uncertain);
+    }
+
+    let first_id = open_grant(&h, OWNER).await;
+    let first_reply = press(&h, &h.service, first_id).await;
+    assert!(first_reply.contains("unklar"), "first_reply: {first_reply}");
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
+
+    if let Ok(mut invites) = h.tailscale.invites.lock() {
+        for invite in invites.values_mut() {
+            invite.accepted = true;
+        }
+    }
+    if let Ok(mut fail_device) = h.tailscale.fail_device.lock() {
+        *fail_device = None;
+    }
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = None;
+    }
+
+    let retry_reply = press(&h, &h.service, first_id).await;
+    assert!(
+        retry_reply.contains("Dev-Rechte für") && retry_reply.contains("vergeben."),
+        "accepted earlier invite should clear manual warning: {retry_reply}"
+    );
+    let grants = h.store.active_grants(TARGET).await.expect("grants");
+    for machine in ["tailscale:v50671-kde", "tailscale:ionos-linux-rdp"] {
+        let grant = grants
+            .iter()
+            .find(|g| g.resource == machine)
+            .expect("machine grant");
+        assert_eq!(grant.link_delivery, LinkDelivery::Sent);
+    }
 }
