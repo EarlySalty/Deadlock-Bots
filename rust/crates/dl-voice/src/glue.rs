@@ -352,8 +352,7 @@ async fn recent_raw_bot_messages(
     limit: u8,
 ) -> Result<Vec<RawBotMessage>, String> {
     let bot_id = adapter
-        .http
-        .get_current_user()
+        .rest(|http| http.get_current_user())
         .await
         .map_err(|err| err.to_string())?
         .id
@@ -437,29 +436,6 @@ async fn send_dm_body(
     let message: DiscordMessageWriteResponse = router_discord_json_response(response, "POST")?;
     let message_id = parse_router_message_id(&message.id)?;
     Ok((channel_id, message_id))
-}
-
-fn router_panel_files(
-    attachments: &[crate::router::RouterPanelAttachment],
-) -> Result<Vec<RouterPanelFile>, String> {
-    let repo_root = crate::router::router_repo_root();
-    attachments
-        .iter()
-        .map(|attachment| {
-            let path = repo_root.join(&attachment.relative_path);
-            let bytes = std::fs::read(&path).map_err(|err| {
-                format!(
-                    "Router-Banner `{}` konnte nicht gelesen werden: {err}",
-                    path.display()
-                )
-            })?;
-            Ok(RouterPanelFile {
-                id: attachment.id,
-                filename: attachment.filename.clone(),
-                bytes,
-            })
-        })
-        .collect()
 }
 
 fn lfg_panel_files(
@@ -1571,7 +1547,7 @@ impl VoicePairPort for CacheSnapshot {
 #[async_trait::async_trait]
 impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
     async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -1581,13 +1557,14 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
         body: Map<String, Value>,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                serenity::all::MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    serenity::all::MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -1607,6 +1584,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
                     has_embeds: message.has_embeds,
                     has_components: message.has_components,
                     embed_titles: message.embed_titles,
+                    custom_ids: message.custom_ids,
                 },
             )
             .collect())
@@ -2502,15 +2480,10 @@ impl crate::router::RouterPort for RouterGlue {
 
 #[async_trait::async_trait]
 impl crate::router::RouterInterfacePort for RouterGlue {
-    async fn post_rich(
-        &self,
-        channel_id: u64,
-        body: Map<String, Value>,
-        attachments: &[crate::router::RouterPanelAttachment],
-    ) -> Result<u64, String> {
-        let files = router_panel_files(attachments)?;
+    async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String> {
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
-        let response = send_router_message_payload(&self.adapter, "POST", url, body, files).await?;
+        let response =
+            send_router_message_payload(&self.adapter, "POST", url, body, Vec::new()).await?;
         let message: DiscordMessageWriteResponse = router_discord_json_response(response, "POST")?;
         parse_router_message_id(&message.id)
     }
@@ -2520,30 +2493,11 @@ impl crate::router::RouterInterfacePort for RouterGlue {
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-        attachments: &[crate::router::RouterPanelAttachment],
     ) -> Result<(), String> {
-        let files = router_panel_files(attachments)?;
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}");
         let response =
-            send_router_message_payload(&self.adapter, "PATCH", url, body, files).await?;
+            send_router_message_payload(&self.adapter, "PATCH", url, body, Vec::new()).await?;
         router_discord_success(response, "PATCH")
-    }
-
-    async fn delete_message(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        reason: &str,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                serenity::all::MessageId::new(message_id),
-                Some(reason),
-            )
-            .await
-            .map_err(|err| err.to_string())
     }
 
     async fn recent_bot_messages(
@@ -3096,6 +3050,33 @@ mod tests {
             voice_pair_store: Arc::new(VoicePairGuardStore::new(pool)),
             voice_pair_operations: Arc::new(VoicePairOperationLock::new(())),
         }
+    }
+
+    #[tokio::test]
+    async fn panel_requests_give_up_on_a_silent_discord() {
+        use crate::tempvoice::interface::{looks_missing_message, TempVoiceInterfacePort};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let address = listener.local_addr().expect("test HTTP server address");
+        let snapshot = test_cache_snapshot(DiscordAdapter::local_simulator_with_timeout(
+            address,
+            std::time::Duration::from_millis(200),
+        ));
+        let limit = std::time::Duration::from_secs(10);
+
+        let edit = tokio::time::timeout(limit, snapshot.edit_rich(42, 1, Map::new()))
+            .await
+            .expect("edit returns");
+        let post = tokio::time::timeout(limit, snapshot.post_rich(42, Map::new()))
+            .await
+            .expect("post returns");
+        let history = tokio::time::timeout(limit, snapshot.recent_bot_messages(42, 5))
+            .await
+            .expect("history returns");
+
+        assert!(!looks_missing_message(&edit.expect_err("edit times out")));
+        assert!(post.is_err());
+        assert!(history.is_err());
     }
 
     #[tokio::test]

@@ -356,6 +356,7 @@ section!(CommunityOptions {
     coaching_precheck_timeout_ms: u64,
     coaching_recipient_allowlist: CoachingRecipientAllowlist,
     coaching_takeaway_reminder_enabled: bool,
+    voice_lane_panel_enabled: bool,
 });
 
 section!(ModerationOptions {
