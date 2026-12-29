@@ -451,9 +451,7 @@ async fn sessions_of(db: &TestDb, request_id: i32) -> Vec<(String, String, Optio
 }
 
 fn panel_ids(call: &PostedCall) -> Vec<String> {
-    call.body["components"][0]["components"]
-        .as_array()
-        .expect("panel buttons")
+    container_buttons(&call.body)
         .iter()
         .filter_map(|button| button["custom_id"].as_str().map(str::to_string))
         .collect()
@@ -582,10 +580,10 @@ async fn claim_loescht_die_karte_und_oeffnet_thread_mit_panel() {
     let panel = &posted[posted_before];
     assert_eq!(panel.channel_id, thread_id);
     assert_eq!(panel.mention_users, vec![MATCH_COACH, PLAYER]);
-    assert!(panel.body["content"]
-        .as_str()
-        .unwrap_or_default()
-        .starts_with("<@111> <@900> Hier läuft euer Coaching."));
+    assert!(!panel.body.contains_key("content") && !panel.body.contains_key("embeds"));
+    assert_eq!(panel.body["flags"], json!(COACHING_COMPONENTS_V2_FLAG));
+    assert_eq!(panel.files, vec![REQUEST_BANNER_FILENAME]);
+    assert!(message_text(&panel.body).contains("<@900> mit Coach <@111>"));
     let ids = panel_ids(panel);
     assert_eq!(ids[0], format!("coach_release_{request_id}_{PLAYER}"));
     assert_eq!(ids[1], format!("coaching_complete_{request_id}"));
@@ -1001,9 +999,7 @@ async fn voice_abschluss_erst_nach_zehn_minuten_trennung_mit_thread_link_vor_dem
         .find(|call| call.channel_id == thread_id)
         .expect("thread post");
     assert_eq!(link.mention_users, vec![PLAYER]);
-    assert!(link.body["content"]
-        .as_str()
-        .unwrap_or_default()
+    assert!(message_text(&link.body)
         .contains("https://deutsche-deadlock-community.de/coaching/mein-coaching"));
 
     let coach_dms = dm_contents_for(&port, MATCH_COACH);
@@ -1654,10 +1650,7 @@ async fn failed_completion_dm_keeps_the_thread_open_until_the_tick_delivers_it()
         .iter()
         .filter(|call| {
             call.channel_id == thread_id
-                && call.body["content"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("/coaching/mein-coaching")
+                && message_text(&call.body).contains("/coaching/mein-coaching")
         })
         .count();
     assert_eq!(dashboard_posts, 1);

@@ -221,7 +221,7 @@ fn reminders_posted(port: &MockCoachingPort) -> Vec<Vec<u64>> {
         .lock()
         .expect("posted lock")
         .iter()
-        .filter(|call| content(&call.body).contains("seit 14 Tagen angenommen"))
+        .filter(|call| message_text(&call.body).contains("seit 14 Tagen angenommen"))
         .map(|call| call.mention_users.clone())
         .collect()
 }

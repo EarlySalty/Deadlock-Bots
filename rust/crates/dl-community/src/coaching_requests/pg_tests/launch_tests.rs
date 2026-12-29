@@ -245,7 +245,7 @@ async fn launch_execute_twice_equals_execute_once() {
     let posted = port.posted.lock().expect("posted lock").clone();
     let legacy_posts: Vec<_> = posted
         .iter()
-        .filter(|call| call.body["content"].as_str() == Some(legacy_text.as_str()))
+        .filter(|call| message_text(&call.body).contains(&legacy_text))
         .collect();
     assert_eq!(legacy_posts.len(), 1);
     assert_eq!(legacy_posts[0].mention_users, vec![COACH_A, HANGING_PLAYER]);

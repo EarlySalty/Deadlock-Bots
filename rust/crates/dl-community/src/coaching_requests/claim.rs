@@ -1,4 +1,3 @@
-use super::flow::text_body;
 use super::*;
 use crate::coaching_rework::cycle;
 use crate::coaching_rework::suggestion_log::LogKind;
@@ -387,6 +386,13 @@ impl CoachingRequests {
         let Some(coach_id) = session.coach_id else {
             return Ok(Some(thread_id));
         };
+        let request = {
+            let mut conn = self.pool.acquire().await.map_err(db_err)?;
+            Self::try_load_request_on(&mut conn, i64::from(request_id)).await?
+        };
+        let Some((request, ..)) = request else {
+            return Err(format!("Coaching-Anfrage {request_id} fehlt"));
+        };
         let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
         let marked = sqlx::query(
             r#"
@@ -405,20 +411,13 @@ impl CoachingRequests {
         if marked == 0 {
             return Ok(Some(thread_id));
         }
-        let body = text_body(
-            texts::thread_panel(
-                &format!("<@{coach_id}>"),
-                &format!("<@{}>", facts.player_id),
-            ),
-            Some(thread_panel_components(
-                &session.id,
-                i64::from(request_id),
-                facts.player_id,
-            )),
+        let body = thread_card::opening_card(
+            &request,
+            coach_id,
+            thread_panel_components(&session.id, i64::from(request_id), facts.player_id),
         );
         if let Err(err) = self
-            .port
-            .post_message(thread_id, body, vec![coach_id, facts.player_id])
+            .post_thread_card(thread_id, body, vec![coach_id, facts.player_id])
             .await
         {
             sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")

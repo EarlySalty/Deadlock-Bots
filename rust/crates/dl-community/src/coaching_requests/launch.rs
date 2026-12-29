@@ -335,13 +335,13 @@ impl CoachingRequests {
         if marked == 0 {
             return Ok(false);
         }
-        let body = text_body(
+        let body = thread_card::notice_card(
+            COACHING_ACCENT_ACTIVE,
             texts::legacy_thread_message(&format!("<@{coach}>"), &format!("<@{player}>")),
             None,
         );
         if let Err(err) = self
-            .port
-            .post_message(thread_id, body, vec![coach, player])
+            .post_thread_card(thread_id, body, vec![coach, player])
             .await
         {
             sqlx::query(

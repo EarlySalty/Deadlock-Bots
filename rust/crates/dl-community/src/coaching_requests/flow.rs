@@ -528,7 +528,7 @@ impl CoachingRequests {
                 body.get("components").cloned(),
             );
             self.port
-                .post_message(COACH_CHAT_CHANNEL_ID, fallback, vec![user_id])
+                .post_message(COACH_CHAT_CHANNEL_ID, fallback, Vec::new(), vec![user_id])
                 .await?;
         }
         Ok(outcome)

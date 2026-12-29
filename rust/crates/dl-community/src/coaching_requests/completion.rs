@@ -118,12 +118,12 @@ impl CoachingRequests {
         if !self.port.thread_exists(thread_id).await? {
             return Ok(Attempt::Permanent);
         }
-        let dashboard = text_body(
+        let dashboard = thread_card::notice_card(
+            COACHING_ACCENT_DONE,
             texts::player_dashboard_thread(&format!("<@{player_id}>")),
             None,
         );
-        self.port
-            .post_message(thread_id, dashboard, vec![player_id])
+        self.post_thread_card(thread_id, dashboard, vec![player_id])
             .await?;
         self.mark_session(&effects.session_id, "dashboard_posted_at")
             .await?;

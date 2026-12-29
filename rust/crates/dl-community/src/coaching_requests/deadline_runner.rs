@@ -533,7 +533,8 @@ impl CoachingRequests {
             .ensure_thread_for_claimed(request_id)
             .await?
             .ok_or_else(|| format!("Kein Thread für Anfrage {request_id}"))?;
-        let body = text_body(
+        let body = thread_card::notice_card(
+            COACHING_ACCENT_ACTIVE,
             texts::reminder_14(&format!("<@{coach_id}>"), &format!("<@{player_id}>")),
             Some(thread_panel_components(
                 &session.id,
@@ -541,10 +542,8 @@ impl CoachingRequests {
                 player_id,
             )),
         );
-        self.port
-            .post_message(thread_id, body, vec![coach_id, player_id])
+        self.post_thread_card(thread_id, body, vec![coach_id, player_id])
             .await
-            .map(|_| ())
     }
 
     async fn start_handoff(&self, request_id: i32, cycle: i32) -> Result<Attempt, String> {

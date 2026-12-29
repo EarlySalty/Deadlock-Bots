@@ -6006,11 +6006,16 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         &self,
         channel_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
         mention_users: Vec<u64>,
     ) -> Result<(u64, u64), String> {
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
-        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
+        let message_id = if files.is_empty() {
+            self.adapter.send_raw_public(channel_id, &body).await?
+        } else {
+            self.uploader.post(channel_id, &body, files).await?
+        };
         Ok((channel_id, message_id))
     }
 
