@@ -291,7 +291,7 @@ impl VoiceTracker {
         Ok(self.config(guild_id).await?.special_role_id)
     }
 
-    pub(crate) async fn is_opted_out(&self, user_id: u64) -> Result<bool, sqlx::Error> {
+    async fn is_opted_out(&self, user_id: u64) -> Result<bool, sqlx::Error> {
         let Ok(user_id) = u64_to_i64("user_privacy.user_id", user_id) else {
             return Ok(false);
         };

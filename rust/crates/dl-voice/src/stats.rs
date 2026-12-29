@@ -616,11 +616,11 @@ impl VoiceStatsCommands {
             return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
         };
         let pool = &self.store.pool;
-        match self.tracker.is_opted_out(author_id).await {
+        match dl_community::privacy::read_opted_out(pool, discord_id).await {
             Ok(false) => {}
             Ok(true) => return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT),
             Err(err) => {
-                tracing::warn!(%err, "Community-Punkte: Datenschutz-Status nicht lesbar");
+                tracing::warn!(%err, "Opt-out-Status für Community-Punkte nicht lesbar");
                 return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
             }
         }
