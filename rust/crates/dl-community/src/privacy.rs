@@ -3939,8 +3939,8 @@ pub fn spawn_moderation_content_retention(pool: PgPool) -> tokio::task::JoinHand
     })
 }
 
-pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
-    match sqlx::query!(
+pub async fn read_opted_out(pool: &PgPool, user_id: i64) -> CommunityDbResult<bool> {
+    let row = sqlx::query!(
         r#"
         SELECT opted_out
           FROM core.user_privacy
@@ -3949,13 +3949,15 @@ pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
         user_id,
     )
     .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => {
-            let opted_out = row.is_some_and(|row| row.opted_out);
-            tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
-            opted_out
-        }
+    .await?;
+    let opted_out = row.is_some_and(|row| row.opted_out);
+    tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
+    Ok(opted_out)
+}
+
+pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
+    match read_opted_out(pool, user_id).await {
+        Ok(opted_out) => opted_out,
         Err(err) => {
             tracing::error!(user_id, %err, opted_out = true, "Datenschutz-Opt-out-Status nicht lesbar; fail-closed");
             true

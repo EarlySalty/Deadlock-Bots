@@ -828,7 +828,21 @@ impl RetentionTracker {
         let Ok(guild_id_i64) = u64_to_i64(guild_id, "guild_id") else {
             return MissYouDecision::Skipped;
         };
-        if crate::privacy::is_opted_out(&self.pool, user_id_i64).await {
+        let opted_out = match crate::privacy::read_opted_out(&self.pool, user_id_i64).await {
+            Ok(opted_out) => opted_out,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    user_id,
+                    guild_id,
+                    entscheidung = "fehler",
+                    grund = "privacy_lesefehler",
+                    "Miss-You-Zustellentscheidung"
+                );
+                return MissYouDecision::LookupOrClaimFailed;
+            }
+        };
+        if opted_out {
             tracing::info!(
                 writer = "activity.user_retention_messages",
                 user_id = user_id_i64,
@@ -2969,6 +2983,24 @@ mod tests {
         .await
         .expect("miss_you_count");
         assert_eq!(miss_you_count, 0);
+    }
+
+    #[tokio::test]
+    async fn miss_you_privacy_read_failure_counts_as_lookup_error_and_sends_nothing() {
+        let (db, tracker) = mk().await;
+        let now = utc_from_unix(2_000_000_000).expect("now");
+        let mock = Arc::new(MockRetentionPort::new(
+            true,
+            Some(100),
+            [MissYouDelivery::Sent],
+        ));
+        let port: Arc<dyn RetentionPort> = mock.clone();
+        db.pool().close().await;
+
+        let decision = tracker.send_miss_you(&port, 30, 1, 30, now).await;
+
+        assert!(matches!(decision, MissYouDecision::LookupOrClaimFailed));
+        assert_eq!(mock.send_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

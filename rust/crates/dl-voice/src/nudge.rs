@@ -659,10 +659,23 @@ impl VoiceNudge {
             return Some(NUDGE_TEST_TARGET_REQUIRED_TEXT.to_string());
         };
 
-        if self.is_opted_out(target).await {
-            return Some(
-                "⚠️ Nutzer hat ein Opt-out aktiviert; keine Nudge-DM gesendet.".to_string(),
-            );
+        let Ok(target_id) = u64_to_i64("core.user_privacy.user_id", target) else {
+            return Some("⚠️ Test abgebrochen: Diese Nutzer-ID ist ungültig.".to_string());
+        };
+        match dl_community::privacy::read_opted_out(&self.pool, target_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(
+                    "⚠️ Nutzer hat ein Opt-out aktiviert; keine Nudge-DM gesendet.".to_string(),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%err, guild_id, target, "Voice-Nudge-Test abgebrochen: Opt-out nicht lesbar");
+                return Some(
+                    "⚠️ Test abgebrochen: Opt-out konnte nicht geprüft werden, keine Nudge-DM gesendet."
+                        .to_string(),
+                );
+            }
         }
         let roles = match self.port.member_role_ids(guild_id, target).await {
             Ok(roles) => roles,
