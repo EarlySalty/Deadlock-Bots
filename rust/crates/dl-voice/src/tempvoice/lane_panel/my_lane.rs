@@ -28,14 +28,16 @@ impl InteractionHandler for MyLaneHandler {
             .engine
             .port
             .member_voice_channel(interaction.guild_id, interaction.user_id)
-            .await
-            .filter(|lane| {
-                !self.engine.config.fixed_lane_ids.contains(lane)
-                    && !self.engine.config.staging_channels.contains(lane)
-            });
+            .await;
         let Some(lane) = lane else {
             return BridgeReply::ephemeral_text(NOT_IN_LANE);
         };
+        if lane == crate::router::ROUTER_VC_ID
+            || self.engine.config.fixed_lane_ids.contains(&lane)
+            || self.engine.config.staging_channels.contains(&lane)
+        {
+            return BridgeReply::ephemeral_text(NO_PANEL);
+        }
         let guild_id = interaction.guild_id;
         let link =
             |message: u64| format!("https://discord.com/channels/{guild_id}/{lane}/{message}");
