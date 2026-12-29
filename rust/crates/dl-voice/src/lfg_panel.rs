@@ -3018,7 +3018,9 @@ impl LfgPanelInterface {
             .edit_lfg_starter_and_tags(thread_id, starter_message_id, body, tags)
             .await
         {
-            self.forget_render_hash(post.id).await;
+            if !matches!(err, LfgEditError::NotFound(_)) {
+                self.forget_render_hash(post.id).await;
+            }
             return Err(err);
         }
         sqlx::query(

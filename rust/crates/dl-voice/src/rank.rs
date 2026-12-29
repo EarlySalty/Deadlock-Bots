@@ -487,7 +487,7 @@ pub struct RankVoiceManager {
     anchors: tokio::sync::Mutex<HashMap<u64, Anchor>>,
     anchors_loaded: std::sync::atomic::AtomicBool,
     last_rename: tokio::sync::Mutex<HashMap<u64, std::time::Instant>>,
-    rename_pending: tokio::sync::Mutex<HashSet<u64>>,
+    rename_pending: tokio::sync::Mutex<HashMap<u64, bool>>,
 }
 
 impl RankVoiceManager {
@@ -503,7 +503,7 @@ impl RankVoiceManager {
             anchors: tokio::sync::Mutex::new(HashMap::new()),
             anchors_loaded: std::sync::atomic::AtomicBool::new(false),
             last_rename: tokio::sync::Mutex::new(HashMap::new()),
-            rename_pending: tokio::sync::Mutex::new(HashSet::new()),
+            rename_pending: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -722,7 +722,8 @@ impl RankVoiceManager {
         // Name: "Rank Sub", Rename-Cooldown 60s lokal
         let name = desired_channel_name(Some((&rank_name, subrank)), None);
         let should_rename = {
-            let wanted = changed || self.rename_pending.lock().await.contains(&channel_id);
+            let mut pending = self.rename_pending.lock().await;
+            let wanted = changed || pending.contains_key(&channel_id);
             let mut renames = self.last_rename.lock().await;
             let fresh = renames
                 .get(&channel_id)
@@ -730,6 +731,8 @@ impl RankVoiceManager {
                 .unwrap_or(true);
             if fresh && wanted {
                 renames.insert(channel_id, std::time::Instant::now());
+            } else if wanted && *pending.entry(channel_id).or_insert(false) {
+                applied = false;
             }
             fresh && wanted
         };
@@ -740,7 +743,7 @@ impl RankVoiceManager {
                 }
                 Err(err) => {
                     tracing::warn!(%err, channel_id, "RankVoice: Umbenennen fehlgeschlagen");
-                    self.rename_pending.lock().await.insert(channel_id);
+                    self.rename_pending.lock().await.insert(channel_id, true);
                     applied = false;
                 }
             }
@@ -1910,8 +1913,26 @@ mod tests {
         port.fail_rename.store(true, Ordering::SeqCst);
 
         assert!(!manager.reconcile_channel(1, 500).await.expect("reconcile"));
+        assert!(!manager.reconcile_channel(1, 500).await.expect("reconcile"));
 
         port.fail_rename.store(false, Ordering::SeqCst);
+        manager.last_rename.lock().await.clear();
+        assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
+        assert_eq!(port.rename_calls.lock().expect("lock").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rank_rename_within_the_cooldown_is_applied_later() {
+        let mut port = monitored_port();
+        port.guild_member_roles
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+        let (_db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
+
+        assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
+        manager.anchors.lock().await.clear();
+        assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
+        assert_eq!(port.rename_calls.lock().expect("lock").len(), 1);
+
         manager.last_rename.lock().await.clear();
         assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
         assert_eq!(port.rename_calls.lock().expect("lock").len(), 2);

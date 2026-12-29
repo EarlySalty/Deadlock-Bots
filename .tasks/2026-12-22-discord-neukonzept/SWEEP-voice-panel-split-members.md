@@ -371,4 +371,40 @@ One line per pattern hit on a Result in the production code of the branch (`line
 
 ## Round 2 (2026-12-29)
 
-The rows above marked "Discord write only" or "fire and forget" are superseded where a reply, saved state or panel claimed the effect (`apply_tag_filter`, `set_tag_block`, `toggle_lurker`, `cleanup_lurker_on_leave`, `switch_lane_mode`). Verdicts per class and member: section "Round 2" in `SWEEP-voice-panel-split.md`. All other rows keep their verdict.
+Replaces every earlier verdict in this file whose reason was "Discord only", "Discord write only" or "fire and forget". Line numbers are those of the Round 2 code.
+
+| Call site | Verdict |
+|---|---|
+| `glue.rs` 1701 `send_log` | exempt: log channel post, no reply, state or panel mentions it |
+| `glue.rs` 1716 `delete_message` | exempt: removes an old message, no reply claims the removal |
+| `glue.rs` 2259 `forward_to_owner` | exempt: background notice from the feedback flow, logged, caller outside this branch |
+| `glue.rs` 2276 `delete_feedback_prompt` | exempt: removes a prompt, no reply claims the removal |
+| `glue.rs` 2440 `send_dm` | exempt: the port has no result, logged, no state is stored from it |
+| `lfg_panel.rs` 2830 `handle_open_lane` tags | exempt: the reply names the lane, which exists; the queued render writes the tags again |
+| `lfg_panel.rs` 2916, 2931 `handle_join` | checked: both failures are answered |
+| `lfg_panel.rs` 3141 `close_post` tags | exempt: the post is closed in the database and archived, tags are decoration |
+| `rank.rs` empty channel reset in `reconcile_channel` | fixed: failure keeps the anchor and returns partial |
+| `rank.rs` overwrites in `reconcile_channel` | fixed: failure returns partial |
+| `rank.rs` rename in `reconcile_channel` | fixed: failure is kept and retried, returns partial until it works; a cooldown skip is deferred and retried |
+| `rank.rs` `clear_rank_overwrites` | fixed: returns whether the rights were removed |
+| `engine.rs` 1274, 1423 lane row | checked: failure ends the creation |
+| `engine.rs` 1300, 1453 member move | checked: failure is returned or cleans up the lane |
+| `engine.rs` 1312 preset minimum rank on router lane | exempt: the reply names lane and mode, not the minimum rank; lane name and state stay without it |
+| `engine.rs` 1975 `apply_tag_filter` | fixed: result reaches the reply |
+| `engine.rs` 2002 `set_tag_block` | fixed: result reaches the reply |
+| `engine.rs` 2109, 2117, 2127 `toggle_lurker` role, row, seat | fixed: failure is undone and answered |
+| `engine.rs` 2133, 2158 undo of a failed lurker start | exempt: the reply already says it failed, logged |
+| `engine.rs` 2141, 2210 lurker nickname | fixed: the reply says it |
+| `engine.rs` 2189, 2202 lurker end | fixed: failure is answered, the row stays |
+| `engine.rs` 2253 row restore | exempt: already in a failure path, logged, see "Not changed" |
+| `engine.rs` 2274, 2282 `cleanup_lurker_on_leave` | fixed: failure keeps the row, gone targets count as done |
+| `engine.rs` 2289 nickname after leave | exempt: background on leave, no reply; the row is already gone |
+| `engine.rs` `switch_lane_mode` category, store, limit, name, rename | fixed: `ModeSwitch` names what failed |
+| `engine.rs` 2633 `refresh_name` | exempt: no reply or panel states the channel name, the next refresh compares with the live name and renames again |
+| `engine.rs` 2730 `apply_owner_settings` | exempt: background on lane creation and owner change, no reply names the language filter; the stored preference is unchanged and applied on the next owner change |
+| `engine.rs` 2792 to 2833 `apply_owner_default_preset` | exempt: background after a claim or owner change, the claim reply states only the ownership |
+| `interface.rs` 330 `refresh_global_interface_messages` | exempt: background refresh, failure is logged and the next refresh edits again |
+| `interface.rs` 1886 ban disconnect | checked: the reply says the ban is set and the person may still be in the call |
+| `router.rs` `smart_route` voice move | exempt: no reply claims the move |
+
+Count: 31 rows. 11 fixed, 4 checked as already answered, 16 exempt.

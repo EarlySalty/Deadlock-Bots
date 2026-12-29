@@ -89,6 +89,8 @@ Gate round 2 blocked on the calls Round 1 had exempted as "Discord only" or "fir
 
 Pattern: every ignored or only logged Result of a port, Discord or database call, every early `Ok(())`, `None` or `true` that means "nothing done", every caller that only logs an error text it got back. All changed production files of the branch.
 
+Count: 16 rows, 9 fixed, 7 exempt or checked. Call sites per line: `SWEEP-voice-panel-split-members.md`, section "Round 2".
+
 | Member | Verdict |
 |---|---|
 | `engine.rs` `claim_owner` | fixed: returns whether an owner was set, loads an unknown lane first |
@@ -112,6 +114,8 @@ Pattern: every ignored or only logged Result of a port, Discord or database call
 
 Pattern: every cleanup Round 1 made stop on errors.
 
+Count: 4 functions, 4 fixed.
+
 | Member | Verdict |
 |---|---|
 | `glue.rs` `remove_role`, `apply_overwrites` | fixed: HTTP 404 counts as done |
@@ -120,6 +124,8 @@ Pattern: every cleanup Round 1 made stop on errors.
 ### Class 3: unconfirmed outward write
 
 Pattern: every remembered "last shown" value.
+
+Count: 3 values, 2 fixed, 1 exempt.
 
 | Member | Verdict |
 |---|---|
@@ -155,10 +161,13 @@ Pattern: every remembered "last shown" value.
 - A lurker whose extra seat cannot be set is not made lurker.
 - A kept lurker row is retried on the member's next toggle or leave, not periodically.
 - A rank anchor kept in an empty channel and a pending rank rename are retried on the next voice event or startup.
-- `set_limit` and rename results of a mode switch reach the user.
+- `set_limit` and rename results of a mode switch reach the user. A rename that the rename queue accepted counts as done.
+- A rank rename skipped by the 60 s cooldown is kept and applied on a later voice event (before, it was lost). While the last attempt failed, `!rrang` answers that the channel is only partly updated.
+- A deleted LFG thread (404) keeps the stored render hash, so an unchanged post is not edited again.
 
 ### Not changed
 
 - The footer „Gespeichert. Sitzt du gerade in deiner Lane, läuft sie ab sofort so.“ also shows after saves that never touch the current lane (same on `origin/main`).
 - Lurker plus or minus one combined with a mode switch that resets the limit (same on `origin/main`).
 - The 404 mapping has no unit test of its own.
+- If the seat raise fails and deleting the new lurker row fails too, the row stays and the next lurker end lowers a seat that was never raised. The same holds if lowering fails and restoring the row fails.
