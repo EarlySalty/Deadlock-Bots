@@ -749,9 +749,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let _web_cfg = WebConfig::from_env();
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool = dl_central_db::connect_pool(central_dsn)
-        .await
-        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    let central_pool =
+        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::BOT)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     dl_ai::usage::initialize(central_pool.clone(), "dl-bot").map_err(anyhow::Error::msg)?;
     tracing::info!("Zentrale DB verbunden");
 
@@ -878,9 +879,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     }
     let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
     dl_bridges::steam::register_with_db(&mut router, steam_client.clone(), central_pool.clone());
-    router.on_command(
+    router.on_command_with_defer(
         "changelog post",
         changelog_command_spec(),
+        dl_discord::ImmediateDefer::Ephemeral,
         Arc::new(ChangelogPostCommand {
             state: changelog.clone(),
         }),
@@ -888,6 +890,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     serversync::register_commands(&mut router, serversync_service.clone(), owner_id);
     serversync::register_regelwerk_components(&mut router);
     serversync::register_faq_components(&mut router);
+    serversync::register_welcome_components(&mut router, serversync_concrete.clone());
     supporter::register(&mut router, supporter_links, &supporter_config);
     let concierge_twitch_link = serversync::register_twitch_link_components(
         &mut router,
@@ -1348,9 +1351,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             budget: brain_privacy_budget,
         },
     );
-    if let Some(dev_access) = &dev_access {
-        router.on_prefix(dev_access::CUSTOM_ID_PREFIX, dev_access.clone());
-    }
+    dev_access::register(&mut router, dev_access.clone());
     let brain_handler = {
         let options = &operating.runtime.ai;
         let enabled = options.brain_command_enabled.unwrap_or(false);
@@ -1402,9 +1403,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
     };
     if let Some(handler) = &brain_handler {
-        router.on_command(
+        router.on_command_with_defer(
             "brain",
             modglue::brain_command_spec(handler.config.max_question_len),
+            dl_discord::ImmediateDefer::Public,
             handler.clone(),
         );
     }
@@ -1669,14 +1671,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     enforce: moderation_enforce,
                 },
             );
-            router.on_prefix(
-                "aimod:",
-                Arc::new(modglue::ReviewHandler::new(moderator.clone())),
-            );
             Some(moderator)
         }
         _ => None,
     };
+    modglue::register_aimod(&mut router, moderator.clone());
 
     let router = Arc::new(router);
     let command_sync_config = master::CommandSyncStartupConfig::from_lookup(operating_value);

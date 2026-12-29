@@ -11,6 +11,10 @@ pub mod images;
 pub mod links;
 mod receipt;
 pub mod voice;
+
+const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const HTTP_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,

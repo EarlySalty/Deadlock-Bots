@@ -17,8 +17,10 @@ use serenity::all::{
 
 use crate::adapter::DiscordAdapter;
 use crate::interactions::{
-    BridgeInteraction, BridgeReply, InteractionRouter, CREW_BAN_PREFIX, SCAM_REVOKE_PREFIX,
-    SPAM_LEARNING_PREFIX, TWITCH_LIVE_TRACKING_PREFIX,
+    BridgeInteraction, BridgeReply, ImmediateDefer, InteractionRouter, CREW_BAN_PREFIX,
+    SCAM_REVOKE_PREFIX, SLM_LINK_PREFIX, SLM_MANUAL_SUBMIT_PREFIX, SLM_REJECT_PREFIX,
+    SPAM_LEARNING_PREFIX, STEAM_DEFERRED_COMPONENT_IDS, STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
+    STEAM_PLUS_PREFIX, TWITCH_LIVE_TRACKING_PREFIX,
 };
 
 /// Discord-Antwort-Typen (Interaction-Callback).
@@ -34,7 +36,7 @@ const DEFER_THRESHOLD: Duration = Duration::from_secs(2);
 const DEFER_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn needs_immediate_defer(custom_id: &str) -> bool {
-    [
+    const DEFERRED_PREFIXES: [&str; 15] = [
         "aimod:accept:",
         "aimod:ban:",
         "aimod:denysubmit:",
@@ -46,9 +48,33 @@ fn needs_immediate_defer(custom_id: &str) -> bool {
         TWITCH_LIVE_TRACKING_PREFIX,
         SPAM_LEARNING_PREFIX,
         CREW_BAN_PREFIX,
-    ]
-    .iter()
-    .any(|prefix| custom_id.starts_with(prefix))
+        SLM_LINK_PREFIX,
+        SLM_REJECT_PREFIX,
+        SLM_MANUAL_SUBMIT_PREFIX,
+        STEAM_PLUS_PREFIX,
+    ];
+    DEFERRED_PREFIXES
+        .iter()
+        .any(|prefix| custom_id.starts_with(prefix))
+        || custom_id == STEAM_FRIEND_CODE_MODAL_CUSTOM_ID
+        || STEAM_DEFERRED_COMPONENT_IDS.contains(&custom_id)
+}
+
+fn component_immediate_defer(custom_id: &str) -> ImmediateDefer {
+    if needs_immediate_defer(custom_id) {
+        ImmediateDefer::Ephemeral
+    } else {
+        ImmediateDefer::None
+    }
+}
+
+fn defer_callback_payload(immediate_defer: ImmediateDefer) -> Value {
+    match immediate_defer {
+        ImmediateDefer::Public => json!({ "type": CB_DEFER }),
+        ImmediateDefer::None | ImmediateDefer::Ephemeral => {
+            json!({ "type": CB_DEFER, "data": { "flags": EPHEMERAL_FLAG } })
+        }
+    }
 }
 
 async fn await_handler_with_bounded_defer<Handler, Defer, Reply, Error>(
@@ -90,6 +116,7 @@ async fn dispatch_command(
         tracing::warn!(command = %qualified_name, "Kein Handler für Slash-Command");
         return;
     };
+    let immediate_defer = router.command_immediate_defer(&qualified_name);
     let bridge = BridgeInteraction {
         command: qualified_name,
         options,
@@ -145,8 +172,8 @@ async fn dispatch_command(
         cmd.id.get(),
         &cmd.token,
         cmd.channel_id.get(),
-        false, // Slash: kein UPDATE_MESSAGE
         false,
+        immediate_defer,
     )
     .await;
 }
@@ -172,7 +199,7 @@ async fn dispatch_component(
         }
         _ => Vec::new(),
     };
-    let defer_immediately = needs_immediate_defer(&custom_id);
+    let immediate_defer = component_immediate_defer(&custom_id);
     let bridge = BridgeInteraction {
         custom_id,
         values,
@@ -229,8 +256,8 @@ async fn dispatch_component(
         component.id.get(),
         &component.token,
         component.channel_id.get(),
-        true, // Komponente: update_message erlaubt (in-place editieren)
-        defer_immediately,
+        true,
+        immediate_defer,
     )
     .await;
 }
@@ -245,8 +272,7 @@ async fn dispatch_modal(
         tracing::debug!(%custom_id, "Kein Handler für Modal");
         return;
     };
-    let defer_immediately = needs_immediate_defer(&custom_id);
-    // Eingabefelder: custom_id → Wert
+    let immediate_defer = component_immediate_defer(&custom_id);
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
         for component in &row.components {
@@ -314,8 +340,8 @@ async fn dispatch_modal(
         modal.id.get(),
         &modal.token,
         modal.channel_id.get(),
-        false, // Modal-Submit: kein UPDATE_MESSAGE
-        defer_immediately,
+        false,
+        immediate_defer,
     )
     .await;
 }
@@ -492,7 +518,6 @@ fn modal_data(modal: &crate::interactions::ModalSpec) -> Value {
     })
 }
 
-/// Antwort senden — mit 2-Sekunden-Defer-Schwelle wie das Original.
 async fn respond(
     adapter: &Arc<DiscordAdapter>,
     handler_future: impl std::future::Future<Output = BridgeReply>,
@@ -500,16 +525,13 @@ async fn respond(
     token: &str,
     channel_id: u64,
     allow_update: bool,
-    defer_immediately: bool,
+    immediate_defer: ImmediateDefer,
 ) {
     let http = adapter.http.clone();
     tokio::pin!(handler_future);
 
-    let reply = if defer_immediately {
-        // Moderationsaktionen koennen Discord-HTTP und DB-Schreibvorgaenge ausloesen.
-        // Deshalb zuerst bestaetigen und erst danach den Handler starten. So konkurriert
-        // der Interaction-ACK nicht mit der eigentlichen Moderationsaktion um Zeit.
-        let defer = json!({ "type": CB_DEFER, "data": { "flags": EPHEMERAL_FLAG } });
+    let reply = if immediate_defer != ImmediateDefer::None {
+        let defer = defer_callback_payload(immediate_defer);
         let defer_result = tokio::time::timeout(
             DEFER_HTTP_TIMEOUT,
             http.create_interaction_response(interaction_id.into(), token, &defer, Vec::new()),
@@ -565,6 +587,15 @@ async fn respond(
         }
     };
 
+    if immediate_defer == ImmediateDefer::Public
+        && (reply.ephemeral || reply.channel_message.is_some())
+        && !clear_public_placeholder(adapter, token).await
+        && reply.channel_message.is_none()
+    {
+        send_private_reply_unavailable(adapter, token).await;
+        return;
+    }
+
     if let Some(channel_message) = &reply.channel_message {
         let outcome = send_channel_panel(adapter, channel_id, channel_message).await;
         if let ChannelPanelOutcome::Sent(message_id) = outcome {
@@ -597,12 +628,46 @@ async fn respond(
             tracing::warn!(%err, "Followup fehlgeschlagen");
             if !is_call_timeout(&err) {
                 if let Some(fallback) = &reply.fallback {
-                    if let Err(fallback_err) = create_followup(adapter, token, fallback).await {
+                    if immediate_defer == ImmediateDefer::Public
+                        && !reply.ephemeral
+                        && fallback.ephemeral
+                        && !clear_public_placeholder(adapter, token).await
+                    {
+                        send_private_reply_unavailable(adapter, token).await;
+                    } else if let Err(fallback_err) =
+                        create_followup(adapter, token, fallback).await
+                    {
                         tracing::warn!(%fallback_err, "Fallback-Followup fehlgeschlagen");
                     }
                 }
             }
         }
+    }
+}
+
+const PRIVATE_REPLY_UNAVAILABLE_TEXT: &str =
+    "Die Antwort konnte gerade nicht privat zugestellt werden. Bitte versuch es gleich noch einmal.";
+
+async fn clear_public_placeholder(adapter: &DiscordAdapter, token: &str) -> bool {
+    match adapter
+        .rest(|http| http.delete_original_interaction_response(token))
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(%err, "Öffentlicher Platzhalter konnte nicht entfernt werden");
+            false
+        }
+    }
+}
+
+async fn send_private_reply_unavailable(adapter: &DiscordAdapter, token: &str) {
+    let notice = BridgeReply {
+        content: Some(PRIVATE_REPLY_UNAVAILABLE_TEXT.to_string()),
+        ..BridgeReply::default()
+    };
+    if let Err(err) = create_followup(adapter, token, &notice).await {
+        tracing::warn!(%err, "Hinweis auf nicht zugestellte private Antwort fehlgeschlagen");
     }
 }
 
@@ -1174,15 +1239,36 @@ mod tests {
             "aimod:untimeout:case-1",
             "aimod:unban:case-1",
             "coach_claim_42",
+            "devzugang:ok:42",
             "scam-revoke:42",
             "twitch-live:streamer:tok123",
             "spam-learning:correct:spam:123",
             "crew_ban:1509530433:sieg_deutschland",
+            "slm:link:tok123",
+            "slm:reject:tok123",
+            "slm:manual_submit:streamer",
+            "steam_link_panel:open",
+            "steam_link_panel:rankcheck",
+            "linkpanel_rank_check",
+            "steam_link_panel:unlink",
+            "steam_link_panel:unlink:confirm",
+            "steam_link_panel:refriend",
+            "steam_plus:open",
+            "steam_plus:slot_add:76561198000000001",
+            "steam_bridge:friend_code_modal",
         ] {
             assert!(needs_immediate_defer(custom_id), "{custom_id}");
         }
-        assert!(!needs_immediate_defer("aimod:deny:case-1"));
-        assert!(!needs_immediate_defer("other:accept:case-1"));
+        for custom_id in [
+            "aimod:deny:case-1",
+            "other:accept:case-1",
+            "slm:manual:streamer",
+            "steam_link_panel:friend_code",
+            "linkpanel_friend_code",
+            "devzugang:no:42",
+        ] {
+            assert!(!needs_immediate_defer(custom_id), "{custom_id}");
+        }
     }
 
     #[test]
@@ -1307,5 +1393,598 @@ mod tests {
             channel_message_confirmation_text(outcome, &panel.confirmation),
             CHANNEL_PANEL_UNCERTAIN_TEXT
         );
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedDiscordRequest {
+        method: String,
+        path: String,
+        body: Value,
+    }
+
+    async fn spawn_recording_discord_server() -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<RecordedDiscordRequest>>>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        spawn_recording_discord_server_with_delete("204 No Content").await
+    }
+
+    async fn spawn_recording_discord_server_with_delete(
+        delete_status: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<RecordedDiscordRequest>>>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_clone = notify.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = recorded_clone.clone();
+                let notify = notify_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut request_line = header_text
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace();
+                    let method = request_line.next().unwrap_or_default().to_string();
+                    let path = request_line.next().unwrap_or_default().to_string();
+                    let content_length = header_text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body_bytes = &buf[header_end..buf.len().min(header_end + content_length)];
+                    let body = serde_json::from_slice::<Value>(body_bytes).unwrap_or(Value::Null);
+                    recorded
+                        .lock()
+                        .expect("recorded lock")
+                        .push(RecordedDiscordRequest {
+                            method: method.clone(),
+                            path: path.clone(),
+                            body,
+                        });
+                    notify.notify_waiters();
+
+                    let response = if method == "DELETE" {
+                        format!(
+                            "HTTP/1.1 {delete_status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.contains("/callback") {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let msg = json!({
+                            "id": "9001",
+                            "channel_id": "42",
+                            "author": {
+                                "id": "1",
+                                "username": "bot",
+                                "discriminator": "0000"
+                            },
+                            "content": "",
+                            "timestamp": "2026-12-28T00:00:00Z",
+                            "tts": false,
+                            "mention_everyone": false,
+                            "mentions": [],
+                            "mention_roles": [],
+                            "attachments": [],
+                            "embeds": [],
+                            "pinned": false,
+                            "type": 0
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            msg.len(),
+                            msg
+                        )
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, recorded, notify, server)
+    }
+
+    fn test_command_interaction(name: &str) -> Interaction {
+        serde_json::from_value(json!({
+            "id": "1001",
+            "application_id": "1",
+            "type": 2,
+            "data": {
+                "id": "2001",
+                "name": name,
+                "type": 1
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "member": {
+                "user": {
+                    "id": "55",
+                    "username": "tester",
+                    "discriminator": "0000"
+                },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "8"
+            },
+            "token": "tok-cmd",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("command interaction")
+    }
+
+    fn test_component_interaction(custom_id: &str) -> Interaction {
+        serde_json::from_value(json!({
+            "id": "1002",
+            "application_id": "1",
+            "type": 3,
+            "data": {
+                "custom_id": custom_id,
+                "component_type": 2
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "message": {
+                "id": "888",
+                "channel_id": "42",
+                "author": {
+                    "id": "1",
+                    "username": "bot",
+                    "discriminator": "0000"
+                },
+                "content": "",
+                "timestamp": "2026-12-28T00:00:00Z",
+                "tts": false,
+                "mention_everyone": false,
+                "mentions": [],
+                "mention_roles": [],
+                "attachments": [],
+                "embeds": [],
+                "pinned": false,
+                "type": 0
+            },
+            "member": {
+                "user": {
+                    "id": "55",
+                    "username": "tester",
+                    "discriminator": "0000"
+                },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "8"
+            },
+            "token": "tok-comp",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("component interaction")
+    }
+
+    fn test_modal_interaction(custom_id: &str, field_id: &str, value: &str) -> Interaction {
+        serde_json::from_value(json!({
+            "id": "1003",
+            "application_id": "1",
+            "type": 5,
+            "data": {
+                "custom_id": custom_id,
+                "components": [{
+                    "type": 1,
+                    "components": [{
+                        "type": 4,
+                        "custom_id": field_id,
+                        "value": value
+                    }]
+                }]
+            },
+            "guild_id": "7",
+            "channel_id": "42",
+            "member": {
+                "user": {
+                    "id": "55",
+                    "username": "tester",
+                    "discriminator": "0000"
+                },
+                "roles": [],
+                "joined_at": "2026-01-01T00:00:00Z",
+                "deaf": false,
+                "mute": false,
+                "flags": 0,
+                "permissions": "8"
+            },
+            "token": "tok-modal",
+            "version": 1,
+            "locale": "de",
+            "entitlements": [],
+            "attachment_size_limit": 8388608
+        }))
+        .expect("modal interaction")
+    }
+
+    struct GatedReplyHandler {
+        release: Arc<tokio::sync::Notify>,
+        reply: BridgeReply,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::interactions::InteractionHandler for GatedReplyHandler {
+        async fn handle(&self, _interaction: BridgeInteraction) -> BridgeReply {
+            self.release.notified().await;
+            self.reply.clone()
+        }
+    }
+
+    struct ModalOpeningHandler(&'static str);
+
+    #[async_trait::async_trait]
+    impl crate::interactions::InteractionHandler for ModalOpeningHandler {
+        async fn handle(&self, _interaction: BridgeInteraction) -> BridgeReply {
+            BridgeReply {
+                modal: Some(crate::interactions::ModalSpec {
+                    custom_id: self.0.to_string(),
+                    title: "Modal".to_string(),
+                    fields: vec![crate::interactions::ModalField {
+                        custom_id: "input".to_string(),
+                        label: "Eingabe".to_string(),
+                        placeholder: "Wert".to_string(),
+                        value: None,
+                        required: true,
+                        min_length: 1,
+                        max_length: 32,
+                        paragraph: false,
+                    }],
+                }),
+                ..BridgeReply::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_ephemeral_slash_command_defers_before_handler_and_stays_ephemeral() {
+        let (addr, recorded, notify, server) = spawn_recording_discord_server().await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut router = InteractionRouter::new();
+        router.on_command_with_defer(
+            "slow_ephemeral",
+            crate::interactions::CommandSpec {
+                definition: json!({ "name": "slow_ephemeral", "description": "test" }),
+            },
+            ImmediateDefer::Ephemeral,
+            Arc::new(GatedReplyHandler {
+                release: release.clone(),
+                reply: BridgeReply::ephemeral_text("Geheim"),
+            }),
+        );
+        let router = Arc::new(router);
+        let interaction = test_command_interaction("slow_ephemeral");
+        let task = tokio::spawn({
+            let adapter = adapter.clone();
+            let router = router.clone();
+            async move {
+                dispatch(&adapter, &router, &interaction).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !recorded.lock().expect("lock").is_empty() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("immediate defer must arrive before handler finishes");
+
+        {
+            let calls = recorded.lock().expect("lock");
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0]
+                .path
+                .contains("/interactions/1001/tok-cmd/callback"));
+            assert_eq!(calls[0].body["type"], CB_DEFER);
+            assert_eq!(calls[0].body["data"]["flags"], EPHEMERAL_FLAG);
+        }
+
+        release.notify_one();
+        task.await.expect("dispatch task");
+
+        let calls = recorded.lock().expect("lock");
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].path.contains("/webhooks/1/tok-cmd"));
+        assert_eq!(calls[1].body["content"], "Geheim");
+        assert_eq!(calls[1].body["flags"], EPHEMERAL_FLAG);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_public_slash_command_defers_publicly_and_stays_public() {
+        let (addr, recorded, notify, server) = spawn_recording_discord_server().await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut router = InteractionRouter::new();
+        router.on_command_with_defer(
+            "slow_public",
+            crate::interactions::CommandSpec {
+                definition: json!({ "name": "slow_public", "description": "test" }),
+            },
+            ImmediateDefer::Public,
+            Arc::new(GatedReplyHandler {
+                release: release.clone(),
+                reply: BridgeReply {
+                    content: Some("Sichtbar".to_string()),
+                    ephemeral: false,
+                    ..BridgeReply::default()
+                },
+            }),
+        );
+        let router = Arc::new(router);
+        let interaction = test_command_interaction("slow_public");
+        let task = tokio::spawn({
+            let adapter = adapter.clone();
+            let router = router.clone();
+            async move {
+                dispatch(&adapter, &router, &interaction).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !recorded.lock().expect("lock").is_empty() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("immediate public defer must arrive before handler finishes");
+
+        {
+            let calls = recorded.lock().expect("lock");
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0]
+                .path
+                .contains("/interactions/1001/tok-cmd/callback"));
+            assert_eq!(calls[0].body["type"], CB_DEFER);
+            assert!(calls[0].body.get("data").is_none());
+        }
+
+        release.notify_one();
+        task.await.expect("dispatch task");
+
+        let calls = recorded.lock().expect("lock");
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].path.contains("/webhooks/1/tok-cmd"));
+        assert_eq!(calls[1].body["content"], "Sichtbar");
+        assert!(calls[1].body.get("flags").is_none());
+        server.abort();
+    }
+
+    async fn dispatch_private_reply_after_public_defer(
+        delete_status: &'static str,
+        reply: BridgeReply,
+    ) -> Vec<(String, Value)> {
+        let (addr, recorded, _notify, server) =
+            spawn_recording_discord_server_with_delete(delete_status).await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let release = Arc::new(tokio::sync::Notify::new());
+        release.notify_one();
+        let mut router = InteractionRouter::new();
+        router.on_command_with_defer(
+            "slow_public",
+            crate::interactions::CommandSpec {
+                definition: json!({ "name": "slow_public", "description": "test" }),
+            },
+            ImmediateDefer::Public,
+            Arc::new(GatedReplyHandler { release, reply }),
+        );
+        let router = Arc::new(router);
+        dispatch(&adapter, &router, &test_command_interaction("slow_public")).await;
+        server.abort();
+        let calls = recorded.lock().expect("lock");
+        calls
+            .iter()
+            .map(|call| (call.method.clone(), call.body.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn private_reply_after_public_defer_replaces_the_public_placeholder() {
+        let calls = dispatch_private_reply_after_public_defer(
+            "204 No Content",
+            BridgeReply::ephemeral_text("Geheim"),
+        )
+        .await;
+
+        let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
+        assert_eq!(methods, ["POST", "DELETE", "POST"]);
+        assert!(calls[0].1.get("data").is_none());
+        assert_eq!(calls[2].1["content"], "Geheim");
+        assert_eq!(calls[2].1["flags"], EPHEMERAL_FLAG);
+    }
+
+    #[tokio::test]
+    async fn private_reply_is_never_written_into_a_remaining_public_placeholder() {
+        let calls = dispatch_private_reply_after_public_defer(
+            "403 Forbidden",
+            BridgeReply::ephemeral_text("Geheim"),
+        )
+        .await;
+
+        assert_eq!(
+            calls.last().expect("notice").1["content"],
+            PRIVATE_REPLY_UNAVAILABLE_TEXT
+        );
+        assert!(calls.iter().all(|(_, body)| body["content"] != "Geheim"));
+    }
+
+    #[tokio::test]
+    async fn modal_buttons_send_modal_callback_without_defer() {
+        for (custom_id, modal_id) in [
+            ("slm:manual:streamer", "slm:manual_submit:streamer"),
+            (
+                "steam_link_panel:friend_code",
+                STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
+            ),
+            ("linkpanel_friend_code", STEAM_FRIEND_CODE_MODAL_CUSTOM_ID),
+        ] {
+            let (addr, recorded, _notify, server) = spawn_recording_discord_server().await;
+            let adapter = DiscordAdapter::local_simulator(addr);
+            let mut router = InteractionRouter::new();
+            router.on_custom_id(custom_id, Arc::new(ModalOpeningHandler(modal_id)));
+            let router = Arc::new(router);
+
+            dispatch(&adapter, &router, &test_component_interaction(custom_id)).await;
+
+            let calls = recorded.lock().expect("lock");
+            assert_eq!(calls.len(), 1, "{custom_id}");
+            assert!(calls[0]
+                .path
+                .contains("/interactions/1002/tok-comp/callback"));
+            assert_eq!(calls[0].body["type"], CB_MODAL, "{custom_id}");
+            assert_eq!(calls[0].body["data"]["custom_id"], modal_id, "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_modal_submit_defers_before_slow_handler() {
+        for custom_id in [
+            "slm:manual_submit:streamer",
+            STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
+        ] {
+            let (addr, recorded, notify, server) = spawn_recording_discord_server().await;
+            let adapter = DiscordAdapter::local_simulator(addr);
+            adapter
+                .http
+                .set_application_id(serenity::all::ApplicationId::new(1));
+
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut router = InteractionRouter::new();
+            router.on_custom_id(
+                custom_id,
+                Arc::new(GatedReplyHandler {
+                    release: release.clone(),
+                    reply: BridgeReply::ephemeral_text("Gespeichert"),
+                }),
+            );
+            let router = Arc::new(router);
+            let interaction = test_modal_interaction(custom_id, "friend_code", "123456");
+            let task = tokio::spawn({
+                let adapter = adapter.clone();
+                let router = router.clone();
+                async move {
+                    dispatch(&adapter, &router, &interaction).await;
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !recorded.lock().expect("lock").is_empty() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("modal submit defer must arrive before handler finishes");
+
+            {
+                let calls = recorded.lock().expect("lock");
+                assert_eq!(calls.len(), 1, "{custom_id}");
+                assert_eq!(calls[0].body["type"], CB_DEFER, "{custom_id}");
+                assert_eq!(
+                    calls[0].body["data"]["flags"], EPHEMERAL_FLAG,
+                    "{custom_id}"
+                );
+            }
+
+            release.notify_one();
+            task.await.expect("dispatch task");
+
+            let calls = recorded.lock().expect("lock");
+            assert_eq!(calls.len(), 2, "{custom_id}");
+            assert_eq!(calls[1].body["content"], "Gespeichert", "{custom_id}");
+            assert_eq!(calls[1].body["flags"], EPHEMERAL_FLAG, "{custom_id}");
+            server.abort();
+        }
     }
 }

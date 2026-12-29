@@ -6,15 +6,18 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, SubsecRound, Utc};
 use dl_core::pyfloat::py_round;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::me::avatar_url;
-use crate::ranks::{detect_lane, RankResolver, LANES, RANK_COLORS, RANK_ORDER};
+use crate::ranks::{detect_lane, load_ranks, LANES, RANK_COLORS, RANK_ORDER};
 use crate::timeutil::{hour, isoformat, now_local, to_iso, utc_naive, weekday_mon0};
 use crate::{internal_error, parse_positive_int, SharedApp};
+
+#[cfg(all(test, feature = "testing"))]
+mod oracle;
 
 type Params = Query<HashMap<String, String>>;
 
@@ -37,9 +40,19 @@ pub async fn handle_rank_colors() -> Response {
 
 /// `GET /api/activity-heatmap` — 7x24-Buckets pro Rang, letzte 14 Tage.
 pub async fn handle_activity_heatmap(State(app): State<SharedApp>) -> Response {
-    let now = now_local();
-    let cutoff = Utc::now() - Duration::days(14);
-    let rows = match sqlx::query!(
+    match activity_heatmap_payload(&app.pool, now_local(), Utc::now()).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => db_error(err),
+    }
+}
+
+async fn activity_heatmap_payload(
+    pool: &PgPool,
+    now: NaiveDateTime,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, sqlx::Error> {
+    let cutoff = now_utc - Duration::days(14);
+    let rows = sqlx::query!(
         r#"
         SELECT started_at, user_id
         FROM activity.voice_session_log
@@ -48,22 +61,15 @@ pub async fn handle_activity_heatmap(State(app): State<SharedApp>) -> Response {
         "#,
         cutoff,
     )
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err),
-    };
+    .fetch_all(pool)
+    .await?;
 
-    let mut resolver = RankResolver::new(&app.pool);
+    let ranks = load_ranks(pool, rows.iter().map(|row| row.user_id).collect()).await?;
     let mut counts: HashMap<&str, [[i64; 24]; 7]> =
         RANK_ORDER.iter().map(|r| (*r, [[0; 24]; 7])).collect();
     for row in rows {
         let started = utc_naive(&row.started_at);
-        let rank = match resolver.rank_of(row.user_id).await {
-            Ok(rank) => rank,
-            Err(err) => return db_error(err),
-        };
+        let rank = ranks.get(&row.user_id).copied();
         let Some(rank) = rank else {
             continue;
         };
@@ -84,12 +90,11 @@ pub async fn handle_activity_heatmap(State(app): State<SharedApp>) -> Response {
         heatmap.insert(rank.to_string(), Value::Array(entries));
     }
 
-    Json(json!({
+    Ok(json!({
         "heatmap": heatmap,
         "rank_order": RANK_ORDER,
         "generated_at": isoformat(now),
     }))
-    .into_response()
 }
 
 /// `GET /api/rank-distribution`.
@@ -97,14 +102,23 @@ pub async fn handle_rank_distribution(
     State(app): State<SharedApp>,
     Query(params): Params,
 ) -> Response {
-    let now = now_local();
-    let now_utc = Utc::now();
     let weeks = match parse_positive_int(params.get("weeks"), 4, 1, 52, "weeks") {
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    match rank_distribution_payload(&app.pool, weeks, now_local(), Utc::now()).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => db_error(err),
+    }
+}
 
-    let rows = match sqlx::query!(
+async fn rank_distribution_payload(
+    pool: &PgPool,
+    weeks: i64,
+    now: NaiveDateTime,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, sqlx::Error> {
+    let rows = sqlx::query!(
         r#"
         SELECT lower(deadlock_rank_name) AS "rank!", COUNT(*) AS "cnt!"
         FROM core.steam_links
@@ -113,12 +127,8 @@ pub async fn handle_rank_distribution(
         GROUP BY deadlock_rank_name
         "#
     )
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err),
-    };
+    .fetch_all(pool)
+    .await?;
 
     let mut distribution: Map<String, Value> = RANK_ORDER
         .iter()
@@ -130,41 +140,34 @@ pub async fn handle_rank_distribution(
         }
     }
 
-    let mut resolver = RankResolver::new(&app.pool);
+    let now_utc = now_utc.trunc_subsecs(6);
+    let sessions = sqlx::query_as::<_, (DateTime<Utc>, i64)>(
+        r#"
+        SELECT started_at, user_id
+        FROM activity.voice_session_log
+        WHERE started_at >= $1
+          AND started_at < $2
+        "#,
+    )
+    .bind(now_utc - Duration::weeks(weeks))
+    .bind(now_utc)
+    .fetch_all(pool)
+    .await?;
+    let ranks = load_ranks(pool, sessions.iter().map(|(_, user_id)| *user_id).collect()).await?;
     let mut weekly = Vec::new();
     for week in 0..weeks {
         let week_start = now_utc - Duration::weeks(week + 1);
         let week_end = now_utc - Duration::weeks(week);
-        let user_rows = match sqlx::query!(
-            r#"
-            SELECT user_id
-            FROM activity.voice_session_log
-            WHERE started_at >= $1
-              AND started_at < $2
-            "#,
-            week_start,
-            week_end,
-        )
-        .fetch_all(&app.pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(err) => return db_error(err),
-        };
 
         let mut week_data: HashMap<&str, i64> = RANK_ORDER.iter().map(|r| (*r, 0)).collect();
         let mut seen: HashSet<i64> = HashSet::new();
-        for row in user_rows {
-            if seen.contains(&row.user_id) {
+        for (started_at, user_id) in &sessions {
+            if *started_at < week_start || *started_at >= week_end || seen.contains(user_id) {
                 continue;
             }
-            let rank = match resolver.rank_of(row.user_id).await {
-                Ok(rank) => rank,
-                Err(err) => return db_error(err),
-            };
-            if let Some(rank) = rank {
+            if let Some(rank) = ranks.get(user_id).copied() {
                 *week_data.get_mut(rank).expect("init") += 1;
-                seen.insert(row.user_id);
+                seen.insert(*user_id);
             }
         }
         let data: Map<String, Value> = RANK_ORDER
@@ -175,20 +178,29 @@ pub async fn handle_rank_distribution(
     }
     weekly.reverse();
 
-    Json(json!({
+    Ok(json!({
         "distribution": distribution,
         "rank_order": RANK_ORDER,
         "weekly_trend": weekly,
         "generated_at": isoformat(now),
     }))
-    .into_response()
 }
 
 /// `GET /api/lane-preferences`.
 pub async fn handle_lane_preferences(State(app): State<SharedApp>) -> Response {
-    let now = now_local();
-    let cutoff = Utc::now() - Duration::days(30);
-    let rows = match sqlx::query!(
+    match lane_preferences_payload(&app.pool, now_local(), Utc::now()).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => db_error(err),
+    }
+}
+
+async fn lane_preferences_payload(
+    pool: &PgPool,
+    now: NaiveDateTime,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, sqlx::Error> {
+    let cutoff = now_utc - Duration::days(30);
+    let rows = sqlx::query!(
         r#"
         SELECT user_id, channel_name
         FROM activity.voice_session_log
@@ -196,14 +208,10 @@ pub async fn handle_lane_preferences(State(app): State<SharedApp>) -> Response {
         "#,
         cutoff,
     )
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err),
-    };
+    .fetch_all(pool)
+    .await?;
 
-    let mut resolver = RankResolver::new(&app.pool);
+    let ranks = load_ranks(pool, rows.iter().map(|row| row.user_id).collect()).await?;
     let mut data: HashMap<&str, HashMap<&str, i64>> = RANK_ORDER
         .iter()
         .map(|r| (*r, LANES.iter().map(|l| (*l, 0)).collect()))
@@ -217,10 +225,7 @@ pub async fn handle_lane_preferences(State(app): State<SharedApp>) -> Response {
         if seen.contains(&row.user_id) {
             continue;
         }
-        let rank = match resolver.rank_of(row.user_id).await {
-            Ok(rank) => rank,
-            Err(err) => return db_error(err),
-        };
+        let rank = ranks.get(&row.user_id).copied();
         if let Some(rank) = rank {
             *data
                 .get_mut(rank)
@@ -242,13 +247,12 @@ pub async fn handle_lane_preferences(State(app): State<SharedApp>) -> Response {
         })
         .collect();
 
-    Json(json!({
+    Ok(json!({
         "preferences": preferences,
         "rank_order": RANK_ORDER,
         "lanes": LANES,
         "generated_at": isoformat(now),
     }))
-    .into_response()
 }
 
 /// `GET /api/new-player-windows`.
@@ -328,10 +332,22 @@ pub async fn handle_timeline(State(app): State<SharedApp>, Query(params): Params
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let now = now_local();
-    let cutoff = Utc::now() - Duration::days(days);
+    match timeline_payload(&app.pool, &metric, days, now_local(), Utc::now()).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => db_error(err),
+    }
+}
+
+async fn timeline_payload(
+    pool: &PgPool,
+    metric: &str,
+    days: i64,
+    now: NaiveDateTime,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, sqlx::Error> {
+    let cutoff = now_utc - Duration::days(days);
     let hours_metric = metric == "hours";
-    let rows = match sqlx::query!(
+    let rows = sqlx::query!(
         r#"
         SELECT started_at, user_id, duration_seconds
         FROM activity.voice_session_log
@@ -340,24 +356,17 @@ pub async fn handle_timeline(State(app): State<SharedApp>, Query(params): Params
         "#,
         cutoff,
     )
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err),
-    };
+    .fetch_all(pool)
+    .await?;
 
-    let mut resolver = RankResolver::new(&app.pool);
+    let ranks = load_ranks(pool, rows.iter().map(|row| row.user_id).collect()).await?;
     let mut counts: HashMap<&str, [i64; 24]> = RANK_ORDER.iter().map(|r| (*r, [0; 24])).collect();
     let mut hours_sum: HashMap<&str, [f64; 24]> =
         RANK_ORDER.iter().map(|r| (*r, [0.0; 24])).collect();
     for row in rows {
         let started = utc_naive(&row.started_at);
         let h = hour(&started);
-        let rank = match resolver.rank_of(row.user_id).await {
-            Ok(rank) => rank,
-            Err(err) => return db_error(err),
-        };
+        let rank = ranks.get(&row.user_id).copied();
         if let Some(rank) = rank {
             counts.get_mut(rank).expect("init")[h] += 1;
             hours_sum.get_mut(rank).expect("init")[h] += row.duration_seconds as f64 / 3600.0;
@@ -406,14 +415,13 @@ pub async fn handle_timeline(State(app): State<SharedApp>, Query(params): Params
         peak_times.insert(rank.to_string(), Value::Array(entries));
     }
 
-    Json(json!({
+    Ok(json!({
         "timeline": timeline,
         "peak_times": peak_times,
         "rank_order": RANK_ORDER,
         "metric": metric,
         "generated_at": isoformat(now),
     }))
-    .into_response()
 }
 
 /// `GET /api/best-times?rank=<rank>`.
@@ -422,9 +430,20 @@ pub async fn handle_best_times(State(app): State<SharedApp>, Query(params): Para
     if !RANK_ORDER.contains(&rank.as_str()) {
         return dl_webcore::envelope::error_code(StatusCode::BAD_REQUEST, "Invalid rank");
     }
-    let cutoff = Utc::now() - Duration::days(7);
-    let wanted = rank.clone();
-    let rows = match sqlx::query!(
+    match best_times_payload(&app.pool, &rank, Utc::now(), now_local).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => db_error(err),
+    }
+}
+
+async fn best_times_payload(
+    pool: &PgPool,
+    rank: &str,
+    now_utc: DateTime<Utc>,
+    generated_at: impl Fn() -> NaiveDateTime,
+) -> Result<Value, sqlx::Error> {
+    let cutoff = now_utc - Duration::days(7);
+    let rows = sqlx::query!(
         r#"
         SELECT started_at, user_id
         FROM activity.voice_session_log
@@ -433,23 +452,16 @@ pub async fn handle_best_times(State(app): State<SharedApp>, Query(params): Para
         "#,
         cutoff,
     )
-    .fetch_all(&app.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(err) => return db_error(err),
-    };
+    .fetch_all(pool)
+    .await?;
 
-    let mut resolver = RankResolver::new(&app.pool);
+    let ranks = load_ranks(pool, rows.iter().map(|row| row.user_id).collect()).await?;
     let mut hourly = [0i64; 24];
     let mut day_hour = [[0i64; 24]; 7];
     for row in rows {
         let started = utc_naive(&row.started_at);
-        let resolved = match resolver.rank_of(row.user_id).await {
-            Ok(rank) => rank,
-            Err(err) => return db_error(err),
-        };
-        if resolved == Some(wanted.as_str()) {
+        let resolved = ranks.get(&row.user_id).copied();
+        if resolved == Some(rank) {
             hourly[hour(&started)] += 1;
             day_hour[weekday_mon0(&started)][hour(&started)] += 1;
         }
@@ -470,13 +482,12 @@ pub async fn handle_best_times(State(app): State<SharedApp>, Query(params): Para
         .map(|(d, row)| json!({ "day": d, "count": row.iter().sum::<i64>() }))
         .collect();
 
-    Json(json!({
+    Ok(json!({
         "rank": rank,
         "peak_hours": peak_hours,
         "day_distribution": day_distribution,
-        "generated_at": isoformat(now_local()),
+        "generated_at": isoformat(generated_at()),
     }))
-    .into_response()
 }
 
 /// `GET /api/voice-history` — SQL-Aggregation, clampt statt 400.
@@ -1018,6 +1029,183 @@ mod tests {
             .hourly
             .iter()
             .any(|row| row["bucket"] == json!("03")));
+        Ok(())
+    }
+
+    async fn insert_rank_link(
+        pool: &PgPool,
+        user_id: i64,
+        steam_id: &str,
+        verified: bool,
+        primary: bool,
+        rank: Option<&str>,
+        updated_at: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO core.users (discord_id) VALUES ($1) ON CONFLICT (discord_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO core.steam_links
+                (discord_id, steam_id, verified, primary_account,
+                 deadlock_rank_name, deadlock_rank_updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#,
+        )
+        .bind(user_id)
+        .bind(steam_id)
+        .bind(verified)
+        .bind(primary)
+        .bind(rank)
+        .bind(updated_at.map(ts))
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn seed_ranked_sessions(
+        pool: &PgPool,
+        now: DateTime<Utc>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let early = Some("2026-01-01T00:00:00Z");
+        let late = Some("2026-05-01T00:00:00Z");
+        let links = [
+            (9101, "s01", true, true, Some("Archon"), early),
+            (9102, "s02", false, true, Some("Oracle"), late),
+            (9103, "s03", true, true, None, late),
+            (9103, "s04", true, false, Some("Oracle"), None),
+            (9104, "s05", true, false, Some("Seeker"), early),
+            (9104, "s06", true, false, Some("Phantom"), late),
+            (9105, "s07", true, false, Some("Eternus"), None),
+            (9105, "s08", true, false, Some("ASCENDANT"), early),
+            (9106, "s09", true, true, Some("Unranked"), early),
+            (9106, "s10", true, false, Some("Oracle"), late),
+            (9108, "s11", true, true, Some("Initiate"), early),
+            (9108, "s12", true, false, Some("Emissary"), late),
+            (9109, "s13", true, false, Some("Oracle"), late),
+            (9109, "s14", true, false, Some("Oracle"), late),
+        ];
+        for (user_id, steam_id, verified, primary, rank, updated_at) in links {
+            insert_rank_link(pool, user_id, steam_id, verified, primary, rank, updated_at).await?;
+        }
+
+        let micro = Duration::microseconds(1);
+        let mut starts = vec![now, now - micro, now - Duration::hours(5)];
+        for days in [7, 14, 21, 28, 30, 364] {
+            let edge = now - Duration::days(days);
+            starts.extend([edge - micro, edge, edge + micro]);
+        }
+        let channels = [
+            None,
+            Some("Midlane #2"),
+            Some("Off-Lane"),
+            Some("Carry Duo"),
+            Some("Jungle"),
+            Some("🆕 Anfänger"),
+            Some("Lobby 3"),
+        ];
+        let mut id = 40_000_i64;
+        for (index, started_at) in starts.into_iter().enumerate() {
+            for user_id in 9101..=9109_i64 {
+                if (index as i64 + user_id) % 4 == 0 {
+                    continue;
+                }
+                let duration = (id % 5) * 977;
+                sqlx::query(
+                    r#"
+                    INSERT INTO activity.voice_session_log
+                        (id, user_id, channel_name, started_at, ended_at, duration_seconds, points)
+                    VALUES ($1, $2, $3, $4, $5, $6, 1)
+                    "#,
+                )
+                .bind(id)
+                .bind(user_id)
+                .bind(channels[id as usize % channels.len()])
+                .bind(started_at)
+                .bind(started_at + Duration::seconds(duration))
+                .bind(duration)
+                .execute(pool)
+                .await?;
+                id += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_same_body(label: &str, new: &Value, old: &Value) {
+        assert_eq!(
+            serde_json::to_vec(new).expect("neuer Body"),
+            serde_json::to_vec(old).expect("alter Body"),
+            "{label}: {new} != {old}"
+        );
+    }
+
+    async fn assert_rank_endpoints_match_oracle(
+        pool: &PgPool,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        let now = now_utc.naive_utc();
+        assert_same_body(
+            "activity-heatmap",
+            &activity_heatmap_payload(pool, now, now_utc).await?,
+            &oracle::activity_heatmap_payload(pool, now, now_utc).await?,
+        );
+        assert_same_body(
+            "lane-preferences",
+            &lane_preferences_payload(pool, now, now_utc).await?,
+            &oracle::lane_preferences_payload(pool, now, now_utc).await?,
+        );
+        for weeks in [1, 2, 4, 52] {
+            assert_same_body(
+                "rank-distribution",
+                &rank_distribution_payload(pool, weeks, now, now_utc).await?,
+                &oracle::rank_distribution_payload(pool, weeks, now, now_utc).await?,
+            );
+        }
+        for metric in ["players", "hours"] {
+            for days in [1, 7, 30, 365] {
+                assert_same_body(
+                    "timeline",
+                    &timeline_payload(pool, metric, days, now, now_utc).await?,
+                    &oracle::timeline_payload(pool, metric, days, now, now_utc).await?,
+                );
+            }
+        }
+        for rank in RANK_ORDER {
+            assert_same_body(
+                "best-times",
+                &best_times_payload(pool, rank, now_utc, || now).await?,
+                &oracle::best_times_payload(pool, rank, now_utc, || now).await?,
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn rank_endpoints_match_per_user_lookup_oracle() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let db = dl_central_db::testing::test_pool().await?;
+        let now = ts("2026-06-30T12:00:00.123456789Z");
+        assert_rank_endpoints_match_oracle(db.pool(), now).await?;
+
+        seed_ranked_sessions(db.pool(), now).await?;
+        assert_rank_endpoints_match_oracle(db.pool(), now).await?;
+        assert_rank_endpoints_match_oracle(db.pool(), ts("2030-01-01T00:00:00Z")).await?;
+
+        let trend = rank_distribution_payload(db.pool(), 4, now.naive_utc(), now).await?;
+        for rank in ["archon", "oracle", "phantom", "ascendant", "initiate"] {
+            let seen: i64 = trend["weekly_trend"]
+                .as_array()
+                .expect("weekly_trend array")
+                .iter()
+                .filter_map(|week| week["data"][rank].as_i64())
+                .sum();
+            assert!(seen > 0, "{rank} fehlt im Vergleichsbestand");
+        }
         Ok(())
     }
 }

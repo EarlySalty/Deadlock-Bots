@@ -15,7 +15,10 @@ use std::time::Duration;
 
 pub use anthropic_http::{parse_response, wire_request, AnthropicHttpBackend};
 pub use antigravity_plan::AntigravityPlanBackend;
-pub use backend::{BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend, UsageLimit};
+pub use backend::{
+    output_token_limit, BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend,
+    UsageLimit, ANTIGRAVITY_MAX_OUTPUT_TOKENS, CLAUDE_MAX_OUTPUT_TOKENS, MIN_THINKING_TOKENS,
+};
 pub use chat_backend::ChatProviderBackend;
 pub use claude_plan::ClaudePlanBackend;
 pub use config::{

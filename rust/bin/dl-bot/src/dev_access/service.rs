@@ -1598,7 +1598,7 @@ fn failed(key: &str, detail: &str) -> StepRecord {
     record(key, StepState::Failed, None, detail)
 }
 
-fn parse_custom_id(custom_id: &str) -> Option<(&str, i64)> {
+pub(super) fn parse_custom_id(custom_id: &str) -> Option<(&str, i64)> {
     let rest = custom_id.strip_prefix(CUSTOM_ID_PREFIX)?;
     let (verb, id) = rest.split_once(':')?;
     if !matches!(verb, "ok" | "no") {

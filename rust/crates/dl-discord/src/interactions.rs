@@ -151,6 +151,27 @@ pub const SCAM_REVOKE_PREFIX: &str = "scam-revoke:";
 pub const TWITCH_LIVE_TRACKING_PREFIX: &str = "twitch-live:";
 pub const SPAM_LEARNING_PREFIX: &str = "spam-learning:";
 pub const CREW_BAN_PREFIX: &str = "crew_ban:";
+pub const SLM_LINK_PREFIX: &str = "slm:link:";
+pub const SLM_REJECT_PREFIX: &str = "slm:reject:";
+pub const SLM_MANUAL_SUBMIT_PREFIX: &str = "slm:manual_submit:";
+pub const STEAM_PLUS_PREFIX: &str = "steam_plus:";
+pub const STEAM_FRIEND_CODE_MODAL_CUSTOM_ID: &str = "steam_bridge:friend_code_modal";
+pub const STEAM_DEFERRED_COMPONENT_IDS: [&str; 6] = [
+    "steam_link_panel:open",
+    "steam_link_panel:rankcheck",
+    "linkpanel_rank_check",
+    "steam_link_panel:unlink",
+    "steam_link_panel:unlink:confirm",
+    "steam_link_panel:refriend",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImmediateDefer {
+    #[default]
+    None,
+    Ephemeral,
+    Public,
+}
 
 #[derive(Debug, Clone)]
 pub struct BridgeAttachment {
@@ -240,6 +261,7 @@ pub struct CommandSpec {
 pub struct InteractionRouter {
     component_routes: Vec<(Matcher, Arc<dyn InteractionHandler>)>,
     command_routes: HashMap<String, Arc<dyn InteractionHandler>>,
+    command_defers: HashMap<String, ImmediateDefer>,
     command_specs: Vec<CommandSpec>,
 }
 
@@ -248,27 +270,43 @@ impl InteractionRouter {
         Self::default()
     }
 
-    /// Registriert einen Handler für eine exakte custom_id.
     pub fn on_custom_id(&mut self, id: impl Into<String>, handler: Arc<dyn InteractionHandler>) {
         self.component_routes
             .push((Matcher::Exact(id.into()), handler));
     }
 
-    /// Registriert einen Handler für ein custom_id-Präfix (z. B. "twitch-live:").
     pub fn on_prefix(&mut self, prefix: impl Into<String>, handler: Arc<dyn InteractionHandler>) {
         self.component_routes
             .push((Matcher::Prefix(prefix.into()), handler));
     }
 
-    /// Registriert einen Slash-Command (qualifizierter Name, z. B. "steam links").
     pub fn on_command(
         &mut self,
         qualified_name: impl Into<String>,
         spec: CommandSpec,
         handler: Arc<dyn InteractionHandler>,
     ) {
-        self.command_routes.insert(qualified_name.into(), handler);
+        self.on_command_with_defer(qualified_name, spec, ImmediateDefer::None, handler);
+    }
+
+    pub fn on_command_with_defer(
+        &mut self,
+        qualified_name: impl Into<String>,
+        spec: CommandSpec,
+        immediate_defer: ImmediateDefer,
+        handler: Arc<dyn InteractionHandler>,
+    ) {
+        let name = qualified_name.into();
+        self.command_routes.insert(name.clone(), handler);
+        self.command_defers.insert(name, immediate_defer);
         self.command_specs.push(spec);
+    }
+
+    pub fn command_immediate_defer(&self, qualified_name: &str) -> ImmediateDefer {
+        self.command_defers
+            .get(qualified_name)
+            .copied()
+            .unwrap_or(ImmediateDefer::None)
     }
 
     /// Discord-Command-Definitionen für den Bulk-Sync.

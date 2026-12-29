@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use sqlx::FromRow;
+use sqlx::{FromRow, PgPool};
 
+use crate::db::DashboardDbResult;
 use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 pub const NOISE_ACTION_TYPES: &[i32] = &[10, 11, 12, 13, 14, 15, 25, 26, 110, 111, 112];
@@ -114,6 +115,58 @@ struct AuditRow {
 struct TargetLexicons {
     roles: HashMap<i64, String>,
     channels: HashMap<i64, String>,
+}
+
+const NAMED_TARGET_TYPES: &[i32] = &[10, 11, 12, 13, 14, 15, 30, 31, 32, 110, 111, 112];
+
+fn utc_midnight(date: NaiveDate) -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(1, 1, 1)
+        .map_or(date, |earliest| date.max(earliest))
+        .and_time(NaiveTime::MIN)
+        .and_utc()
+}
+
+async fn load_dated_rows(
+    pool: &PgPool,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> DashboardDbResult<Vec<AuditRow>> {
+    Ok(sqlx::query_as::<_, AuditRow>(
+        r#"
+        SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
+          FROM core.discord_audit_log
+         WHERE occurred_at >= $1 AND occurred_at < $2
+         ORDER BY occurred_at DESC, entry_id DESC
+        "#,
+    )
+    .bind(utc_midnight(from))
+    .bind(utc_midnight(to))
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn load_lexicon_rows(pool: &PgPool) -> DashboardDbResult<Vec<AuditRow>> {
+    Ok(sqlx::query_as::<_, AuditRow>(
+        r#"
+        SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
+          FROM core.discord_audit_log
+         WHERE (action_type = 25 AND changes IS NOT NULL)
+            OR (changes @> '[{"key": "name"}]'::JSONB
+                AND (action_type = ANY($1) OR options ? 'channel_id'))
+         ORDER BY occurred_at DESC, entry_id DESC
+        "#,
+    )
+    .bind(NAMED_TARGET_TYPES)
+    .fetch_all(pool)
+    .await?)
+}
+
+fn load_failure(err: crate::db::DashboardDbError) -> Response {
+    tracing::error!(%err, "Audit-Log konnte nicht geladen werden");
+    err_text(
+        500,
+        "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+    )
 }
 
 fn value_id(value: &Value) -> Option<i64> {
@@ -454,35 +507,10 @@ pub async fn audit_log(
         }
     };
 
-    // ponytail: Für die Namenslexika werden alle ~26k Zeilen gebraucht; bei >1 Mio. materialisieren.
-    let rows = match sqlx::query_as::<_, AuditRow>(
-        r#"
-        SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
-          FROM core.discord_audit_log
-         ORDER BY occurred_at DESC, entry_id DESC
-        "#,
-    )
-    .fetch_all(app.pool())
-    .await
-    {
+    let dated = match load_dated_rows(app.pool(), query.from, query.to).await {
         Ok(rows) => rows,
-        Err(err) => {
-            tracing::error!(%err, "Audit-Log konnte nicht geladen werden");
-            return err_text(
-                500,
-                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
-            );
-        }
+        Err(err) => return load_failure(err),
     };
-
-    let lexicons = build_target_lexicons(&rows);
-    let dated = rows
-        .into_iter()
-        .filter(|row| {
-            let date = row.occurred_at.date_naive();
-            date >= query.from && date < query.to
-        })
-        .collect::<Vec<_>>();
     let noise_count = dated
         .iter()
         .filter(|row| is_noise(row.user_id, row.target_id, row.action_type, bot_user_id))
@@ -534,6 +562,21 @@ pub async fn audit_log(
         .skip(query.offset)
         .take(query.limit)
         .collect::<Vec<_>>();
+    let needs_lexicons = page.iter().any(|row| {
+        row.target_id.is_some()
+            && matches!(
+                target_kind(row.action_type),
+                TargetKind::Role | TargetKind::Channel
+            )
+    });
+    let lexicons = if needs_lexicons {
+        match load_lexicon_rows(app.pool()).await {
+            Ok(rows) => build_target_lexicons(&rows),
+            Err(err) => return load_failure(err),
+        }
+    } else {
+        TargetLexicons::default()
+    };
     let user_ids = page
         .iter()
         .flat_map(|row| {
@@ -855,5 +898,159 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 7, 14).expect("gültiges Datum")
         )
         .is_err());
+    }
+
+    #[test]
+    fn named_target_types_cover_every_role_and_channel_action() {
+        let expected = (0..=255)
+            .filter(|action_type| {
+                matches!(
+                    target_kind(*action_type),
+                    TargetKind::Role | TargetKind::Channel
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(NAMED_TARGET_TYPES, expected);
+    }
+
+    #[cfg(feature = "testing")]
+    async fn load_all_rows(pool: &PgPool) -> Vec<AuditRow> {
+        sqlx::query_as::<_, AuditRow>(
+            r#"
+        SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
+          FROM core.discord_audit_log
+         ORDER BY occurred_at DESC, entry_id DESC
+        "#,
+        )
+        .fetch_all(pool)
+        .await
+        .expect("alle Zeilen")
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn sql_filter_matches_the_full_scan() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let pool = db.pool();
+        let named = |name: &str| serde_json::json!([{"key": "name", "new_value": name}]);
+        for (entry_id, action_type, target_id, changes, options, occurred_at) in [
+            (
+                1_i64,
+                30_i32,
+                Some(700_i64),
+                Some(named("Alt")),
+                None,
+                "2025-01-01T12:00:00Z",
+            ),
+            (
+                2,
+                31,
+                Some(700),
+                Some(named("Neu")),
+                None,
+                "2026-05-31T23:59:59.999999Z",
+            ),
+            (3, 31, Some(700), None, None, "2026-06-01T00:00:00Z"),
+            (
+                4,
+                11,
+                Some(800),
+                Some(named("eins")),
+                None,
+                "2026-06-10T10:00:00Z",
+            ),
+            (
+                5,
+                11,
+                Some(800),
+                Some(named("zwei")),
+                None,
+                "2026-06-10T10:00:00Z",
+            ),
+            (
+                6,
+                11,
+                Some(800),
+                Some(named("  ")),
+                None,
+                "2026-06-11T10:00:00Z",
+            ),
+            (
+                7,
+                83,
+                Some(801),
+                Some(serde_json::json!([{"key": "name", "old_value": "Buehne"}])),
+                Some(serde_json::json!({"channel_id": "802"})),
+                "2024-02-29T00:00:00Z",
+            ),
+            (
+                8,
+                25,
+                Some(42),
+                Some(serde_json::json!([
+                    {"key": "$add", "new_value": [{"id": "900", "name": "Einsatzteam"}]}
+                ])),
+                None,
+                "2026-06-30T23:59:59.999999Z",
+            ),
+            (
+                9,
+                25,
+                Some(42),
+                Some(serde_json::json!({"key": "name"})),
+                None,
+                "2026-07-01T00:00:00Z",
+            ),
+            (10, 22, None, None, None, "2026-06-15T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO core.discord_audit_log \
+                 (entry_id, guild_id, action_type, target_id, changes, options, occurred_at) \
+                 VALUES ($1, 1, $2, $3, $4, $5, $6::TEXT::TIMESTAMPTZ)",
+            )
+            .bind(entry_id)
+            .bind(action_type)
+            .bind(target_id)
+            .bind(changes)
+            .bind(options)
+            .bind(occurred_at)
+            .execute(pool)
+            .await
+            .expect("Testzeile");
+        }
+        let all = load_all_rows(pool).await;
+        let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("gültiges Datum");
+        for (from, to) in [
+            (day(2026, 6, 1), day(2026, 7, 1)),
+            (day(2026, 6, 10), day(2026, 6, 11)),
+            (day(2020, 1, 1), day(2020, 1, 2)),
+            (NaiveDate::MIN, NaiveDate::MAX),
+        ] {
+            let expected = all
+                .iter()
+                .filter(|row| {
+                    let date = row.occurred_at.date_naive();
+                    date >= from && date < to
+                })
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            let actual = load_dated_rows(pool, from, to)
+                .await
+                .expect("Zeitraum")
+                .iter()
+                .map(|row| format!("{row:?}"))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{from} bis {to}");
+        }
+
+        let expected = build_target_lexicons(&all);
+        let actual = build_target_lexicons(&load_lexicon_rows(pool).await.expect("Lexikon"));
+        assert_eq!(actual.roles, expected.roles);
+        assert_eq!(actual.channels, expected.channels);
+        assert_eq!(actual.roles.get(&700).map(String::as_str), Some("Neu"));
+        assert_eq!(
+            actual.channels.get(&802).map(String::as_str),
+            Some("Buehne")
+        );
     }
 }

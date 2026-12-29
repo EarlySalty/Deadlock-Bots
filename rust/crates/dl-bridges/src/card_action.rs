@@ -302,4 +302,14 @@ impl<K: Eq + Hash + Clone, C: Clone> ActionGuardState<K, C> {
             entry.updated_message_id = message_id;
         }
     }
+
+    pub fn forget_completed(&self, key: &K) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.completed.remove(key).is_some() {
+            inner.completed_order.retain(|entry| entry != key);
+        }
+    }
 }

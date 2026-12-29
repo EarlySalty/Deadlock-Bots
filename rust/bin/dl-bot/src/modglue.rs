@@ -1324,6 +1324,13 @@ fn guide_question(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
             .any(|start| text.starts_with(start)))
 }
 
+fn unprompted_candidate(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
+    let has_input = !event.content.trim().is_empty() || !event.image_attachment_urls.is_empty();
+    (has_input && !guide_channel(event))
+        || parse_brain_question(&event.content).is_some()
+        || direct_brain_question(event, bot_id).is_some()
+}
+
 fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
     match outcome {
         dl_brain::BrainOutcome::BackendError => dl_brain::BrainNotice::Unavailable,
@@ -1659,7 +1666,7 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
     ) {
-        let Some(proactive) = self.prepare_guide_event(event, bot_id, replies).await else {
+        let Some((proactive, _)) = self.prepare_guide_event(event, bot_id, replies).await else {
             return;
         };
         self.handle_prepared_message_event(event, bot_id, replies, proactive)
@@ -1671,22 +1678,24 @@ impl BrainHandler {
         event: &dl_discord::MessageEvent,
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         if event.author_id == bot_id {
             return None;
         }
-        let proactive = if guide_channel(event) {
+        let prepared = if guide_channel(event) {
             if !replies.is_human(event).await {
                 return None;
             }
             let proactive = guide_question(event, bot_id);
-            *self.guide_pending.lock().await =
-                proactive.then_some((event.author_id, event.message_id));
-            proactive
+            let displaced = std::mem::replace(
+                &mut *self.guide_pending.lock().await,
+                proactive.then_some((event.author_id, event.message_id)),
+            );
+            (proactive, displaced.is_some())
         } else {
-            false
+            (false, false)
         };
-        Some(proactive)
+        Some(prepared)
     }
 
     async fn handle_prepared_message_event(
@@ -2293,16 +2302,12 @@ impl BrainHandler {
             }
         };
         if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
-            let mut pending = if proactive {
-                Some(self.guide_pending.lock().await)
-            } else {
-                None
-            };
-            if pending
-                .as_ref()
-                .is_some_and(|pending| **pending != Some((event.author_id, event.message_id)))
-            {
-                return;
+            if proactive {
+                let mut pending = self.guide_pending.lock().await;
+                if *pending != Some((event.author_id, event.message_id)) {
+                    return;
+                }
+                *pending = None;
             }
             let body = if pending_build.is_some() {
                 build_receipt::acknowledgement(event, &text)
@@ -2342,9 +2347,6 @@ impl BrainHandler {
                     failed = true;
                     tracing::warn!(%err, "Discord-Brain-Antwort konnte nicht zugestellt werden");
                 }
-            }
-            if let Some(pending) = pending.as_mut() {
-                **pending = None;
             }
         } else {
             failed = true;
@@ -2769,7 +2771,7 @@ fn spawn_brain_command_with_replies(
     let mut messages = dispatcher.subscribe_messages();
     tokio::spawn(async move {
         let mut guides = tokio::task::JoinSet::new();
-        let mut guide_task: Option<((u64, u64), tokio::task::AbortHandle)> = None;
+        let mut guide_task: Option<tokio::task::AbortHandle> = None;
         let questions = dl_community::user_queue::UserQueue::new("brain_command");
         loop {
             tokio::select! {
@@ -2785,24 +2787,26 @@ fn spawn_brain_command_with_replies(
                         let Some(bot_id) = handler.adapter.bot_user_id_cell().get().copied() else {
                             continue;
                         };
-                        let prepared = handler.prepare_guide_event(&event, bot_id, replies.as_ref()).await;
-                        let pending = *handler.guide_pending.lock().await;
-                        if guide_task.as_ref().is_some_and(|(key, _)| pending != Some(*key)) {
-                            if let Some((_, task)) = guide_task.take() {
+                        let Some((proactive, displaced)) =
+                            handler.prepare_guide_event(&event, bot_id, replies.as_ref()).await
+                        else {
+                            continue;
+                        };
+                        if displaced {
+                            if let Some(task) = guide_task.take() {
                                 task.abort();
                             }
                         }
-                        let Some(proactive) = prepared else {
+                        if !proactive && !unprompted_candidate(&event, bot_id) {
                             continue;
-                        };
+                        }
                         let handler = handler.clone();
                         let replies = replies.clone();
                         if proactive {
-                            let key = (event.author_id, event.message_id);
                             let task = guides.spawn(async move {
                                 handler.handle_prepared_message_event(&event, bot_id, replies.as_ref(), true).await;
                             });
-                            guide_task = Some((key, task));
+                            guide_task = Some(task);
                             continue;
                         }
                         questions.push(event.author_id, async move {
@@ -2812,9 +2816,10 @@ fn spawn_brain_command_with_replies(
                         });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        *handler.guide_pending.lock().await = None;
-                        if let Some((_, task)) = guide_task.take() {
-                            task.abort();
+                        if handler.guide_pending.lock().await.take().is_some() {
+                            if let Some(task) = guide_task.take() {
+                                task.abort();
+                            }
                         }
                         tracing::warn!(missed, "Brain-Command: Message-Events verpasst");
                     }
@@ -3135,7 +3140,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 }
                 let budget = remaining.min(per_image_budget);
                 let fetched = timeout(budget, async {
-                    let response = client.get(&url).send().await.ok()?;
+                    let mut response = client.get(&url).send().await.ok()?;
                     if !response.status().is_success() {
                         return None;
                     }
@@ -3151,11 +3156,14 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                     {
                         return None;
                     }
-                    let bytes = response.bytes().await.ok()?;
-                    if bytes.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
-                        return None;
+                    let mut data = Vec::new();
+                    while let Some(chunk) = response.chunk().await.ok()? {
+                        if data.len() + chunk.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
+                            return None;
+                        }
+                        data.extend_from_slice(&chunk);
                     }
-                    Some((content_type, bytes.to_vec()))
+                    Some((content_type, data))
                 })
                 .await
                 .ok()
@@ -3395,18 +3403,25 @@ impl AimodReviewActions for dl_moderation::ModerationSystem {
     }
 }
 
+pub const MSG_AIMOD_NOT_CONFIGURED: &str =
+    "Die KI-Moderation ist gerade nicht eingerichtet. Es wurde nichts geändert. Bitte melde das einem Admin.";
+
 pub struct ReviewHandler {
-    moderator: Arc<dyn AimodReviewActions>,
+    moderator: Option<Arc<dyn AimodReviewActions>>,
 }
 
 impl ReviewHandler {
-    pub fn new(moderator: Arc<dl_moderation::ModerationSystem>) -> Self {
-        Self { moderator }
+    pub fn new(moderator: Option<Arc<dl_moderation::ModerationSystem>>) -> Self {
+        Self {
+            moderator: moderator.map(|m| m as Arc<dyn AimodReviewActions>),
+        }
     }
 
     #[cfg(test)]
     fn with_actions(moderator: Arc<dyn AimodReviewActions>) -> Self {
-        Self { moderator }
+        Self {
+            moderator: Some(moderator),
+        }
     }
 
     fn outcome_reply(outcome: dl_moderation::ReviewOutcome) -> BridgeReply {
@@ -3419,6 +3434,13 @@ impl ReviewHandler {
             ReviewOutcome::Done(text) => BridgeReply::ephemeral_text(text),
         }
     }
+}
+
+pub fn register_aimod(
+    router: &mut dl_discord::InteractionRouter,
+    moderator: Option<Arc<dl_moderation::ModerationSystem>>,
+) {
+    router.on_prefix("aimod:", Arc::new(ReviewHandler::new(moderator)));
 }
 
 #[async_trait::async_trait]
@@ -3436,25 +3458,29 @@ impl InteractionHandler for ReviewHandler {
                 interaction.author_can_moderate_members
             }
             "ban" | "unban" => interaction.author_can_ban_members,
-            _ => true,
+            _ => return BridgeReply::ephemeral_text("Unbekannte Aktion."),
         };
         if !authorized {
             return BridgeReply::ephemeral_text("Dir fehlt die Berechtigung für diese Aktion.");
         }
+        let Some(moderator) = &self.moderator else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "not_configured",
+                "AI-Moderation-Klick ohne konfigurierten Moderator"
+            );
+            return BridgeReply::ephemeral_text(MSG_AIMOD_NOT_CONFIGURED);
+        };
         match action {
             "accept" => {
-                let outcome = self
-                    .moderator
-                    .accept_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.accept_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "ban" => {
-                let outcome = self.moderator.ban_case(case_id, interaction.user_id).await;
+                let outcome = moderator.ban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
-            // Button: Modal mit Pflicht-Grund öffnen (Original: DenyReasonModal,
-            // required, min 4 / max 500, mehrzeilig).
             "deny" => BridgeReply {
                 modal: Some(dl_discord::ModalSpec {
                     custom_id: format!("aimod:denysubmit:{case_id}"),
@@ -3472,7 +3498,6 @@ impl InteractionHandler for ReviewHandler {
                 }),
                 ..BridgeReply::default()
             },
-            // Modal-Submit: Grund speichern + Log posten.
             "denysubmit" => {
                 let reason = interaction
                     .options
@@ -3481,24 +3506,17 @@ impl InteractionHandler for ReviewHandler {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let outcome = self
-                    .moderator
+                let outcome = moderator
                     .deny_case(case_id, interaction.user_id, &reason)
                     .await;
                 Self::outcome_reply(outcome)
             }
             "untimeout" => {
-                let outcome = self
-                    .moderator
-                    .untimeout_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.untimeout_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "unban" => {
-                let outcome = self
-                    .moderator
-                    .unban_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.unban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             _ => BridgeReply::ephemeral_text("Unbekannte Aktion."),
@@ -5893,7 +5911,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn voice_state_known(&self, guild_id: u64) -> bool {
-        self.adapter.voice_cache_snapshot(guild_id).is_some()
+        self.adapter.voice_cache_ready(guild_id)
     }
 
     async fn member_voice_channel_in_category(
@@ -6777,6 +6795,7 @@ mod tests {
         uncached: bool,
         notice_dms: Mutex<Vec<(u64, Map<String, Value>)>>,
         fail_notice_dms: bool,
+        guide_hold: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     }
 
     #[async_trait::async_trait]
@@ -6888,6 +6907,12 @@ mod tests {
             self.reply_attempts.fetch_add(1, Ordering::Relaxed);
             if self.fail {
                 return Err("Zustellung fehlgeschlagen".into());
+            }
+            if let Some((started, release)) =
+                self.guide_hold.as_ref().filter(|_| guide_channel(event))
+            {
+                started.notify_one();
+                release.notified().await;
             }
             let mut sent = self.sent.lock().await;
             sent.push((event.channel_id, event.message_id, body.clone()));
@@ -10583,6 +10608,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guide_zustellung_blockiert_die_eventschleife_nicht_und_wird_nicht_abgebrochen() {
+        let (handler, _) = direct_test_handler();
+        handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
+        let replies = Arc::new(RecordingBrainReplies {
+            guide_hold: Some(Default::default()),
+            ..Default::default()
+        });
+        let (started, release) = replies.guide_hold.as_ref().expect("Haltepunkt");
+        let dispatcher = dl_discord::Dispatcher::new();
+        let listener =
+            spawn_brain_command_with_replies(Arc::new(handler), &dispatcher, replies.clone());
+        let question = guide_test_event("Wo finde ich Mitspieler?");
+        dispatcher.publish_message(question.clone());
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("Zustellung beginnt");
+        let mut help = guide_test_event("Hier findest du die passende Runde.");
+        help.author_id = 4;
+        help.message_id = 999;
+        dispatcher.publish_message(help);
+        let elsewhere = test_message_event(Some(1), "<@42> Andere Frage");
+        dispatcher.publish_message(elsewhere.clone());
+        tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
+            .await
+            .expect("Andere Kanäle laufen weiter");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
+            .await
+            .expect("Begonnene Zustellung wird beendet");
+        let channels: Vec<u64> = replies
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|sent| sent.0)
+            .collect();
+        assert_eq!(channels, vec![elsewhere.channel_id, question.channel_id]);
+        listener.abort();
+        assert!(listener.await.expect_err("Listenerabbruch").is_cancelled());
+    }
+
+    #[tokio::test]
     async fn guide_verwirft_laufende_antwort_nach_menschlicher_hilfe_oder_gespraechsende() {
         for (author, content, outside, bot, expected) in [
             (4, "Hier findest du die passende Runde.", false, false, 0),
@@ -12704,5 +12771,148 @@ mod tests {
         server.abort();
 
         assert_eq!(created, Ok(777));
+    }
+
+    #[tokio::test]
+    async fn unconfigured_aimod_replies_clearly_through_dispatcher() {
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_clone = calls.clone();
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls_clone.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    calls
+                        .lock()
+                        .expect("calls lock")
+                        .push((path.clone(), parsed));
+                    if path.contains("/callback") {
+                        (axum::http::StatusCode::NO_CONTENT, String::new())
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "id": "9001",
+                                "channel_id": "42",
+                                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                                "content": "",
+                                "timestamp": "2026-12-28T00:00:00Z",
+                                "tts": false,
+                                "mention_everyone": false,
+                                "mentions": [],
+                                "mention_roles": [],
+                                "attachments": [],
+                                "embeds": [],
+                                "pinned": false,
+                                "type": 0
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let mut router = dl_discord::InteractionRouter::new();
+        register_aimod(&mut router, None);
+        let router = Arc::new(router);
+
+        let make_click = |custom_id: &str, permissions: &str| -> serenity::all::Interaction {
+            serde_json::from_value(json!({
+                "id": "4001",
+                "application_id": "1",
+                "type": 3,
+                "data": { "custom_id": custom_id, "component_type": 2 },
+                "guild_id": "7",
+                "channel_id": "42",
+                "message": {
+                    "id": "888",
+                    "channel_id": "42",
+                    "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                    "content": "",
+                    "timestamp": "2026-12-28T00:00:00Z",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                },
+                "member": {
+                    "user": { "id": "42", "username": "mod", "discriminator": "0000" },
+                    "roles": [],
+                    "joined_at": "2026-01-01T00:00:00Z",
+                    "deaf": false,
+                    "mute": false,
+                    "flags": 0,
+                    "permissions": permissions
+                },
+                "token": "tok-aimod",
+                "version": 1,
+                "locale": "de",
+                "entitlements": [],
+                "attachment_size_limit": 8388608
+            }))
+            .expect("component interaction")
+        };
+
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].1["type"], 5);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+            assert_eq!(recorded[1].1["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[1].1["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:deny:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["type"], 4);
+            assert_eq!(recorded[0].1["data"]["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "0"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[1].1["content"],
+                "Dir fehlt die Berechtigung für diese Aktion."
+            );
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:unknown:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["data"]["content"], "Unbekannte Aktion.");
+        }
+
+        server.abort();
     }
 }

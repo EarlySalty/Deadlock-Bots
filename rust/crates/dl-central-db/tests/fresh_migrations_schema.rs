@@ -3030,7 +3030,10 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "friend_bot_account_id",
             "unlink_reason",
             "refriend_attempted_at",
-            "deadlock_rank_match_id"
+            "deadlock_rank_match_id",
+            "deadlock_rank_match_started_at",
+            "deadlock_rank_reused",
+            "link_origin"
         ]
     );
     assert_column(
@@ -3039,6 +3042,36 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
         "deadlock_rank_match_id",
         "bigint",
         "int8",
+        "YES",
+        None,
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_match_started_at",
+        "timestamp with time zone",
+        "timestamptz",
+        "YES",
+        None,
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "deadlock_rank_reused",
+        "boolean",
+        "bool",
+        "NO",
+        Some("false"),
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "link_origin",
+        "text",
+        "text",
         "YES",
         None,
     )

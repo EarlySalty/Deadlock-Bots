@@ -12,6 +12,7 @@
 
 pub mod adapter;
 pub mod audit_log;
+pub mod components_v2;
 mod core_user_sync;
 pub mod dispatch;
 pub mod dispatcher;
@@ -29,9 +30,11 @@ pub use dispatcher::{
     MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent, VoiceEvent,
 };
 pub use interactions::{
-    BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec,
+    BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, ImmediateDefer,
     InteractionHandler, InteractionRouter, ModalField, ModalSpec, ResponseMessageHook,
-    CREW_BAN_PREFIX, MAX_ATTACHMENT_BYTES, SCAM_REVOKE_PREFIX, SPAM_LEARNING_PREFIX,
+    CREW_BAN_PREFIX, MAX_ATTACHMENT_BYTES, SCAM_REVOKE_PREFIX, SLM_LINK_PREFIX,
+    SLM_MANUAL_SUBMIT_PREFIX, SLM_REJECT_PREFIX, SPAM_LEARNING_PREFIX,
+    STEAM_DEFERRED_COMPONENT_IDS, STEAM_FRIEND_CODE_MODAL_CUSTOM_ID, STEAM_PLUS_PREFIX,
     TWITCH_LIVE_TRACKING_PREFIX,
 };
 pub use invite_tracker::InviteTracker;
