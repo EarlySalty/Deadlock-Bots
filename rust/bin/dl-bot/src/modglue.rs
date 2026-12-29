@@ -2032,9 +2032,7 @@ impl BrainHandler {
         let voiced = context.voiced;
         let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
         let text = match outcome {
-            Some(dl_brain::BrainOutcome::DailyLimit) => {
-                notice(dl_brain::BrainNotice::DailyLimit)
-            }
+            Some(dl_brain::BrainOutcome::DailyLimit) => notice(dl_brain::BrainNotice::DailyLimit),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
@@ -10964,11 +10962,7 @@ mod tests {
             for (endpoint, budget, expected) in [
                 (&hang, SHORT_BUDGET, dl_brain::BRAIN_TIMEOUT_TEXT),
                 (&drop, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
-                (
-                    &closed,
-                    HOLD_BUDGET,
-                    dl_brain::BRAIN_UNAVAILABLE_TEXT,
-                ),
+                (&closed, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
             ] {
                 let texts = texts_on_route(route, real_brain(endpoint), budget).await;
                 if route == "implicit" {

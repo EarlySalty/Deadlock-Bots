@@ -14,10 +14,9 @@ use brain_client::{
     BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
-    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, SilentReason,
-    TaskFailure, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS,
-    MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS,
-    MAX_TASK_TEXT_CHARS,
+    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, SilentReason, TaskFailure,
+    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
+    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
 use brain_contracts::invite::{

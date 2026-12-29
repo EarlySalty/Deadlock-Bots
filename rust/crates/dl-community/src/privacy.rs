@@ -3815,11 +3815,6 @@ pub async fn purge_expired_build_receipts(
 pub fn spawn_rollback_artifact_retention(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match purge_expired_build_receipts(&pool, chrono::Utc::now()).await {
-                Ok(0) => {}
-                Ok(deleted) => tracing::info!(deleted, "Abgelaufene Build-Belege gelöscht"),
-                Err(err) => tracing::warn!(%err, "Löschen abgelaufener Build-Belege fehlgeschlagen"),
-            }
             match purge_expired_server_sync_rollback_exports(&pool, chrono::Utc::now()).await {
                 Ok(deleted) => {
                     if deleted > 0 {
@@ -3854,6 +3849,21 @@ pub fn spawn_rollback_artifact_retention(pool: PgPool) -> tokio::task::JoinHandl
                         %err,
                         "Linked-Role-Rollback-Retention fehlgeschlagen"
                     ),
+                }
+            }
+            tokio::time::sleep(PRIVACY_RETENTION_JOB_INTERVAL).await;
+        }
+    })
+}
+
+pub fn spawn_build_receipt_retention(pool: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match purge_expired_build_receipts(&pool, chrono::Utc::now()).await {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(deleted, "Abgelaufene Build-Belege gelöscht"),
+                Err(err) => {
+                    tracing::warn!(%err, "Löschen abgelaufener Build-Belege fehlgeschlagen")
                 }
             }
             tokio::time::sleep(PRIVACY_RETENTION_JOB_INTERVAL).await;

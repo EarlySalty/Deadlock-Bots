@@ -2140,6 +2140,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         spawn_message_archive(central_pool.clone(), adapter.http.clone(), &dispatcher);
         let _rollback_artifact_retention =
             dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
+        let _build_receipt_retention =
+            dl_community::privacy::spawn_build_receipt_retention(central_pool.clone());
         let _moderation_content_retention =
             dl_community::privacy::spawn_moderation_content_retention(central_pool.clone());
         let _journey_role_events =
