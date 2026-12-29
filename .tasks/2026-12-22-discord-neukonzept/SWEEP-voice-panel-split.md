@@ -298,3 +298,21 @@ All five blocking findings were checked against the code and are real.
 
 - Pending targets live in memory. After a restart an unconfirmed seat stays open until the limit is set again; it is never taken away twice.
 - If the owner sets, directly in Discord, exactly a limit the bot has just tried, the bot cannot tell the two apart and sets its target. Changes through the panel are always respected.
+
+### Integrator twin sweep before round 5 (2026-12-29)
+
+Scope: every non-test `.rs` file changed against `origin/main`, whole branch diff.
+
+| Class | Search | Result |
+|---|---|---|
+| Failed read or write shown as a value | `unwrap_or_default()`, `unwrap_or(false/0/None)`, `.ok()`, `Err(_) =>`, `let _ = ….await` | About 150 hits. Most parse a string or read an optional JSON field. The candidates for a swallowed read were opened one by one, see below. No new member |
+| Stored render state older than Discord | `render_hash`, stored message IDs | `last_render_hash` is the only stored render state. Cleared before the edit, restored only for a deleted thread. No new member |
+
+Candidates opened and exempt:
+
+- `mcp/public.rs:730`: a later page fails, the search stops with `truncated = true`; a failing first page is an error.
+- `supporter/roles.rs:109`, `engine/reconcile.rs` (timeouts): counted or logged, the next cycle repeats.
+- `lfg_panel.rs:927`, `router/open_panel.rs:120`: payload format is output only; an unreadable history becomes a warning and is passed on as `Err` to the publisher.
+- `rank.rs:1224`: shows "Gerade nicht lesbar".
+- `glue.rs:2283`: the delivery state is stored as `error`.
+- `stats.rs:601/655`, `glue.rs:332/337/591`, `status.rs:1202`: conversions or a member without a row, the read itself returns its error earlier.
