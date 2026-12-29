@@ -88,6 +88,8 @@ impl McpState {
         pool: sqlx::PgPool,
         guild_id: u64,
     ) -> Self {
+        self.default_guild
+            .get_or_insert_with(|| guild_id.to_string());
         self.public_source = Some((adapter, pool, guild_id));
         self
     }
