@@ -1855,6 +1855,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .with_public_access(
                 dl_core::runtime_config::secret_value("DISCORD_PUBLIC_FACTS_TOKEN"),
                 tempvoice.clone(),
+                voice_lane_panel_enabled,
             )?,
     );
     let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);

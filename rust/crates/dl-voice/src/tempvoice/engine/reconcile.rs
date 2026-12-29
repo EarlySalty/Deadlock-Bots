@@ -123,6 +123,10 @@ impl TempVoiceEngine {
             return;
         }
         let guild_id = self.config.guild_id_hint;
+        let lanes: Vec<u64> = self.pending_seats.lock().await.keys().copied().collect();
+        for channel_id in lanes {
+            self.retry_pending_seat(guild_id, channel_id).await;
+        }
         let rows = match self.store.guild_lurkers(guild_id).await {
             Ok(rows) => rows,
             Err(err) => {

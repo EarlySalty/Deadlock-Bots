@@ -256,6 +256,45 @@ Pattern: every early `return` or `?` between independent cleanup steps, every pa
 
 ### Known limits
 
-- A limit edit that fails after Discord applied it can lower the seat a second time.
+- A limit edit that fails after Discord applied it could lower the seat a second time. Fixed in round 4.
 - A failed button end with a failed seat release while the member stays in the lane is retried by another press or after they leave.
 - If deleting a released row fails and the member lurks again, the older original nickname can win.
+
+## Round 4 fixes (2026-12-29)
+
+All five blocking findings were checked against the code and are real.
+
+| # | Cause | Fix |
+|---|---|---|
+| 1 | The switch retires the static panels of the manage channel, but `public_server_facts` still fetched their stored IDs, and one 404 fails the whole call | `drop_retired_panels` in `mcp/public.rs` skips the manage channel while the switch is on, for the KV IDs and for `desired_bot_messages`. Every Discord error for the other messages stays an error. The leftover warning in `serversync.rs` no longer names a message that Discord reports as 404; on any other error it still names it. Nothing is written or deleted, also not in a dry run |
+| 2 | The old `last_render_hash` stayed valid while Discord already showed something else | The hash is cleared before the edit and stored after it. If clearing fails, nothing is edited. For a deleted thread the old hash is put back, so it is still left alone |
+| 3 | A failed `store_config` used the text for invalid input | own save failed text |
+| 4 | `!punkte` used the fail-closed helper, whose `true` also means "not readable" | It uses the tracker read that returns `Result`; an error answers "Punkte konnten gerade nicht geladen werden". `privacy::is_opted_out` is unchanged, processing still stops on an error |
+| 5 | A retry computed `limit - 1` again from the cached limit | `pending_seats` in `engine.rs` keeps the target limit per lane. The 60 s tick repeats exactly that target. The lurker row stays released, so no path lowers again |
+
+### Class members in the files of this branch
+
+- Finding 5, raising the seat: a failed raise had the same unknown result and could leave an extra seat. It now aims back at the limit before the raise.
+- Finding 5, two lurkers in one lane: raising and lowering start from the pending target, not from the cached limit.
+- Finding 5, owner change: `set_limit` drops the pending target; a limit set in Discord that is none of the values the bot tried drops it too.
+- Finding 1, `desired_bot_messages`: same filter as the KV IDs.
+- Findings 2 to 4: no further member found.
+
+### Twins outside this branch, not touched
+
+- `nudge.rs:133`, `nudge.rs:146`: logged by the gate.
+
+### New German texts
+
+- „❌ Die Einstellung konnte gerade nicht gespeichert werden. Bitte versuch es gleich nochmal.“ (`!voice_config`)
+- „Den Zusatzplatz gebe ich frei, sobald Discord wieder antwortet.“ (added to „… ist kein Lurker mehr.“)
+
+### Behaviour changes
+
+- A failed seat release no longer keeps the member a lurker. Role and nickname end, the bot releases the seat on its own.
+- With the switch on, the public facts contain no text from the manage channel. The open panel was never a registered source.
+
+### Known limits
+
+- Pending targets live in memory. After a restart an unconfirmed seat stays open until the limit is set again; it is never taken away twice.
+- If the owner sets, directly in Discord, exactly a limit the bot has just tried, the bot cannot tell the two apart and sets its target. Changes through the panel are always respected.

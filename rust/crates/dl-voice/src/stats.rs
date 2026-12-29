@@ -34,6 +34,8 @@ pub const VOICE_ADMIN_MAX_SESSIONS_LABEL: &str = "📊 Max. Sessions";
 pub const VOICE_ADMIN_CONFIG_UPDATED_TEXT: &str =
     "✅ Einstellung aktualisiert (zentral gespeichert).";
 pub const VOICE_ADMIN_CONFIG_INVALID_TEXT: &str = "❌ Ungültige Eingabe. Optionen: grace_duration (60–600), grace_role (Rollen-ID), min_users (2–10), session_timeout (60–3600), max_sessions (10–10000).";
+pub const VOICE_ADMIN_CONFIG_SAVE_FAILED_TEXT: &str =
+    "❌ Die Einstellung konnte gerade nicht gespeichert werden. Bitte versuch es gleich nochmal.";
 pub const VOICE_ADMIN_CONFIG_UNREADABLE_TEXT: &str = "❌ Die Voice-Einstellungen sind gerade nicht lesbar, deshalb passiert nichts. Bitte versuch es gleich nochmal.";
 pub const VOICE_STATS_UNREADABLE_TEXT: &str =
     "❌ Die Voice-Statistiken sind gerade nicht abrufbar. Bitte versuch es gleich nochmal.";
@@ -410,7 +412,7 @@ impl VoiceStatsCommands {
             Ok(()) => StatsReply::text(VOICE_ADMIN_CONFIG_UPDATED_TEXT),
             Err(err) => {
                 tracing::warn!(%err, guild_id, "Voice config update failed");
-                StatsReply::text(VOICE_ADMIN_CONFIG_INVALID_TEXT)
+                StatsReply::text(VOICE_ADMIN_CONFIG_SAVE_FAILED_TEXT)
             }
         }
     }
@@ -614,8 +616,13 @@ impl VoiceStatsCommands {
             return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
         };
         let pool = &self.store.pool;
-        if dl_community::privacy::is_opted_out(pool, discord_id).await {
-            return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT);
+        match self.tracker.is_opted_out(author_id).await {
+            Ok(false) => {}
+            Ok(true) => return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT),
+            Err(err) => {
+                tracing::warn!(%err, "Community-Punkte: Datenschutz-Status nicht lesbar");
+                return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
+            }
         }
         let today = cp::berlin_day(chrono::Utc::now());
         let boards = tokio::try_join!(
@@ -961,6 +968,25 @@ mod tests {
             .expect("kv");
         assert_eq!(stored.as_deref(), Some("kaputt"));
         assert!(tracker.config(1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn punkte_claims_no_objection_when_the_privacy_state_is_unreadable() {
+        let (db, commands, _tracker, _feedback_port) = admin_setup().await;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME COLUMN opted_out TO opted_out_hidden")
+            .execute(db.pool())
+            .await
+            .expect("hide privacy state");
+
+        let reply = commands
+            .reply_for("!punkte", 1, 10, "Ben", false)
+            .await
+            .expect("punkte");
+
+        assert_eq!(
+            reply.content.as_deref(),
+            Some(COMMUNITY_POINTS_UNAVAILABLE_TEXT)
+        );
     }
 
     #[tokio::test]

@@ -3014,12 +3014,22 @@ impl LfgPanelInterface {
             }
         };
         let tags = post.forum_tag_ids(post.lane_id.is_some());
+        if post.last_render_hash.is_some() {
+            self.set_render_hash(post.id, None)
+                .await
+                .map_err(LfgEditError::Other)?;
+        }
         if let Err(err) = self
             .edit_lfg_starter_and_tags(thread_id, starter_message_id, body, tags)
             .await
         {
-            if !matches!(err, LfgEditError::NotFound(_)) {
-                self.forget_render_hash(post.id).await;
+            if matches!(err, LfgEditError::NotFound(_)) {
+                if let Err(err) = self
+                    .set_render_hash(post.id, post.last_render_hash.as_deref())
+                    .await
+                {
+                    tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht wiederhergestellt");
+                }
             }
             return Err(err);
         }
@@ -3051,15 +3061,14 @@ impl LfgPanelInterface {
         self.port.edit_forum_post_tags(thread_id, tags).await
     }
 
-    async fn forget_render_hash(&self, post_id: i64) {
-        if let Err(err) =
-            sqlx::query("UPDATE voice.lfg_posts SET last_render_hash = NULL WHERE id = $1")
-                .bind(post_id)
-                .execute(&self.pool)
-                .await
-        {
-            tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht zurückgesetzt");
-        }
+    async fn set_render_hash(&self, post_id: i64, hash: Option<&str>) -> Result<(), String> {
+        sqlx::query("UPDATE voice.lfg_posts SET last_render_hash = $2 WHERE id = $1")
+            .bind(post_id)
+            .bind(hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub async fn render_update_once(&self, post_id: i64) -> Result<bool, String> {
@@ -5306,6 +5315,58 @@ mod tests {
             .await
             .expect("second render"));
         assert_eq!(port.starter_edits.lock().expect("starter edits").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lfg_render_edits_again_after_the_hash_write_failed() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockLfgPanelPort::default());
+        let show_members = |member_count| {
+            port.occupancy.lock().expect("occupancy").insert(
+                6667,
+                LfgLaneOccupancy {
+                    member_count,
+                    user_limit: 4,
+                },
+            );
+        };
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+        let post_id = insert_open_lfg_post(
+            &pool,
+            42,
+            Some(6667),
+            9918,
+            Some(9919),
+            "now() + INTERVAL '24 hours'",
+        )
+        .await;
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION voice.refuse_hash() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+             CREATE TRIGGER refuse_hash BEFORE UPDATE ON voice.lfg_posts FOR EACH ROW
+             WHEN (NEW.last_render_hash IS NOT NULL) EXECUTE FUNCTION voice.refuse_hash();",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        show_members(3);
+        assert!(interface.render_update_once(post_id).await.is_err());
+        sqlx::query("DROP TRIGGER refuse_hash ON voice.lfg_posts")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+        let edits = port.starter_edits.lock().expect("starter edits");
+        assert_eq!(edits.len(), 3);
+        assert_eq!(edits[2].2, edits[0].2);
+        assert_ne!(edits[1].2, edits[0].2);
     }
 
     #[tokio::test]
