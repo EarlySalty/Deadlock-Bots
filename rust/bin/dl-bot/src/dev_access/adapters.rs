@@ -566,7 +566,7 @@ impl DiscordAccessPort for DiscordAccess {
             .map_err(|err| match err {
                 DmError::OptedOut => DiscordError::DmOptedOut,
                 DmError::GateUnavailable(_) => DiscordError::Temporary,
-                DmError::Discord(err) => logged(&err, "send_dm"),
+                DmError::Discord { source, .. } => logged(&source, "send_dm"),
             })
     }
 

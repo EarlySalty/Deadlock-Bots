@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use dl_community::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
-use dl_discord::dm_gate::{attach_optout_button, DmError, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmError, DmFailureKind, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
 use serde_json::{json, Map, Value};
 use serenity::all::{
@@ -762,11 +762,24 @@ impl BrainDirectReplyPort for DiscordAdapter {
         {
             return None;
         }
-        let message = fetch_message(self, event.channel_id, message_id, Some(deadline)).await?;
+        let message = match fetch_message(self, event.channel_id, message_id, Some(deadline)).await
+        {
+            Ok(Some(message)) => message,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                return None;
+            }
+        };
         if message.author.id.get() == bot_id {
             return None;
         }
-        let later = fetch_messages(
+        let later = match fetch_messages(
             self,
             event.channel_id,
             GetMessages::new()
@@ -775,7 +788,18 @@ impl BrainDirectReplyPort for DiscordAdapter {
             Some(deadline),
         )
         .await
-        .unwrap_or_default();
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Folgeverlauf für referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                Vec::new()
+            }
+        };
         Some(referenced_run(&message, &later, event.message_id))
     }
 
@@ -853,15 +877,20 @@ impl BrainDirectReplyPort for DiscordAdapter {
                 .map_err(|err| err.to_string())
         } else {
             let emoji = ReactionType::Unicode(emoji.to_owned());
-            self.rest(|http| {
-                http.delete_reaction_me(
-                    ChannelId::new(event.channel_id),
-                    MessageId::new(event.message_id),
-                    &emoji,
-                )
-            })
-            .await
-            .map_err(|err| err.to_string())
+            match self
+                .rest(|http| {
+                    http.delete_reaction_me(
+                        ChannelId::new(event.channel_id),
+                        MessageId::new(event.message_id),
+                        &emoji,
+                    )
+                })
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_message_not_found(&err) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
         }
     }
 
@@ -1099,23 +1128,34 @@ fn reply_question(own: &str, referenced: &str, max_len: usize) -> String {
     format!("{prefix}{}{suffix}", truncate_chars(referenced, budget))
 }
 
+fn is_user_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10013
+    )
+}
+
 async fn fetch_message(
     adapter: &DiscordAdapter,
     channel_id: u64,
     message_id: u64,
     deadline: Option<tokio::time::Instant>,
-) -> Option<Message> {
+) -> Result<Option<Message>, String> {
     let channel = ChannelId::new(channel_id);
     let message = MessageId::new(message_id);
-    match deadline {
-        Some(limit) => adapter
-            .rest_until(limit, |http| channel.message(http, message))
-            .await
-            .ok(),
-        None => adapter
-            .rest(|http| channel.message(http, message))
-            .await
-            .ok(),
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.message(http, message))
+                .await
+        }
+        None => adapter.rest(|http| channel.message(http, message)).await,
+    };
+    match result {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) if is_message_not_found(&err) => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1124,17 +1164,19 @@ async fn fetch_messages(
     channel_id: u64,
     request: GetMessages,
     deadline: Option<tokio::time::Instant>,
-) -> Option<Vec<Message>> {
+) -> Result<Vec<Message>, String> {
     let channel = ChannelId::new(channel_id);
-    match deadline {
-        Some(limit) => adapter
-            .rest_until(limit, |http| channel.messages(http, request))
-            .await
-            .ok(),
-        None => adapter
-            .rest(|http| channel.messages(http, request))
-            .await
-            .ok(),
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.messages(http, request))
+                .await
+        }
+        None => adapter.rest(|http| channel.messages(http, request)).await,
+    };
+    match result {
+        Ok(messages) => Ok(messages),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1807,14 +1849,22 @@ impl BrainHandler {
         {
             return false;
         }
-        let Some(mut recent_chat) = tokio::time::timeout_at(
+        let mut recent_chat = match tokio::time::timeout_at(
             deadline,
             replies.followup_context(event, brain_reply_ids, deadline),
         )
         .await
-        .ok()
-        .flatten() else {
-            return false;
+        {
+            Ok(Some(chat)) => chat,
+            Ok(None) => return false,
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für Folgeverlauf abgelaufen"
+                );
+                return false;
+            }
         };
         let mut checked_authors = HashMap::new();
         let member_privacy_deadline =
@@ -1875,14 +1925,22 @@ impl BrainHandler {
         {
             return BrainQuestion::own(event, &question);
         }
-        let Some(referenced) = tokio::time::timeout_at(
+        let referenced = match tokio::time::timeout_at(
             deadline,
             replies.referenced_message(event, bot_id, deadline),
         )
         .await
-        .ok()
-        .flatten() else {
-            return BrainQuestion::own(event, &question);
+        {
+            Ok(Some(referenced)) => referenced,
+            Ok(None) => return BrainQuestion::own(event, &question),
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für referenzierte Nachricht abgelaufen"
+                );
+                return BrainQuestion::own(event, &question);
+            }
         };
         let images = if referenced.image_urls.is_empty() {
             event_images(event)
@@ -1977,7 +2035,18 @@ impl BrainHandler {
             return;
         }
         if feedback {
-            let reacted = replies.reaction(event, "👀", true).await.is_ok();
+            let reacted = match replies.reaction(event, "👀", true).await {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Startreaktion konnte nicht gesetzt werden"
+                    );
+                    false
+                }
+            };
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -2019,7 +2088,14 @@ impl BrainHandler {
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
-                let _ = replies.reaction(event, "👀", false).await;
+                if let Err(err) = replies.reaction(event, "👀", false).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Reaktion konnte nicht entfernt werden"
+                    );
+                }
             }
             self.send_privacy_notice(event, replies).await;
             return;
@@ -2045,9 +2121,23 @@ impl BrainHandler {
                     "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
+                    if let Err(err) = replies.reaction(event, "👀", false).await {
+                        tracing::warn!(
+                            %err,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            "Brain-Reaktion konnte nicht entfernt werden"
+                        );
+                    }
                     if failed {
-                        let _ = replies.reaction(event, "❌", true).await;
+                        if let Err(err) = replies.reaction(event, "❌", true).await {
+                            tracing::warn!(
+                                %err,
+                                channel_id = event.channel_id,
+                                message_id = event.message_id,
+                                "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                            );
+                        }
                     }
                 }
                 self.clear_guide_pending(event, proactive).await;
@@ -2121,9 +2211,23 @@ impl BrainHandler {
             failed = true;
         }
         if feedback {
-            let _ = replies.reaction(event, "👀", false).await;
+            if let Err(err) = replies.reaction(event, "👀", false).await {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain-Reaktion konnte nicht entfernt werden"
+                );
+            }
             if failed {
-                let _ = replies.reaction(event, "❌", true).await;
+                if let Err(err) = replies.reaction(event, "❌", true).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                    );
+                }
             }
             tracing::info!(
                 message_id = event.message_id,
@@ -2559,7 +2663,14 @@ fn classify_dm_error(err: &DmError) -> dl_moderation::ModPortError {
     match err {
         DmError::OptedOut => ModPortError::refused("Nutzer hat Bot-DMs abbestellt"),
         DmError::GateUnavailable(msg) => ModPortError::refused(short_error_text(msg)),
-        DmError::Discord(inner) => classify_discord_error(inner.as_ref()),
+        DmError::Discord { source, .. } => {
+            match (err.failure_kind(), classify_discord_error(source)) {
+                (DmFailureKind::NotSent, ModPortError::Uncertain(detail)) => {
+                    ModPortError::refused(detail)
+                }
+                (_, classified) => classified,
+            }
+        }
     }
 }
 
@@ -4085,6 +4196,14 @@ fn is_message_not_found(err: &serenity::Error) -> bool {
     )
 }
 
+fn is_channel_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10003
+    )
+}
+
 pub struct InviteGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
@@ -4152,10 +4271,10 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 return SurveyDmDelivery::Blocked;
             }
-            Err(DmError::Discord(err)) => return failed_survey_dm(user_id, *err),
+            Err(DmError::Discord { source, .. }) => return failed_survey_dm(user_id, *source),
             Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
             Err(err) => return SurveyDmDelivery::Failed(err.to_string()),
         };
@@ -4569,7 +4688,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 return ConciergeDmDelivery::CannotSend50007;
             }
             Err(DmError::OptedOut) => return ConciergeDmDelivery::OptedOut,
@@ -4619,7 +4738,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 message_id: delivery.message_id,
             },
             Err(DmError::OptedOut) => ConciergeDmDelivery::OptedOut,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 ConciergeDmDelivery::CannotSend50007
             }
             Err(err) => ConciergeDmDelivery::Failed(err.to_string()),
@@ -4778,7 +4897,8 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_channel(
                     ChannelId::new(channel_id),
@@ -4786,12 +4906,16 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -4800,7 +4924,11 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 )
             })
             .await
-            .map_err(|err| err.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn add_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
@@ -4822,7 +4950,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
 
     async fn remove_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
         let reaction = ReactionType::Unicode(emoji.to_string());
-        if let Err(err) = self
+        match self
             .adapter
             .rest(|http| {
                 http.delete_reaction_me(
@@ -4833,7 +4961,11 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             })
             .await
         {
-            tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            Ok(()) => {}
+            Err(err) if is_message_not_found(&err) => {}
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            }
         }
     }
 
@@ -5159,7 +5291,7 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(DmError::Discord(err)) => Err(reaction_role_dm_err(*err)),
+            Err(DmError::Discord { source, .. }) => Err(reaction_role_dm_err(*source)),
             Err(err) => Err(dl_community::reaction_roles::DmErr::Permanent(
                 err.to_string(),
             )),
@@ -6239,6 +6371,41 @@ impl dl_activity::analyzer::MemberBackfillPort for ActivityBackfillGlue {
 
 // ── Retention-Miss-You-Anbindung ───────────────────────────────────────────
 
+fn classify_miss_you_dm_error(err: DmError) -> dl_community::retention::MissYouDelivery {
+    use dl_community::retention::MissYouDelivery;
+    let kind = err.failure_kind();
+    match err {
+        DmError::OptedOut => MissYouDelivery::Blocked,
+        DmError::GateUnavailable(msg) => MissYouDelivery::Refused(msg),
+        DmError::Discord { source, .. } => {
+            let detail = match source.as_ref() {
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+                    if resp.error.code == 50007
+                        && !resp
+                            .error
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("no mutual guild")
+                    {
+                        return MissYouDelivery::Blocked;
+                    }
+                    format!(
+                        "HTTP {} (Code {}): {}",
+                        resp.status_code.as_u16(),
+                        resp.error.code,
+                        resp.error.message
+                    )
+                }
+                other => other.to_string(),
+            };
+            match kind {
+                DmFailureKind::NotSent => MissYouDelivery::Refused(detail),
+                DmFailureKind::Unclear => MissYouDelivery::Uncertain(detail),
+            }
+        }
+    }
+}
+
 pub struct RetentionGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
@@ -6272,19 +6439,25 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         })
     }
 
-    async fn fetch_user_name(&self, user_id: u64) -> Option<String> {
-        let user = self
+    async fn fetch_user_name(&self, user_id: u64) -> Result<Option<String>, String> {
+        let user = match self
             .adapter
             .rest(|http| http.get_user(UserId::new(user_id)))
             .await
-            .ok()?;
-        // Discord-Präzedenz: global_name vor Username (wie resolve_user).
-        Some(
+        {
+            Ok(user) => user,
+            Err(err) if is_user_not_found(&err) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Retention: Nutzername konnte nicht gelesen werden");
+                return Err(err.to_string());
+            }
+        };
+        Ok(Some(
             user.global_name
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| user.name.to_string()),
-        )
+        ))
     }
 
     async fn guild_label(&self, guild_id: u64) -> (String, Option<String>) {
@@ -6309,29 +6482,26 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("retention_miss_you"), &body)
             .await
-            .map_err(|err| match err {
-                DmError::OptedOut => None,
-                other => Some(other.to_string()),
-            }) {
+        {
             Ok(_) => MissYouDelivery::Sent,
-            Err(None) => MissYouDelivery::Blocked,
-            Err(Some(err))
-                if err.contains("50007")
-                    && !err.to_ascii_lowercase().contains("no mutual guild") =>
-            {
-                MissYouDelivery::Blocked
-            }
-            Err(Some(err)) => MissYouDelivery::Failed(err),
+            Err(err) => classify_miss_you_dm_error(err),
         }
     }
 
     async fn send_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_community::retention::LOG_CHANNEL_ID,
+                "Retention-Log konnte nicht gesendet werden"
+            );
+        }
     }
 }
 
@@ -12472,6 +12642,232 @@ mod tests {
             ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5002)).await,
             Err(ModPortError::Uncertain(_))
         ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foundation_glues_classify_discord_dm_and_user_errors() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::GET && path.ends_with("/users/6001") {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "6001",
+                            "username": "anna_raw",
+                            "global_name": "GlobalAnna",
+                            "discriminator": "0000"
+                        })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6002") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10013, "message": "Unknown User" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6003") {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9101/messages") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50007, "message": "Cannot send messages to this user" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9102/messages") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9103/messages") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9104/messages") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::OK, Json(json!({ "id": "99999" })));
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        assert_eq!(
+            retention.fetch_user_name(6001).await,
+            Ok(Some("GlobalAnna".to_string()))
+        );
+        assert_eq!(retention.fetch_user_name(6002).await, Ok(None));
+        assert!(retention.fetch_user_name(6003).await.is_err());
+
+        assert!(matches!(
+            retention.send_miss_you_dm(9001, json!({}), json!([])).await,
+            MissYouDelivery::Refused(_)
+        ));
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::OptedOut),
+            MissYouDelivery::Blocked
+        ));
+        let empty_body = serde_json::Map::new();
+        let err_50007 = adapter
+            .send_raw_public_typed(9101, &empty_body)
+            .await
+            .expect_err("50007");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_50007)),
+            MissYouDelivery::Blocked
+        ));
+        let err_429 = adapter
+            .send_raw_public_typed(9102, &empty_body)
+            .await
+            .expect_err("429");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_429)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_500_open = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500 open");
+        assert!(matches!(
+            classify_dm_error(&DmError::open_channel(*err_500_open)),
+            dl_moderation::ModPortError::Refused(_)
+        ));
+        let err_500 = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500");
+        assert!(matches!(
+            classify_dm_error(&DmError::send_message(*err_500)),
+            dl_moderation::ModPortError::Uncertain(_)
+        ));
+        let err_timeout_open = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout open");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::open_channel(*err_timeout_open)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_timeout = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_timeout)),
+            MissYouDelivery::Uncertain(_)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_dm_distinguishes_open_channel_503_from_send_message_503() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::POST && path.ends_with("/users/@me/channels") {
+                    let body_text = String::from_utf8_lossy(&body);
+                    if body_text.contains("\"9201\"") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                        );
+                    }
+                    if body_text.contains("\"9202\"") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "92020",
+                                "type": 1,
+                                "recipients": [{
+                                    "id": "9202",
+                                    "username": "user9202",
+                                    "discriminator": "0000"
+                                }]
+                            })),
+                        );
+                    }
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92020/messages")
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        let open_503 = retention.send_miss_you_dm(9201, json!({}), json!([])).await;
+        assert!(
+            matches!(open_503, MissYouDelivery::Refused(_)),
+            "channel open 503 must be Refused, not Uncertain"
+        );
+
+        let send_503 = retention.send_miss_you_dm(9202, json!({}), json!([])).await;
+        assert!(
+            matches!(send_503, MissYouDelivery::Uncertain(_)),
+            "send message 503 must be Uncertain"
+        );
 
         server.abort();
     }
