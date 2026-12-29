@@ -82,8 +82,8 @@ Round 4 (manager round 1 of 1): BLOCK, 8 distinct findings, all medium (critic-m
 
 | Package | Branch | Content | Merge |
 |---|---|---|---|
-| A | `discord-neukonzept/onboarding` | onboarding, server guide, FAQ F15 | after ALLOW, held until the owner has answered the preview, because the FAQ click answer ships with the binary |
-| B | `discord-neukonzept/voice-panel` | voice panel behind the switch, failed reads fixed as a class | after ALLOW, switch stays off |
+| A | `discord-neukonzept/onboarding-split` | onboarding, server guide, FAQ F15 | after ALLOW, held until the owner has answered the preview, because the FAQ click answer ships with the binary |
+| B | `discord-neukonzept/voice-panel-split` | voice panel behind the switch, failed reads fixed as a class | after ALLOW, switch stays off |
 
 `discord-neukonzept/umbau` stays only as the source until both are proven complete.
 
