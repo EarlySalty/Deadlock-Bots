@@ -13,7 +13,15 @@ use crate::action_policy::{
 use crate::behavior_detector::{
     BehaviorDetector, BehaviorSignal, BehaviorTriggerType, DetectOutcome,
 };
-use crate::case_embed::{build_case_components, build_compact_case_embed, CompactCaseEmbedInput};
+use crate::case_embed::{
+    build_case_components_for_buttons, build_compact_case_embed, CaseButtonSet, CaseCardOutcome,
+    CompactCaseEmbedInput,
+};
+use crate::case_facts::{
+    auto_action_for_facts, can_unban, can_untimeout, case_already_handled_for_proposal,
+    case_was_reversed, deny_plan, next_facts, remaining_after_ban_lifted,
+    remaining_after_timeout_lifted, CaseFactEvent, CaseFacts, FactState,
+};
 use crate::content_analyzer::{
     ContentModerationEvaluation, ContentModerationPipeline, ModerationInput,
     SingleImageConfirmOutcome,
@@ -27,7 +35,11 @@ use crate::moderation_verdict::{
     ContentAnalysis, ModerationCategory, ModerationVerdict, VerificationDecision,
 };
 use crate::store::{CaseAttachment, CaseDraft, CaseRecord, ModerationStore, NewScamImageHash};
-use crate::ReviewOutcome;
+use crate::{
+    card_update_failure_note, format_ban_error_reply, format_timeout_error_reply,
+    format_unban_error_reply, format_untimeout_error_reply, DeleteSummary, ModPortError,
+    ReviewOutcome,
+};
 
 const FOREIGN_INVITE_NOTICE: &str = "Fremde Discord-Einladungen sind hier nicht erlaubt.";
 const HEURISTIC_DECISION_REASON: &str = "KI nicht erreichbar, Heuristik entschieden";
@@ -58,31 +70,70 @@ impl Default for ModerationSystemConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirroredEvidence {
+    pub files: Vec<ModerationEvidenceFile>,
+    pub failed_count: usize,
+}
+
 #[async_trait]
 pub trait ModerationPort: Send + Sync {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool;
-    async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool;
-    async fn mirror_evidence_images(&self, image_urls: &[String]) -> Vec<ModerationEvidenceFile>;
-    async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64, reason: &str)
-        -> bool;
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
-    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool;
-    async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
-    async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool;
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), ModPortError>;
+    async fn send_moderation_notice(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), ModPortError>;
+    async fn mirror_evidence_images(
+        &self,
+        image_urls: &[String],
+    ) -> Result<MirroredEvidence, ModPortError>;
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        minutes: i64,
+        reason: &str,
+    ) -> Result<(), ModPortError>;
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), ModPortError>;
+    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> Result<(), ModPortError>;
+    async fn untimeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), ModPortError>;
+    async fn unban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), ModPortError>;
     async fn post_moderation_case(
         &self,
         channel_id: u64,
         embed: Value,
         components: Value,
         files: Vec<ModerationEvidenceFile>,
-    ) -> Option<u64>;
+    ) -> Result<u64, ModPortError>;
     async fn update_case_components(
         &self,
         _channel_id: u64,
         _message_id: u64,
         _components: Value,
-    ) -> bool {
-        true
+    ) -> Result<(), ModPortError> {
+        Ok(())
     }
 }
 
@@ -96,11 +147,30 @@ pub struct ModerationEvidenceFile {
 #[async_trait]
 pub trait ModerationCaseStore: Send + Sync {
     async fn insert_case(&self, draft: CaseDraft) -> Option<String>;
-    async fn update_case_action(&self, case_id: &str, action: &str);
-    async fn set_review_message(&self, case_id: &str, message_id: u64);
-    async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord>;
-    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool;
-    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool;
+    async fn update_case_facts(&self, case_id: &str, facts: CaseFacts) -> Result<(), String>;
+    async fn update_case_state(
+        &self,
+        case_id: &str,
+        action: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String>;
+    async fn set_review_message(&self, case_id: &str, message_id: u64) -> Result<(), String>;
+    async fn fetch_case(&self, case_id: &str) -> Result<Option<CaseRecord>, String>;
+    async fn resolve_case(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        facts: CaseFacts,
+    ) -> Result<(), String>;
+    async fn resolve_case_denied(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        reason: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String>;
     async fn fetch_member_trust_profile(
         &self,
         guild_id: u64,
@@ -140,24 +210,49 @@ impl ModerationCaseStore for ModerationStore {
         ModerationStore::insert_case(self, draft).await
     }
 
-    async fn update_case_action(&self, case_id: &str, action: &str) {
-        ModerationStore::update_case_action(self, case_id, action).await;
+    async fn update_case_facts(&self, case_id: &str, facts: CaseFacts) -> Result<(), String> {
+        ModerationStore::update_case_facts(self, case_id, facts).await
     }
 
-    async fn set_review_message(&self, case_id: &str, message_id: u64) {
-        ModerationStore::set_review_message(self, case_id, message_id).await;
+    async fn update_case_state(
+        &self,
+        case_id: &str,
+        action: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
+        ModerationStore::update_case_state(self, case_id, action, facts).await
     }
 
-    async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord> {
+    async fn set_review_message(&self, case_id: &str, message_id: u64) -> Result<(), String> {
+        ModerationStore::set_review_message(self, case_id, message_id).await
+    }
+
+    async fn fetch_case(&self, case_id: &str) -> Result<Option<CaseRecord>, String> {
         ModerationStore::fetch_case(self, case_id).await
     }
 
-    async fn resolve_case(&self, case_id: &str, action: &str, mod_id: u64) -> bool {
-        ModerationStore::resolve_case(self, case_id, action, mod_id).await
+    async fn resolve_case(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
+        ModerationStore::resolve_case_with_facts(self, case_id, action, mod_id, facts).await
     }
 
-    async fn resolve_case_denied(&self, case_id: &str, mod_id: u64, reason: &str) -> bool {
-        ModerationStore::resolve_case_denied(self, case_id, mod_id, reason).await
+    async fn resolve_case_denied(
+        &self,
+        case_id: &str,
+        action: &str,
+        mod_id: u64,
+        reason: &str,
+        facts: CaseFacts,
+    ) -> Result<(), String> {
+        ModerationStore::resolve_case_denied_with_facts(
+            self, case_id, action, mod_id, reason, facts,
+        )
+        .await
     }
 
     async fn fetch_member_trust_profile(
@@ -254,7 +349,6 @@ pub struct ModerationSystem<S: ModerationCaseStore = ModerationStore> {
     scam_hash_cache: Arc<tokio::sync::Mutex<ScamHashCache>>,
     learning_tracker: Arc<LearningTracker>,
     in_flight_reviews: Arc<std::sync::Mutex<HashSet<String>>>,
-    unbanned_pending_resolve: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 impl ModerationSystem {
@@ -306,7 +400,6 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             scam_hash_cache: Arc::new(tokio::sync::Mutex::new(ScamHashCache::default())),
             learning_tracker: Arc::new(LearningTracker::default()),
             in_flight_reviews: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            unbanned_pending_resolve: Arc::new(std::sync::Mutex::new(HashSet::new())),
         })
     }
 
@@ -322,33 +415,6 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             in_flight: self.in_flight_reviews.clone(),
             case_id: case_id.to_string(),
         })
-    }
-
-    fn mark_unban_completed(&self, case_id: &str) {
-        let mut guard = self
-            .unbanned_pending_resolve
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.len() >= 1024 {
-            guard.clear();
-        }
-        guard.insert(case_id.to_string());
-    }
-
-    fn clear_unban_completed(&self, case_id: &str) {
-        let mut guard = self
-            .unbanned_pending_resolve
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(case_id);
-    }
-
-    fn has_unban_completed(&self, case_id: &str) -> bool {
-        let guard = self
-            .unbanned_pending_resolve
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.contains(case_id)
     }
 
     #[cfg(test)]
@@ -422,7 +488,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
     async fn match_known_scam_images(
         &self,
         event: &dl_discord::MessageEvent,
-    ) -> Option<(HashMatch, Vec<ModerationEvidenceFile>)> {
+    ) -> Option<(HashMatch, MirroredEvidence)> {
         if event.image_attachment_urls.is_empty() {
             return None;
         }
@@ -438,21 +504,47 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             .cloned()
             .collect();
         let mut collected_files = Vec::new();
+        let mut failed_count = 0usize;
         for chunk in urls.chunks(HASH_CHECK_BATCH_SIZE) {
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
-            let Ok(batch_files) =
-                tokio::time::timeout_at(deadline, self.port.mirror_evidence_images(chunk)).await
-            else {
-                break;
+            let batch_result =
+                tokio::time::timeout_at(deadline, self.port.mirror_evidence_images(chunk)).await;
+            let batch_files = match batch_result {
+                Ok(Ok(mirrored)) => {
+                    failed_count += mirrored.failed_count;
+                    mirrored.files
+                }
+                Ok(Err(err)) => {
+                    failed_count += chunk.len();
+                    tracing::warn!(
+                        %err,
+                        message_id = event.message_id,
+                        "Moderation: Beweisbilder für Hash-Prüfung konnten nicht geladen werden"
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        message_id = event.message_id,
+                        "Moderation: Zeitlimit für Hash-Prüfung erreicht"
+                    );
+                    break;
+                }
             };
             for mut file in batch_files {
                 let fp = fingerprint_evidence_file(&mut file).await;
                 collected_files.push(file);
                 if let Some(fp) = fp {
                     if let Some(matched) = find_best_match(&fp, &known) {
-                        return Some((matched, collected_files));
+                        return Some((
+                            matched,
+                            MirroredEvidence {
+                                files: collected_files,
+                                failed_count,
+                            },
+                        ));
                     }
                 }
             }
@@ -521,8 +613,10 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             let mut saved_total = 0usize;
             let mut skipped_not_high_damage = 0usize;
             for (index, (fp, data_uri)) in candidates.into_iter().enumerate() {
-                if let Some(current) = store.fetch_case(&case_id).await {
-                    if case_was_reversed(&current.action) {
+                match store.fetch_case(&case_id).await {
+                    Ok(Some(current))
+                        if case_was_reversed(&current.action, current.effective_facts()) =>
+                    {
                         let remaining = total - index;
                         tracing::info!(
                             case_id = %case_id,
@@ -534,14 +628,29 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                         );
                         return;
                     }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            case_id = %case_id,
+                            source,
+                            "Moderation: Hash-Lernen wegen Case-Lesefehler abgebrochen"
+                        );
+                        return;
+                    }
                 }
                 match pipeline
                     .confirm_single_image_high_damage(&data_uri, min_confidence)
                     .await
                 {
                     SingleImageConfirmOutcome::Confirmed(category) => {
-                        if let Some(current) = store.fetch_case(&case_id).await {
-                            if case_was_reversed(&current.action) {
+                        match store.fetch_case(&case_id).await {
+                            Ok(Some(current))
+                                if case_was_reversed(
+                                    &current.action,
+                                    current.effective_facts(),
+                                ) =>
+                            {
                                 let remaining = total - index;
                                 tracing::info!(
                                     case_id = %case_id,
@@ -550,6 +659,16 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                                     saved = saved_total,
                                     remaining,
                                     "Moderation: Bestaetigten Bild-Hash nach zwischenzeitlichem Widerruf verworfen"
+                                );
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    case_id = %case_id,
+                                    source,
+                                    "Moderation: Bestaetigten Bild-Hash wegen Case-Lesefehler verworfen"
                                 );
                                 return;
                             }
@@ -649,7 +768,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         };
         if let DetectOutcome::Cleanup = behavior_outcome {
             if self.config.enforce {
-                let deleted = self
+                let delete_result = self
                     .port
                     .delete_message(
                         event.channel_id,
@@ -657,29 +776,34 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                         "Automatische Moderation: Restwelle entfernt",
                     )
                     .await;
+                let deleted = delete_result.is_ok();
                 let wave_deleted = if let Some(detector) = &self.behavior_detector {
                     detector.note_cleanup_delete(event.author_id, deleted).await
                 } else {
                     0
                 };
-                if deleted {
-                    tracing::info!(
-                        guild_id,
-                        channel_id = event.channel_id,
-                        message_id = event.message_id,
-                        user_id = event.author_id,
-                        wave_deleted,
-                        "Moderation: Restwelle-Nachricht entfernt (kein neuer Case)"
-                    );
-                } else {
-                    tracing::warn!(
-                        guild_id,
-                        channel_id = event.channel_id,
-                        message_id = event.message_id,
-                        user_id = event.author_id,
-                        wave_deleted,
-                        "Moderation: Restwelle-Nachricht konnte nicht entfernt werden"
-                    );
+                match delete_result {
+                    Ok(()) => {
+                        tracing::info!(
+                            guild_id,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            user_id = event.author_id,
+                            wave_deleted,
+                            "Moderation: Restwelle-Nachricht entfernt (kein neuer Case)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            guild_id,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            user_id = event.author_id,
+                            wave_deleted,
+                            "Moderation: Restwelle-Nachricht konnte nicht entfernt werden"
+                        );
+                    }
                 }
             }
             return;
@@ -968,6 +1092,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             behavior_signal,
             action,
             &PolicyDecision::Ignore,
+            CaseFacts::default(),
         );
         if self.store.insert_case(draft).await.is_none() {
             tracing::warn!(
@@ -989,7 +1114,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         verdict: ModerationVerdict,
         behavior_signal: Option<BehaviorSignal>,
         decision: PolicyDecision,
-        prefetched_evidence: Option<Vec<ModerationEvidenceFile>>,
+        prefetched_evidence: Option<MirroredEvidence>,
         hash_learning_plan: HashLearningPlan,
     ) {
         let action = match decision {
@@ -1002,6 +1127,19 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             .is_some_and(|signal| signal.trigger_type == BehaviorTriggerType::AccountTakeover);
         let should_send_scam_dm = verdict.verification.category == ModerationCategory::Scam
             || (is_takeover_signal && verdict.ai_unavailable());
+        let initial_facts = match decision {
+            PolicyDecision::AutoExecute { action, .. } if self.config.enforce => {
+                let with_delete = next_facts(CaseFacts::default(), CaseFactEvent::AttemptDelete);
+                match action {
+                    ModerationAction::DeleteOnly => with_delete,
+                    ModerationAction::Timeout => {
+                        next_facts(with_delete, CaseFactEvent::AttemptTimeout)
+                    }
+                    ModerationAction::Ban => next_facts(with_delete, CaseFactEvent::AttemptBan),
+                }
+            }
+            _ => CaseFacts::default(),
+        };
         let draft = self.case_draft(
             guild_id,
             event,
@@ -1009,6 +1147,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             behavior_signal.as_ref(),
             action,
             &decision,
+            initial_facts,
         );
         let case_category = draft.category.clone();
         let Some(case_id) = self.store.insert_case(draft).await else {
@@ -1024,9 +1163,34 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         };
 
         let evidence_urls = evidence_image_urls(event, behavior_signal.as_ref());
-        let evidence_files = match prefetched_evidence {
-            Some(files) => files,
-            None => self.port.mirror_evidence_images(&evidence_urls).await,
+        let attempted_image_count = evidence_urls
+            .len()
+            .min(crate::behavior_detector::EVIDENCE_IMAGE_LIMIT);
+        let (evidence_files, failed_image_count) = match prefetched_evidence {
+            Some(mirrored) => (mirrored.files, mirrored.failed_count),
+            None => match self.port.mirror_evidence_images(&evidence_urls).await {
+                Ok(mirrored) => {
+                    if mirrored.failed_count > 0 {
+                        tracing::warn!(
+                            case_id,
+                            mirrored = mirrored.files.len(),
+                            failed = mirrored.failed_count,
+                            attempted = attempted_image_count,
+                            "Moderation: Nicht alle Beweisbilder konnten gespiegelt werden"
+                        );
+                    }
+                    (mirrored.files, mirrored.failed_count)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        attempted = attempted_image_count,
+                        "Moderation: Beweisbilder konnten nicht gespiegelt werden"
+                    );
+                    (Vec::new(), attempted_image_count)
+                }
+            },
         };
         let evidence_file_count = evidence_files.len();
         let mut learning_files = if self.config.enforce
@@ -1037,6 +1201,9 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             Vec::new()
         };
         let mut executed_actions = Vec::new();
+        let mut button_set = CaseButtonSet::from_policy_decision(&decision);
+        let mut card_outcome = CaseCardOutcome::from_policy_decision(&decision);
+        let mut sanction_confirmed = false;
         if let PolicyDecision::AutoExecute {
             action,
             timeout_minutes,
@@ -1044,9 +1211,9 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         {
             if self.config.enforce {
                 let delete_targets = auto_delete_targets(event, behavior_signal.as_ref());
-                let mut deleted_count = 0usize;
+                let mut deletes = DeleteSummary::default();
                 for (channel_id, message_id) in &delete_targets {
-                    let deleted = self
+                    let result = self
                         .port
                         .delete_message(
                             *channel_id,
@@ -1054,37 +1221,53 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                             "Automatische Moderation: Nachricht entfernt",
                         )
                         .await;
-                    if deleted {
-                        deleted_count += 1;
+                    if let Err(err) = &result {
+                        tracing::warn!(
+                            %err,
+                            case_id,
+                            channel_id = *channel_id,
+                            message_id = *message_id,
+                            "Moderation: Nachricht konnte bei Auto-Execute nicht gelöscht werden"
+                        );
                     }
+                    deletes.record(&result);
                 }
-                let deleted = deleted_count == delete_targets.len();
-                executed_actions.push(if delete_targets.len() == 1 {
-                    format!("delete:{}", if deleted { "ok" } else { "failed" })
-                } else {
-                    format!("delete:{deleted_count}/{}", delete_targets.len())
-                });
-                let action_ok = match action {
+                executed_actions.push(deletes.executed_action_entry());
+                let mut facts = next_facts(initial_facts, delete_fact_event(&deletes));
+                match action {
                     ModerationAction::DeleteOnly => {
-                        let notice_sent = if deleted {
-                            self.port
+                        if deletes.all_deleted() {
+                            match self
+                                .port
                                 .send_moderation_notice(
                                     event.channel_id,
                                     event.author_id,
                                     FOREIGN_INVITE_NOTICE,
                                 )
                                 .await
+                            {
+                                Ok(()) => executed_actions.push("notice:ok".to_string()),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        case_id,
+                                        channel_id = event.channel_id,
+                                        user_id = event.author_id,
+                                        "Moderation: Moderationshinweis konnte nicht gesendet werden"
+                                    );
+                                    executed_actions.push(if err.is_uncertain() {
+                                        "notice:unklar".to_string()
+                                    } else {
+                                        "notice:fehlgeschlagen".to_string()
+                                    });
+                                }
+                            }
                         } else {
-                            false
-                        };
-                        executed_actions.push(format!(
-                            "notice:{}",
-                            if notice_sent { "ok" } else { "failed" }
-                        ));
-                        true
+                            executed_actions.push("notice:übersprungen".to_string());
+                        }
                     }
                     ModerationAction::Timeout => {
-                        let timed_out = self
+                        match self
                             .port
                             .timeout_member(
                                 guild_id,
@@ -1092,60 +1275,143 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                                 timeout_minutes,
                                 "Automatische Moderation: Timeout",
                             )
-                            .await;
-                        executed_actions.push(format!(
-                            "timeout:{}",
-                            if timed_out { "ok" } else { "failed" }
-                        ));
-                        if timed_out && should_send_scam_dm {
-                            let dm_sent = self
-                                .port
-                                .send_takeover_dm(
-                                    event.author_id,
-                                    &takeover_dm_text(timeout_minutes, &case_id),
-                                )
-                                .await;
-                            executed_actions
-                                .push(format!("dm:{}", if dm_sent { "ok" } else { "failed" }));
+                            .await
+                        {
+                            Ok(()) => {
+                                facts = next_facts(facts, CaseFactEvent::TimeoutConfirmed);
+                                executed_actions.push("timeout:ok".to_string());
+                                if should_send_scam_dm {
+                                    match self
+                                        .port
+                                        .send_takeover_dm(
+                                            event.author_id,
+                                            &takeover_dm_text(timeout_minutes, &case_id),
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => executed_actions.push("dm:ok".to_string()),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                %err,
+                                                case_id,
+                                                user_id = event.author_id,
+                                                "Moderation: Takeover-DM fehlgeschlagen"
+                                            );
+                                            executed_actions.push(if err.is_uncertain() {
+                                                "dm:unklar".to_string()
+                                            } else {
+                                                "dm:fehlgeschlagen".to_string()
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    case_id,
+                                    guild_id,
+                                    user_id = event.author_id,
+                                    "Moderation: Auto-Timeout fehlgeschlagen"
+                                );
+                                let uncertain = err.is_uncertain();
+                                facts = next_facts(
+                                    facts,
+                                    if uncertain {
+                                        CaseFactEvent::TimeoutUncertain
+                                    } else {
+                                        CaseFactEvent::TimeoutRefused
+                                    },
+                                );
+                                executed_actions.push(if uncertain {
+                                    "timeout:unklar".to_string()
+                                } else {
+                                    "timeout:fehlgeschlagen".to_string()
+                                });
+                            }
                         }
-                        timed_out
                     }
                     ModerationAction::Ban => {
-                        let banned = self
+                        match self
                             .port
                             .ban_member(guild_id, event.author_id, "Automatische Moderation: Bann")
-                            .await;
-                        executed_actions
-                            .push(format!("ban:{}", if banned { "ok" } else { "failed" }));
-                        banned
+                            .await
+                        {
+                            Ok(()) => {
+                                facts = next_facts(facts, CaseFactEvent::BanConfirmed);
+                                executed_actions.push("ban:ok".to_string());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    case_id,
+                                    guild_id,
+                                    user_id = event.author_id,
+                                    "Moderation: Auto-Bann fehlgeschlagen"
+                                );
+                                let uncertain = err.is_uncertain();
+                                facts = next_facts(
+                                    facts,
+                                    if uncertain {
+                                        CaseFactEvent::BanUncertain
+                                    } else {
+                                        CaseFactEvent::BanRefused
+                                    },
+                                );
+                                executed_actions.push(if uncertain {
+                                    "ban:unklar".to_string()
+                                } else {
+                                    "ban:fehlgeschlagen".to_string()
+                                });
+                            }
+                        }
                     }
-                };
-                let enforcement_ok = deleted && action_ok;
-                let final_action = match (action, enforcement_ok) {
-                    (ModerationAction::DeleteOnly, true) => "auto_delete",
-                    (ModerationAction::Timeout, true) => "auto_timeout",
-                    (ModerationAction::Ban, true) => "auto_ban",
-                    (ModerationAction::DeleteOnly, false) => "auto_delete_failed",
-                    (ModerationAction::Timeout, false) => "auto_timeout_failed",
-                    (ModerationAction::Ban, false) => "auto_ban_failed",
-                };
-                self.store.update_case_action(&case_id, final_action).await;
+                }
+                sanction_confirmed = facts.ban.is_done() || facts.timeout.is_done();
+                card_outcome = CaseCardOutcome::from_auto_execute(action, facts);
+                let allow_proposal =
+                    !matches!(action, ModerationAction::DeleteOnly) && !sanction_confirmed;
+                button_set = CaseButtonSet::from_facts(facts, allow_proposal);
+                let final_action = auto_action_for_facts(action, facts);
+                if let Err(err) = self
+                    .store
+                    .update_case_state(&case_id, final_action, facts)
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        final_action,
+                        "Moderation: Auto-Execute-Status konnte nicht gespeichert werden"
+                    );
+                    executed_actions.push("status:nicht_gespeichert".to_string());
+                }
                 if matches!(action, ModerationAction::Timeout | ModerationAction::Ban)
-                    && enforcement_ok
+                    && sanction_confirmed
                 {
                     if let Some(detector) = &self.behavior_detector {
                         detector.arm_takeover_cleanup(event.author_id).await;
                     }
                 }
             } else {
+                card_outcome = CaseCardOutcome::Shadow;
+                button_set = CaseButtonSet::from_facts(CaseFacts::default(), true);
                 executed_actions.push("shadow:no_action".to_string());
-                self.store
-                    .update_case_action(&case_id, "auto_execute_shadow")
-                    .await;
+                if let Err(err) = self
+                    .store
+                    .update_case_state(&case_id, "auto_execute_shadow", CaseFacts::default())
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        "Moderation: Shadow-Status konnte nicht gespeichert werden"
+                    );
+                }
             }
         }
 
-        let embed = build_compact_case_embed(&CompactCaseEmbedInput {
+        let embed_input = CompactCaseEmbedInput {
             guild_id,
             channel_id: event.channel_id,
             message_id: event.message_id,
@@ -1154,23 +1420,85 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             verdict,
             behavior_signal,
             policy_decision: decision.clone(),
+            card_outcome,
             executed_actions,
             mirrored_image_count: evidence_file_count,
-        });
-        let components = build_case_components(&case_id, &decision);
-        if let Some(message_id) = self
+            failed_image_count,
+        };
+        let embed = build_compact_case_embed(&embed_input);
+        let components = build_case_components_for_buttons(&case_id, button_set);
+        match self
             .port
             .post_moderation_case(
                 self.config.moderation_channel_id,
                 embed,
-                components,
+                components.clone(),
                 evidence_files,
             )
             .await
         {
-            self.store.set_review_message(&case_id, message_id).await;
+            Ok(message_id) => {
+                if let Err(err) = self.store.set_review_message(&case_id, message_id).await {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        message_id,
+                        "Moderation: Review-Message-ID konnte nicht gespeichert werden"
+                    );
+                }
+            }
+            Err(ModPortError::Refused(err)) if evidence_file_count > 0 => {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    file_count = evidence_file_count,
+                    "Moderation: Bildupload für Fallkarte abgelehnt, sende Fallkarte ohne Bildanhang"
+                );
+                let mut fallback_input = embed_input;
+                fallback_input.mirrored_image_count = 0;
+                fallback_input.failed_image_count = fallback_input
+                    .failed_image_count
+                    .saturating_add(evidence_file_count);
+                let fallback_embed = build_compact_case_embed(&fallback_input);
+                match self
+                    .port
+                    .post_moderation_case(
+                        self.config.moderation_channel_id,
+                        fallback_embed,
+                        components,
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    Ok(message_id) => {
+                        if let Err(err) = self.store.set_review_message(&case_id, message_id).await
+                        {
+                            tracing::warn!(
+                                %err,
+                                case_id,
+                                message_id,
+                                "Moderation: Review-Message-ID (Fallback) konnte nicht gespeichert werden"
+                            );
+                        }
+                    }
+                    Err(fallback_err) => {
+                        tracing::warn!(
+                            %fallback_err,
+                            case_id,
+                            "Moderation: Fallkarte ohne Bildanhang konnte ebenfalls nicht gesendet werden"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    "Moderation: Fallkarte konnte nicht gesendet werden"
+                );
+            }
         }
-        if self.config.enforce && !learning_files.is_empty() {
+        if self.config.enforce && sanction_confirmed && !learning_files.is_empty() {
             if let HashLearningPlan::AiVerified {
                 input_image_count,
                 has_text,
@@ -1206,6 +1534,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn case_draft(
         &self,
         guild_id: u64,
@@ -1214,6 +1543,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         behavior_signal: Option<&BehaviorSignal>,
         action: &str,
         policy_decision: &PolicyDecision,
+        facts: CaseFacts,
     ) -> CaseDraft {
         let source = match behavior_signal {
             Some(signal)
@@ -1279,6 +1609,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             .to_string(),
             timeout_minutes: policy_timeout_minutes(policy_decision),
             escalated_with_context: false,
+            facts,
         }
     }
 
@@ -1287,26 +1618,64 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
         case_id: &str,
         image_urls: &[String],
     ) -> Vec<ModerationEvidenceFile> {
-        let mirrored_files = self.port.mirror_evidence_images(image_urls).await;
-        if mirrored_files.is_empty() && !image_urls.is_empty() {
-            tracing::warn!(
-                case_id,
-                url_count = image_urls.len(),
-                "Moderation: Keine Beweisbilder fuer Hash-Lernen abrufbar"
-            );
+        match self.port.mirror_evidence_images(image_urls).await {
+            Ok(mirrored) => {
+                if mirrored.files.is_empty() && !image_urls.is_empty() {
+                    tracing::warn!(
+                        case_id,
+                        url_count = image_urls.len(),
+                        "Moderation: Keine Beweisbilder fuer Hash-Lernen abrufbar"
+                    );
+                } else if mirrored.failed_count > 0 {
+                    tracing::warn!(
+                        case_id,
+                        mirrored = mirrored.files.len(),
+                        failed = mirrored.failed_count,
+                        "Moderation: Nicht alle Beweisbilder fuer Hash-Lernen abrufbar"
+                    );
+                }
+                mirrored.files
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    url_count = image_urls.len(),
+                    "Moderation: Beweisbilder fuer Hash-Lernen konnten nicht geladen werden"
+                );
+                Vec::new()
+            }
         }
-        mirrored_files
     }
 
     pub async fn accept_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
         let Some(_claim) = self.try_claim_review(case_id) else {
             return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
         };
-        let Some(case) = self.store.fetch_case(case_id).await else {
-            return ReviewOutcome::NotFound;
+        let case = match self.store.fetch_case(case_id).await {
+            Ok(Some(case)) => case,
+            Ok(None) => return ReviewOutcome::NotFound,
+            Err(_) => return ReviewOutcome::LoadFailed,
         };
-        if case_already_handled(&case.action) {
+        let current_facts = case.effective_facts();
+        if case_already_handled_for_proposal(&case.action, current_facts) {
             return ReviewOutcome::AlreadyHandled;
+        }
+        let attempted_facts = next_facts(
+            next_facts(current_facts, CaseFactEvent::AttemptDelete),
+            CaseFactEvent::AttemptTimeout,
+        );
+        if let Err(err) = self.store.update_case_facts(case_id, attempted_facts).await {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Vorab-Status vor Übernahme konnte nicht gespeichert werden"
+            );
+            return ReviewOutcome::Done(
+                "Es wurde nichts bei Discord ausgeführt, weil der Fall-Status vorab nicht gespeichert werden konnte. Bitte erneut versuchen."
+                    .to_string(),
+            );
         }
         let mirrored_files = if is_hashable_mod_confirmed_case(&case) {
             self.mirror_mod_case_images(case_id, &case.image_urls).await
@@ -1314,20 +1683,28 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             Vec::new()
         };
         let targets = case_delete_targets(&case);
-        let mut deleted_count = 0usize;
+        let mut deletes = DeleteSummary::default();
         for (channel_id, message_id) in &targets {
-            if self
+            let result = self
                 .port
                 .delete_message(
                     *channel_id,
                     *message_id,
                     "Von Moderator bestätigt: Nachricht entfernt",
                 )
-                .await
-            {
-                deleted_count += 1;
+                .await;
+            if let Err(err) = &result {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    channel_id = *channel_id,
+                    message_id = *message_id,
+                    "Moderation: Nachricht konnte bei Moderator-Übernahme nicht gelöscht werden"
+                );
             }
+            deletes.record(&result);
         }
+        let facts_after_delete = next_facts(attempted_facts, delete_fact_event(&deletes));
         let is_takeover = case.trigger_type.as_deref() == Some("account_takeover");
         let parsed_category = ModerationCategory::from_label(&case.category);
         let timeout_minutes = if is_takeover {
@@ -1337,7 +1714,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 .filter(|minutes| *minutes > 0)
                 .unwrap_or_else(|| self.policy.config().timeout_minutes)
         };
-        let timed_out = self
+        if let Err(err) = self
             .port
             .timeout_member(
                 case.guild_id,
@@ -1345,55 +1722,136 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 timeout_minutes,
                 "Von Moderator bestätigt: Timeout",
             )
-            .await;
-        if !timed_out {
+            .await
+        {
             tracing::warn!(
+                %err,
                 case_id,
                 guild_id = case.guild_id,
                 user_id = case.user_id,
                 mod_id,
-                deleted_count,
-                target_count = targets.len(),
+                deleted_count = deletes.deleted,
+                target_count = deletes.total,
                 "Moderation: Timeout bei Moderator-Uebernahme fehlgeschlagen"
             );
-            return ReviewOutcome::Done(format!(
-                "Timeout konnte nicht gesetzt werden ({deleted_count}/{} Nachrichten gelöscht). Bitte Berechtigungen prüfen und erneut versuchen.",
-                targets.len()
-            ));
+            let final_facts = next_facts(
+                facts_after_delete,
+                if err.is_uncertain() {
+                    CaseFactEvent::TimeoutUncertain
+                } else {
+                    CaseFactEvent::TimeoutRefused
+                },
+            );
+            let next_action = if err.is_uncertain() {
+                "accept_timeout_uncertain"
+            } else {
+                case.action.as_str()
+            };
+            let mut reply = format_timeout_error_reply(&err, deletes);
+            if let Err(store_err) = self
+                .store
+                .update_case_state(case_id, next_action, final_facts)
+                .await
+            {
+                tracing::warn!(
+                    %store_err,
+                    case_id,
+                    next_action,
+                    "Moderation: Fall-Status nach fehlgeschlagenem/unklarem Timeout konnte nicht gespeichert werden"
+                );
+                reply.push_str(" Der Fall-Status konnte nicht aktualisiert werden.");
+            }
+            if final_facts.any_sanction_may_stand() {
+                if let Some(review_msg_id) = case.mod_review_message_id {
+                    let components = build_case_components_for_buttons(
+                        case_id,
+                        CaseButtonSet::from_facts(final_facts, true),
+                    );
+                    if let Err(card_err) = self
+                        .port
+                        .update_case_components(
+                            self.config.moderation_channel_id,
+                            review_msg_id,
+                            components,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            %card_err,
+                            case_id,
+                            message_id = review_msg_id,
+                            "Moderation: Fallkarte konnte nach unklarem Timeout nicht aktualisiert werden"
+                        );
+                    }
+                }
+            }
+            return ReviewOutcome::Done(reply);
         }
+        let final_facts = next_facts(facts_after_delete, CaseFactEvent::TimeoutConfirmed);
+        let mut extra_notes = String::new();
         if is_takeover || parsed_category == ModerationCategory::Scam {
-            let _ = self
+            if let Err(err) = self
                 .port
                 .send_takeover_dm(case.user_id, &takeover_dm_text(timeout_minutes, case_id))
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    user_id = case.user_id,
+                    "Moderation: Takeover-DM nach Moderator-Übernahme fehlgeschlagen"
+                );
+                if err.is_uncertain() {
+                    extra_notes.push_str(" Es ist unklar, ob die Hinweis-DM zugestellt wurde.");
+                } else {
+                    extra_notes
+                        .push_str(" Die Hinweis-DM an den Nutzer konnte nicht zugestellt werden.");
+                }
+            }
         }
         if is_takeover || parsed_category.is_high_damage() {
             if let Some(detector) = &self.behavior_detector {
                 detector.arm_takeover_cleanup(case.user_id).await;
             }
         }
-        if !self.store.resolve_case(case_id, "accepted", mod_id).await {
+        if let Err(err) = self
+            .store
+            .resolve_case(case_id, "accepted", mod_id, final_facts)
+            .await
+        {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Übernahme-Status konnte nicht gespeichert werden"
+            );
             return ReviewOutcome::Done(format!(
-                "Timeout gesetzt ({deleted_count}/{} Nachrichten gelöscht), aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.",
-                targets.len()
+                "Timeout gesetzt ({}), aber der Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.{extra_notes}",
+                deletes.moderator_phrase()
             ));
         }
         if let Some(review_msg_id) = case.mod_review_message_id {
-            let components = build_case_components(
+            let components = build_case_components_for_buttons(
                 case_id,
-                &PolicyDecision::AutoExecute {
-                    action: ModerationAction::Timeout,
-                    timeout_minutes,
-                },
+                CaseButtonSet::from_facts(final_facts, false),
             );
-            let _ = self
+            if let Err(err) = self
                 .port
                 .update_case_components(
                     self.config.moderation_channel_id,
                     review_msg_id,
                     components,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    message_id = review_msg_id,
+                    "Moderation: Fallkarte konnte nach Übernahme nicht aktualisiert werden"
+                );
+                extra_notes.push_str(card_update_failure_note(&err));
+            }
         }
         if !mirrored_files.is_empty() {
             self.spawn_detached_image_hash_learning(
@@ -1402,25 +1860,49 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 mirrored_files,
             );
         }
-        if targets.len() > 1 {
-            ReviewOutcome::Done(format!(
-                "Übernommen — {deleted_count}/{} Nachrichten gelöscht und Timeout gesetzt.",
-                targets.len()
-            ))
+        let base = if deletes.all_deleted() {
+            if deletes.total > 1 {
+                format!(
+                    "Übernommen: {}/{} Nachrichten gelöscht und Timeout gesetzt.",
+                    deletes.deleted, deletes.total
+                )
+            } else {
+                "Übernommen: Nachricht gelöscht und Timeout gesetzt.".to_string()
+            }
         } else {
-            ReviewOutcome::Done("Übernommen — Nachricht gelöscht und Timeout gesetzt.".to_string())
-        }
+            format!("Timeout gesetzt, aber {}.", deletes.moderator_phrase())
+        };
+        ReviewOutcome::Done(format!("{base}{extra_notes}"))
     }
 
     pub async fn ban_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
         let Some(_claim) = self.try_claim_review(case_id) else {
             return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
         };
-        let Some(case) = self.store.fetch_case(case_id).await else {
-            return ReviewOutcome::NotFound;
+        let case = match self.store.fetch_case(case_id).await {
+            Ok(Some(case)) => case,
+            Ok(None) => return ReviewOutcome::NotFound,
+            Err(_) => return ReviewOutcome::LoadFailed,
         };
-        if case_already_handled(&case.action) {
+        let current_facts = case.effective_facts();
+        if case_already_handled_for_proposal(&case.action, current_facts) {
             return ReviewOutcome::AlreadyHandled;
+        }
+        let attempted_facts = next_facts(
+            next_facts(current_facts, CaseFactEvent::AttemptDelete),
+            CaseFactEvent::AttemptBan,
+        );
+        if let Err(err) = self.store.update_case_facts(case_id, attempted_facts).await {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Vorab-Status vor Bann konnte nicht gespeichert werden"
+            );
+            return ReviewOutcome::Done(
+                "Es wurde nichts bei Discord ausgeführt, weil der Fall-Status vorab nicht gespeichert werden konnte. Bitte erneut versuchen."
+                    .to_string(),
+            );
         }
         let mirrored_files = if is_hashable_mod_confirmed_case(&case) {
             self.mirror_mod_case_images(case_id, &case.image_urls).await
@@ -1428,39 +1910,97 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
             Vec::new()
         };
         let targets = case_delete_targets(&case);
-        let mut deleted_count = 0usize;
+        let mut deletes = DeleteSummary::default();
         for (channel_id, message_id) in &targets {
-            if self
+            let result = self
                 .port
                 .delete_message(
                     *channel_id,
                     *message_id,
                     "Von Moderator bestätigt: Nachricht entfernt (Bann)",
                 )
-                .await
-            {
-                deleted_count += 1;
+                .await;
+            if let Err(err) = &result {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    channel_id = *channel_id,
+                    message_id = *message_id,
+                    "Moderation: Nachricht konnte bei Moderator-Bann nicht gelöscht werden"
+                );
             }
+            deletes.record(&result);
         }
-        let banned = self
+        let facts_after_delete = next_facts(attempted_facts, delete_fact_event(&deletes));
+        if let Err(err) = self
             .port
             .ban_member(case.guild_id, case.user_id, "Von Moderator bestätigt: Bann")
-            .await;
-        if !banned {
+            .await
+        {
             tracing::warn!(
+                %err,
                 case_id,
                 guild_id = case.guild_id,
                 user_id = case.user_id,
                 mod_id,
-                deleted_count,
-                target_count = targets.len(),
+                deleted_count = deletes.deleted,
+                target_count = deletes.total,
                 "Moderation: Bann bei Moderator-Bestaetigung fehlgeschlagen"
             );
-            return ReviewOutcome::Done(format!(
-                "Bann ist fehlgeschlagen ({deleted_count}/{} Nachrichten gelöscht). Bitte Berechtigungen prüfen und erneut versuchen.",
-                targets.len()
-            ));
+            let final_facts = next_facts(
+                facts_after_delete,
+                if err.is_uncertain() {
+                    CaseFactEvent::BanUncertain
+                } else {
+                    CaseFactEvent::BanRefused
+                },
+            );
+            let next_action = if err.is_uncertain() {
+                "ban_uncertain"
+            } else {
+                case.action.as_str()
+            };
+            let mut reply = format_ban_error_reply(&err, deletes);
+            if let Err(store_err) = self
+                .store
+                .update_case_state(case_id, next_action, final_facts)
+                .await
+            {
+                tracing::warn!(
+                    %store_err,
+                    case_id,
+                    next_action,
+                    "Moderation: Fall-Status nach fehlgeschlagenem/unklarem Bann konnte nicht gespeichert werden"
+                );
+                reply.push_str(" Der Fall-Status konnte nicht aktualisiert werden.");
+            }
+            if final_facts.any_sanction_may_stand() {
+                if let Some(review_msg_id) = case.mod_review_message_id {
+                    let components = build_case_components_for_buttons(
+                        case_id,
+                        CaseButtonSet::from_facts(final_facts, true),
+                    );
+                    if let Err(card_err) = self
+                        .port
+                        .update_case_components(
+                            self.config.moderation_channel_id,
+                            review_msg_id,
+                            components,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            %card_err,
+                            case_id,
+                            message_id = review_msg_id,
+                            "Moderation: Fallkarte konnte nach unklarem Bann nicht aktualisiert werden"
+                        );
+                    }
+                }
+            }
+            return ReviewOutcome::Done(reply);
         }
+        let final_facts = next_facts(facts_after_delete, CaseFactEvent::BanConfirmed);
         let is_takeover = case.trigger_type.as_deref() == Some("account_takeover");
         let parsed_category = ModerationCategory::from_label(&case.category);
         if is_takeover || parsed_category.is_high_damage() {
@@ -1468,28 +2008,45 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 detector.arm_takeover_cleanup(case.user_id).await;
             }
         }
-        if !self.store.resolve_case(case_id, "banned", mod_id).await {
+        if let Err(err) = self
+            .store
+            .resolve_case(case_id, "banned", mod_id, final_facts)
+            .await
+        {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Bann-Status konnte nicht gespeichert werden"
+            );
             return ReviewOutcome::Done(format!(
-                "Gebannt ({deleted_count}/{} Nachrichten gelöscht), aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.",
-                targets.len()
+                "Gebannt ({}), aber der Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen.",
+                deletes.moderator_phrase()
             ));
         }
+        let mut extra_notes = String::new();
         if let Some(review_msg_id) = case.mod_review_message_id {
-            let components = build_case_components(
+            let components = build_case_components_for_buttons(
                 case_id,
-                &PolicyDecision::AutoExecute {
-                    action: ModerationAction::Ban,
-                    timeout_minutes: 0,
-                },
+                CaseButtonSet::from_facts(final_facts, false),
             );
-            let _ = self
+            if let Err(err) = self
                 .port
                 .update_case_components(
                     self.config.moderation_channel_id,
                     review_msg_id,
                     components,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    message_id = review_msg_id,
+                    "Moderation: Fallkarte konnte nach Bann nicht aktualisiert werden"
+                );
+                extra_notes.push_str(card_update_failure_note(&err));
+            }
         }
         if !mirrored_files.is_empty() {
             self.spawn_detached_image_hash_learning(
@@ -1498,24 +2055,32 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 mirrored_files,
             );
         }
-        if targets.len() > 1 {
-            ReviewOutcome::Done(format!(
-                "Gebannt — {deleted_count}/{} Nachrichten gelöscht.",
-                targets.len()
-            ))
+        let base = if deletes.all_deleted() {
+            if deletes.total > 1 {
+                format!(
+                    "Gebannt: {}/{} Nachrichten gelöscht.",
+                    deletes.deleted, deletes.total
+                )
+            } else {
+                "Gebannt: Nachricht gelöscht.".to_string()
+            }
         } else {
-            ReviewOutcome::Done("Gebannt — Nachricht gelöscht.".to_string())
-        }
+            format!("Gebannt, aber {}.", deletes.moderator_phrase())
+        };
+        ReviewOutcome::Done(format!("{base}{extra_notes}"))
     }
 
     pub async fn deny_case(&self, case_id: &str, mod_id: u64, reason: &str) -> ReviewOutcome {
         let Some(_claim) = self.try_claim_review(case_id) else {
             return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
         };
-        let Some(case) = self.store.fetch_case(case_id).await else {
-            return ReviewOutcome::NotFound;
+        let case = match self.store.fetch_case(case_id).await {
+            Ok(Some(case)) => case,
+            Ok(None) => return ReviewOutcome::NotFound,
+            Err(_) => return ReviewOutcome::LoadFailed,
         };
-        if case_already_handled(&case.action) {
+        let facts = case.effective_facts();
+        if case_already_handled_for_proposal(&case.action, facts) {
             return ReviewOutcome::AlreadyHandled;
         }
         match self
@@ -1535,64 +2100,140 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 );
             }
         }
-        if !self
+        let plan = deny_plan(facts);
+        if let Err(err) = self
             .store
-            .resolve_case_denied(case_id, mod_id, reason)
+            .resolve_case_denied(case_id, plan.target_action, mod_id, reason, facts)
             .await
         {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                target_action = plan.target_action,
+                "Moderation: Verwerfen konnte nicht gespeichert werden"
+            );
             return ReviewOutcome::Done(
                 "Verwerfen konnte nicht gespeichert werden. Bitte erneut versuchen.".to_string(),
             );
         }
+        let mut extra_notes = String::new();
         if let Some(review_msg_id) = case.mod_review_message_id {
-            let _ = self
+            let next_components = build_case_components_for_buttons(case_id, plan.button_set);
+            if let Err(err) = self
                 .port
                 .update_case_components(
                     self.config.moderation_channel_id,
                     review_msg_id,
-                    serde_json::json!([]),
+                    next_components,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    message_id = review_msg_id,
+                    "Moderation: Fallkarte konnte nach Verwerfen nicht aktualisiert werden"
+                );
+                extra_notes.push_str(card_update_failure_note(&err));
+            }
         }
-        ReviewOutcome::Done("Verworfen — keine Aktion, Nachricht bleibt.".to_string())
+        ReviewOutcome::Done(format!("{}{extra_notes}", plan.reply))
     }
 
     pub async fn untimeout_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
         let Some(_claim) = self.try_claim_review(case_id) else {
             return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
         };
-        let Some(case) = self.store.fetch_case(case_id).await else {
-            return ReviewOutcome::NotFound;
+        let case = match self.store.fetch_case(case_id).await {
+            Ok(Some(case)) => case,
+            Ok(None) => return ReviewOutcome::NotFound,
+            Err(_) => return ReviewOutcome::LoadFailed,
         };
-        if matches!(case.action.as_str(), "timeout_reversed" | "denied") {
+        let facts = case.effective_facts();
+        if !can_untimeout(&case.action, facts) {
             return ReviewOutcome::AlreadyHandled;
         }
-        if case.action != "untimeout_pending_hash_revoke" {
-            let ok = self
+        let already_lifted =
+            case.action == "untimeout_pending_hash_revoke" || facts.timeout == FactState::Lifted;
+        if !already_lifted {
+            if let Err(err) = self
                 .port
                 .untimeout_member(
                     case.guild_id,
                     case.user_id,
                     "Timeout durch Moderator aufgehoben",
                 )
-                .await;
-            if !ok {
+                .await
+            {
                 tracing::warn!(
+                    %err,
                     case_id,
                     guild_id = case.guild_id,
                     user_id = case.user_id,
                     mod_id,
                     "Moderation: Timeout-Aufhebung fehlgeschlagen"
                 );
-                return ReviewOutcome::Done(
-                    "Timeout konnte nicht aufgehoben werden. Bitte erneut versuchen.".to_string(),
-                );
+                return ReviewOutcome::Done(format_untimeout_error_reply(&err).to_string());
             }
             if let Some(detector) = &self.behavior_detector {
                 detector
                     .clear_user_after_moderator_reversal(case.user_id)
                     .await;
             }
+        }
+        let lifted_facts = next_facts(facts, CaseFactEvent::TimeoutLifted);
+        if !already_lifted {
+            if let Err(err) = self.store.update_case_facts(case_id, lifted_facts).await {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    "Moderation: Aufgehobener Timeout-Status konnte nicht zwischengespeichert werden"
+                );
+            }
+        }
+        if let Some(remaining) = remaining_after_timeout_lifted(&case.action, lifted_facts) {
+            if let Err(err) = self
+                .store
+                .update_case_state(case_id, remaining.next_action, lifted_facts)
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    next_action = remaining.next_action,
+                    "Moderation: Fall-Status nach Timeout-Aufhebung konnte nicht gespeichert werden"
+                );
+                return ReviewOutcome::Done(
+                    "Timeout aufgehoben, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
+                        .to_string(),
+                );
+            }
+            let mut extra_notes = String::new();
+            if let Some(review_msg_id) = case.mod_review_message_id {
+                let components = build_case_components_for_buttons(case_id, remaining.button_set);
+                if let Err(err) = self
+                    .port
+                    .update_case_components(
+                        self.config.moderation_channel_id,
+                        review_msg_id,
+                        components,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        message_id = review_msg_id,
+                        "Moderation: Fallkarte konnte nach Timeout-Aufhebung nicht aktualisiert werden"
+                    );
+                    extra_notes.push_str(card_update_failure_note(&err));
+                }
+            }
+            return ReviewOutcome::Done(format!(
+                "Timeout aufgehoben.{}{extra_notes}",
+                remaining.remaining_note
+            ));
         }
         match self
             .store
@@ -1605,77 +2246,178 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 }
             }
             Err(_) => {
-                self.store
-                    .update_case_action(case_id, "untimeout_pending_hash_revoke")
-                    .await;
+                if let Err(err) = self
+                    .store
+                    .update_case_state(case_id, "untimeout_pending_hash_revoke", lifted_facts)
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        "Moderation: Pending-Hash-Revoke-Status konnte nach Timeout-Aufhebung nicht gespeichert werden"
+                    );
+                }
                 return ReviewOutcome::Done(
                     "Timeout aufgehoben, aber Bild-Hash-Widerruf fehlgeschlagen. Bitte erneut versuchen."
                         .to_string(),
                 );
             }
         }
-        if !self
+        if let Err(err) = self
             .store
-            .resolve_case(case_id, "timeout_reversed", mod_id)
+            .resolve_case(case_id, "timeout_reversed", mod_id, lifted_facts)
             .await
         {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Timeout-Aufhebung konnte nicht gespeichert werden"
+            );
             return ReviewOutcome::Done(
                 "Timeout aufgehoben, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
                     .to_string(),
             );
         }
+        let mut extra_notes = String::new();
         if let Some(review_msg_id) = case.mod_review_message_id {
-            let _ = self
+            let components = build_case_components_for_buttons(
+                case_id,
+                CaseButtonSet::from_facts(lifted_facts, false),
+            );
+            if let Err(err) = self
                 .port
                 .update_case_components(
                     self.config.moderation_channel_id,
                     review_msg_id,
-                    serde_json::json!([]),
+                    components,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    message_id = review_msg_id,
+                    "Moderation: Fallkarte konnte nach Timeout-Aufhebung nicht aktualisiert werden"
+                );
+                extra_notes.push_str(card_update_failure_note(&err));
+            }
         }
-        ReviewOutcome::Done("Timeout aufgehoben.".to_string())
+        ReviewOutcome::Done(format!("Timeout aufgehoben.{extra_notes}"))
     }
 
     pub async fn unban_case(&self, case_id: &str, mod_id: u64) -> ReviewOutcome {
         let Some(_claim) = self.try_claim_review(case_id) else {
             return ReviewOutcome::Done(REVIEW_IN_PROGRESS_REPLY.to_string());
         };
-        let Some(case) = self.store.fetch_case(case_id).await else {
-            return ReviewOutcome::NotFound;
+        let case = match self.store.fetch_case(case_id).await {
+            Ok(Some(case)) => case,
+            Ok(None) => return ReviewOutcome::NotFound,
+            Err(_) => return ReviewOutcome::LoadFailed,
         };
-        if matches!(case.action.as_str(), "unbanned" | "denied") {
+        let facts = case.effective_facts();
+        if !can_unban(&case.action, facts) {
             return ReviewOutcome::AlreadyHandled;
         }
-        let already_unbanned =
-            case.action == "unban_pending_hash_revoke" || self.has_unban_completed(case_id);
-        if !already_unbanned {
-            let ok = self
+        let already_lifted =
+            case.action == "unban_pending_hash_revoke" || facts.ban == FactState::Lifted;
+        let mut ban_already_gone = false;
+        if !already_lifted {
+            match self
                 .port
                 .unban_member(
                     case.guild_id,
                     case.user_id,
                     "Bann durch Moderator aufgehoben",
                 )
-                .await;
-            if !ok {
-                tracing::warn!(
-                    case_id,
-                    guild_id = case.guild_id,
-                    user_id = case.user_id,
-                    mod_id,
-                    "Moderation: Entbannen fehlgeschlagen"
-                );
-                return ReviewOutcome::Done(
-                    "Entbannen ist fehlgeschlagen. Bitte erneut versuchen.".to_string(),
-                );
+                .await
+            {
+                Ok(()) => {}
+                Err(ModPortError::NotFound(detail)) => {
+                    tracing::info!(
+                        %detail,
+                        case_id,
+                        guild_id = case.guild_id,
+                        user_id = case.user_id,
+                        mod_id,
+                        "Moderation: Bann war bei Discord bereits aufgehoben"
+                    );
+                    ban_already_gone = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        guild_id = case.guild_id,
+                        user_id = case.user_id,
+                        mod_id,
+                        "Moderation: Entbannen fehlgeschlagen"
+                    );
+                    return ReviewOutcome::Done(format_unban_error_reply(&err).to_string());
+                }
             }
-            self.mark_unban_completed(case_id);
             if let Some(detector) = &self.behavior_detector {
                 detector
                     .clear_user_after_moderator_reversal(case.user_id)
                     .await;
             }
+        }
+        let lifted_facts = next_facts(facts, CaseFactEvent::BanLifted);
+        if !already_lifted {
+            if let Err(err) = self.store.update_case_facts(case_id, lifted_facts).await {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    "Moderation: Aufgehobener Bann-Status konnte nicht zwischengespeichert werden"
+                );
+            }
+        }
+        let prefix = if ban_already_gone {
+            "Der Bann war schon aufgehoben"
+        } else {
+            "Entbannt"
+        };
+        if let Some(remaining) = remaining_after_ban_lifted(&case.action, lifted_facts) {
+            if let Err(err) = self
+                .store
+                .update_case_state(case_id, remaining.next_action, lifted_facts)
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    next_action = remaining.next_action,
+                    "Moderation: Fall-Status nach Entbannen konnte nicht gespeichert werden"
+                );
+                return ReviewOutcome::Done(format!(
+                    "{prefix}, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
+                ));
+            }
+            let mut extra_notes = String::new();
+            if let Some(review_msg_id) = case.mod_review_message_id {
+                let components = build_case_components_for_buttons(case_id, remaining.button_set);
+                if let Err(err) = self
+                    .port
+                    .update_case_components(
+                        self.config.moderation_channel_id,
+                        review_msg_id,
+                        components,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        message_id = review_msg_id,
+                        "Moderation: Fallkarte konnte nach Entbannen nicht aktualisiert werden"
+                    );
+                    extra_notes.push_str(card_update_failure_note(&err));
+                }
+            }
+            return ReviewOutcome::Done(format!(
+                "{prefix}.{}{extra_notes}",
+                remaining.remaining_note
+            ));
         }
         match self
             .store
@@ -1688,33 +2430,72 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 }
             }
             Err(_) => {
-                self.store
-                    .update_case_action(case_id, "unban_pending_hash_revoke")
-                    .await;
-                return ReviewOutcome::Done(
-                    "Entbannt, aber Bild-Hash-Widerruf fehlgeschlagen. Bitte erneut versuchen."
-                        .to_string(),
-                );
+                if let Err(err) = self
+                    .store
+                    .update_case_state(case_id, "unban_pending_hash_revoke", lifted_facts)
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        case_id,
+                        "Moderation: Pending-Hash-Revoke-Status konnte nach Entbannen nicht gespeichert werden"
+                    );
+                }
+                return ReviewOutcome::Done(format!(
+                    "{prefix}, aber Bild-Hash-Widerruf fehlgeschlagen. Bitte erneut versuchen."
+                ));
             }
         }
-        if !self.store.resolve_case(case_id, "unbanned", mod_id).await {
-            return ReviewOutcome::Done(
-                "Entbannt, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
-                    .to_string(),
+        if let Err(err) = self
+            .store
+            .resolve_case(case_id, "unbanned", mod_id, lifted_facts)
+            .await
+        {
+            tracing::warn!(
+                %err,
+                case_id,
+                mod_id,
+                "Moderation: Entbannen-Status konnte nicht gespeichert werden"
             );
+            return ReviewOutcome::Done(format!(
+                "{prefix}, aber Fall-Status konnte nicht gespeichert werden. Bitte erneut versuchen."
+            ));
         }
-        self.clear_unban_completed(case_id);
+        let mut extra_notes = String::new();
         if let Some(review_msg_id) = case.mod_review_message_id {
-            let _ = self
+            let components = build_case_components_for_buttons(
+                case_id,
+                CaseButtonSet::from_facts(lifted_facts, false),
+            );
+            if let Err(err) = self
                 .port
                 .update_case_components(
                     self.config.moderation_channel_id,
                     review_msg_id,
-                    serde_json::json!([]),
+                    components,
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    %err,
+                    case_id,
+                    message_id = review_msg_id,
+                    "Moderation: Fallkarte konnte nach Entbannen nicht aktualisiert werden"
+                );
+                extra_notes.push_str(card_update_failure_note(&err));
+            }
         }
-        ReviewOutcome::Done("Entbannt.".to_string())
+        ReviewOutcome::Done(format!("{prefix}.{extra_notes}"))
+    }
+}
+
+fn delete_fact_event(deletes: &DeleteSummary) -> CaseFactEvent {
+    if deletes.total > 0 && deletes.all_deleted() {
+        CaseFactEvent::DeleteConfirmed
+    } else if deletes.deleted > 0 || deletes.uncertain > 0 {
+        CaseFactEvent::DeletePartialOrUncertain
+    } else {
+        CaseFactEvent::DeleteRefusedAll
     }
 }
 
@@ -2144,30 +2925,6 @@ async fn persist_confirmed_image_hashes_with<S: ModerationCaseStore>(
     }
 }
 
-fn case_was_reversed(action: &str) -> bool {
-    matches!(
-        action,
-        "timeout_reversed"
-            | "unbanned"
-            | "denied"
-            | "untimeout_pending_hash_revoke"
-            | "unban_pending_hash_revoke"
-    )
-}
-
-fn case_already_handled(action: &str) -> bool {
-    matches!(
-        action,
-        "accepted"
-            | "denied"
-            | "banned"
-            | "timeout_reversed"
-            | "unbanned"
-            | "untimeout_pending_hash_revoke"
-            | "unban_pending_hash_revoke"
-    )
-}
-
 pub fn spawn(
     moderator: Arc<ModerationSystem>,
     dispatcher: &dl_discord::Dispatcher,
@@ -2327,6 +3084,15 @@ mod tests {
         fail_untimeouts: AtomicBool,
         fail_unbans: AtomicBool,
         fail_mirror_after_delete: AtomicBool,
+        delete_override: Mutex<Option<Result<(), ModPortError>>>,
+        timeout_override: Mutex<Option<Result<(), ModPortError>>>,
+        ban_override: Mutex<Option<Result<(), ModPortError>>>,
+        untimeout_override: Mutex<Option<Result<(), ModPortError>>>,
+        unban_override: Mutex<Option<Result<(), ModPortError>>>,
+        dm_override: Mutex<Option<Result<(), ModPortError>>>,
+        update_components_override: Mutex<Option<Result<(), ModPortError>>>,
+        mirror_override: Mutex<Option<Result<MirroredEvidence, ModPortError>>>,
+        fail_post_with_files_once: AtomicBool,
         posts: AtomicUsize,
         delete_targets: Mutex<Vec<(u64, u64)>>,
         notice_payloads: Mutex<Vec<(u64, u64, String)>>,
@@ -2335,45 +3101,62 @@ mod tests {
         posted_file_counts: Mutex<Vec<usize>>,
         timeout_minutes: Mutex<Vec<i64>>,
         posted_embeds: Mutex<Vec<Value>>,
+        posted_components: Mutex<Vec<Value>>,
         updated_components: Mutex<Vec<(u64, u64, Value)>>,
         dms: Mutex<Vec<(u64, String)>>,
     }
 
     #[async_trait::async_trait]
     impl ModerationPort for CountingPort {
-        async fn delete_message(&self, channel_id: u64, message_id: u64, _reason: &str) -> bool {
+        async fn delete_message(
+            &self,
+            channel_id: u64,
+            message_id: u64,
+            _reason: &str,
+        ) -> Result<(), ModPortError> {
             self.deletes.fetch_add(1, Ordering::Relaxed);
             self.delete_targets
                 .lock()
                 .await
                 .push((channel_id, message_id));
-            true
+            if let Some(override_result) = self.delete_override.lock().await.clone() {
+                return override_result;
+            }
+            Ok(())
         }
 
-        async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool {
+        async fn send_moderation_notice(
+            &self,
+            channel_id: u64,
+            user_id: u64,
+            text: &str,
+        ) -> Result<(), ModPortError> {
             self.notices.fetch_add(1, Ordering::Relaxed);
             self.notice_payloads
                 .lock()
                 .await
                 .push((channel_id, user_id, text.to_string()));
-            true
+            Ok(())
         }
 
         async fn mirror_evidence_images(
             &self,
             image_urls: &[String],
-        ) -> Vec<ModerationEvidenceFile> {
+        ) -> Result<MirroredEvidence, ModPortError> {
             self.mirrored_urls
                 .lock()
                 .await
                 .extend(image_urls.iter().cloned());
+            if let Some(override_result) = self.mirror_override.lock().await.clone() {
+                return override_result;
+            }
             if self.fail_mirror_after_delete.load(Ordering::Relaxed)
                 && self.deletes.load(Ordering::Relaxed) > 0
             {
-                return Vec::new();
+                return Err(ModPortError::refused("simulated mirror error after delete"));
             }
             let payloads = self.image_payloads.lock().await;
-            image_urls
+            let files = image_urls
                 .iter()
                 .enumerate()
                 .map(|(idx, url)| {
@@ -2387,7 +3170,11 @@ mod tests {
                         source_url: url.clone(),
                     }
                 })
-                .collect()
+                .collect();
+            Ok(MirroredEvidence {
+                files,
+                failed_count: 0,
+            })
         }
 
         async fn timeout_member(
@@ -2396,43 +3183,93 @@ mod tests {
             _user_id: u64,
             minutes: i64,
             _reason: &str,
-        ) -> bool {
+        ) -> Result<(), ModPortError> {
             self.timeouts.fetch_add(1, Ordering::Relaxed);
             self.timeout_minutes.lock().await.push(minutes);
-            !self.fail_timeouts.load(Ordering::Relaxed)
+            if let Some(override_result) = self.timeout_override.lock().await.clone() {
+                return override_result;
+            }
+            if self.fail_timeouts.load(Ordering::Relaxed) {
+                return Err(ModPortError::refused("HTTP 403"));
+            }
+            Ok(())
         }
 
-        async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+        async fn send_takeover_dm(&self, user_id: u64, text: &str) -> Result<(), ModPortError> {
             self.dms.lock().await.push((user_id, text.to_string()));
-            true
+            if let Some(override_result) = self.dm_override.lock().await.clone() {
+                return override_result;
+            }
+            Ok(())
         }
 
-        async fn ban_member(&self, _guild_id: u64, _user_id: u64, _reason: &str) -> bool {
+        async fn ban_member(
+            &self,
+            _guild_id: u64,
+            _user_id: u64,
+            _reason: &str,
+        ) -> Result<(), ModPortError> {
             self.bans.fetch_add(1, Ordering::Relaxed);
-            !self.fail_bans.load(Ordering::Relaxed)
+            if let Some(override_result) = self.ban_override.lock().await.clone() {
+                return override_result;
+            }
+            if self.fail_bans.load(Ordering::Relaxed) {
+                return Err(ModPortError::refused("HTTP 403"));
+            }
+            Ok(())
         }
 
-        async fn untimeout_member(&self, _guild_id: u64, _user_id: u64, _reason: &str) -> bool {
+        async fn untimeout_member(
+            &self,
+            _guild_id: u64,
+            _user_id: u64,
+            _reason: &str,
+        ) -> Result<(), ModPortError> {
             self.untimeouts.fetch_add(1, Ordering::Relaxed);
-            !self.fail_untimeouts.load(Ordering::Relaxed)
+            if let Some(override_result) = self.untimeout_override.lock().await.clone() {
+                return override_result;
+            }
+            if self.fail_untimeouts.load(Ordering::Relaxed) {
+                return Err(ModPortError::refused("HTTP 403"));
+            }
+            Ok(())
         }
 
-        async fn unban_member(&self, _guild_id: u64, _user_id: u64, _reason: &str) -> bool {
+        async fn unban_member(
+            &self,
+            _guild_id: u64,
+            _user_id: u64,
+            _reason: &str,
+        ) -> Result<(), ModPortError> {
             self.unbans.fetch_add(1, Ordering::Relaxed);
-            !self.fail_unbans.load(Ordering::Relaxed)
+            if let Some(override_result) = self.unban_override.lock().await.clone() {
+                return override_result;
+            }
+            if self.fail_unbans.load(Ordering::Relaxed) {
+                return Err(ModPortError::refused("HTTP 403"));
+            }
+            Ok(())
         }
 
         async fn post_moderation_case(
             &self,
             _channel_id: u64,
             embed: Value,
-            _components: Value,
+            components: Value,
             files: Vec<ModerationEvidenceFile>,
-        ) -> Option<u64> {
+        ) -> Result<u64, ModPortError> {
+            if !files.is_empty()
+                && self
+                    .fail_post_with_files_once
+                    .swap(false, Ordering::Relaxed)
+            {
+                return Err(ModPortError::refused("HTTP 413 payload too large"));
+            }
             self.posts.fetch_add(1, Ordering::Relaxed);
             self.posted_file_counts.lock().await.push(files.len());
             self.posted_embeds.lock().await.push(embed);
-            Some(55)
+            self.posted_components.lock().await.push(components);
+            Ok(55)
         }
 
         async fn update_case_components(
@@ -2440,12 +3277,15 @@ mod tests {
             channel_id: u64,
             message_id: u64,
             components: Value,
-        ) -> bool {
+        ) -> Result<(), ModPortError> {
+            if let Some(override_result) = self.update_components_override.lock().await.clone() {
+                return override_result;
+            }
             self.updated_components
                 .lock()
                 .await
                 .push((channel_id, message_id, components));
-            true
+            Ok(())
         }
     }
 
@@ -2459,9 +3299,11 @@ mod tests {
         trust_profiles: Arc<Mutex<HashMap<u64, MemberTrustProfile>>>,
         scam_hashes: Arc<Mutex<Vec<(ScamImageHashRecord, bool)>>>,
         hash_hits: Arc<Mutex<Vec<i64>>>,
+        fail_fetch_case: Arc<AtomicBool>,
         fail_hash_load: Arc<AtomicBool>,
         fail_hash_revoke: Arc<AtomicBool>,
         fail_resolve: Arc<AtomicBool>,
+        fail_update_facts: Arc<AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -2503,44 +3345,86 @@ mod tests {
                     image_urls,
                     mod_review_message_id: None,
                     matched_hash_id,
+                    facts: Some(draft.facts),
                 },
             );
             self.drafts.lock().await.push(draft);
             Some(case_id)
         }
 
-        async fn update_case_action(&self, case_id: &str, action: &str) {
+        async fn update_case_facts(&self, case_id: &str, facts: CaseFacts) -> Result<(), String> {
+            if self.fail_update_facts.load(Ordering::Relaxed) {
+                return Err("simulated update_case_facts failure".to_string());
+            }
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(case_id) else {
+                return Err(format!("missing case {case_id}"));
+            };
+            record.facts = Some(facts);
+            Ok(())
+        }
+
+        async fn update_case_state(
+            &self,
+            case_id: &str,
+            action: &str,
+            facts: CaseFacts,
+        ) -> Result<(), String> {
+            if self.fail_update_facts.load(Ordering::Relaxed) {
+                return Err("simulated update_case_state failure".to_string());
+            }
             self.actions.lock().await.push(action.to_string());
-            if let Some(record) = self.records.lock().await.get_mut(case_id) {
-                record.action = action.to_string();
-            }
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(case_id) else {
+                return Err(format!("missing case {case_id}"));
+            };
+            record.action = action.to_string();
+            record.facts = Some(facts);
+            Ok(())
         }
 
-        async fn set_review_message(&self, case_id: &str, message_id: u64) {
+        async fn set_review_message(&self, case_id: &str, message_id: u64) -> Result<(), String> {
             self.review_messages.lock().await.push(message_id);
-            if let Some(record) = self.records.lock().await.get_mut(case_id) {
-                record.mod_review_message_id = Some(message_id);
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(case_id) else {
+                return Err(format!("missing case {case_id}"));
+            };
+            record.mod_review_message_id = Some(message_id);
+            Ok(())
+        }
+
+        async fn fetch_case(&self, case_id: &str) -> Result<Option<CaseRecord>, String> {
+            if self.fail_fetch_case.load(Ordering::Relaxed) {
+                return Err("simulated fetch failure".to_string());
             }
+            Ok(self.records.lock().await.get(case_id).cloned())
         }
 
-        async fn fetch_case(&self, case_id: &str) -> Option<CaseRecord> {
-            self.records.lock().await.get(case_id).cloned()
-        }
-
-        async fn resolve_case(&self, case_id: &str, action: &str, _mod_id: u64) -> bool {
+        async fn resolve_case(
+            &self,
+            case_id: &str,
+            action: &str,
+            _mod_id: u64,
+            facts: CaseFacts,
+        ) -> Result<(), String> {
             if self.fail_resolve.load(Ordering::Relaxed) {
-                return false;
+                return Err("simulated resolve failure".to_string());
             }
-            self.update_case_action(case_id, action).await;
-            true
+            self.update_case_state(case_id, action, facts).await
         }
 
-        async fn resolve_case_denied(&self, case_id: &str, _mod_id: u64, _reason: &str) -> bool {
+        async fn resolve_case_denied(
+            &self,
+            case_id: &str,
+            action: &str,
+            _mod_id: u64,
+            _reason: &str,
+            facts: CaseFacts,
+        ) -> Result<(), String> {
             if self.fail_resolve.load(Ordering::Relaxed) {
-                return false;
+                return Err("simulated resolve_denied failure".to_string());
             }
-            self.update_case_action(case_id, "denied").await;
-            true
+            self.update_case_state(case_id, action, facts).await
         }
 
         async fn fetch_member_trust_profile(
@@ -2692,22 +3576,47 @@ mod tests {
             None
         }
 
-        async fn update_case_action(&self, _case_id: &str, action: &str) {
+        async fn update_case_facts(&self, _case_id: &str, _facts: CaseFacts) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn update_case_state(
+            &self,
+            _case_id: &str,
+            action: &str,
+            _facts: CaseFacts,
+        ) -> Result<(), String> {
             self.actions.lock().await.push(action.to_string());
+            Ok(())
         }
 
-        async fn set_review_message(&self, _case_id: &str, _message_id: u64) {}
-
-        async fn fetch_case(&self, _case_id: &str) -> Option<CaseRecord> {
-            None
+        async fn set_review_message(&self, _case_id: &str, _message_id: u64) -> Result<(), String> {
+            Ok(())
         }
 
-        async fn resolve_case(&self, _case_id: &str, _action: &str, _mod_id: u64) -> bool {
-            true
+        async fn fetch_case(&self, _case_id: &str) -> Result<Option<CaseRecord>, String> {
+            Ok(None)
         }
 
-        async fn resolve_case_denied(&self, _case_id: &str, _mod_id: u64, _reason: &str) -> bool {
-            true
+        async fn resolve_case(
+            &self,
+            _case_id: &str,
+            _action: &str,
+            _mod_id: u64,
+            _facts: CaseFacts,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn resolve_case_denied(
+            &self,
+            _case_id: &str,
+            _action: &str,
+            _mod_id: u64,
+            _reason: &str,
+            _facts: CaseFacts,
+        ) -> Result<(), String> {
+            Ok(())
         }
     }
 
@@ -4066,7 +4975,12 @@ mod tests {
 
         assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
         assert!(!detector.cleanup_armed(540).await);
-        let record = moderator.store.fetch_case("case-1401").await.expect("case");
+        let record = moderator
+            .store
+            .fetch_case("case-1401")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(record.action, "auto_timeout_failed");
     }
 
@@ -4137,11 +5051,16 @@ mod tests {
         assert_eq!(
             failed,
             ReviewOutcome::Done(
-                "Timeout konnte nicht aufgehoben werden. Bitte erneut versuchen.".to_string()
+                "Der Timeout konnte nicht aufgehoben werden, Discord hat die Aktion abgelehnt. Der Fall bleibt offen.".to_string()
             )
         );
         assert!(detector.cleanup_armed(560).await);
-        let record = moderator.store.fetch_case("case-1601").await.expect("case");
+        let record = moderator
+            .store
+            .fetch_case("case-1601")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(record.action, "auto_timeout");
 
         port.fail_untimeouts.store(false, Ordering::Relaxed);
@@ -4151,7 +5070,12 @@ mod tests {
             ReviewOutcome::Done("Timeout aufgehoben.".to_string())
         );
         assert!(!detector.cleanup_armed(560).await);
-        let record = moderator.store.fetch_case("case-1601").await.expect("case");
+        let record = moderator
+            .store
+            .fetch_case("case-1601")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(record.action, "timeout_reversed");
     }
 
@@ -4190,18 +5114,28 @@ mod tests {
         assert_eq!(
             failed,
             ReviewOutcome::Done(
-                "Entbannen ist fehlgeschlagen. Bitte erneut versuchen.".to_string()
+                "Entbannen hat nicht geklappt, Discord hat die Aktion abgelehnt. Der Fall bleibt offen.".to_string()
             )
         );
         assert!(detector.cleanup_armed(570).await);
-        let record = moderator.store.fetch_case("case-1701").await.expect("case");
+        let record = moderator
+            .store
+            .fetch_case("case-1701")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(record.action, "auto_ban");
 
         port.fail_unbans.store(false, Ordering::Relaxed);
         let retried = moderator.unban_case("case-1701", 999).await;
         assert_eq!(retried, ReviewOutcome::Done("Entbannt.".to_string()));
         assert!(!detector.cleanup_armed(570).await);
-        let record = moderator.store.fetch_case("case-1701").await.expect("case");
+        let record = moderator
+            .store
+            .fetch_case("case-1701")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert_eq!(record.action, "unbanned");
     }
 
@@ -4872,7 +5806,7 @@ mod tests {
         assert_eq!(
             outcome,
             ReviewOutcome::Done(
-                "Übernommen — 2/2 Nachrichten gelöscht und Timeout gesetzt.".to_string()
+                "Übernommen: 2/2 Nachrichten gelöscht und Timeout gesetzt.".to_string()
             )
         );
         assert_eq!(
@@ -4947,6 +5881,7 @@ mod tests {
                 image_urls: vec!["https://img/single-harmless.png".to_string()],
                 mod_review_message_id: Some(79),
                 matched_hash_id: None,
+                facts: None,
             },
         );
 
@@ -5179,17 +6114,24 @@ mod tests {
                 image_urls: vec!["https://img/meme.png".to_string()],
                 mod_review_message_id: Some(77),
                 matched_hash_id: None,
+                facts: None,
             },
         );
 
         port.fail_timeouts.store(true, Ordering::Relaxed);
         let failed = moderator.accept_case("case-meme", 777).await;
-        assert!(matches!(failed, ReviewOutcome::Done(ref text) if text.contains("nicht gesetzt")));
+        assert!(matches!(
+            failed,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Der Timeout hat nicht geklappt")
+                    && text.contains("Der Fall bleibt offen")
+        ));
         assert_eq!(
             moderator
                 .store
                 .fetch_case("case-meme")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "proposed"
@@ -5225,17 +6167,22 @@ mod tests {
                 image_urls: vec!["https://img/meme.png".to_string()],
                 mod_review_message_id: Some(78),
                 matched_hash_id: None,
+                facts: None,
             },
         );
         let ban_failed = moderator.ban_case("case-ban-fail", 777).await;
-        assert!(
-            matches!(ban_failed, ReviewOutcome::Done(ref text) if text.contains("fehlgeschlagen"))
-        );
+        assert!(matches!(
+            ban_failed,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Der Bann hat nicht geklappt")
+                    && text.contains("Der Fall bleibt offen")
+        ));
         assert_eq!(
             moderator
                 .store
                 .fetch_case("case-ban-fail")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "proposed"
@@ -5363,7 +6310,12 @@ mod tests {
         moderator.handle_message(&nsfw_post).await;
         assert_eq!(port.timeouts.load(Ordering::Relaxed), 1);
         assert!(port.dms.lock().await.is_empty());
-        let nsfw_case = moderator.store.fetch_case("case-9901").await.expect("case");
+        let nsfw_case = moderator
+            .store
+            .fetch_case("case-9901")
+            .await
+            .expect("fetch ok")
+            .expect("case");
         assert!(nsfw_case.reason.contains("NSFW"));
     }
 
@@ -5488,6 +6440,7 @@ mod tests {
                 image_urls: Vec::new(),
                 mod_review_message_id: Some(88),
                 matched_hash_id: None,
+                facts: None,
             },
         );
 
@@ -5505,6 +6458,7 @@ mod tests {
                 .store
                 .fetch_case("case-9960")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "unban_pending_hash_revoke"
@@ -5732,6 +6686,7 @@ mod tests {
                     ],
                     mod_review_message_id: Some(90),
                     matched_hash_id: None,
+                    facts: None,
                 },
             );
 
@@ -5853,6 +6808,7 @@ mod tests {
                 image_urls: urls,
                 mod_review_message_id: Some(91),
                 matched_hash_id: None,
+                facts: None,
             },
         );
 
@@ -5895,6 +6851,7 @@ mod tests {
                 image_urls: Vec::new(),
                 mod_review_message_id: Some(92),
                 matched_hash_id: None,
+                facts: None,
             },
         );
         let guard = moderator
@@ -5918,6 +6875,7 @@ mod tests {
                 .store
                 .fetch_case("case-claimed")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "proposed"
@@ -5950,6 +6908,7 @@ mod tests {
                 image_urls: Vec::new(),
                 mod_review_message_id: Some(93),
                 matched_hash_id: None,
+                facts: None,
             },
         );
 
@@ -5964,6 +6923,7 @@ mod tests {
                 .store
                 .fetch_case("case-resolve-fail")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "proposed"
@@ -5977,9 +6937,1452 @@ mod tests {
                 .store
                 .fetch_case("case-resolve-fail")
                 .await
+                .expect("fetch ok")
                 .expect("case")
                 .action,
             "accepted"
         );
+    }
+
+    fn proposed_case(case_id: &str, message_id: u64, user_id: u64) -> CaseRecord {
+        CaseRecord {
+            case_id: case_id.to_string(),
+            guild_id: 1,
+            channel_id: 10,
+            message_id,
+            user_id,
+            user_tag: format!("user-{user_id}"),
+            category: "scam".to_string(),
+            confidence: 0.9,
+            reason: "Scam".to_string(),
+            action: "proposed".to_string(),
+            timeout_minutes: Some(1440),
+            trigger_type: Some("account_takeover".to_string()),
+            wave_messages: vec![(10, message_id)],
+            image_urls: Vec::new(),
+            mod_review_message_id: Some(99),
+            matched_hash_id: None,
+            facts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_ban_and_timeout_leave_case_open_and_report_unclear() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        moderator.store.records.lock().await.insert(
+            "case-uncertain-ban".to_string(),
+            proposed_case("case-uncertain-ban", 10001, 1001),
+        );
+        *port.ban_override.lock().await = Some(Err(ModPortError::uncertain(
+            "Discord-Anfrage hat das Zeitlimit überschritten",
+        )));
+
+        let ban_outcome = moderator.ban_case("case-uncertain-ban", 777).await;
+        assert!(matches!(
+            ban_outcome,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Es ist unklar, ob der Nutzer gebannt wurde")
+                    && text.contains("Der Fall bleibt offen.")
+                    && text.contains("Nachricht gelöscht")
+        ));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-uncertain-ban")
+                .await
+                .expect("fetch ok")
+                .expect("case")
+                .action,
+            "ban_uncertain"
+        );
+
+        moderator.store.records.lock().await.insert(
+            "case-uncertain-timeout".to_string(),
+            proposed_case("case-uncertain-timeout", 10002, 1002),
+        );
+        *port.timeout_override.lock().await =
+            Some(Err(ModPortError::uncertain("connection reset")));
+        let timeout_outcome = moderator.accept_case("case-uncertain-timeout", 777).await;
+        assert!(matches!(
+            timeout_outcome,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Es ist unklar, ob der Timeout gesetzt wurde")
+                    && text.contains("Der Fall bleibt offen.")
+        ));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-uncertain-timeout")
+                .await
+                .expect("fetch ok")
+                .expect("case")
+                .action,
+            "accept_timeout_uncertain"
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_auto_ban_is_never_stored_as_done() {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (moderator, port) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.95,"reason":"Phishing"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Phishing bestätigt"}"#],
+            Some(detector.clone()),
+            vec![999],
+            true,
+        )
+        .await;
+        *port.ban_override.lock().await = Some(Err(ModPortError::uncertain("timeout")));
+        let now = chrono::Utc::now().timestamp();
+        moderator
+            .store
+            .trust_profiles
+            .lock()
+            .await
+            .insert(580, MemberTrustProfile::known(0, 0, 0));
+
+        moderator
+            .handle_message(&image_event(
+                580,
+                10,
+                1800,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        moderator
+            .handle_message(&image_event(
+                580,
+                11,
+                1801,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+
+        assert!(!detector.cleanup_armed(580).await);
+        let record = moderator
+            .store
+            .fetch_case("case-1801")
+            .await
+            .expect("fetch ok")
+            .expect("case");
+        assert_eq!(record.action, "auto_ban_uncertain");
+    }
+
+    #[tokio::test]
+    async fn partial_failures_report_delete_dm_and_card_update_honestly() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        moderator.store.records.lock().await.insert(
+            "case-partial-ban".to_string(),
+            proposed_case("case-partial-ban", 10010, 1010),
+        );
+        *port.delete_override.lock().await = Some(Err(ModPortError::refused("HTTP 403")));
+        *port.update_components_override.lock().await =
+            Some(Err(ModPortError::uncertain("timeout")));
+
+        let outcome = moderator.ban_case("case-partial-ban", 777).await;
+        assert!(matches!(
+            outcome,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Gebannt, aber Nachricht konnte nicht gelöscht werden.")
+                    && text.contains("Es ist unklar, ob die Fallkarte aktualisiert wurde.")
+        ));
+
+        moderator.store.records.lock().await.insert(
+            "case-partial-accept".to_string(),
+            proposed_case("case-partial-accept", 10011, 1011),
+        );
+        *port.delete_override.lock().await = Some(Ok(()));
+        *port.dm_override.lock().await = Some(Err(ModPortError::refused("DMs zu")));
+        *port.update_components_override.lock().await =
+            Some(Err(ModPortError::refused("HTTP 403")));
+
+        let accept = moderator.accept_case("case-partial-accept", 777).await;
+        assert!(matches!(
+            accept,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Übernommen: Nachricht gelöscht und Timeout gesetzt.")
+                    && text.contains("Hinweis-DM an den Nutzer konnte nicht zugestellt werden.")
+                    && text.contains("Die Fallkarte konnte nicht aktualisiert werden.")
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_and_member_gone_and_fetch_error_return_distinct_outcomes() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        moderator.store.records.lock().await.insert(
+            "case-429".to_string(),
+            proposed_case("case-429", 10020, 1020),
+        );
+        *port.ban_override.lock().await = Some(Err(ModPortError::rate_limited("HTTP 429")));
+        let limited = moderator.ban_case("case-429", 777).await;
+        assert!(matches!(
+            limited,
+            ReviewOutcome::Done(ref text)
+                if text.contains("drosselt gerade Anfragen") && text.contains("Der Fall bleibt offen.")
+        ));
+
+        *port.timeout_override.lock().await = Some(Err(ModPortError::not_found("HTTP 404")));
+        let gone = moderator.accept_case("case-429", 777).await;
+        assert!(matches!(
+            gone,
+            ReviewOutcome::Done(ref text)
+                if text.contains("nicht mehr auf dem Server") && text.contains("Der Fall bleibt offen.")
+        ));
+
+        assert_eq!(
+            moderator.ban_case("missing-id", 777).await,
+            ReviewOutcome::NotFound
+        );
+        moderator
+            .store
+            .fail_fetch_case
+            .store(true, Ordering::Relaxed);
+        assert_eq!(
+            moderator.ban_case("case-429", 777).await,
+            ReviewOutcome::LoadFailed
+        );
+        moderator
+            .store
+            .fail_fetch_case
+            .store(false, Ordering::Relaxed);
+
+        let mut already = proposed_case("case-already-banned", 10021, 1021);
+        already.action = "banned".to_string();
+        moderator
+            .store
+            .records
+            .lock()
+            .await
+            .insert("case-already-banned".to_string(), already);
+        assert_eq!(
+            moderator.ban_case("case-already-banned", 777).await,
+            ReviewOutcome::AlreadyHandled
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_evidence_mirror_or_refused_upload_marks_case_card() {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (moderator, port) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.92,"reason":"Scam-Bild"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.95,"reason":"Bestätigt"}"#],
+            Some(detector),
+            vec![999],
+            true,
+        )
+        .await;
+        *port.mirror_override.lock().await = Some(Err(ModPortError::uncertain("download timeout")));
+        let now = chrono::Utc::now().timestamp();
+        moderator
+            .handle_message(&image_event(
+                590,
+                10,
+                1900,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        moderator
+            .handle_message(&image_event(
+                590,
+                11,
+                1901,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+
+        let embeds = port.posted_embeds.lock().await;
+        let last = embeds.last().expect("case card posted").to_string();
+        assert!(
+            last.contains("konnte nicht gespeichert werden")
+                || last.contains("konnten nicht gespeichert werden")
+        );
+        drop(embeds);
+
+        *port.mirror_override.lock().await = None;
+        port.fail_post_with_files_once
+            .store(true, Ordering::Relaxed);
+        moderator
+            .handle_message(&image_event(
+                591,
+                10,
+                1902,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        moderator
+            .handle_message(&image_event(
+                591,
+                11,
+                1903,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+
+        let embeds = port.posted_embeds.lock().await;
+        let fallback = embeds.last().expect("fallback card posted").to_string();
+        assert!(
+            fallback.contains("konnte nicht gespeichert werden")
+                || fallback.contains("konnten nicht gespeichert werden")
+        );
+        assert_eq!(
+            port.posted_file_counts.lock().await.last().copied(),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn card_titles_and_buttons_reflect_failed_uncertain_and_shadow_outcomes() {
+        let now = chrono::Utc::now().timestamp();
+
+        let detector_failed =
+            crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (mod_failed, port_failed) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.95,"reason":"Phishing"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Bestätigt"}"#],
+            Some(detector_failed),
+            vec![999],
+            true,
+        )
+        .await;
+        *port_failed.ban_override.lock().await = Some(Err(ModPortError::refused("HTTP 403")));
+        mod_failed
+            .store
+            .trust_profiles
+            .lock()
+            .await
+            .insert(601, MemberTrustProfile::known(0, 0, 0));
+        mod_failed
+            .handle_message(&image_event(
+                601,
+                10,
+                2001,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        mod_failed
+            .handle_message(&image_event(
+                601,
+                11,
+                2002,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        let failed_embed = port_failed
+            .posted_embeds
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("failed embed");
+        assert_eq!(
+            failed_embed["title"].as_str(),
+            Some("❌ Automatische Aktion fehlgeschlagen: bitte prüfen")
+        );
+
+        let detector_uncertain =
+            crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (mod_uncertain, port_uncertain) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.95,"reason":"Phishing"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Bestätigt"}"#],
+            Some(detector_uncertain),
+            vec![999],
+            true,
+        )
+        .await;
+        *port_uncertain.ban_override.lock().await = Some(Err(ModPortError::uncertain("timeout")));
+        mod_uncertain
+            .store
+            .trust_profiles
+            .lock()
+            .await
+            .insert(602, MemberTrustProfile::known(0, 0, 0));
+        mod_uncertain
+            .handle_message(&image_event(
+                602,
+                10,
+                2003,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        mod_uncertain
+            .handle_message(&image_event(
+                602,
+                11,
+                2004,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        let uncertain_embed = port_uncertain
+            .posted_embeds
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("uncertain embed");
+        assert_eq!(
+            uncertain_embed["title"].as_str(),
+            Some("⚠️ Ausgang unklar: bitte prüfen")
+        );
+        let uncertain_components = port_uncertain
+            .posted_components
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("uncertain components")
+            .to_string();
+        assert!(uncertain_components.contains("aimod:unban:case-2004"));
+        assert!(uncertain_components.contains("aimod:deny:case-2004"));
+
+        let detector_shadow =
+            crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (mod_shadow, port_shadow) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.95,"reason":"Phishing"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Bestätigt"}"#],
+            Some(detector_shadow),
+            vec![999],
+            false,
+        )
+        .await;
+        mod_shadow
+            .store
+            .trust_profiles
+            .lock()
+            .await
+            .insert(603, MemberTrustProfile::known(0, 0, 0));
+        mod_shadow
+            .handle_message(&image_event(
+                603,
+                10,
+                2005,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        mod_shadow
+            .handle_message(&image_event(
+                603,
+                11,
+                2006,
+                now - 10 * 3600,
+                Some(now - 3600),
+            ))
+            .await;
+        let shadow_embed = port_shadow
+            .posted_embeds
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("shadow embed");
+        assert_eq!(
+            shadow_embed["title"].as_str(),
+            Some("🧪 Shadow-Modus: nichts ausgeführt")
+        );
+        let shadow_components = port_shadow
+            .posted_components
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("shadow components")
+            .to_string();
+        assert!(shadow_components.contains("aimod:accept:case-2006"));
+        assert!(!shadow_components.contains("aimod:unban:case-2006"));
+    }
+
+    #[tokio::test]
+    async fn dismiss_of_uncertain_ban_keeps_unban_path_and_failed_accept_reports_honestly() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        let mut uncertain_ban = proposed_case("case-deny-uncertain-ban", 10101, 1101);
+        uncertain_ban.action = "auto_ban_uncertain".to_string();
+        moderator
+            .store
+            .records
+            .lock()
+            .await
+            .insert("case-deny-uncertain-ban".to_string(), uncertain_ban);
+
+        let denied = moderator
+            .deny_case("case-deny-uncertain-ban", 777, "Fehlalarm")
+            .await;
+        assert!(matches!(
+            denied,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Bereits gelöschte Nachrichten bleiben entfernt")
+                    && text.contains("Bann kann bei Discord noch aktiv sein")
+                    && !text.contains("Nachricht bleibt.")
+        ));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-deny-uncertain-ban")
+                .await
+                .expect("fetch")
+                .expect("case")
+                .action,
+            "denied_ban_uncertain"
+        );
+        let updated = port.updated_components.lock().await;
+        assert!(updated
+            .last()
+            .expect("updated components")
+            .2
+            .to_string()
+            .contains("aimod:unban:case-deny-uncertain-ban"));
+        drop(updated);
+
+        assert_eq!(
+            moderator
+                .deny_case("case-deny-uncertain-ban", 777, "nochmal")
+                .await,
+            ReviewOutcome::AlreadyHandled
+        );
+
+        let unbanned = moderator.unban_case("case-deny-uncertain-ban", 777).await;
+        assert_eq!(unbanned, ReviewOutcome::Done("Entbannt.".to_string()));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-deny-uncertain-ban")
+                .await
+                .expect("fetch")
+                .expect("case")
+                .action,
+            "unbanned"
+        );
+
+        moderator.store.records.lock().await.insert(
+            "case-failed-accept".to_string(),
+            proposed_case("case-failed-accept", 10102, 1102),
+        );
+        *port.timeout_override.lock().await = Some(Err(ModPortError::refused("HTTP 403")));
+        let _ = moderator.accept_case("case-failed-accept", 777).await;
+        let denied_after_failed = moderator
+            .deny_case("case-failed-accept", 777, "Fehlalarm")
+            .await;
+        assert!(matches!(
+            denied_after_failed,
+            ReviewOutcome::Done(ref text)
+                if text.contains("Bereits gelöschte Nachrichten bleiben entfernt")
+                    && !text.contains("Nachricht bleibt.")
+        ));
+    }
+
+    #[tokio::test]
+    async fn unban_with_404_closes_case_while_untimeout_with_404_keeps_case_and_button_open() {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let (moderator, port) =
+            memory_image_moderator(&[], &[], Some(detector.clone()), vec![999], true).await;
+        let scam_png = test_scam_image_bytes(220, image::ImageFormat::Png);
+        let fp = crate::image_hash::compute_image_fingerprint(&scam_png).expect("fp");
+        moderator
+            .store
+            .insert_scam_image_hashes(&[NewScamImageHash {
+                hash_version: fp.hash_version,
+                sha256: fp.sha256.clone(),
+                phash: fp.phash,
+                dhash: fp.dhash,
+                case_id: "case-unban-404".to_string(),
+                category: "scam".to_string(),
+                source: "ai_verified".to_string(),
+            }])
+            .await;
+        detector.arm_takeover_cleanup(1201).await;
+        let mut ban_case = proposed_case("case-unban-404", 10201, 1201);
+        ban_case.action = "auto_ban".to_string();
+        moderator
+            .store
+            .records
+            .lock()
+            .await
+            .insert("case-unban-404".to_string(), ban_case);
+        *port.unban_override.lock().await =
+            Some(Err(ModPortError::not_found("HTTP 404 Unknown Ban")));
+
+        let unban_outcome = moderator.unban_case("case-unban-404", 777).await;
+        assert_eq!(
+            unban_outcome,
+            ReviewOutcome::Done("Der Bann war schon aufgehoben.".to_string())
+        );
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-unban-404")
+                .await
+                .expect("fetch")
+                .expect("case")
+                .action,
+            "unbanned"
+        );
+        assert!(!detector.cleanup_armed(1201).await);
+        assert!(moderator
+            .store
+            .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+            .await
+            .expect("hashes")
+            .is_empty());
+
+        let timeout_png = test_scam_image_bytes(221, image::ImageFormat::Png);
+        let tfp = crate::image_hash::compute_image_fingerprint(&timeout_png).expect("fp");
+        moderator
+            .store
+            .insert_scam_image_hashes(&[NewScamImageHash {
+                hash_version: tfp.hash_version,
+                sha256: tfp.sha256,
+                phash: tfp.phash,
+                dhash: tfp.dhash,
+                case_id: "case-untimeout-404".to_string(),
+                category: "scam".to_string(),
+                source: "ai_verified".to_string(),
+            }])
+            .await;
+        detector.arm_takeover_cleanup(1202).await;
+        let mut timeout_case = proposed_case("case-untimeout-404", 10202, 1202);
+        timeout_case.action = "auto_timeout".to_string();
+        moderator
+            .store
+            .records
+            .lock()
+            .await
+            .insert("case-untimeout-404".to_string(), timeout_case);
+        *port.untimeout_override.lock().await =
+            Some(Err(ModPortError::not_found("HTTP 404 Unknown Member")));
+        let updates_before = port.updated_components.lock().await.len();
+
+        let untimeout_outcome = moderator.untimeout_case("case-untimeout-404", 777).await;
+        assert!(matches!(
+            untimeout_outcome,
+            ReviewOutcome::Done(ref text)
+                if text.contains("nicht auf dem Server")
+                    && text.contains("läuft bei Discord weiter")
+                    && text.contains("Timeout aufheben")
+        ));
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-untimeout-404")
+                .await
+                .expect("fetch")
+                .expect("case")
+                .action,
+            "auto_timeout"
+        );
+        assert_eq!(port.updated_components.lock().await.len(), updates_before);
+        assert!(detector.cleanup_armed(1202).await);
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .expect("hashes")
+                .len(),
+            1
+        );
+
+        *port.untimeout_override.lock().await = None;
+        let retry_outcome = moderator.untimeout_case("case-untimeout-404", 777).await;
+        assert_eq!(
+            retry_outcome,
+            ReviewOutcome::Done("Timeout aufgehoben.".to_string())
+        );
+        assert_eq!(
+            moderator
+                .store
+                .fetch_case("case-untimeout-404")
+                .await
+                .expect("fetch")
+                .expect("case")
+                .action,
+            "timeout_reversed"
+        );
+        assert!(!detector.cleanup_armed(1202).await);
+        assert!(moderator
+            .store
+            .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+            .await
+            .expect("hashes")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn known_hash_match_with_four_images_does_not_claim_unattempted_images_failed() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        let scam_png = test_scam_image_bytes(230, image::ImageFormat::Png);
+        let other_png = test_scam_image_bytes(231, image::ImageFormat::Png);
+        let fp = crate::image_hash::compute_image_fingerprint(&scam_png).expect("fp");
+        moderator
+            .store
+            .insert_scam_image_hashes(&[NewScamImageHash {
+                hash_version: fp.hash_version,
+                sha256: fp.sha256,
+                phash: fp.phash,
+                dhash: fp.dhash,
+                case_id: "case-known-seed".to_string(),
+                category: "scam".to_string(),
+                source: "ai_verified".to_string(),
+            }])
+            .await;
+        let urls = vec![
+            "https://img/match-1.png".to_string(),
+            "https://img/match-2.png".to_string(),
+            "https://img/match-3.png".to_string(),
+            "https://img/match-4.png".to_string(),
+        ];
+        port.image_payloads
+            .lock()
+            .await
+            .insert(urls[0].clone(), scam_png);
+        for url in &urls[1..] {
+            port.image_payloads
+                .lock()
+                .await
+                .insert(url.clone(), other_png.clone());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut ev = image_event(1301, 10, 10301, now - 10 * 3600, Some(now - 3600));
+        ev.image_attachment_urls = urls.clone();
+        ev.attachment_count = urls.len() as u32;
+        ev.attachments = urls
+            .iter()
+            .enumerate()
+            .map(|(idx, url)| dl_discord::MessageAttachment {
+                url: url.clone(),
+                content_type: "image/png".to_string(),
+                filename: format!("img-{idx}.png"),
+            })
+            .collect();
+
+        moderator.handle_message(&ev).await;
+
+        let embed = port
+            .posted_embeds
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("case embed")
+            .to_string();
+        assert!(
+            embed.contains("1 Bild(er) als Anhang gespiegelt"),
+            "embed: {embed}"
+        );
+        assert!(
+            !embed.contains("konnte nicht gespeichert werden")
+                && !embed.contains("konnten nicht gespeichert werden"),
+            "embed falsely reported failure: {embed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_ban_with_failed_delete_uses_active_ban_title_and_still_learns_hash() {
+        let detector = crate::behavior_detector::BehaviorDetector::new(Arc::new(FakeBehaviorPort));
+        let scam_png = test_scam_image_bytes(240, image::ImageFormat::Png);
+        let (moderator, port) = memory_image_moderator(
+            &[r#"{"category":"scam","confidence":0.95,"reason":"Crypto-Scam"}"#],
+            &[r#"{"confirmed":true,"category":"scam","confidence":0.96,"reason":"Crypto-Scam bestätigt"}"#],
+            Some(detector),
+            vec![999],
+            true,
+        )
+        .await;
+        let url = "https://img/active-ban-partial-delete.png".to_string();
+        port.image_payloads
+            .lock()
+            .await
+            .insert(url.clone(), scam_png);
+        moderator
+            .store
+            .trust_profiles
+            .lock()
+            .await
+            .insert(1401, MemberTrustProfile::known(0, 0, 0));
+        *port.delete_override.lock().await = Some(Err(ModPortError::refused("HTTP 403")));
+        let now = chrono::Utc::now().timestamp();
+        let make_ev = |channel_id, message_id| {
+            let mut ev = image_event(
+                1401,
+                channel_id,
+                message_id,
+                now - 10 * 3600,
+                Some(now - 3600),
+            );
+            ev.content = String::new();
+            ev.image_attachment_urls = vec![url.clone()];
+            ev.attachment_count = 1;
+            ev.attachments = vec![dl_discord::MessageAttachment {
+                url: url.clone(),
+                content_type: "image/png".to_string(),
+                filename: "scam.png".to_string(),
+            }];
+            ev
+        };
+
+        moderator.handle_message(&make_ev(10, 10400)).await;
+        moderator.handle_message(&make_ev(11, 10401)).await;
+        moderator.wait_for_background_learning().await;
+
+        let embed = port
+            .posted_embeds
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("embed");
+        let title = embed["title"].as_str().unwrap_or("");
+        assert_eq!(
+            title,
+            "⚠️ Bann aktiv, Nachricht nicht vollständig gelöscht: bitte prüfen"
+        );
+        assert!(!title.contains("fehlgeschlagen"));
+        let components = port
+            .posted_components
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("components")
+            .to_string();
+        assert!(components.contains("aimod:unban:case-10401"));
+        assert_eq!(
+            moderator
+                .store
+                .load_active_scam_image_hashes(CURRENT_HASH_VERSION)
+                .await
+                .expect("hashes")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_only_foreign_invite_posts_empty_components_never_empty_action_row() {
+        let detector =
+            crate::behavior_detector::BehaviorDetector::new(Arc::new(StaticInviteBehaviorPort {
+                guild_id: Some(9999),
+            }));
+        let (moderator, port) =
+            memory_image_moderator(&[], &[], Some(detector), vec![10], true).await;
+        let now = chrono::Utc::now().timestamp();
+        let mut ev = image_event(1402, 10, 10402, now - 10 * 3600, Some(now - 3600));
+        ev.content = "Kommt alle auf discord.gg/fremdserver".to_string();
+        ev.image_attachment_urls.clear();
+        ev.attachments.clear();
+        ev.attachment_count = 0;
+
+        moderator.handle_message(&ev).await;
+
+        let components = port
+            .posted_components
+            .lock()
+            .await
+            .last()
+            .cloned()
+            .expect("components");
+        assert_eq!(components, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn intent_write_failure_performs_zero_discord_calls() {
+        let (moderator, port) = memory_image_moderator(&[], &[], None, vec![999], true).await;
+        moderator.store.records.lock().await.insert(
+            "case-intent-fail".to_string(),
+            proposed_case("case-intent-fail", 10410, 1410),
+        );
+        moderator
+            .store
+            .fail_update_facts
+            .store(true, Ordering::Relaxed);
+
+        let accept_out = moderator.accept_case("case-intent-fail", 777).await;
+        assert!(matches!(
+            accept_out,
+            ReviewOutcome::Done(ref text)
+                if text.contains("nichts bei Discord ausgeführt")
+                    && text.contains("vorab nicht gespeichert")
+        ));
+        let ban_out = moderator.ban_case("case-intent-fail", 777).await;
+        assert!(matches!(
+            ban_out,
+            ReviewOutcome::Done(ref text)
+                if text.contains("nichts bei Discord ausgeführt")
+                    && text.contains("vorab nicht gespeichert")
+        ));
+        assert_eq!(port.deletes.load(Ordering::Relaxed), 0);
+        assert_eq!(port.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(port.bans.load(Ordering::Relaxed), 0);
+        assert!(port.dms.lock().await.is_empty());
+    }
+
+    #[cfg(feature = "testing")]
+    mod pg_case_facts_tests {
+        use super::*;
+
+        #[derive(Clone)]
+        struct FailOnceResolveStore {
+            inner: ModerationStore,
+            fail_resolve: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ModerationCaseStore for FailOnceResolveStore {
+            async fn insert_case(&self, draft: CaseDraft) -> Option<String> {
+                self.inner.insert_case(draft).await
+            }
+            async fn update_case_facts(
+                &self,
+                case_id: &str,
+                facts: CaseFacts,
+            ) -> Result<(), String> {
+                self.inner.update_case_facts(case_id, facts).await
+            }
+            async fn update_case_state(
+                &self,
+                case_id: &str,
+                action: &str,
+                facts: CaseFacts,
+            ) -> Result<(), String> {
+                self.inner.update_case_state(case_id, action, facts).await
+            }
+            async fn set_review_message(
+                &self,
+                case_id: &str,
+                message_id: u64,
+            ) -> Result<(), String> {
+                self.inner.set_review_message(case_id, message_id).await
+            }
+            async fn fetch_case(&self, case_id: &str) -> Result<Option<CaseRecord>, String> {
+                self.inner.fetch_case(case_id).await
+            }
+            async fn resolve_case(
+                &self,
+                case_id: &str,
+                action: &str,
+                mod_id: u64,
+                facts: CaseFacts,
+            ) -> Result<(), String> {
+                if self.fail_resolve.swap(false, Ordering::SeqCst) {
+                    return Err("simulated outcome write failure".to_string());
+                }
+                self.inner
+                    .resolve_case_with_facts(case_id, action, mod_id, facts)
+                    .await
+            }
+            async fn resolve_case_denied(
+                &self,
+                case_id: &str,
+                action: &str,
+                mod_id: u64,
+                reason: &str,
+                facts: CaseFacts,
+            ) -> Result<(), String> {
+                self.inner
+                    .resolve_case_denied_with_facts(case_id, action, mod_id, reason, facts)
+                    .await
+            }
+        }
+
+        fn empty_pipeline() -> ContentModerationPipeline {
+            ContentModerationPipeline::new(
+                ContentAnalyzer::new(
+                    Arc::new(StaticText::default()),
+                    None,
+                    ContentAnalyzerConfig {
+                        text_model: dl_ai::DEFAULT_FIREWORKS_MODEL.to_string(),
+                        image_model: "gpt-5.4-nano".to_string(),
+                    },
+                ),
+                ContentVerifier::new(
+                    Arc::new(StaticText::default()),
+                    None,
+                    crate::content_verifier::ContentVerifierConfig {
+                        model: "gpt-5.4-nano".to_string(),
+                    },
+                ),
+            )
+        }
+
+        async fn seed_proposed_case(
+            store: &ModerationStore,
+            message_id: u64,
+            user_id: u64,
+        ) -> String {
+            let case_id = store
+                .insert_case(CaseDraft {
+                    guild_id: 1,
+                    channel_id: 10,
+                    message_id,
+                    user_id,
+                    user_tag: format!("user-{user_id}"),
+                    content: "scam".to_string(),
+                    category: "scam".to_string(),
+                    confidence: 0.9,
+                    reason: "Scam".to_string(),
+                    action: "proposed".to_string(),
+                    source: "content".to_string(),
+                    trigger_type: Some("content".to_string()),
+                    attachments: Vec::new(),
+                    ai_raw_json: "{}".to_string(),
+                    timeout_minutes: Some(1440),
+                    escalated_with_context: false,
+                    facts: CaseFacts::default(),
+                })
+                .await
+                .expect("insert case");
+            store
+                .set_review_message(&case_id, 50_000 + message_id)
+                .await
+                .expect("set review msg");
+            case_id
+        }
+
+        #[tokio::test]
+        #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+        async fn pg_outcome_write_fails_after_ban_then_dismiss_keeps_unban_and_unban_works() {
+            let db = dl_central_db::testing::test_pool().await.expect("test db");
+            let pg_store = ModerationStore {
+                pool: db.pool().clone(),
+            };
+            let case_id = seed_proposed_case(&pg_store, 20001, 2001).await;
+
+            let port = Arc::new(CountingPort::default());
+            let fail_store = FailOnceResolveStore {
+                inner: pg_store.clone(),
+                fail_resolve: Arc::new(AtomicBool::new(true)),
+            };
+            let moderator = ModerationSystem::new_with_store(
+                fail_store,
+                empty_pipeline(),
+                None,
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+
+            let ban_out = moderator.ban_case(&case_id, 777).await;
+            assert!(matches!(
+                ban_out,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("Gebannt") && text.contains("nicht gespeichert werden")
+            ));
+            let after_failed_write = pg_store
+                .fetch_case(&case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(
+                after_failed_write.facts,
+                Some(CaseFacts::new(
+                    FactState::Attempted,
+                    FactState::Attempted,
+                    FactState::None
+                ))
+            );
+
+            let restarted = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+            let deny_out = restarted.deny_case(&case_id, 777, "doch falsch").await;
+            assert!(matches!(
+                deny_out,
+                ReviewOutcome::Done(ref text)
+                    if !text.contains("Nachricht bleibt")
+                        && text.contains("Bann kann bei Discord noch aktiv sein")
+                        && text.contains("Entbannen")
+            ));
+            let deny_components = port
+                .updated_components
+                .lock()
+                .await
+                .last()
+                .cloned()
+                .expect("updated components")
+                .2
+                .to_string();
+            assert!(deny_components.contains(&format!("aimod:unban:{case_id}")));
+
+            let unban_out = restarted.unban_case(&case_id, 777).await;
+            assert_eq!(unban_out, ReviewOutcome::Done("Entbannt.".to_string()));
+            let closed = pg_store
+                .fetch_case(&case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(closed.action, "unbanned");
+            assert_eq!(
+                closed.facts,
+                Some(CaseFacts::new(
+                    FactState::Attempted,
+                    FactState::Lifted,
+                    FactState::None
+                ))
+            );
+            assert_eq!(
+                port.updated_components
+                    .lock()
+                    .await
+                    .last()
+                    .expect("cleared")
+                    .2,
+                serde_json::json!([])
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+        async fn pg_ban_uncertain_then_timeout_uncertain_keeps_both_undo_buttons_until_both_lifted()
+        {
+            let db = dl_central_db::testing::test_pool().await.expect("test db");
+            let pg_store = ModerationStore {
+                pool: db.pool().clone(),
+            };
+            let case_id = seed_proposed_case(&pg_store, 20002, 2002).await;
+
+            let port = Arc::new(CountingPort::default());
+            let moderator = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+
+            *port.ban_override.lock().await = Some(Err(ModPortError::uncertain("HTTP 504")));
+            let _ = moderator.ban_case(&case_id, 777).await;
+
+            *port.timeout_override.lock().await = Some(Err(ModPortError::uncertain("HTTP 504")));
+            let _ = moderator.accept_case(&case_id, 777).await;
+
+            let both_components = port
+                .updated_components
+                .lock()
+                .await
+                .last()
+                .cloned()
+                .expect("both buttons")
+                .2;
+            let both_str = both_components.to_string();
+            assert!(both_str.contains(&format!("aimod:unban:{case_id}")));
+            assert!(both_str.contains(&format!("aimod:untimeout:{case_id}")));
+            let row_len = both_components[0]["components"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0);
+            assert!(row_len <= 5);
+
+            let deny_out = moderator.deny_case(&case_id, 777, "Fehlalarm").await;
+            assert!(matches!(
+                deny_out,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("Entbannen") && text.contains("Timeout aufheben")
+            ));
+            let after_deny = port
+                .updated_components
+                .lock()
+                .await
+                .last()
+                .cloned()
+                .expect("after deny")
+                .2
+                .to_string();
+            assert!(after_deny.contains(&format!("aimod:unban:{case_id}")));
+            assert!(after_deny.contains(&format!("aimod:untimeout:{case_id}")));
+
+            let unban_out = moderator.unban_case(&case_id, 777).await;
+            assert!(matches!(
+                unban_out,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("Entbannt.") && text.contains("Timeout aufheben")
+            ));
+            let after_unban = port
+                .updated_components
+                .lock()
+                .await
+                .last()
+                .cloned()
+                .expect("after unban")
+                .2
+                .to_string();
+            assert!(!after_unban.contains(&format!("aimod:unban:{case_id}")));
+            assert!(after_unban.contains(&format!("aimod:untimeout:{case_id}")));
+
+            let unbans_after_first = port.unbans.load(Ordering::Relaxed);
+            assert_eq!(unbans_after_first, 1);
+            let repeated_unban = moderator.unban_case(&case_id, 777).await;
+            assert!(matches!(
+                repeated_unban,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("Entbannt.") && text.contains("Timeout aufheben")
+            ));
+            assert_eq!(port.unbans.load(Ordering::Relaxed), unbans_after_first);
+
+            let untimeout_out = moderator.untimeout_case(&case_id, 777).await;
+            assert_eq!(
+                untimeout_out,
+                ReviewOutcome::Done("Timeout aufgehoben.".to_string())
+            );
+            assert_eq!(
+                port.updated_components
+                    .lock()
+                    .await
+                    .last()
+                    .expect("closed")
+                    .2,
+                serde_json::json!([])
+            );
+            assert_eq!(
+                moderator.unban_case(&case_id, 777).await,
+                ReviewOutcome::AlreadyHandled
+            );
+            assert_eq!(
+                moderator.untimeout_case(&case_id, 777).await,
+                ReviewOutcome::AlreadyHandled
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+        async fn pg_restart_after_refused_ban_with_deleted_message_gives_truthful_dismiss_text() {
+            let db = dl_central_db::testing::test_pool().await.expect("test db");
+            let pg_store = ModerationStore {
+                pool: db.pool().clone(),
+            };
+            let case_id = seed_proposed_case(&pg_store, 20003, 2003).await;
+
+            let port = Arc::new(CountingPort::default());
+            *port.ban_override.lock().await = Some(Err(ModPortError::refused("HTTP 403")));
+            let before_restart = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+            let _ = before_restart.ban_case(&case_id, 777).await;
+            drop(before_restart);
+
+            let after_restart = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+            let deny_out = after_restart.deny_case(&case_id, 777, "erledigt").await;
+            assert!(matches!(
+                deny_out,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("Bereits gelöschte Nachrichten bleiben entfernt")
+                        && !text.contains("Nachricht bleibt")
+            ));
+            assert_eq!(
+                port.updated_components
+                    .lock()
+                    .await
+                    .last()
+                    .expect("cleared")
+                    .2,
+                serde_json::json!([])
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+        async fn pg_untimeout_404_keeps_case_and_button_open_until_member_returns() {
+            let db = dl_central_db::testing::test_pool().await.expect("test db");
+            let pg_store = ModerationStore {
+                pool: db.pool().clone(),
+            };
+            let case_id = seed_proposed_case(&pg_store, 20004, 2004).await;
+            pg_store
+                .update_case_state(
+                    &case_id,
+                    "auto_timeout",
+                    CaseFacts::new(FactState::Done, FactState::None, FactState::Done),
+                )
+                .await
+                .expect("seed auto_timeout");
+
+            let port = Arc::new(CountingPort::default());
+            *port.untimeout_override.lock().await =
+                Some(Err(ModPortError::not_found("HTTP 404 Unknown Member")));
+            let moderator = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+
+            let first = moderator.untimeout_case(&case_id, 777).await;
+            assert!(matches!(
+                first,
+                ReviewOutcome::Done(ref text)
+                    if text.contains("nicht auf dem Server")
+                        && text.contains("läuft bei Discord weiter")
+                        && text.contains("Timeout aufheben")
+            ));
+            assert!(port.updated_components.lock().await.is_empty());
+            let still_open = pg_store
+                .fetch_case(&case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(still_open.action, "auto_timeout");
+            assert_eq!(
+                still_open.facts,
+                Some(CaseFacts::new(
+                    FactState::Done,
+                    FactState::None,
+                    FactState::Done
+                ))
+            );
+
+            *port.untimeout_override.lock().await = None;
+            let second = moderator.untimeout_case(&case_id, 777).await;
+            assert_eq!(
+                second,
+                ReviewOutcome::Done("Timeout aufgehoben.".to_string())
+            );
+            let closed = pg_store
+                .fetch_case(&case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(closed.action, "timeout_reversed");
+            assert_eq!(
+                closed.facts,
+                Some(CaseFacts::new(
+                    FactState::Done,
+                    FactState::None,
+                    FactState::Lifted
+                ))
+            );
+            assert_eq!(
+                port.updated_components
+                    .lock()
+                    .await
+                    .last()
+                    .expect("cleared")
+                    .2,
+                serde_json::json!([])
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+        async fn pg_legacy_null_facts_auto_ban_failed_and_auto_timeout_failed_can_be_lifted() {
+            let db = dl_central_db::testing::test_pool().await.expect("test db");
+            let pg_store = ModerationStore {
+                pool: db.pool().clone(),
+            };
+            let ban_case_id = "legacy-auto-ban-failed-20005";
+            let timeout_case_id = "legacy-auto-timeout-failed-20006";
+
+            for (case_id, msg_id, user_id, action, review_msg_id) in [
+                (
+                    ban_case_id,
+                    20005_i64,
+                    2005_i64,
+                    "auto_ban_failed",
+                    60005_i64,
+                ),
+                (
+                    timeout_case_id,
+                    20006_i64,
+                    2006_i64,
+                    "auto_timeout_failed",
+                    60006_i64,
+                ),
+            ] {
+                sqlx::query(
+                    r#"
+                    INSERT INTO moderation.ai_moderation_cases(
+                        case_id, guild_id, channel_id, message_id, user_id,
+                        action, mod_review_message_id, created_at
+                    )
+                    VALUES ($1, 1, 10, $2, $3, $4, $5, now())
+                    "#,
+                )
+                .bind(case_id)
+                .bind(msg_id)
+                .bind(user_id)
+                .bind(action)
+                .bind(review_msg_id)
+                .execute(db.pool())
+                .await
+                .expect("insert legacy case");
+            }
+
+            let port = Arc::new(CountingPort::default());
+            let moderator = ModerationSystem::new(
+                db.pool().clone(),
+                empty_pipeline(),
+                ActionPolicy::new(ActionPolicyConfig::default()),
+                port.clone(),
+                ModerationSystemConfig::default(),
+            );
+
+            let unban_out = moderator.unban_case(ban_case_id, 777).await;
+            assert_eq!(unban_out, ReviewOutcome::Done("Entbannt.".to_string()));
+            assert_eq!(port.unbans.load(Ordering::Relaxed), 1);
+            let unbanned = pg_store
+                .fetch_case(ban_case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(unbanned.action, "unbanned");
+            assert_eq!(
+                unbanned.facts,
+                Some(CaseFacts::new(
+                    FactState::Uncertain,
+                    FactState::Lifted,
+                    FactState::None
+                ))
+            );
+            assert_eq!(
+                moderator.unban_case(ban_case_id, 777).await,
+                ReviewOutcome::AlreadyHandled
+            );
+
+            let untimeout_out = moderator.untimeout_case(timeout_case_id, 777).await;
+            assert_eq!(
+                untimeout_out,
+                ReviewOutcome::Done("Timeout aufgehoben.".to_string())
+            );
+            assert_eq!(port.untimeouts.load(Ordering::Relaxed), 1);
+            let untimed_out = pg_store
+                .fetch_case(timeout_case_id)
+                .await
+                .expect("fetch")
+                .expect("case");
+            assert_eq!(untimed_out.action, "timeout_reversed");
+            assert_eq!(
+                untimed_out.facts,
+                Some(CaseFacts::new(
+                    FactState::Uncertain,
+                    FactState::None,
+                    FactState::Lifted
+                ))
+            );
+            assert_eq!(
+                moderator.untimeout_case(timeout_case_id, 777).await,
+                ReviewOutcome::AlreadyHandled
+            );
+        }
     }
 }
