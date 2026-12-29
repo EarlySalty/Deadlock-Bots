@@ -934,6 +934,15 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         owner_id,
     );
     dl_bridges::twitch::register(&mut router, twitch_client.clone(), twitch_registry.clone());
+    // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
+    // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
+    // Watcher (mappt neu auftauchende Streamer auf die Absicht) folgt.
+    let streamer_intents = dl_bridges::streamer_intent::StreamerIntents::new(central_pool.clone());
+    if let Err(err) = streamer_intents.ensure_schema().await {
+        tracing::warn!(%err, "streamer_link_intents-Schema konnte nicht angelegt werden");
+    }
+    dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
+
     let matcher = match &twitch_client {
         Some(twitch_client) => {
             let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
@@ -977,6 +986,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 glue,
                 scorer,
                 Arc::new(dl_bridges::matcher::PgLinkStore::new(central_pool.clone())),
+                Arc::new(streamer_intents.clone()),
             );
             matcher.log_loaded_state().await;
             Some(matcher)
@@ -987,15 +997,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
     };
     dl_bridges::matcher::register(&mut router, matcher.clone());
-
-    // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
-    // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
-    // Watcher (mappt neu auftauchende Streamer auf die Absicht) folgt.
-    let streamer_intents = dl_bridges::streamer_intent::StreamerIntents::new(central_pool.clone());
-    if let Err(err) = streamer_intents.ensure_schema().await {
-        tracing::warn!(%err, "streamer_link_intents-Schema konnte nicht angelegt werden");
-    }
-    dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
 
     let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
     let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
