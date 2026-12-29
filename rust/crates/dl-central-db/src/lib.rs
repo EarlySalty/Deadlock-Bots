@@ -24,7 +24,10 @@ pub use platform_connections::{
     discord_ids_for_twitch_ids, list_twitch_links, twitch_link_for_discord,
     upsert_twitch_connection, TwitchConnection, TwitchLink, TwitchUpsertOutcome,
 };
-pub use pool::{connect_pool, connect_pool_with, dsn_from_env};
+pub use pool::{
+    connect_pool, connect_pool_profile, connect_pool_profile_with, connect_pool_with, dsn_from_env,
+    PoolProfile,
+};
 pub use proactive_dm::{is_proactive_dm_allowed, ProactiveDmDenialReason, ProactiveDmEligibility};
 pub use streamer_link_state::{
     lock_streamer_link_members, lock_streamer_link_state, parse_legacy_link_state,

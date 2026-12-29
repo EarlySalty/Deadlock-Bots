@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
-use dl_central_db::{connect_pool, parse_legacy_link_state, LinkStateTakeover};
+use dl_central_db::{
+    connect_pool_profile, parse_legacy_link_state, LinkStateTakeover, PoolProfile,
+};
 mod peer_config;
 
 const STEAM_CREDENTIAL_VERSIONS: [i64; 2] = [20260930220100, 20260930220400];
@@ -91,7 +93,8 @@ async fn take_over_link_state(
         }
         peer_config::LinkStateSource::Empty => Vec::new(),
     };
-    let pool = connect_pool(peer_config::central_dsn_from_process()?)
+    let dsn = peer_config::central_dsn_from_process()?;
+    let pool = connect_pool_profile(dsn, &PoolProfile::CENTRAL_MIGRATE)
         .await
         .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     Ok(dl_central_db::take_over_link_state(&pool, rows).await?)
@@ -139,17 +142,17 @@ async fn main() -> ExitCode {
     let result = async {
         let steam_only = peer_config::steam_only_from_args(&args)?;
         let dsn = peer_config::central_dsn_from_process()?;
-        let pool = if steam_only {
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(1)
-                .connect(dsn)
-                .await
-                .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?
+        let profile = if steam_only {
+            PoolProfile {
+                max_connections: 1,
+                ..PoolProfile::CENTRAL_MIGRATE
+            }
         } else {
-            connect_pool(dsn)
-                .await
-                .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?
+            PoolProfile::CENTRAL_MIGRATE
         };
+        let pool = connect_pool_profile(dsn, &profile)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
         if steam_only {
             // Dieser Modus gilt für die bestehende zentrale Datenbank. Auch die
             // bekannte alte Scrim-Historie wird hier ausdrücklich nicht repariert.

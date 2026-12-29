@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crate::dm_gate::{DmError, DmIntent};
 use crate::invite_tracker::{InviteSnapshotHealth, InviteTracker};
@@ -17,6 +18,7 @@ use dl_broker::port::{
     RichMessage, RoleInfo, RoleMembers, ViewSpec,
 };
 use dl_changelog::{ChangelogDiscord, ChangelogError};
+use dl_core::runtime_config;
 use serde_json::{json, Map, Value};
 use serenity::all::{
     Cache, ChannelId, ChannelType, GuildId, Http, MessageId, ReactionType, RoleId, UserId,
@@ -32,6 +34,7 @@ pub const DISCORD_CALL_TIMEOUT_MESSAGE: &str = "Discord-Anfrage hat das Zeitlimi
 
 pub struct DiscordAdapter {
     pub http: Arc<Http>,
+    upload_http: Option<Http>,
     /// Gateway-Cache. WICHTIG: serenity erlaubt keine Cache-Injektion und legt
     /// beim Client-Build einen EIGENEN Cache an. Dieser hier wird nach dem Build
     /// via [`Self::link_cache`] an genau diesen serenity-Cache gekoppelt — sonst
@@ -63,12 +66,31 @@ pub struct ReactedUser {
 }
 
 pub(crate) fn build_bounded_http(token: &str) -> Http {
-    match reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(
-            dl_core::runtime_config::DISCORD_REQUEST_TIMEOUT_MS,
+    build_http(
+        token,
+        Some(Duration::from_millis(
+            runtime_config::DISCORD_CLIENT_TIMEOUT_MS,
+        )),
+    )
+}
+
+fn build_upload_http(token: &str) -> Http {
+    build_http(token, None)
+}
+
+fn build_http(token: &str, request_timeout: Option<Duration>) -> Http {
+    let mut client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(Duration::from_millis(
+            runtime_config::HTTP_CONNECT_TIMEOUT_MS,
         ))
-        .build()
-    {
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ));
+    if let Some(request_timeout) = request_timeout {
+        client = client.timeout(request_timeout);
+    }
+    match client.build() {
         Ok(client) => serenity::http::HttpBuilder::new(token)
             .client(client)
             .build(),
@@ -81,7 +103,7 @@ pub(crate) fn build_bounded_http(token: &str) -> Http {
 
 impl DiscordAdapter {
     pub fn new(token: &str) -> Arc<Self> {
-        Self::from_http(build_bounded_http(token))
+        Self::from_clients(build_bounded_http(token), Some(build_upload_http(token)))
     }
     #[cfg(any(test, feature = "testing"))]
     pub fn local_simulator(addr: std::net::SocketAddr) -> Arc<Self> {
@@ -109,8 +131,12 @@ impl DiscordAdapter {
         adapter
     }
     fn from_http(http: Http) -> Arc<Self> {
+        Self::from_clients(http, None)
+    }
+    fn from_clients(http: Http, upload_http: Option<Http>) -> Arc<Self> {
         Arc::new(Self {
             http: Arc::new(http),
+            upload_http,
             cache: OnceLock::new(),
             bot_user_id: Arc::new(OnceLock::new()),
             gateway_ready: Arc::new(AtomicBool::new(false)),
@@ -178,7 +204,8 @@ impl DiscordAdapter {
         F: FnOnce(&'a Http) -> Fut,
         Fut: std::future::Future<Output = Result<T, serenity::Error>> + Send + 'a,
     {
-        tokio::time::timeout(self.upload_timeout, call(self.http.as_ref()))
+        let http = self.upload_http.as_ref().unwrap_or(self.http.as_ref());
+        tokio::time::timeout(self.upload_timeout, call(http))
             .await
             .map_err(|_| serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE))?
     }
@@ -242,6 +269,9 @@ impl DiscordAdapter {
             .rest(|http| http.get_current_application_info())
             .await?;
         self.http.set_application_id(info.id);
+        if let Some(upload_http) = &self.upload_http {
+            upload_http.set_application_id(info.id);
+        }
         Ok(())
     }
 
