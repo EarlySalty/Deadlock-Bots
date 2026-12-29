@@ -15,6 +15,7 @@ Resulting configuration: `CONFIG-onboarding-guide.json` (also contains the PUT p
 ## Proof
 
 - Both builders on the 2026-12-22 live dump: no blockers, rank prompt equal to live, greeting equal to live, 17 default channels unchanged. Done with a throwaway test that was not committed. The dump model mirrors `dl_server_as_code::import::fetch_live_guild_model` (categories separate, overwrites for all of them); channel kind was not mirrored and no builder or validator reads it.
+- This run is older than the gate fixes. Since `37824d453` the answers "Spielersuche" and "Streams" block the onboarding apply while nothing sends their ping, so "no blockers" no longer holds. Not re-run on the dump.
 - Not run: the two preview endpoints themselves (needs the deployed bot).
 - `cargo-slot test -p dl-bot` through `test-db-run`: 633 passed, 0 failed, 12 ignored. `cargo-slot clippy -p dl-bot --all-targets` clean for the files of this package.
 

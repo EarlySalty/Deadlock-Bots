@@ -44,8 +44,8 @@ The two lint allowances cover findings in code this package did not write: `resu
 - Only LFG drafts started from a channel panel require the author to still be in the channel.
 - The throttle sentence appears only when a pending rename row shows HTTP 429. The bot's own 360 second queue answers "Name geändert".
 - "Mein Kanal" means the channel the clicker is in now.
-- A failed first post is logged and not retried; "Mein Kanal" can post it.
-- In `sprachkanal-verwalten` the oldest bot panel message is edited. Surplus messages are only logged.
+- A failed first post is retried, three attempts in total, three seconds apart. Before each retry the last 50 bot messages of the channel chat are checked, so a post Discord accepted despite a local timeout is taken over instead of repeated. A second panel is still possible if Discord lists the message only after that check, if more than 50 bot messages follow before a later "Mein Kanal" click, or if the bot restarts in between. A channel that is gone leaves the waiting list.
+- In `sprachkanal-verwalten` the stored panel message is edited first, even outside the recent history. Only a message with a `router_spawn_` button is taken over. Surplus messages are only reported.
 - Publish text: "Dein Gesuch landet in <#forum>."
 
 ## Open points
@@ -222,7 +222,7 @@ The two lint allowances cover findings in code this package did not write: `resu
      "type": 1
     },
     {
-     "content": "#### Owner\nIst der Owner weg, kannst du übernehmen.",
+     "content": "#### Owner\nGeht der Owner, übernimmt automatisch, wer am längsten im Kanal ist.",
      "type": 10
     },
     {
@@ -242,7 +242,7 @@ The two lint allowances cover findings in code this package did not write: `resu
      "type": 1
     },
     {
-     "content": "#### Moderation\nSpieler rauswerfen oder für diesen Kanal sperren.",
+     "content": "#### Moderation\nSpieler rauswerfen oder sperren. Eine Sperre gilt für alle Kanäle des Owners, bis sie aufgehoben wird.",
      "type": 10
     },
     {
@@ -314,6 +314,8 @@ The two lint allowances cover findings in code this package did not write: `resu
 
 ### Channel panel without owner
 
+While nobody can claim yet, "Übernehmen" is grey and a line below it says: "Übernehmen wird frei, sobald eine der 3 Personen, die am längsten hier sind, 20 Minuten im Kanal ist."
+
 ```json
 {
  "allowed_mentions": {
@@ -328,7 +330,7 @@ The two lint allowances cover findings in code this package did not write: `resu
      "type": 10
     },
     {
-     "content": "#### Dieser Kanal ist frei\nDer Owner ist weg. Wer übernimmt, kann den Kanal verwalten.",
+     "content": "#### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
      "type": 10
     },
     {

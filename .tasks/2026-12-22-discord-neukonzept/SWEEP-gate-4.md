@@ -1,0 +1,78 @@
+# Member list, gate round 3 rebuild
+
+Scope searched: `git diff origin/main...HEAD` and the files it touches. Brief: `BRIEF-gate-fix-4.md`.
+
+## A. Ownership of a Voice-UX surface written in more than one place
+
+The declaration is `dl-voice/src/voice_surfaces.rs`.
+
+| Surface | Switch off | Switch on |
+|---|---|---|
+| manage channel (`ROUTER_TEXT_CHANNEL_ID`) | serversync | bot, open panel |
+| chat of `ROUTER_VC_ID` | serversync | serversync |
+| lane chats | nobody | bot, lane panels |
+
+Search: `VOICE_UX_TARGET_CHANNEL_IDS`, `voice_lane_panel_enabled`, `owns_open_panel`, `ROUTER_TEXT_CHANNEL_ID`, `ROUTER_VC_ID`, `targets.clear`, `ensure_panel`, `cleanup_`, `kv::delete`.
+
+| Member | Result |
+|---|---|
+| `router_apply` target list | fixed, `serversync_channel_ids(switch)`, no `targets.clear()` |
+| forum relink, forum no-op settling | fixed, both loop over the derived targets, so the router voice chat is relinked with the switch on |
+| operator warning | fixed, names the bot-owned channel and says the router voice chat is still published here |
+| `cleanup_voice_ux_legacy_messages` | skipped when the bot owns the manage channel. Every candidate is a manage channel message, so with the switch on the declaration marks nothing as legacy. The two fixed old panel ids stay; if present they are reported as surplus by the open panel |
+| stored serversync messages left in the manage channel after switching on | reported with their ids, never deleted |
+| `build_voice_ux_publish_output` order and last target | fixed, `last_target` follows the list length |
+| `RouterInterface::apply_panel`, `LanePanels` creation in `main.rs`, guide variant, "already own lane" reply | fixed, ask the declaration |
+| `apply_open_panel` adoption | fixed: stored id is edited first, also outside the last 15 messages; another message is adopted only with `router_spawn_`; a `tv_` button alone never |
+| load of stored ids, formats and hashes in serversync (both channels) | exempt, reads only |
+| `mcp/public.rs` `static_sources` | exempt, read allow list |
+| `lfg_panel_apply` | exempt, blocked, writes nothing |
+| `RouterInterface::cleanup_legacy_panels` | exempt, only reached with the switch off |
+| `tempvoice/interface.rs` panel refresh | exempt, edits stored ids only |
+| `RouterInterface::ensure_panel` with the switch off | open, see below |
+
+Open: with the switch off, `ensure_panel()` of the bot also edits or posts in the manage channel at start. That is the state on `origin/main` today. The brief's table names serversync alone and also asks that switch off stays exactly as today; today's behaviour was kept.
+
+### Panel in the router voice chat with the switch on
+
+| Button | Answer |
+|---|---|
+| `router_spawn_*` | creates the lane as before; "already own lane" names the labels of the lane panel |
+| `tv_prefs_open` | preset editor, no lane needed |
+| `voice:guide:detail` | guide without the lane panel wording, because the click came from a serversync surface; it describes this panel |
+| `tv_owner_claim`, `tv_rename_btn`, `tv_limit_btn`, `tv_mode_switch_btn`, `tv_presets`, `tv_kick`, `tv_ban`, `tv_unban` | act on the lane the member sits in, otherwise "not in a lane" |
+
+The text of this panel does not change with the switch.
+
+## B. One lane action with two permission rules
+
+Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, `owned_lane_of`, `lane_of`, `author_can_manage_channels`, `voice.lfg_posts`.
+
+| Action | Enabled state (lane panel) | Entry check | Final check | Result |
+|---|---|---|---|---|
+| Umbenennen | always | `can_manage_lane` | `can_manage_lane` | equal |
+| Limit | always | `owned_lane_of` | `owned_lane_of` | equal |
+| Modus | always | was `lane_of` on the old panels | `owned_lane_of` | fixed, entry uses `owned_lane_of` |
+| Übernehmen | `evaluate_claim` over all members, disabled in the owner view | `lane_of` | `evaluate_claim` | equal, hint added for the grey button |
+| Kick | other members present | `owned_lane_of` | `owned_lane_of` with context | equal |
+| Ban | always | `ban_context_lane` picks lane list or own list | `ban_action_lane` | equal |
+| Entbannen | owner's list not empty | same selection | `ban_action_lane` | same predicate, see open |
+| Gesuch posten | lane never published, owner without open search, category takes searches, forum configured | `lane_search_refusal` | `handle_post_draft` | fixed: `may_post_lane_search`, `lane_search_conflict` and `category_takes_searches` are shared |
+
+| Member | Result |
+|---|---|
+| `lane_clicks.rs` `lane_publish` | own check removed, the LFG handler decides |
+| old central publish button | fixed, a streamer guest no longer gets the form |
+| `LFG_ERR_OPEN_NICHT_DEIN_POST` | kept only for opening a lane for a post; publish has `LFG_ERR_PUBLISH_LANE_NUR_OWNER` |
+| `NOT_OWNER` | unchanged, true for the actions that still send it |
+| off-topic refusal | only on the lane panel path, so the old panel behaves as before with the switch off |
+
+Open: a member who is not the manager sees "Entbannen" enabled by the owner's list and then works on their own list.
+
+## Alongside
+
+| Item | Result |
+|---|---|
+| `post_waiting` | lane stays in the list until the post worked, three attempts, a vanished lane is dropped |
+| post accepted by Discord after the local timeout | before a repeat the lane chat (50 messages) is searched for the lane's own panel. A second panel stays possible if the message shows up later than the retry, if more than 50 messages follow, or after a restart |
+| "Modus" label, off-topic constant, "Übernehmen" hint, doc drift | fixed. The test cited twice in `WORKFLOW.md` no longer exists and is marked so |
