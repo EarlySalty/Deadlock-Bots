@@ -153,7 +153,7 @@ One line per pattern hit on a Result in the production code of the branch (`line
 - 1690 `discard_intro_dm`: exempt: error is logged
 - 1711 `persist_intro_uncertain`: exempt: error is logged, the claim stays
 - 1741 `persist_intro_uncertain`: exempt: error is logged, the claim stays
-- 1911 `smart_route`: exempt: voice move, fire and forget
+- 1911 `smart_route`: fixed: the reply depends on whether a lane exists or the move worked
 - 2330 `spawn`: exempt: schema check warns
 
 ## dl-voice/src/router/open_panel.rs (1)
@@ -405,6 +405,6 @@ Replaces every earlier verdict in this file whose reason was "Discord only", "Di
 | `engine.rs` 2792 to 2833 `apply_owner_default_preset` | exempt: background after a claim or owner change, the claim reply states only the ownership |
 | `interface.rs` 330 `refresh_global_interface_messages` | exempt: background refresh, failure is logged and the next refresh edits again |
 | `interface.rs` 1886 ban disconnect | checked: the reply says the ban is set and the person may still be in the call |
-| `router.rs` `smart_route` voice move | exempt: no reply claims the move |
+| `router.rs` `smart_route` voice move | fixed: the reply claims the move only when it happened |
 
 Count: 31 rows. 11 fixed, 4 checked as already answered, 16 exempt.

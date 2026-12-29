@@ -1920,13 +1920,19 @@ impl LaneRouter {
             .try_create_router_lane(guild_id, user_id, mode, ROUTER_VC_ID)
             .await
         {
-            Ok(_) => true,
+            Ok(lane) => lane.is_some(),
             Err(err) => {
                 tracing::warn!(%err, user_id, mode, "Router: Lane nicht erstellt");
                 false
             }
         }
     }
+}
+
+fn router_mode_saved_for_next_visit(mode: &str) -> BridgeReply {
+    BridgeReply::ephemeral_text(format!(
+        "Modus **{mode}** gespeichert — gilt beim nächsten Router-Besuch."
+    ))
 }
 
 fn router_reply_with_default_hint(base: String, default_saved: bool) -> String {
@@ -2303,6 +2309,15 @@ impl InteractionHandler for RouterPanelHandler {
                 .smart_route(interaction.guild_id, interaction.user_id, &mode)
                 .await
             {
+                if self
+                    .router
+                    .port
+                    .member_voice_channel(interaction.guild_id, interaction.user_id)
+                    .await
+                    != Some(ROUTER_VC_ID)
+                {
+                    return router_mode_saved_for_next_visit(&mode);
+                }
                 return BridgeReply::ephemeral_text(format!(
                     "Modus **{mode}** gespeichert, ich konnte dich aber gerade nicht in eine Lane bringen. Wähl den Modus bitte gleich nochmal."
                 ));
@@ -2316,9 +2331,7 @@ impl InteractionHandler for RouterPanelHandler {
                 "Modus **{mode}** gespeichert, ich erstelle deine Lane."
             ));
         }
-        BridgeReply::ephemeral_text(format!(
-            "Modus **{mode}** gespeichert — gilt beim nächsten Router-Besuch."
-        ))
+        router_mode_saved_for_next_visit(&mode)
     }
 }
 
@@ -4559,7 +4572,7 @@ mod tests {
             .lock()
             .expect("vc")
             .insert(43, ROUTER_VC_ID);
-        router.smart_route(1, 43, "casual").await;
+        assert!(router.smart_route(1, 43, "casual").await);
 
         assert_eq!(
             *port.moves.lock().expect("moves"),
@@ -4570,6 +4583,10 @@ mod tests {
         assert!(lanes_after_smart
             .iter()
             .any(|l| l.channel_id == 9001 && l.owner_id == 43));
+
+        port.voice_channels.lock().expect("vc").insert(44, 7777);
+        assert!(!router.smart_route(1, 44, "casual").await);
+        assert_eq!(engine.store.all_lanes().await.expect("lanes").len(), 3);
 
         assert!(!voice_guide_detail_text_for(false, false, false).contains("offenen Lane"));
         assert!(voice_guide_detail_text_for(true, false, false).contains("offenen Lane"));

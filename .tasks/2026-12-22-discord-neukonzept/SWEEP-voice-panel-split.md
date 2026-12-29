@@ -103,7 +103,8 @@ Count: 16 rows, 9 fixed, 7 exempt or checked. Call sites per line: `SWEEP-voice-
 | `status.rs` party reads | fixed: a failed read leaves the status unchanged |
 | `lfg_panel.rs` post edits | fixed: a failed edit forgets the render hash, the next run edits again |
 | `switch_lane_mode` for a lane the engine does not know (moderator) | exempt: channel effects happen, nothing else is claimed |
-| `smart_route` join fallback, background callers of `create_router_lane` | exempt: no reply |
+| background callers of `create_router_lane` | exempt: no reply |
+| `smart_route` with `Ok(None)` (member already left the router, creation already running) | fixed: counts as not routed, the reply no longer promises a lane |
 | `ensure_default_mode_if_missing` false | exempt: only omits a hint |
 | `refresh_name`, claim name rename | exempt: no reply names the channel name, failure is logged |
 | `apply_owner_settings`, owner bans | exempt: background, logged, bans have a bounded retry |
@@ -193,3 +194,7 @@ Count: 74 hits, 13 of them in tests. Each production hit read in context.
 | All other `if let Err` | see `SWEEP-voice-panel-split-members.md`, section "Round 2" | as listed there |
 
 Class 2 (cleanup blocked by a gone target): 4 functions, no further member found. Class 3 (remembered outward value without confirmation): `tracked.shown`, `last_render_hash`, `last_rename` with `rename_pending`; no further member found.
+
+### Success-shaped returns
+
+Pattern over the branch diff: `Ok(_) =>`, `Ok(None)`, `=> true`, `return true`, `.is_ok()`. 32 hits. The earlier patterns only looked for swallowed errors, so a helper that answers success for "nothing happened" was invisible to them. One member was open, `smart_route` (`router.rs`), fixed with a test. All other callers of the lane creation helpers already handle `Ok(None)` separately (`interface.rs` as untouched, `router.rs` recovery and auto move as skipped).
