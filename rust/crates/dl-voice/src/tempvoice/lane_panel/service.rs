@@ -451,20 +451,12 @@ impl LanePanels {
         } else {
             self.engine.lane_mode(lane_id).await.and_then(mode_display)
         };
-        let can_unban = match self.engine.store.list_bans(owner_id).await {
-            Ok(bans) => !bans.is_empty(),
-            Err(err) => {
-                tracing::debug!(%err, lane_id, "Lane-Panel: Bannliste nicht lesbar");
-                true
-            }
-        };
         OwnedLane {
             owner_name,
             member_count: members.len(),
             limit,
             mode,
             can_kick: members.iter().any(|member| *member != owner_id),
-            can_unban,
             can_publish: self.lfg_channel_id.is_some()
                 && !off_topic
                 && !self.publish_blocked(lane_id, owner_id).await,

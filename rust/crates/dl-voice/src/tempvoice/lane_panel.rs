@@ -33,7 +33,6 @@ pub struct OwnedLane {
     pub limit: i64,
     pub mode: Option<LaneMode>,
     pub can_kick: bool,
-    pub can_unban: bool,
     pub can_publish: bool,
     pub lfg_channel_id: Option<u64>,
 }
@@ -163,7 +162,7 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
                 "Entbannen",
                 ACTION_UNBAN,
                 router::ROUTER_EMOJI_UNBAN,
-                lane.can_unban,
+                true,
             ),
         ]),
         kit::separator(),

@@ -13028,6 +13028,10 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
 
     #[tokio::test]
     async fn service_voice_ux_apply_with_open_panel_maintains_only_the_router_voice_chat() {
+        assert_eq!(
+            serversync_channel_ids(false),
+            voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS
+        );
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");

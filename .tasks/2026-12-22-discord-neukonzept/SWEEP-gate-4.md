@@ -6,6 +6,8 @@ Scope searched: `git diff origin/main...HEAD` and the files it touches. Brief: `
 
 The declaration is `dl-voice/src/voice_surfaces.rs`.
 
+**Not fulfilled with the switch off:** the manage channel still has a second writer, the bot. `RouterInterface::ensure_panel()` (`main.rs:1192`, `router.rs:783`) edits or posts its panel there at start, and the serversync legacy cleanup (`serversync.rs:4931`, `:5029`) treats that panel as legacy and deletes the message and its KV id. Both are unchanged from `origin/main`. The brief's table names serversync alone and also asks that switch off stays exactly as today; today's behaviour was kept. With the switch on there is one writer per surface.
+
 | Surface | Switch off | Switch on |
 |---|---|---|
 | manage channel (`ROUTER_TEXT_CHANNEL_ID`) | serversync | bot, open panel |
@@ -29,9 +31,8 @@ Search: `VOICE_UX_TARGET_CHANNEL_IDS`, `voice_lane_panel_enabled`, `owns_open_pa
 | `lfg_panel_apply` | exempt, blocked, writes nothing |
 | `RouterInterface::cleanup_legacy_panels` | exempt, only reached with the switch off |
 | `tempvoice/interface.rs` panel refresh | exempt, edits stored ids only |
-| `RouterInterface::ensure_panel` with the switch off | open, see below |
-
-Open: with the switch off, `ensure_panel()` of the bot also edits or posts in the manage channel at start. That is the state on `origin/main` today. The brief's table names serversync alone and also asks that switch off stays exactly as today; today's behaviour was kept.
+| `RouterInterface::ensure_panel` with the switch off | open, see the note above the table |
+| `VOICE_UX_TARGET_CHANNEL_IDS` in serversync and publish tests | the switch-off list of the declaration is asserted equal to it |
 
 ### Panel in the router voice chat with the switch on
 
@@ -56,7 +57,7 @@ Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, 
 | Übernehmen | `evaluate_claim` over all members, disabled in the owner view | `lane_of` | `evaluate_claim` | equal, hint added for the grey button |
 | Kick | other members present | `owned_lane_of` | `owned_lane_of` with context | equal |
 | Ban | always | `ban_context_lane` picks lane list or own list | `ban_action_lane` | equal |
-| Entbannen | owner's list not empty | same selection | `ban_action_lane` | same predicate, see open |
+| Entbannen | always | `ban_context_lane` picks lane list or own list, an empty list gets its own answer | `ban_action_lane` | fixed, was enabled by the owner's list only |
 | Gesuch posten | lane never published, owner without open search, category takes searches, forum configured | `lane_search_refusal` | `handle_post_draft` | fixed: `may_post_lane_search`, `lane_search_conflict` and `category_takes_searches` are shared |
 
 | Member | Result |
@@ -65,9 +66,7 @@ Search: every arm of `parse_lane_action` / `lane_clicks.rs`, `can_manage_lane`, 
 | old central publish button | fixed, a streamer guest no longer gets the form |
 | `LFG_ERR_OPEN_NICHT_DEIN_POST` | kept only for opening a lane for a post; publish has `LFG_ERR_PUBLISH_LANE_NUR_OWNER` |
 | `NOT_OWNER` | unchanged, true for the actions that still send it |
-| off-topic refusal | only on the lane panel path, so the old panel behaves as before with the switch off |
-
-Open: a member who is not the manager sees "Entbannen" enabled by the owner's list and then works on their own list.
+| off-topic refusal | only on the lane panel path, so the old panel behaves as before with the switch off. Checked before owner and mode are looked up, at entry and at submit, because an off-topic lane may have no mode |
 
 ## Alongside
 

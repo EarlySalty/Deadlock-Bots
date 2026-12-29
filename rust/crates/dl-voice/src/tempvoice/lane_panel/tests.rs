@@ -13,7 +13,6 @@ fn owned_lane() -> OwnedLane {
             emoji: Some(router::ROUTER_EMOJI_CASUAL),
         }),
         can_kick: true,
-        can_unban: true,
         can_publish: true,
         lfg_channel_id: Some(900),
     }
@@ -99,7 +98,6 @@ fn owned_panel_binds_grey_buttons_to_its_lane_within_limits() {
 fn buttons_that_cannot_work_are_disabled() {
     let components = lane_panel_components(&state(LanePanelView::Owned(OwnedLane {
         can_kick: false,
-        can_unban: false,
         can_publish: false,
         ..owned_lane()
     })));
@@ -108,7 +106,6 @@ fn buttons_that_cannot_work_are_disabled() {
         vec![
             lane_action_id(77, ACTION_CLAIM),
             lane_action_id(77, ACTION_KICK),
-            lane_action_id(77, ACTION_UNBAN),
             lane_action_id(77, crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID),
         ]
     );
