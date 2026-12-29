@@ -36,6 +36,8 @@ const MSG_SLM_NOT_TAKEN_OVER: &str =
 const MSG_SCAN_NOT_TAKEN_OVER: &str =
     "Streamer-Abgleich abgebrochen: Der alte Stand ist noch nicht übernommen.";
 const MSG_SLM_LINKED_UNSAVED: &str = "⚠️ Die Verknüpfung steht, aber der Stand konnte nicht gespeichert werden. Der Streamer kann beim nächsten Lauf noch einmal auftauchen.";
+const MSG_SLM_OPTED_OUT: &str =
+    "Für diese Person ist der Datenschutz-Opt-out aktiv, deshalb wurde nichts verknüpft.";
 const CARD_WRITE_ATTEMPTS: u64 = 3;
 const MSG_SLM_INVALID_BUTTON: &str = "Dieser Button ist ungültig. Es wurde nichts geändert.";
 const MSG_SLM_INVALID_PROPOSAL: &str = "Dieser Vorschlag ist ungültig. Es wurde nichts geändert.";
@@ -73,6 +75,7 @@ fn manual_guard_key(login_key: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct MatcherCompleted {
+    member_id: Option<u64>,
     channel_id: Option<u64>,
     message_id: Option<u64>,
     status: String,
@@ -523,32 +526,20 @@ impl Matcher {
         }
     }
 
-    async fn visible_members(
-        &self,
-        members: Vec<MemberLite>,
-    ) -> Result<Vec<MemberLite>, StoreError> {
-        let ids: Vec<u64> = members.iter().map(|member| member.user_id).collect();
+    async fn opted_out(&self, user_id: u64) -> Result<bool, StoreError> {
         let hidden = self
             .store
-            .hidden_members(&ids)
+            .hidden_members(&[user_id])
             .await
             .inspect_err(|err| tracing::error!(%err, "Matcher: Privacy-Stand nicht lesbar"))?;
-        Ok(members
-            .into_iter()
-            .filter(|member| !hidden.contains(&member.user_id))
-            .collect())
+        Ok(hidden.contains(&user_id))
     }
 
     async fn still_open(&self, login: &str, user_id: u64) -> Result<bool, StoreError> {
         if self.load_state().await?.is_handled(login) {
             return Ok(false);
         }
-        let hidden = self
-            .store
-            .hidden_members(&[user_id])
-            .await
-            .inspect_err(|err| tracing::error!(%err, "Matcher: Privacy-Stand nicht lesbar"))?;
-        Ok(!hidden.contains(&user_id))
+        Ok(!self.opted_out(user_id).await?)
     }
 
     pub fn scan_running(&self) -> bool {
@@ -639,20 +630,13 @@ impl Matcher {
             }
         };
 
-        let members = match self.load_state().await {
-            Ok(_) => self.visible_members(members).await,
-            Err(err) => Err(err),
-        };
-        let members = match members {
-            Ok(members) => members,
-            Err(err) => {
-                self.notifier
-                    .notify(error_embed(scan_state_message(&err)), None)
-                    .await;
-                stats.errors += 1;
-                return stats;
-            }
-        };
+        if let Err(err) = self.load_state().await {
+            self.notifier
+                .notify(error_embed(scan_state_message(&err)), None)
+                .await;
+            stats.errors += 1;
+            return stats;
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         let (exact, bucket) = Self::build_index(&members);
@@ -719,6 +703,22 @@ impl Matcher {
             if ai_available && stats.ai_calls >= self.config.max_ai_per_scan {
                 drop_entry(&mut stats);
                 break;
+            }
+
+            match self.opted_out(member.user_id).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    let card = self.post_manual_link_prompt(&login, "kein Member").await;
+                    if !apply_card(&mut stats, card, ScanOutcome::NoMatch) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    drop_entry(&mut stats);
+                    stats.errors += 1;
+                    break;
+                }
             }
 
             let (ai_score, ai_reason) = if ai_available {
@@ -956,6 +956,11 @@ impl Matcher {
     }
 
     async fn finalize_completed_card(&self, key: &str, completed: &MatcherCompleted) -> bool {
+        if let Some(member_id) = completed.member_id {
+            if !matches!(self.opted_out(member_id).await, Ok(false)) {
+                return false;
+            }
+        }
         let Some((channel_id, message_id)) = completed.channel_id.zip(completed.message_id) else {
             return false;
         };
@@ -1025,6 +1030,7 @@ impl Matcher {
         if !approve {
             let status = format!("❌ Abgelehnt von {moderator} – **{login}**");
             let completed = MatcherCompleted {
+                member_id: None,
                 channel_id,
                 message_id,
                 status,
@@ -1063,6 +1069,12 @@ impl Matcher {
             .unwrap_or_default()
             .to_string();
 
+        match self.opted_out(user_id).await {
+            Ok(false) => {}
+            Ok(true) => return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT),
+            Err(err) => return BridgeReply::ephemeral_text(state_message(&err)),
+        }
+
         match self
             .client
             .link_discord_profile_checked(&login, user_id, &display_name)
@@ -1091,6 +1103,7 @@ impl Matcher {
         let status =
             format!("✅ Bestätigt von {moderator} – **{login}** → <@{user_id}>. {role_note}");
         let completed = MatcherCompleted {
+            member_id: Some(user_id),
             channel_id,
             message_id,
             status,
@@ -1262,6 +1275,12 @@ impl Matcher {
             )
         };
 
+        match self.opted_out(user_id).await {
+            Ok(false) => {}
+            Ok(true) => return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT),
+            Err(err) => return BridgeReply::ephemeral_text(state_message(&err)),
+        }
+
         match self
             .client
             .link_discord_profile_checked(login, user_id, &display)
@@ -1290,6 +1309,7 @@ impl Matcher {
         let moderator = format!("<@{}>", interaction.user_id);
         let status = format!("Manuell verknüpft von {moderator} → <@{user_id}>. {role_note}");
         let completed = MatcherCompleted {
+            member_id: Some(user_id),
             channel_id,
             message_id,
             status,
@@ -1915,6 +1935,8 @@ mod tests {
 
     struct FlakyNotifier {
         cards_fail: std::sync::atomic::AtomicBool,
+        finalize_fails: std::sync::atomic::AtomicBool,
+        statuses: Mutex<Vec<String>>,
         embeds: Mutex<Vec<Value>>,
     }
 
@@ -1931,10 +1953,13 @@ mod tests {
             &self,
             _channel_id: u64,
             _message_id: u64,
-            _status: String,
+            status: String,
             _color: u32,
         ) -> bool {
-            true
+            self.statuses.lock().expect("lock").push(status);
+            !self
+                .finalize_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         async fn send_text(&self, _channel_id: u64, _text: String) {}
@@ -1949,6 +1974,8 @@ mod tests {
         .await;
         let notifier = Arc::new(FlakyNotifier {
             cards_fail: true.into(),
+            finalize_fails: false.into(),
+            statuses: Mutex::new(Vec::new()),
             embeds: Mutex::new(Vec::new()),
         });
         let (_store, matcher) = matcher_for_test(
@@ -2060,6 +2087,230 @@ mod tests {
         let stats = matcher.run_scan("Test").await;
         assert_eq!((stats.auto, stats.review, stats.skipped), (0, 0, 1));
         assert!(store.snapshot().pending.is_empty());
+        server.abort();
+    }
+
+    async fn mock_twitch_counting_links(
+        entries: Value,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let links = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = links.clone();
+        let app = axum::Router::new()
+            .route(
+                "/internal/twitch/v1/streamers/link-candidates",
+                axum::routing::get(move || {
+                    let entries = entries.clone();
+                    async move { axum::Json(json!({ "entries": entries })) }
+                }),
+            )
+            .route(
+                "/internal/twitch/v1/streamers/{login}/discord-profile",
+                axum::routing::post(move || {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(json!({ "ok": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), links, server)
+    }
+
+    fn member(user_id: u64, name: &str) -> MemberLite {
+        MemberLite {
+            user_id,
+            name: name.to_string(),
+            ..MemberLite::default()
+        }
+    }
+
+    fn submit_of(input: &str) -> BridgeInteraction {
+        BridgeInteraction {
+            user_id: 7,
+            author_can_manage_roles: true,
+            options: std::collections::HashMap::from([("discord_input".to_string(), json!(input))]),
+            ..BridgeInteraction::default()
+        }
+    }
+
+    fn silent_notifier() -> Arc<MockNotifier> {
+        Arc::new(MockNotifier {
+            embeds: Mutex::new(Vec::new()),
+            statuses: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_name_shared_with_an_opted_out_member_is_never_auto_linked() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for hidden_first in [true, false] {
+            let (url, links, server) =
+                mock_twitch_counting_links(json!([{ "twitch_login": "alice" }])).await;
+            let mut members = vec![member(1, "alice"), member(2, "Alice_TTV")];
+            if !hidden_first {
+                members.reverse();
+            }
+            let (store, matcher) = matcher_for_test(
+                url,
+                std::time::Duration::from_secs(2),
+                members,
+                silent_notifier(),
+            );
+            store.hidden.lock().expect("lock").insert(1);
+
+            let stats = matcher.run_scan("Test").await;
+            let state = store.snapshot();
+            assert_eq!(links.load(SeqCst), 0, "hidden_first={hidden_first}");
+            assert_eq!(stats.auto, 0, "hidden_first={hidden_first}");
+            if hidden_first {
+                assert_eq!((stats.review, stats.skipped), (0, 1));
+                assert!(state.pending.is_empty());
+                assert_eq!(state.processed["alice"]["reason"], "kein Member");
+            } else {
+                assert_eq!((stats.review, stats.skipped), (1, 0));
+                assert!(state
+                    .pending
+                    .values()
+                    .all(|record| record["discord_user_id"] == "2"));
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opted_out_member_never_reaches_the_ai_scorer() {
+        let (url, _links, server) =
+            mock_twitch_counting_links(json!([{ "twitch_login": "alice" }])).await;
+        let store = Arc::new(MemoryLinkStore::default());
+        store.hidden.lock().expect("lock").insert(1);
+        let scorer = Arc::new(CountingAi {
+            calls: Mutex::new(Vec::new()),
+        });
+        let matcher = Matcher::new(
+            test_config(),
+            TwitchApiClient::new(url, "tok", std::time::Duration::from_secs(2)),
+            Arc::new(MockGuild {
+                members: vec![member(1, "alice")],
+            }),
+            silent_notifier(),
+            scorer.clone(),
+            store,
+        );
+
+        let stats = matcher.run_scan("Test").await;
+        assert_eq!((stats.ai_calls, stats.skipped), (0, 1));
+        assert!(scorer.calls.lock().expect("lock").is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn button_and_modal_refuse_an_opted_out_member_and_change_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for check_fails in [false, true] {
+            let (url, links, server) = mock_twitch_counting_links(json!([])).await;
+            let notifier = silent_notifier();
+            let (store, matcher) = matcher_for_test(
+                url,
+                std::time::Duration::from_secs(2),
+                vec![member(1, "alice"), member(2, "alice")],
+                notifier.clone(),
+            );
+            put_pending(
+                &store,
+                "tok",
+                json!({"login": "bob", "discord_user_id": "1", "channel_id": 10, "message_id": 20}),
+            )
+            .await;
+            store.hidden.lock().expect("lock").insert(1);
+            store.fail_hidden.store(check_fails, SeqCst);
+            let expected = if check_fails {
+                MSG_SLM_STATE_UNAVAILABLE
+            } else {
+                MSG_SLM_OPTED_OUT
+            };
+
+            for _ in 0..2 {
+                let button = matcher.confirm_pending("tok", true, "<@99>").await;
+                assert_eq!(button.content.as_deref(), Some(expected));
+                for input in ["1", "alice"] {
+                    let modal = matcher
+                        .handle_manual_submit("carol", &submit_of(input))
+                        .await;
+                    assert_eq!(modal.content.as_deref(), Some(expected));
+                }
+            }
+            assert_eq!(links.load(SeqCst), 0, "check_fails={check_fails}");
+            assert!(store.snapshot().pending.contains_key("tok"));
+            assert!(store.snapshot().processed.is_empty());
+            assert!(notifier.statuses.lock().expect("lock").is_empty());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_opt_out_read_stops_the_scan_before_scorer_and_link() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (url, links, server) =
+            mock_twitch_counting_links(json!([{ "twitch_login": "alice" }])).await;
+        let (store, matcher) = matcher_for_test(
+            url,
+            std::time::Duration::from_secs(2),
+            vec![member(1, "alice")],
+            silent_notifier(),
+        );
+        store.fail_hidden.store(true, SeqCst);
+
+        let stats = matcher.run_scan("Test").await;
+        assert_eq!((stats.errors, stats.checked), (1, 0));
+        assert_eq!(links.load(SeqCst), 0);
+        assert!(store.snapshot().processed.is_empty());
+        assert!(store.snapshot().pending.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_card_retry_does_not_name_a_member_who_opted_out_meanwhile() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (url, links, server) = mock_twitch_counting_links(json!([])).await;
+        let notifier = Arc::new(FlakyNotifier {
+            cards_fail: false.into(),
+            finalize_fails: true.into(),
+            statuses: Mutex::new(Vec::new()),
+            embeds: Mutex::new(Vec::new()),
+        });
+        let (store, matcher) = matcher_for_test(
+            url,
+            std::time::Duration::from_secs(2),
+            Vec::new(),
+            notifier.clone(),
+        );
+        put_pending(
+            &store,
+            "tok",
+            json!({"login": "bob", "discord_user_id": "1", "channel_id": 10, "message_id": 20}),
+        )
+        .await;
+        matcher.confirm_pending("tok", true, "<@99>").await;
+        store.hidden.lock().expect("lock").insert(1);
+
+        let again = matcher.confirm_pending("tok", true, "<@99>").await;
+        assert!(again
+            .content
+            .expect("content")
+            .contains(MSG_CARD_UPDATE_FAILED));
+        assert_eq!(notifier.statuses.lock().expect("lock").len(), 1);
+        assert_eq!(links.load(SeqCst), 1);
         server.abort();
     }
 
@@ -2289,6 +2540,21 @@ mod tests {
         .expect("modal interaction")
     }
 
+    fn test_config() -> MatcherConfig {
+        MatcherConfig {
+            enabled: true,
+            notify_channel_id: DEFAULT_NOTIFY_CHANNEL_ID,
+            role_id: DEFAULT_STREAMER_ROLE_ID,
+            guild_id: DEFAULT_GUILD_ID,
+            auto_threshold: 90,
+            review_threshold: 70,
+            fuzzy_floor: 0.62,
+            max_ai_per_scan: 40,
+            scan_interval_hours: 6,
+            ai_provider: "minimax".to_string(),
+        }
+    }
+
     fn matcher_for_test(
         url: String,
         timeout: std::time::Duration,
@@ -2297,18 +2563,7 @@ mod tests {
     ) -> (Arc<MemoryLinkStore>, Arc<Matcher>) {
         let store = Arc::new(MemoryLinkStore::default());
         let matcher = Matcher::new(
-            MatcherConfig {
-                enabled: true,
-                notify_channel_id: DEFAULT_NOTIFY_CHANNEL_ID,
-                role_id: DEFAULT_STREAMER_ROLE_ID,
-                guild_id: DEFAULT_GUILD_ID,
-                auto_threshold: 90,
-                review_threshold: 70,
-                fuzzy_floor: 0.62,
-                max_ai_per_scan: 40,
-                scan_interval_hours: 6,
-                ai_provider: "minimax".to_string(),
-            },
+            test_config(),
             TwitchApiClient::new(url, "tok", timeout),
             Arc::new(MockGuild { members }),
             notifier,

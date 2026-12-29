@@ -357,6 +357,7 @@ pub(crate) struct MemoryLinkStore {
     pub(crate) fail_load: std::sync::atomic::AtomicBool,
     pub(crate) fail_apply: std::sync::atomic::AtomicBool,
     pub(crate) fail_set_card: std::sync::atomic::AtomicBool,
+    pub(crate) fail_hidden: std::sync::atomic::AtomicBool,
     pub(crate) not_taken_over: std::sync::atomic::AtomicBool,
 }
 
@@ -455,6 +456,7 @@ impl LinkStore for MemoryLinkStore {
 
     async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
         Self::down(&self.fail_load)?;
+        Self::down(&self.fail_hidden)?;
         let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
         Ok(user_ids
             .iter()
