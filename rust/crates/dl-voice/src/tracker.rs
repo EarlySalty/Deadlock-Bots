@@ -53,25 +53,35 @@ impl Default for TrackerConfig {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TrackerConfigError {
+    #[error("gespeicherte Konfiguration nicht lesbar: {0}")]
+    Read(#[from] dl_central_db::CentralDbError),
+    #[error("gespeicherte Konfiguration ist ungültig")]
+    Invalid,
+}
+
 impl TrackerConfig {
-    fn from_json(raw: &str, defaults: &Self) -> Self {
-        let data: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    fn from_json(raw: &str, defaults: &Self) -> Result<Self, TrackerConfigError> {
+        let data: serde_json::Map<String, Value> =
+            serde_json::from_str(raw).map_err(|_| TrackerConfigError::Invalid)?;
         let int = |key: &str, default: i64| {
-            data.get(key)
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(default)
+            let Some(value) = data.get(key) else {
+                return Ok(default);
+            };
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                .ok_or(TrackerConfigError::Invalid)
         };
-        Self {
-            min_users_for_tracking: int("min_users_for_tracking", defaults.min_users_for_tracking),
-            grace_period_duration: int("grace_period_duration", defaults.grace_period_duration),
-            session_timeout: int("session_timeout", defaults.session_timeout),
-            afk_timeout: int("afk_timeout", defaults.afk_timeout),
-            special_role_id: int("special_role_id", defaults.special_role_id as i64) as u64,
-            max_sessions_per_user: int("max_sessions_per_user", defaults.max_sessions_per_user),
-        }
+        Ok(Self {
+            min_users_for_tracking: int("min_users_for_tracking", defaults.min_users_for_tracking)?,
+            grace_period_duration: int("grace_period_duration", defaults.grace_period_duration)?,
+            session_timeout: int("session_timeout", defaults.session_timeout)?,
+            afk_timeout: int("afk_timeout", defaults.afk_timeout)?,
+            special_role_id: int("special_role_id", defaults.special_role_id as i64)? as u64,
+            max_sessions_per_user: int("max_sessions_per_user", defaults.max_sessions_per_user)?,
+        })
     }
 
     fn to_json(&self) -> String {
@@ -205,28 +215,21 @@ impl VoiceTracker {
 
     /// Konfiguration pro Guild aus kv_store (ns voice_cfg) — Default wird
     /// beim ersten Zugriff zurückgeschrieben (wie ConfigManager.get).
-    pub async fn config(&self, guild_id: u64) -> TrackerConfig {
+    pub async fn config(&self, guild_id: u64) -> Result<TrackerConfig, TrackerConfigError> {
         {
             let state = self.state.lock().await;
             if let Some(cfg) = state.config_cache.get(&guild_id) {
-                return cfg.clone();
+                return Ok(cfg.clone());
             }
         }
         let defaults = TrackerConfig::default();
         let key = guild_id.to_string();
-        let stored = match kv::get(&self.pool, KV_NAMESPACE, &key).await {
-            Ok(stored) => stored,
-            Err(err) => {
-                tracing::warn!(%err, guild_id, "VoiceTracker: Konfiguration nicht lesbar, Standardwerte ohne Speichern");
-                return defaults;
-            }
-        };
-        let cfg = match stored {
-            Some(raw) => TrackerConfig::from_json(&raw, &defaults),
+        let cfg = match kv::get(&self.pool, KV_NAMESPACE, &key).await? {
+            Some(raw) => TrackerConfig::from_json(&raw, &defaults)?,
             None => {
                 if let Err(err) = self.store_config_value(guild_id, defaults.to_json()).await {
                     tracing::warn!(%err, guild_id, "VoiceTracker: Standardkonfiguration nicht gespeichert, nächster Zugriff versucht es erneut");
-                    return defaults;
+                    return Ok(defaults);
                 }
                 defaults
             }
@@ -236,7 +239,7 @@ impl VoiceTracker {
             .await
             .config_cache
             .insert(guild_id, cfg.clone());
-        cfg
+        Ok(cfg)
     }
 
     pub async fn store_config(
@@ -284,8 +287,8 @@ impl VoiceTracker {
 
     /// Konfigurierte Grace-/Spezialrolle der Guild (für die Grace-Anzeige in
     /// `!vstats`). Geht über denselben Cache wie [`Self::config`].
-    pub async fn special_role_id(&self, guild_id: u64) -> u64 {
-        self.config(guild_id).await.special_role_id
+    pub async fn special_role_id(&self, guild_id: u64) -> Result<u64, TrackerConfigError> {
+        Ok(self.config(guild_id).await?.special_role_id)
     }
 
     async fn is_opted_out(&self, user_id: u64) -> Result<bool, sqlx::Error> {
@@ -419,7 +422,13 @@ impl VoiceTracker {
             tracing::debug!(%error, guild_id, "Voice-Fortschreibung wartet auf bestätigten Session-Abschluss");
             return;
         }
-        let cfg = self.config(guild_id).await;
+        let cfg = match self.config(guild_id).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, channel_id, "VoiceTracker: Konfiguration nicht lesbar, Kanal bleibt bis zum nächsten Abgleich unverändert");
+                return;
+            }
+        };
         let states = self
             .snapshot
             .channel_states(guild_id, channel_id, cfg.special_role_id)
@@ -1657,7 +1666,7 @@ mod tests {
     #[tokio::test]
     async fn config_default_wird_persistiert_und_gelesen() {
         let (_dir, tracker, _snapshot) = setup().await;
-        let cfg = tracker.config(1).await;
+        let cfg = tracker.config(1).await.expect("config");
         assert_eq!(cfg, TrackerConfig::default());
         let raw = dl_central_db::kv::get(&tracker.pool, KV_NAMESPACE, "1")
             .await
@@ -1675,7 +1684,7 @@ mod tests {
         .await
         .expect("set");
         let fresh = VoiceTracker::new(tracker.pool.clone(), tracker.snapshot.clone());
-        let cfg = fresh.config(1).await;
+        let cfg = fresh.config(1).await.expect("config");
         assert_eq!(cfg.min_users_for_tracking, 3);
         assert_eq!(cfg.grace_period_duration, 180); // Default bleibt
     }

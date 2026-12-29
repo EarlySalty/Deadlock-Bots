@@ -688,14 +688,6 @@ pub trait StatusPort: Send + Sync {
     async fn channel_status(&self, channel_id: u64) -> Option<String>;
     async fn move_member(&self, guild_id: u64, user_id: u64, channel_id: u64)
         -> Result<(), String>;
-    async fn resolved_base_name(
-        &self,
-        _guild_id: u64,
-        _channel_id: u64,
-        _fallback_base: &str,
-    ) -> Option<String> {
-        None
-    }
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String>;
 }
 

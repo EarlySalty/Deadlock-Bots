@@ -14,7 +14,10 @@ use chrono::{NaiveDateTime, Utc};
 use dl_discord::{ChannelEvent, Dispatcher, GatewayEvent, VoiceEvent};
 
 use super::logic;
-use super::store::{DefaultPresetRecord, LaneRecord, TempVoiceStore};
+use super::store::{
+    DefaultPresetRecord, LaneRecord, LurkerRow, TempVoiceStore, PARKED_LURKER_CHANNEL,
+};
+use crate::db::VoiceDbResult;
 use crate::voice_pair_guard::VoicePairOperationLock;
 
 mod reconcile;
@@ -89,6 +92,20 @@ async fn wait_for_cache_ready(
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LurkerEnd {
+    role: bool,
+    nick: bool,
+    seat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupError {
+    Gone,
+    Forbidden(String),
+    Failed(String),
 }
 
 /// Discord-Seite der Engine (Cache-Reads + REST-Aktionen).
@@ -221,6 +238,27 @@ pub trait LanePort: Send + Sync {
         reason: &str,
     ) -> Result<(), String>;
     async fn member_nick(&self, guild_id: u64, user_id: u64) -> Option<String>;
+    async fn restore_member_nick(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        nick: Option<&str>,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.set_nick(guild_id, user_id, nick, reason)
+            .await
+            .map_err(CleanupError::Failed)
+    }
+    async fn lower_user_limit(
+        &self,
+        channel_id: u64,
+        limit: i64,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.set_user_limit(channel_id, limit, reason)
+            .await
+            .map_err(CleanupError::Failed)
+    }
     async fn channel_user_limit(&self, guild_id: u64, channel_id: u64) -> Option<i64>;
     /// Alle Guild-Rollen (id, name) — für den Min-Rang-Rollen-Scan.
     async fn guild_role_names(&self, guild_id: u64) -> Vec<(u64, String)>;
@@ -410,6 +448,7 @@ pub struct TempVoiceEngine {
     voice_pair_operations: Arc<VoicePairOperationLock>,
     /// Serialisiert Panel-Moderation mit Owner-Wechseln derselben Engine.
     pub(super) moderation_operations: tokio::sync::Mutex<()>,
+    lurker_operations: tokio::sync::Mutex<()>,
     state: tokio::sync::Mutex<EngineState>,
     new_lanes: std::sync::OnceLock<NewLaneSender>,
 }
@@ -460,6 +499,7 @@ impl TempVoiceEngine {
             voice_tracker: tokio::sync::RwLock::new(None),
             voice_pair_operations,
             moderation_operations: tokio::sync::Mutex::new(()),
+            lurker_operations: tokio::sync::Mutex::new(()),
             state: tokio::sync::Mutex::new(EngineState::default()),
             new_lanes: std::sync::OnceLock::new(),
         })
@@ -2082,6 +2122,7 @@ impl TempVoiceEngine {
         channel_id: u64,
         user_id: u64,
     ) -> (bool, String) {
+        let _lurker = self.lurker_operations.lock().await;
         let display = self
             .port
             .member_display_name(guild_id, user_id)
@@ -2089,23 +2130,35 @@ impl TempVoiceEngine {
             .unwrap_or_else(|| format!("User {user_id}"));
         let limit = self.port.channel_user_limit(guild_id, channel_id).await;
 
-        let lurking = match self.store.get_lurker(channel_id, user_id).await {
-            Ok(lurking) => lurking,
+        let rows = match self.store.guild_lurkers(guild_id).await {
+            Ok(rows) => rows,
             Err(err) => {
                 tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar");
                 return (false, LURKER_UNREADABLE_REPLY.to_string());
             }
         };
-        if let Some(original_nick) = lurking {
-            return self
-                .end_lurker(guild_id, channel_id, user_id, &display, original_nick)
-                .await;
+        let own: Vec<&LurkerRow> = rows.iter().filter(|row| row.user_id == user_id).collect();
+        let ending = own
+            .iter()
+            .find(|row| row.channel_id == channel_id)
+            .or_else(|| {
+                own.iter()
+                    .find(|row| row.channel_id == PARKED_LURKER_CHANNEL)
+            });
+        if let Some(row) = ending {
+            return self.end_lurker(guild_id, row, &display).await;
         }
         let Some(limit) = limit else {
             return (false, LURKER_ADD_FAILED_REPLY.to_string());
         };
 
-        let original_nick = self.port.member_nick(guild_id, user_id).await;
+        let current_nick = self.port.member_nick(guild_id, user_id).await;
+        let original_nick = match own.first() {
+            Some(leftover) if current_nick.as_deref() == Some(LURKER_NICK) => {
+                leftover.original_nick.clone()
+            }
+            _ => current_nick,
+        };
         if let Err(err) = self
             .port
             .add_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Make Lurker")
@@ -2116,7 +2169,7 @@ impl TempVoiceEngine {
         }
         if let Err(err) = self
             .store
-            .add_lurker(guild_id, channel_id, user_id, original_nick)
+            .add_lurker(guild_id, channel_id, user_id, original_nick.clone())
             .await
         {
             tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gespeichert");
@@ -2130,12 +2183,17 @@ impl TempVoiceEngine {
                 .await
             {
                 tracing::warn!(%err, channel_id, user_id, "TempVoice: Zusatzplatz für Lurker nicht gesetzt");
-                if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
-                    tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht gelöscht");
-                }
-                self.undo_lurker_role(guild_id, channel_id, user_id).await;
+                self.abort_lurker(guild_id, channel_id, user_id, original_nick)
+                    .await;
                 return (false, LURKER_ADD_FAILED_REPLY.to_string());
             }
+        }
+        if let Err(err) = self
+            .store
+            .remove_lurker(PARKED_LURKER_CHANNEL, user_id)
+            .await
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: alter Lurker-Rest nicht gelöscht");
         }
         let mut reply = format!("{display} ist jetzt Lurker.");
         if let Err(err) = self
@@ -2154,6 +2212,32 @@ impl TempVoiceEngine {
         (true, reply)
     }
 
+    async fn abort_lurker(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+        original_nick: Option<String>,
+    ) {
+        match self.store.park_lurker(channel_id, user_id).await {
+            Ok(_) => {
+                let parked = LurkerRow {
+                    channel_id: PARKED_LURKER_CHANNEL,
+                    user_id,
+                    original_nick,
+                };
+                self.finish_lurker(guild_id, &parked, true).await;
+            }
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht umgestellt");
+                if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
+                    tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht gelöscht");
+                }
+                self.undo_lurker_role(guild_id, channel_id, user_id).await;
+            }
+        }
+    }
+
     async fn undo_lurker_role(&self, guild_id: u64, channel_id: u64, user_id: u64) {
         if let Err(err) = self
             .port
@@ -2169,135 +2253,210 @@ impl TempVoiceEngine {
         }
     }
 
-    async fn end_lurker(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-        user_id: u64,
-        display: &str,
-        original_nick: Option<String>,
-    ) -> (bool, String) {
-        let failed = || (false, LURKER_END_FAILED_REPLY.to_string());
-        if self
-            .port
-            .channel_user_limit(guild_id, channel_id)
-            .await
-            .is_none()
-        {
-            return failed();
-        }
-        if let Err(err) = self
-            .port
-            .remove_role(
-                guild_id,
-                user_id,
-                LURKER_ROLE_ID,
-                "TempVoice: Remove Lurker",
-            )
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht entfernt");
-            return failed();
-        }
-        if let Err(err) = self
-            .release_lurker_seat(guild_id, channel_id, user_id, original_nick.clone())
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Ende fehlgeschlagen");
-            return failed();
+    async fn end_lurker(&self, guild_id: u64, row: &LurkerRow, display: &str) -> (bool, String) {
+        let end = self.finish_lurker(guild_id, row, false).await;
+        if !end.role || !end.seat {
+            return (false, LURKER_END_FAILED_REPLY.to_string());
         }
         let mut reply = format!("{display} ist kein Lurker mehr.");
-        if let Err(err) = self
-            .port
-            .set_nick(
-                guild_id,
-                user_id,
-                original_nick.as_deref(),
-                "TempVoice: Restore Nick",
-            )
-            .await
+        if !end.nick
+            && self
+                .port
+                .member_nick(guild_id, row.user_id)
+                .await
+                .as_deref()
+                == Some(LURKER_NICK)
         {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Nickname nach Lurker nicht zurückgesetzt");
-            if self.port.member_nick(guild_id, user_id).await.as_deref() == Some(LURKER_NICK) {
-                reply = format!("{reply} {LURKER_NICK_NOT_RESTORED}");
-            }
+            reply = format!("{reply} {LURKER_NICK_NOT_RESTORED}");
         }
         (true, reply)
     }
 
-    async fn release_lurker_seat(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-        user_id: u64,
-        original_nick: Option<String>,
-    ) -> Result<(), String> {
-        let removed = self
-            .store
-            .remove_lurker(channel_id, user_id)
-            .await
-            .map_err(|err| err.to_string())?;
-        if !removed {
-            return Ok(());
-        }
-        let Some(limit) = self.port.channel_user_limit(guild_id, channel_id).await else {
-            return Ok(());
+    async fn finish_lurker(&self, guild_id: u64, row: &LurkerRow, retry: bool) -> LurkerEnd {
+        let (channel_id, user_id) = (row.channel_id, row.user_id);
+        let end = match self.lurks_elsewhere(guild_id, row).await {
+            Ok(elsewhere) => LurkerEnd {
+                role: elsewhere || self.drop_lurker_role(guild_id, user_id).await,
+                nick: elsewhere || self.restore_lurker_nick(guild_id, row, retry).await,
+                seat: false,
+            },
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: weitere Lurker-Einträge nicht lesbar");
+                LurkerEnd::default()
+            }
         };
-        if limit <= 0 {
-            return Ok(());
-        }
-        let lowered = self
-            .port
-            .set_user_limit(channel_id, limit - 1, "TempVoice: Lurker removed")
-            .await;
-        if lowered.is_err() {
+        let end = LurkerEnd {
+            seat: channel_id == PARKED_LURKER_CHANNEL
+                || self.release_lurker_seat(guild_id, row).await,
+            ..end
+        };
+        if end.role && end.nick && end.seat {
             if let Err(err) = self
                 .store
-                .add_lurker(guild_id, channel_id, user_id, original_nick)
+                .remove_lurker(PARKED_LURKER_CHANNEL, user_id)
                 .await
             {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: erledigter Lurker-Eintrag nicht gelöscht");
+            }
+        }
+        end
+    }
+
+    async fn lurks_elsewhere(&self, guild_id: u64, row: &LurkerRow) -> VoiceDbResult<bool> {
+        for other in self.store.guild_lurkers(guild_id).await? {
+            if other.user_id == row.user_id
+                && other.channel_id != row.channel_id
+                && self.is_active_lurker(guild_id, &other).await
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn is_active_lurker(&self, guild_id: u64, row: &LurkerRow) -> bool {
+        row.channel_id != PARKED_LURKER_CHANNEL
+            && self.port.member_voice_channel(guild_id, row.user_id).await == Some(row.channel_id)
+    }
+
+    async fn drop_lurker_role(&self, guild_id: u64, user_id: u64) -> bool {
+        let removal = self.port.remove_role(
+            guild_id,
+            user_id,
+            LURKER_ROLE_ID,
+            "TempVoice: Remove Lurker",
+        );
+        match tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, removal).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(%err, user_id, "TempVoice: Lurker-Rolle nicht entfernt");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    user_id,
+                    "TempVoice: Lurker-Rolle entfernen hat Zeitlimit erreicht"
+                );
+                false
+            }
+        }
+    }
+
+    async fn restore_lurker_nick(&self, guild_id: u64, row: &LurkerRow, retry: bool) -> bool {
+        let user_id = row.user_id;
+        let cached = self.port.member_display_name(guild_id, user_id).await;
+        if retry
+            && cached.is_some()
+            && self.port.member_nick(guild_id, user_id).await.as_deref() != Some(LURKER_NICK)
+        {
+            return true;
+        }
+        let restore = self.port.restore_member_nick(
+            guild_id,
+            user_id,
+            row.original_nick.as_deref(),
+            "TempVoice: Restore Nick",
+        );
+        match tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, restore).await {
+            Ok(Ok(()) | Err(CleanupError::Gone)) => true,
+            Ok(Err(CleanupError::Forbidden(err))) => {
+                tracing::warn!(%err, user_id, "TempVoice: Nickname nach Lurker nicht änderbar");
+                self.port.member_nick(guild_id, user_id).await.as_deref() != Some(LURKER_NICK)
+            }
+            Ok(Err(CleanupError::Failed(err))) => {
+                tracing::warn!(%err, user_id, "TempVoice: Nickname nach Lurker nicht zurückgesetzt");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    user_id,
+                    "TempVoice: Nickname zurücksetzen hat Zeitlimit erreicht"
+                );
+                false
+            }
+        }
+    }
+
+    async fn release_lurker_seat(&self, guild_id: u64, row: &LurkerRow) -> bool {
+        let (channel_id, user_id) = (row.channel_id, row.user_id);
+        match self.store.park_lurker(channel_id, user_id).await {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Platz nicht zur Freigabe vorgemerkt");
+                return false;
+            }
+        }
+        if self.lower_lurker_seat(guild_id, channel_id).await {
+            return true;
+        }
+        match self
+            .store
+            .add_lurker(guild_id, channel_id, user_id, row.original_nick.clone())
+            .await
+        {
+            Ok(()) => {
+                if let Err(err) = self
+                    .store
+                    .remove_lurker(PARKED_LURKER_CHANNEL, user_id)
+                    .await
+                {
+                    tracing::warn!(%err, channel_id, user_id, "TempVoice: vorgemerkter Lurker-Eintrag nicht gelöscht");
+                }
+            }
+            Err(err) => {
                 tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht wiederhergestellt");
             }
         }
-        lowered
+        false
+    }
+
+    async fn lower_lurker_seat(&self, guild_id: u64, channel_id: u64) -> bool {
+        let Some(limit) = self.port.channel_user_limit(guild_id, channel_id).await else {
+            let snapshot = self.port.guild_voice_snapshot(guild_id);
+            return matches!(
+                tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, snapshot).await,
+                Ok(Some(snapshot)) if !snapshot.channels.contains_key(&channel_id)
+            );
+        };
+        if limit <= 0 {
+            return true;
+        }
+        let lower = self
+            .port
+            .lower_user_limit(channel_id, limit - 1, "TempVoice: Lurker removed");
+        match tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, lower).await {
+            Ok(Ok(()) | Err(CleanupError::Gone)) => true,
+            Ok(Err(CleanupError::Forbidden(err) | CleanupError::Failed(err))) => {
+                tracing::warn!(%err, channel_id, "TempVoice: Lurker-Platz nicht freigegeben");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    channel_id,
+                    "TempVoice: Lurker-Platz freigeben hat Zeitlimit erreicht"
+                );
+                false
+            }
+        }
     }
 
     async fn cleanup_lurker_on_leave(&self, guild_id: u64, channel_id: u64, user_id: u64) {
+        let _lurker = self.lurker_operations.lock().await;
         let original_nick = match self.store.get_lurker(channel_id, user_id).await {
             Ok(Some(original_nick)) => original_nick,
             Ok(None) => return,
             Err(err) => {
-                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar, Lurker bleibt bestehen");
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar, nächster Abgleich holt nach");
                 return;
             }
         };
-        if let Err(err) = self
-            .port
-            .remove_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Lurker left")
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht entfernt, Lurker bleibt bestehen");
-            return;
-        }
-        if let Err(err) = self
-            .release_lurker_seat(guild_id, channel_id, user_id, original_nick.clone())
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Ende nicht abgeschlossen, Lurker bleibt bestehen");
-            return;
-        }
-        if let Err(err) = self
-            .port
-            .set_nick(
-                guild_id,
-                user_id,
-                original_nick.as_deref(),
-                "TempVoice: Lurker left",
-            )
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Nickname nach Lurker nicht zurückgesetzt");
-        }
+        let row = LurkerRow {
+            channel_id,
+            user_id,
+            original_nick,
+        };
+        self.finish_lurker(guild_id, &row, false).await;
     }
 
     async fn cleanup_tag_block_on_leave(&self, channel_id: u64, user_id: u64) {
@@ -2948,6 +3107,7 @@ pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::ta
             tokio::select! {
                 _ = interval.tick() => {
                     purge_engine.reconcile_lanes().await;
+                    purge_engine.retry_lurker_cleanups().await;
                     if !super::RANK_GATE_ENABLED {
                         purge_engine.lift_rank_gates(&mut lifted_rank_gates).await;
                     }
@@ -3041,6 +3201,11 @@ mod tests {
         guild_roles: StdMutex<Vec<(u64, String)>>,
         disconnects: StdMutex<Vec<u64>>,
         next_channel_id: StdMutex<u64>,
+        fail_role_remove: AtomicBool,
+        removed_roles: StdMutex<Vec<u64>>,
+        nicks: StdMutex<Vec<Option<String>>>,
+        current_nick: StdMutex<Option<String>>,
+        gone_channels: StdMutex<HashSet<u64>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3320,26 +3485,35 @@ mod tests {
         async fn remove_role(
             &self,
             _guild_id: u64,
-            _user_id: u64,
+            user_id: u64,
             _role_id: u64,
             _reason: &str,
         ) -> Result<(), String> {
+            if self.fail_role_remove.load(Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
+            self.removed_roles.lock().expect("lock").push(user_id);
             Ok(())
         }
         async fn set_nick(
             &self,
             _guild_id: u64,
             _user_id: u64,
-            _nick: Option<&str>,
+            nick: Option<&str>,
             _reason: &str,
         ) -> Result<(), String> {
+            self.nicks
+                .lock()
+                .expect("lock")
+                .push(nick.map(str::to_string));
             Ok(())
         }
         async fn member_nick(&self, _guild_id: u64, _user_id: u64) -> Option<String> {
-            None
+            self.current_nick.lock().expect("lock").clone()
         }
-        async fn channel_user_limit(&self, _guild_id: u64, _channel_id: u64) -> Option<i64> {
-            Some(6)
+        async fn channel_user_limit(&self, _guild_id: u64, channel_id: u64) -> Option<i64> {
+            let gone = self.gone_channels.lock().expect("lock");
+            (!gone.contains(&channel_id)).then_some(6)
         }
         async fn guild_role_names(&self, _guild_id: u64) -> Vec<(u64, String)> {
             self.guild_roles.lock().expect("lock").clone()
@@ -4513,6 +4687,110 @@ mod tests {
 
         assert!(done);
         assert_eq!(port.limits.lock().expect("lock").len(), 1);
+    }
+
+    async fn lurker_rows(engine: &Arc<TempVoiceEngine>) -> Vec<(u64, Option<String>)> {
+        engine
+            .store
+            .guild_lurkers(engine.config.guild_id_hint)
+            .await
+            .expect("lurkers")
+            .into_iter()
+            .map(|row| (row.channel_id, row.original_nick))
+            .collect()
+    }
+
+    async fn leftover_lurker(engine: &Arc<TempVoiceEngine>, port: &MockPort) {
+        engine
+            .store
+            .add_lurker(
+                engine.config.guild_id_hint,
+                5_001,
+                666,
+                Some("Anna".to_string()),
+            )
+            .await
+            .expect("lurker");
+        *port.current_nick.lock().expect("lock") = Some(LURKER_NICK.to_string());
+    }
+
+    #[tokio::test]
+    async fn failed_role_removal_still_restores_nick_and_releases_seat_once() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.fail_role_remove.store(true, Ordering::SeqCst);
+
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+
+        assert_eq!(
+            *port.nicks.lock().expect("lock"),
+            vec![Some("Anna".to_string())]
+        );
+        assert_eq!(*port.limits.lock().expect("lock"), vec![(5_001, 5)]);
+        assert_eq!(
+            lurker_rows(&engine).await,
+            vec![(PARKED_LURKER_CHANNEL, Some("Anna".to_string()))]
+        );
+
+        port.fail_role_remove.store(false, Ordering::SeqCst);
+        *port.current_nick.lock().expect("lock") = Some("Anna".to_string());
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(*port.removed_roles.lock().expect("lock"), vec![666]);
+        assert_eq!(port.limits.lock().expect("lock").len(), 1);
+        assert_eq!(port.nicks.lock().expect("lock").len(), 1);
+        assert!(lurker_rows(&engine).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tick_finishes_a_leftover_lurker_of_a_deleted_lane() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.gone_channels.lock().expect("lock").insert(5_001);
+
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(*port.removed_roles.lock().expect("lock"), vec![666]);
+        assert_eq!(
+            *port.nicks.lock().expect("lock"),
+            vec![Some("Anna".to_string())]
+        );
+        assert!(port.limits.lock().expect("lock").is_empty());
+        assert!(lurker_rows(&engine).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tick_leaves_an_active_lurker_alone() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.voice
+            .lock()
+            .expect("lock")
+            .insert((engine.config.guild_id_hint, 666), 5_001);
+
+        engine.retry_lurker_cleanups().await;
+
+        assert!(port.removed_roles.lock().expect("lock").is_empty());
+        assert!(port.nicks.lock().expect("lock").is_empty());
+        assert!(port.limits.lock().expect("lock").is_empty());
+        assert_eq!(lurker_rows(&engine).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn original_nick_survives_a_new_lurk_over_a_leftover() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_002, 100).await;
+        leftover_lurker(&engine, &port).await;
+
+        let (done, _reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_002, 666)
+            .await;
+
+        assert!(done);
+        let stored = engine.store.get_lurker(5_002, 666).await.expect("lurker");
+        assert_eq!(stored, Some(Some("Anna".to_string())));
     }
 
     const SHOW_RANK_PREF: &str =

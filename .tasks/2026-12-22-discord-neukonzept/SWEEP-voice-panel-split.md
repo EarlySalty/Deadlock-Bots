@@ -160,7 +160,7 @@ Count: 3 values, 2 fixed, 1 exempt.
 ### Behaviour changes
 
 - A lurker whose extra seat cannot be set is not made lurker.
-- A kept lurker row is retried on the member's next toggle or leave, not periodically.
+- A leftover lurker row is retried on the 60 s engine tick (`retry_lurker_cleanups`), and by the member's next toggle or leave.
 - A rank anchor kept in an empty channel and a pending rank rename are retried on the next voice event or startup.
 - `set_limit` and rename results of a mode switch reach the user. A rename that the rename queue accepted counts as done.
 - A rank rename skipped by the 60 s cooldown is kept and applied on a later voice event (before, it was lost). While the last attempt failed, `!rrang` answers that the channel is only partly updated.
@@ -171,7 +171,7 @@ Count: 3 values, 2 fixed, 1 exempt.
 - The footer „Gespeichert. Sitzt du gerade in deiner Lane, läuft sie ab sofort so.“ also shows after saves that never touch the current lane (same on `origin/main`).
 - Lurker plus or minus one combined with a mode switch that resets the limit (same on `origin/main`).
 - The 404 mapping has no unit test of its own.
-- If the seat raise fails and deleting the new lurker row fails too, the row stays and the next lurker end lowers a seat that was never raised. The same holds if lowering fails and restoring the row fails.
+- If the seat raise fails, the row is parked without lowering. Only if parking and deleting the new row both fail, a later cleanup lowers a seat that was never raised. If lowering fails and restoring the lane row fails too, role and nickname are finished and the extra seat stays until the lane is deleted or its limit is set again.
 
 ## Integrator twin sweep before gate round 3 (2026-12-29)
 
@@ -198,3 +198,64 @@ Class 2 (cleanup blocked by a gone target): 4 functions, no further member found
 ### Success-shaped returns
 
 Pattern over the branch diff: `Ok(_) =>`, `Ok(None)`, `=> true`, `return true`, `.is_ok()`. 32 hits. The earlier patterns only looked for swallowed errors, so a helper that answers success for "nothing happened" was invisible to them. One member was open, `smart_route` (`router.rs`), fixed with a test. All other callers of the lane creation helpers already handle `Ok(None)` separately (`interface.rs` as untouched, `router.rs` recovery and auto move as skipped).
+
+## Round 3 rebuild (2026-12-29)
+
+Gate round 3 found one more twin of two classes. Both mechanisms were rebuilt instead of guarded.
+
+### Class 1: a failed read becomes a default and reaches a write, a cache or a Discord change
+
+Pattern over the changed `.rs` files (test modules mostly left out): `unwrap_or(`, `unwrap_or_default`, `unwrap_or_else`, `.ok()`, `Err(_)`, `if let Ok`, `let Ok(`, `_ =>`, `map_or`, `is_ok()`/`is_err()`, plus functions returning `bool`, `Option`, `Vec` or a struct that swallow an error. 413 line hits in 29 files, 23 more in `stats.rs`.
+
+| Member | Verdict |
+|---|---|
+| `tracker.rs` `config` | fixed: returns `Result`; defaults only when the key is absent; stored non-object or non-integer field is an error; nothing cached on failure |
+| callers: `vtest`, `voice_status`, `voice_config` in `stats.rs` | fixed: abort with `VOICE_ADMIN_CONFIG_UNREADABLE_TEXT`, no write, no cache |
+| callers: `update_channel`, `special_role_id`, `vstats` | fixed: channel skipped with a warning; `vstats` says the special role is unreadable |
+| `status.rs` `party_rows_for_steam_ids`, `party_rows_for_party_ids` | fixed: return `Result`; `effective_player_count` passes it on, the caller warns and renames nothing |
+| `stats.rs` totals, top, rank, Twitch link reads | fixed: the command says it cannot load the value, instead of showing zero or "not linked" |
+| `engine.rs` lurker reads (`guild_lurkers`, `get_lurker`) | fixed: retry sentence or next tick, nothing changed |
+| in-memory state and config defaults (rules for staging, owner, claim timing, lane mode and owner) | exempt: no IO that can fail |
+| gateway cache reads (roles, channel name and category, display name) | exempt: a cache miss, unchanged from main |
+| `member_role_ids_or_fetch` in `interface.rs` min rank check | exempt: an empty list refuses, nothing stored |
+| `load_user_preset_draft` | exempt: a read error returns `None` and the caller answers that the preset is unreadable; invalid JSON starts a new draft |
+| `lane_search_refusal`, `publish_blocked`, lobby fill and recovery candidates, `user_owns_tempvoice_lane` | exempt: the failure value refuses the action |
+| `ensure_default_mode_if_missing`, preset restore and apply functions, reconcile loops, lane panel record, `refresh_*` | exempt: keep the current state and return |
+| `tracker.rs` grace expiry and stale cleanup `config_cache.unwrap_or_default` | exempt: sessions exist only after `config` succeeded once |
+| `tags.rs` expiry cleanup | exempt: an empty list deletes nothing |
+| parsing and formatting of values already read | exempt: no read |
+
+### Class 2: a cleanup step blocks the others, or a row "stays for a retry" that nobody runs
+
+Pattern: every early `return` or `?` between independent cleanup steps, every path that keeps a row for later.
+
+| Member | Code that retries |
+|---|---|
+| lurker end by button (`end_lurker`), leave (`cleanup_lurker_on_leave`), failed start (`abort_lurker`) | all use `finish_lurker`: role, nickname and seat are tried independently; the row is deleted only when all three are done or moot; `retry_lurker_cleanups` on the 60 s tick |
+| seat release | at most once: `park_lurker` moves the row to channel 0 in one transaction before lowering |
+| leftover of a lurker who joined the same lane again | `is_active_lurker` keeps the tick away |
+| original nickname across a new lurk | taken from the leftover row when the current nickname is "Lurker" |
+| rank anchor of an empty channel, pending rank rename | next voice event or startup (`rank.rs`), rank gates also `lift_rank_gates` on the tick |
+| lane panel record not confirmed | `LanePanelService` post and startup restore |
+
+### New German texts
+
+- „❌ Die Voice-Einstellungen sind gerade nicht lesbar, deshalb passiert nichts. Bitte versuch es gleich nochmal.“
+- „❌ Die Voice-Statistiken sind gerade nicht abrufbar. Bitte versuch es gleich nochmal.“
+- „Deine Platzierung ist gerade nicht abrufbar“
+- „Gerade nicht abrufbar“ (special role in `!vstats`)
+
+### Own choices
+
+- Channel 0 marks a row whose seat is released, so no migration is needed.
+- A forbidden nickname restore counts as done when the nickname is not "Lurker".
+- On a tick retry a cached nickname other than "Lurker" counts as done.
+- A stored voice config with a wrong type now counts as unreadable: tracking skips, admin commands refuse and cannot repair it. The one stored row was checked and parses.
+- A lurker button press with a released but unfinished row finishes that first; the next press starts a new lurk.
+- `!vstats`, `!vleaderboard` and `!punkte` answer "nicht abrufbar" on a database error.
+
+### Known limits
+
+- A limit edit that fails after Discord applied it can lower the seat a second time.
+- A failed button end with a failed seat release while the member stays in the lane is retried by another press or after they leave.
+- If deleting a released row fails and the member lurks again, the older original nickname can win.

@@ -1,0 +1,63 @@
+HIGH (Code): 1 | MEDIUM (Code): 1 | Gefiltert/Hinweise: 7
+[claude-opus-5-6] BLOCK: No high or medium defect found in this area; only three low notes remain (an unused crate dependency, error handling in a method without a caller, and a cache lock held across DB reads while tags are being loaded).; The new lurker leave cleanup aborts on one failed Discord or DB call before it resto
+LOW: rust/crates/dl-voice/src/tempvoice/engine.rs:1965 | Code-Kommentar | return true; // wie Original ohne TagService-Cog
+1. rust/crates/dl-voice/src/tracker.rs:221 | BLOCKING | When the KV read fails, config() returns TrackerConfig::default() as if it were the stored configuration. The admin command path in stats.rs:368 changes one field of that value, and stats.rs:395 writes the whole object back through store_config, which also caches it. | An admin runs the voice config command, for example with min_users 3, while the configuration is not cached (after a restart or after earlier failed reads) and the read hits a short database error. If the following write succeeds, the stored grace duration, grace role, session timeout and session limit of the guild are replaced by defaults. The admin still gets the success text. This is the failed-read-becomes-default pattern the fix commits set out to close, in a file they changed.
+2. rust/crates/dl-voice/src/tempvoice/engine.rs:2274-2288 | BLOCKING | medium | cleanup_lurker_on_leave returns as soon as remove_role or release_lurker_seat fails, so set_nick (2289-2297) never runs; when remove_role fails, the extra seat is not lowered either. The row is kept 'for a retry', but only toggle_lurker and this function read it, both keyed by the same channel and user. reconcile.rs does not touch the table, and once the temporary lane is deleted neither can reach the row again. The merge base attempted role, nickname and limit independently. | Who: a member who is a lurker in a temporary lane. When: they leave and one Discord or DB call fails, for example a 5xx on the role removal or on the user limit edit. What: they keep the nickname "Lurker" across the server, and after a failed role removal also the lurker role, without any message. If they were the last member, the lane is deleted right afterwards (engine.rs:1005-1007) and the bot has no path left to restore them. If they become a lurker elsewhere later, member_nick (engine.rs:2108) stores "Lurker" as the original nickname. Before this change a failed limit edit still restored the nickname.
+3. rust/crates/dl-voice/Cargo.toml:17 | LOW | The change adds dl-core as a dependency of dl-voice, but no Rust file in the dl-voice crate references dl_core. | Nobody meets a wrong outcome; it only adds an unused edge to the build graph and to Cargo.lock. (weight low: optional, never blocks the merge; the fixer may leave it)
+4. rust/crates/dl-voice/src/glue.rs:1866 | LOW | The new error handling and the log text 'Name bleibt unverändert' sit in StatusGlue::resolved_base_name, which no code calls, neither at HEAD nor at the merge base. | No user is affected because the method never runs; the fix here protects nothing. (weight low: optional, never blocks the merge; the fixer may leave it)
+5. rust/crates/dl-community/src/tags.rs:124 | LOW | rehydrate holds the cache mutex across two DB queries, and is_loaded waits for the same mutex. While load_until_ready retries against a database that hangs instead of failing fast, the tags interaction waits for the lock before it can answer that tags are unreadable. | This needs a hanging database during the first tag load after a bot start. I did not check whether the interaction dispatcher defers replies, so whether a user would see a failed interaction is undecided; a run against a stalled database would settle it. (weight low: optional, never blocks the merge; the fixer may leave it)
+6. rust/crates/dl-voice/src/tempvoice/lane_panel/service.rs:305-309 | LOW | The marker for a posted but unsaved lane panel exists only in memory. | If Discord accepts the panel, every attempt to save its row fails and the bot restarts before a later save succeeds, a member clicking Mein Kanal gets a second panel in the same lane. Both panels still work, because clicks are bound to the lane and not to the message. (weight low: optional, never blocks the merge; the fixer may leave it)
+HOOK-BACKLOG: rust/crates/dl-voice/src/nudge.rs:133 | twin outside this branch, logged for a repo review, not blocking
+HOOK-BACKLOG: rust/crates/dl-voice/src/stats.rs:368 | twin outside this branch, logged for a repo review, not blocking
+GATE: Der Gate-Manager gibt eine weitere Runde frei (Manager-Runde 1 von 1). Einen frischen Fixer mit seiner Begruendung beauftragen, der den genannten Teil neu baut statt ihn zu flicken, dann das Gate erneut starten.
+Begruendung des Gate-Managers:
+Decision: one manager round permitted, for a rebuild of two parts. This is the only one; if it blocks again, the branch is split.
+
+What I could check: the findings and the ledger (rounds 2 and 3). The diff is about 600 KB and I could only read its first lines, so the instruction below rests on the reviewer's findings, not on my own reading of the code.
+
+Reasoning
+
+The rounds converge: round 2 had 10 findings with 9 blocking, round 3 has 2 blocking. Both are real, not noise, and neither needs a product decision. Both sit in code whose design was patched instead of changed:
+
+- `cleanup_lurker_on_leave` (`rust/crates/dl-voice/src/tempvoice/engine.rs:2274-2297`) blocked in round 2 for returning early on a failed `remove_role`, and blocks again in round 3 for the same early-return shape. The patch added "keep the row for a retry", but nothing ever performs that retry.
+- `config()` in `rust/crates/dl-voice/src/tracker.rs:221` still has a signature that cannot express "read failed", so the read-modify-write in `stats.rs:368-395` writes defaults over the stored configuration.
+
+Instruction for the fresh fixer
+
+Rebuild these two parts; do not add another guard on top of them.
+
+1. Lurker cleanup on leave.
+   - Make the three steps independent, as they were at the merge base: role removal, seat release or limit lowering, and nickname restore are each attempted regardless of the others' result. Collect the failures and log them.
+   - Treat permanent errors, such as the member no longer being in the guild, as completed for that step.
+   - Delete the lurker row only when every step succeeded or is permanently moot.
+   - Give a kept row a real retry path that does not depend on the lane: the reconcile pass (`reconcile.rs`) reads leftover lurker rows, including rows whose channel no longer exists, and finishes role and nickname restore.
+   - Stop `member_nick` (`engine.rs:2108`) from storing "Lurker" as the original nickname while a leftover row for that user exists; use the original from that row.
+   - Apply the same independent-step shape to the end-lurking branch of `toggle_lurker`.
+
+2. Tracker configuration.
+   - `config()` returns a `Result`; a failed KV read is an error, never `TrackerConfig::default()`. Defaults apply only when the key is proven absent.
+   - The admin command path in `stats.rs` aborts on a read error with a German error message, and neither writes nor caches.
+   - Read-only callers decide explicitly what a failed read means for them and never persist or cache the fallback.
+   - Sweep the class before handing over: every read in the changed files of this branch whose failure becomes a default or an empty value and can then reach a write or a cache. Rounds 2 and 3 show the reviewer finds one more twin of this class each time. That includes `party_rows_for_steam_ids` and `party_rows_for_party_ids` in `status.rs:576`.
+
+3. Cheap fixes in the same pass, no further round needed for them.
+   - Remove the unused `dl-core` dependency in `rust/crates/dl-voice/Cargo.toml:17`.
+   - Remove the uncalled `StatusGlue::resolved_base_name` (`glue.rs:1866`).
+   - Correct the three doc lines so they match the code after the rebuild: `SWEEP-voice-panel-split.md:163`, `REPORT-voice-panel.md:379` and `REPORT-voice-panel.md:633`.
+
+What stays as it is
+
+These are low, off the lane-panel path, and go to the repo-review backlog instead of this branch:
+
+- `tags.rs:124`: the cache mutex held across DB reads in `rehydrate`.
+- `tags.rs:141`: the reload race in the same function.
+- `lane_panel/service.rs:305-309`: the in-memory-only marker for a posted but unsaved panel.
+
+If the round blocks again
+
+No more patching. The split is:
+
+- The lane panel feature (`dl-voice/src/tempvoice/lane_panel*`, its config switch, the onboarding builder) goes as its own branch.
+- The error-handling sweep over `engine.rs` lurker and mode paths, `tracker.rs`, `stats.rs`, `status.rs`, `router.rs` and `dl-community/src/tags.rs` becomes a separate task with its own branch.
+Alle BLOCKING-Funde (Gewicht high und medium) selbst an der Ursache beheben und die betroffenen Tests erneut ausführen. LOW-Zeilen sind optional und sperren nie: beheben, wenn es billig und sicher ist, sonst stehen lassen; eine LOW-Zeile, deren Text sagt, warum der Hook sie herabgestuft hat, nennt diesen Grund selbst. Jeder BLOCKING-Fund steht für eine Fehlerklasse: die ganze Klasse in den Dateien dieses Branches beheben, alle Zwillinge und alle Aufrufer derselben Stelle dort, nicht nur die genannte Zeile. Keine Dateien außerhalb des Branches anfassen, um Zwillinge zu jagen: was der Hook ins Backlog schreibt, steht als HOOK-BACKLOG im Urteil und ist für ein späteres Repo-Review notiert. Ein Zwilling außerhalb ohne HOOK-BACKLOG-Zeile blockiert (Pfad kein normaler Dateiname im Repo, geänderte Dateien nicht lesbar oder Backlog nicht geschrieben) und wird wie ein normaler Fund behoben. Ein Zwilling in einem anderen Repository ist kein Fund dieses Branches und wird hier nicht behoben; eine Notiz, die ihn nur erwähnt, ist selbst kein Zwilling. Zusammengehörige Funde in einer Fix-Runde lösen, keine weiteren Worker starten. Fixes als neue Commits ergänzen, nicht zwischen den Runden amendieren. Die nächste Runde prüft den vom Fix geänderten Code und dessen Aufrufer und meldet dort neue Funde, deshalb muss jeder Fix seine Invarianten und Eingabeklassen selbst einhalten. Nutzerseiten, Routen, Anmeldung und Seitenaufbau prüft jede Runde für die ganze Änderung neu, auch live im Browser: jeder Fix an einer Seite wird vor der nächsten Runde bei 390 und 1280 px und in jedem Sitzungszustand und Formularzustand, den er berührt, selbst angesehen (Skill `rolle-sicht-pruefer`, `claude-config/tools/sichtpruefung/produkt.mjs`). Erfahrung aus den bisherigen Runden: Je größer der Fix, desto öfter bringt er neue Fehler mit (unter 50 Zeilen in jeder fünften Runde, ab 1000 Zeilen in jeder zweiten). Darum vor dem Fix den Zweck der Änderung und die Geschichte der Stelle lesen (`git log -L`), aufschreiben, was danach weiter funktionieren muss (Aufrufer, gespeicherte Daten, Grenzwerte, Fehlerwege), nur die Ursache beheben, nichts nebenbei umbauen und jeden Punkt dieser Liste am fertigen Fix prüfen. Ein offener Defekt bleibt gesperrt; ein fehlendes Urteil ist keine Freigabe. Vor dem Fix den Skill `gate-learning` laden: Ursache je Befund einordnen, neue Eingabekanten eines Fixes testen und je Befund eine Ledger-Zeile schreiben.
+exit 1

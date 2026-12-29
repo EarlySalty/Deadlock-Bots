@@ -376,7 +376,7 @@ Commits `6d1f433d8`, `baf38521b`, `5302af075`. 522 tests passed, 0 failed, 2 ign
 | `interface.rs` rank preference, tag filter, rank gate, global panel record | retry sentence, no write, no second panel |
 | `router.rs` `user_pref`, `default_preset`, `ensure_default_mode_if_missing`, `user_owns_tempvoice_lane`, `router_dm_done` | retry sentence or in-memory fallback, nothing saved |
 | `lfg_panel.rs` `panel_message_id`, preset draft, open lane, join | retry sentence, nothing posted or saved |
-| `rank.rs` `is_enabled`, `load_anchors`; `tracker.rs` `config` | no rename, no write of defaults |
+| `rank.rs` `is_enabled`, `load_anchors`; `tracker.rs` `config` | no rename; `config` returns the read error, nothing is written or cached, admin voice commands refuse |
 | `store.rs` `get_lurker`, `lane_tag_filter` | returns the error; the swallowing wrapper is removed |
 
 Low findings from round 4: duplicate emoji constant removed; router and staging channels now answer "Für diesen Kanal gibt es kein Panel."; off-topic state follows the current Discord category. `lfg_panel.rs` old button left as ordered.
@@ -399,7 +399,7 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 - `rank.rs` `subrank_from_db`: a failed read counts as subrank 3 in a rank channel anchor (unchanged from main).
 - Fixed by the integrator afterwards: `TagService::rehydrate` returns the read error and keeps its cache; `load_until_ready` retries every 5 s and the tag filter only starts once the tags are loaded, so an unread tag table never blocks or releases a member.
 - Fixed by the integrator afterwards: `tv_rank_pref_sel` and `set_user_pref` answer with the save-failed sentence; a failed tag-deny write is forgotten, so the next run tries again (test `failed_tag_deny_is_tried_again_by_the_next_run`).
-- After a failed startup rehydrate, panels say "not in a lane" until a join restores it; the lurker role stays if the leave cleanup cannot read.
+- After a failed startup rehydrate, panels say "not in a lane" until a join restores it; if the leave cleanup cannot read the lurker row, the 60 s engine tick finishes it later.
 - The brief covers only failed reads. The user's message of 2026-12-22 11:23 UTC carries an image that was not forwarded (`26781.webp`); it concerns the server design, not this part.
 
 ### Every remaining pattern hit
@@ -630,8 +630,8 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `tracker/reconcile.rs` | `reconcile_keepalive` | 114 | exempt | session statistics and logging |
 | `tracker.rs` | `from_json` | 58, 63, 65 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `config` | 227 | fixed | a failed KV read no longer stores or caches the defaults |
-| `tracker.rs` | `is_opted_out` | 289, 302, 303, 304 | exempt | privacy: a failed read counts as "not opted out", unchanged from main; the session write checks again under the privacy lock |
-| `tracker.rs` | `opted_out_among` | 310, 321, 324 | exempt | privacy: falls back to is_opted_out per user; the session write checks again under the privacy lock |
+| `tracker.rs` | `is_opted_out` | 289, 302, 303, 304 | fixed | returns the read error; `opted_out_among` treats it as opted out, `handle_event` warns and leaves the decision to `update_channel` |
+| `tracker.rs` | `opted_out_among` | 310, 321, 324 | fixed | falls back to `is_opted_out` per user, a failed read counts as opted out; the session write checks again under the privacy lock |
 | `tracker.rs` | `visible_co_players` | 382, 388 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `update_channel` | 486, 512, 547 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `finalize` | 587, 597 | exempt | session statistics and feedback reads: a failed read skips the feedback prompt or leaves the co-player list empty |

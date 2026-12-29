@@ -17,6 +17,7 @@ use serenity::all::{
 };
 use serenity::builder::{CreateActionRow, CreateButton, EditMessage, EditThread};
 
+use crate::tempvoice::engine::CleanupError;
 use crate::tempvoice::LanePort;
 use crate::tracker::{VoiceMemberState, VoiceSnapshot};
 use crate::voice_pair_guard::{
@@ -51,6 +52,18 @@ fn gone_is_done(err: serenity::Error) -> Result<(), String> {
             Ok(())
         }
         err => Err(err.to_string()),
+    }
+}
+
+fn cleanup_error(err: serenity::Error) -> CleanupError {
+    let status = match &err {
+        serenity::Error::Http(http) => http.status_code().map(|status| status.as_u16()),
+        _ => None,
+    };
+    match status {
+        Some(404) => CleanupError::Gone,
+        Some(403) => CleanupError::Forbidden(err.to_string()),
+        _ => CleanupError::Failed(err.to_string()),
     }
 }
 
@@ -1340,6 +1353,44 @@ impl LanePort for CacheSnapshot {
             .map_err(|e| e.to_string())
     }
 
+    async fn restore_member_nick(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        nick: Option<&str>,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.adapter
+            .http
+            .edit_member(
+                GuildId::new(guild_id),
+                UserId::new(user_id),
+                &json!({ "nick": nick }),
+                Some(reason),
+            )
+            .await
+            .map(|_| ())
+            .map_err(cleanup_error)
+    }
+
+    async fn lower_user_limit(
+        &self,
+        channel_id: u64,
+        limit: i64,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.adapter
+            .http
+            .edit_channel(
+                ChannelId::new(channel_id),
+                &json!({ "user_limit": limit }),
+                Some(reason),
+            )
+            .await
+            .map(|_| ())
+            .map_err(cleanup_error)
+    }
+
     async fn member_nick(&self, guild_id: u64, user_id: u64) -> Option<String> {
         self.adapter
             .cache()
@@ -1861,26 +1912,6 @@ impl crate::status::StatusPort for StatusGlue {
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
-    }
-
-    async fn resolved_base_name(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-        fallback_base: &str,
-    ) -> Option<String> {
-        let Some(engine) = &self.tempvoice else {
-            return None;
-        };
-        match engine.status_base_name(guild_id, channel_id).await {
-            Ok(base) => base
-                .filter(|base| !base.trim().is_empty())
-                .or_else(|| Some(fallback_base.to_string())),
-            Err(err) => {
-                tracing::warn!(%err, channel_id, "Voice-Status: Rang nicht lesbar, Name bleibt unverändert");
-                None
-            }
-        }
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
