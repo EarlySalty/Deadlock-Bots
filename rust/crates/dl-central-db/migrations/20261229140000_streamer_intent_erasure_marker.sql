@@ -28,5 +28,5 @@ DROP TRIGGER IF EXISTS streamer_intent_erasure_marker ON bot.streamer_link_inten
 CREATE TRIGGER streamer_intent_erasure_marker
     AFTER DELETE ON bot.streamer_link_intents
     FOR EACH ROW
-    WHEN (OLD.status = 'pending' AND isfinite(OLD.expires_at))
+    WHEN (OLD.status IN ('pending', 'expired') AND isfinite(OLD.expires_at))
     EXECUTE FUNCTION bot.mark_deleted_streamer_intent();
