@@ -52,3 +52,9 @@
 
 - Verbatim: „Coaching, der Kreis mit den Logo sieht hässlich aus“. The round logo thumbnail leaves every coaching card; the banner stays.
 - server-faq: only the static question list goes. The „Frage stellen“ panel (private chat with the bot, message `1498461455916339210`) stays; the bot restores it at start and the owner did not mention it.
+
+### Owner, 2026-12-29: look of the embeds
+
+- Verbatim: „Lass das grüne nehmen speiche beide bzw alle Looks. Und lass noch mal weiter le generieren“. The green look `geist` is chosen and replaces the open A/B question; every look is kept in `looks/`; more looks get generated (`ubahn`, `laden`, `abend`: own choice of motifs).
+- On the red look: „wieder unser Logo hässlich eingearbeitet wieder der doppelte Kreis“ and „die roten fetten Bilder wir der Stift und die Krone sind halt zu fett wenn man die so klein lässt gehen die fit“. Rule for every look: no painted ring behind the logo, symbols only small inside buttons. The owner wants to see the red look again without the ring.
+- Nothing goes live before the owner has seen the finished green set.
