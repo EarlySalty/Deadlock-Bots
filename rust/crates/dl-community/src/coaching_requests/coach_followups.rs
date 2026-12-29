@@ -147,7 +147,15 @@ impl CoachingRequests {
             .await
         {
             Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => Ok(Attempt::Permanent),
-            Ok(_) => {
+            Ok(DmOutcome::Uncertain) => {
+                tracing::warn!(
+                    session_id = %due.session_id,
+                    coach_id = due.coach_id,
+                    "Takeaway-Erinnerung: Zustellung unklar, wird nicht wiederholt"
+                );
+                Ok(Attempt::Permanent)
+            }
+            Ok(DmOutcome::Sent | DmOutcome::Closed) => {
                 self.confirm_takeaway_reminder(&due.session_id, now).await?;
                 Ok(Attempt::Done)
             }
@@ -317,25 +325,32 @@ impl CoachingRequests {
                 user_id,
                 "Coach-Begrüßung nicht zugestellt: DMs des Coaches sind geschlossen"
             ),
+            Ok(DmOutcome::Uncertain) => tracing::warn!(
+                user_id,
+                "Coach-Begrüßung: Zustellung unklar, wird nicht wiederholt"
+            ),
             _ => {}
         }
         let update = match outcome {
-            Ok(DmOutcome::Sent) => {
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'dm' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
-            }
-            Ok(DmOutcome::OptedOut) => {
-                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
-            }
-            Ok(DmOutcome::Closed | DmOutcome::Suppressed) | Err(_) => {
-                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2"
-            }
+            Ok(DmOutcome::Sent) => Some(
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'dm' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+            ),
+            Ok(DmOutcome::OptedOut) => Some(
+                "UPDATE coaching.coach_onboarding SET welcome_channel = 'opted_out' WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+            ),
+            Ok(DmOutcome::Uncertain) => None,
+            Ok(DmOutcome::Closed | DmOutcome::Suppressed) | Err(_) => Some(
+                "UPDATE coaching.coach_onboarding SET welcome_sent_at = NULL, welcome_channel = NULL WHERE coach_discord_id = $1 AND welcome_sent_at = $2",
+            ),
         };
-        sqlx::query(update)
-            .bind(user_id.to_string())
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        if let Some(update) = update {
+            sqlx::query(update)
+                .bind(user_id.to_string())
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+        }
         outcome.map(|_| ())
     }
 
@@ -487,7 +502,17 @@ impl CoachingRequests {
                 self.record_onboarding_reminder_failure(user_id, now, true)
                     .await
             }
-            Ok(_) => self.confirm_onboarding_reminder(user_id, now).await,
+            Ok(DmOutcome::Uncertain) => {
+                tracing::warn!(
+                    user_id,
+                    "Onboarding-Erinnerung: Zustellung unklar, wird nicht wiederholt"
+                );
+                self.record_onboarding_reminder_failure(user_id, now, true)
+                    .await
+            }
+            Ok(DmOutcome::Sent | DmOutcome::Closed) => {
+                self.confirm_onboarding_reminder(user_id, now).await
+            }
             Err(err) => {
                 self.record_onboarding_reminder_failure(user_id, now, false)
                     .await?;

@@ -449,6 +449,14 @@ impl CoachingRequests {
         };
         match self.send_coach_duty_dm(coach_id, body).await {
             Ok(DmOutcome::Sent) => Ok(Offer::Delivered),
+            Ok(DmOutcome::Uncertain) => {
+                tracing::warn!(
+                    request_id,
+                    coach_id,
+                    "Coaching-Zuweisung: Zustellung unklar, Frist läuft ohne Neuversuch"
+                );
+                Ok(Offer::Delivered)
+            }
             Ok(DmOutcome::Closed) => {
                 suggestion_log::mark_mention(&self.pool, request_id, coach_id, kind, cycle)
                     .await
