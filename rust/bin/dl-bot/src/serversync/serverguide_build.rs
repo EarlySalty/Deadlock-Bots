@@ -3,10 +3,10 @@ use serde_json::Value;
 
 use super::onboarding_build::new_member_can_view;
 use super::{
-    everyone_can_view_and_send, faq_publish, welcome_publish, ServerGuideAction,
-    ServerGuideBuildOutput, ServerGuideConfig, ServerGuideResourceChannel,
-    ServerGuideWelcomeMessage, DEADLOCK_RANG_CHANNEL_ID, MITSPIELER_SUCHE_CHANNEL_ID,
-    RULES_CHANNEL_ID, SERVER_GUIDE_ACTION_TYPE_CHAT, SERVER_GUIDE_ACTION_TYPE_VIEW,
+    everyone_can_view_and_send, welcome_publish, ServerGuideAction, ServerGuideBuildOutput,
+    ServerGuideConfig, ServerGuideResourceChannel, ServerGuideWelcomeMessage,
+    DEADLOCK_RANG_CHANNEL_ID, MITSPIELER_SUCHE_CHANNEL_ID, RULES_CHANNEL_ID,
+    SERVER_GUIDE_ACTION_TYPE_CHAT, SERVER_GUIDE_ACTION_TYPE_VIEW,
 };
 
 const STEPS: [(&str, u64); 3] = [
@@ -18,7 +18,7 @@ const STEPS: [(&str, u64); 3] = [
 const PAGES: [(&str, u64); 3] = [
     ("willkommen", welcome_publish::WELCOME_CHANNEL_ID),
     ("regelwerk", RULES_CHANNEL_ID),
-    ("server-faq", faq_publish::FAQ_CHANNEL_ID),
+    ("server-faq", dl_community::faq::PANEL_CHANNEL_ID),
 ];
 
 pub(super) fn build_server_guide_config(

@@ -1,6 +1,5 @@
 #![allow(clippy::result_large_err)]
 
-pub(crate) mod faq_publish;
 mod onboarding_build;
 pub(crate) mod publish_check;
 pub(crate) mod rang_guide_publish;
@@ -42,7 +41,6 @@ use sqlx::{PgPool, Row};
 
 use crate::master;
 pub use dl_voice::lfg_panel::LfgPanelApplyOutput;
-pub use faq_publish::FaqPublishOutput;
 pub use rang_guide_publish::RangGuidePublishOutput;
 pub use support_publish::SupportPublishOutput;
 pub use voice_ux_publish::VoiceUxPublishOutput as RouterApplyOutput;
@@ -874,7 +872,6 @@ pub trait ServerSyncOps: Send + Sync {
         confirm: bool,
     ) -> ServerSyncResult<regelwerk_publish::RegelwerkPublishOutput>;
     async fn support_apply(&self, confirm: bool) -> ServerSyncResult<SupportPublishOutput>;
-    async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput>;
     async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput>;
     async fn welcome_apply(&self, confirm: bool) -> ServerSyncResult<WelcomePublishOutput>;
     async fn rang_guide_apply(&self, confirm: bool) -> ServerSyncResult<RangGuidePublishOutput>;
@@ -2630,22 +2627,6 @@ impl ServerSyncService {
         .await
     }
 
-    async fn fetch_faq_v2_message_ids(&self, bot_user_id: u64) -> ServerSyncResult<OwnMessageScan> {
-        self.scan_own_v2_messages(
-            faq_publish::FAQ_CHANNEL_ID,
-            |message_id, author_id, message| {
-                let candidate = faq_publish::FaqV2Message {
-                    message_id,
-                    author_id,
-                    flags: message.flags,
-                    components: message.components.clone(),
-                };
-                faq_publish::is_faq_v2_message(&candidate, bot_user_id)
-            },
-        )
-        .await
-    }
-
     async fn fetch_regelwerk_legacy_cleanup_candidate(
         &self,
         bot_user_id: u64,
@@ -4097,107 +4078,6 @@ impl ServerSyncOps for ServerSyncService {
         Ok(output)
     }
 
-    async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput> {
-        let _apply_guard = self.panel_apply_lock.lock().await;
-        let stored_message_ids = self
-            .load_static_v2_message_ids(faq_publish::FAQ_MESSAGE_ID_PREFIX)
-            .await?;
-        let stored_payload_format = self
-            .load_serversync_kv(faq_publish::FAQ_PAYLOAD_FORMAT_KEY)
-            .await?;
-        let stored_payload_hash = self
-            .load_serversync_kv(faq_publish::FAQ_PAYLOAD_HASH_KEY)
-            .await?;
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
-        let scan = self.fetch_faq_v2_message_ids(bot_user_id).await?;
-        let mut scan_warnings = Vec::new();
-        settle_scan_truncation(
-            "FAQ",
-            scan.truncated,
-            stored_message_ids.is_empty(),
-            &mut scan_warnings,
-        )?;
-        let plan = plan_panel_message("FAQ", &stored_message_ids, &scan.message_ids)?;
-        let target_ids: Vec<u64> = plan.target.into_iter().collect();
-        let mut output = faq_publish::build_faq_publish_output(
-            &self.rang_guide_repo_root,
-            &target_ids,
-            stored_payload_format.as_deref(),
-            stored_payload_hash.as_deref(),
-            !confirm,
-        )
-        .map_err(ServerSyncError::bad_request)?;
-        let payloads: Vec<&[Value]> = output
-            .messages
-            .iter()
-            .map(|message| message.payload.components.as_slice())
-            .collect();
-        self.check_panel_publishable(&payloads).await?;
-        output.warnings.extend(scan_warnings);
-        output.warnings.extend(panel_message_warnings(
-            "FAQ",
-            &stored_message_ids,
-            &scan.message_ids,
-            &plan,
-        ));
-        output.stored_message_ids = stored_message_ids.clone();
-        output.surplus_message_ids = plan.surplus.clone();
-        let adopted_from_history = plan
-            .target
-            .is_some_and(|id| !stored_message_ids.contains(&id));
-        let stored_visible = plan.target.is_some_and(|id| scan.message_ids.contains(&id));
-        if adopted_from_history && !confirm {
-            for message in &mut output.messages {
-                message.action = "planned_adopted_edit".to_string();
-            }
-        }
-        if !stored_visible {
-            for message in &mut output.messages {
-                downgrade_planned_noop(&mut message.action);
-            }
-        }
-
-        if !confirm {
-            return Ok(output);
-        }
-        for warning in &output.warnings {
-            tracing::warn!(%warning, "FAQ-Publish-Warnung");
-        }
-
-        let payload_hash = output.payload_hash.clone();
-        let state = [
-            (
-                faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-                faq_publish::FAQ_PAYLOAD_FORMAT,
-            ),
-            (faq_publish::FAQ_PAYLOAD_HASH_KEY, payload_hash.as_str()),
-        ];
-        let unchanged = !adopted_from_history
-            && stored_visible
-            && faq_publish::faq_payload_is_unchanged(&output);
-        let written = self
-            .write_panel_message(
-                StaticV2Target {
-                    label: "FAQ",
-                    channel_id: faq_publish::FAQ_CHANNEL_ID,
-                    edit_action: Some(static_v2_edit_action(adopted_from_history)),
-                    stale_in_channel: false,
-                    id_prefix: faq_publish::FAQ_MESSAGE_ID_PREFIX,
-                    state: &state,
-                },
-                &stored_message_ids,
-                unchanged,
-                &mut output.messages,
-            )
-            .await?;
-        output.edited_message_ids.extend(written.edited);
-        output.posted_message_ids.extend(written.posted);
-        output.warnings.extend(written.warnings);
-
-        output.dry_run = false;
-        Ok(output)
-    }
-
     async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput> {
         self.welcome_apply(false).await
     }
@@ -5157,7 +5037,6 @@ macro_rules! upload_attachment {
 }
 
 upload_attachment!(
-    faq_publish::FaqPayloadAttachment,
     rang_guide_publish::RangGuidePayloadAttachment,
     regelwerk_publish::RegelwerkPayloadAttachment,
     support_publish::SupportPayloadAttachment,
@@ -5201,7 +5080,6 @@ macro_rules! static_v2_message {
 }
 
 static_v2_message!(
-    faq_publish::FaqMessageOutput,
     rang_guide_publish::RangGuideMessageOutput,
     regelwerk_publish::RegelwerkMessageOutput,
     support_publish::SupportMessageOutput,
@@ -5574,7 +5452,7 @@ fn apply_output(report: ApplyReport) -> ServerSyncResult<ApplyOutput> {
 fn build_regelwerk_text(model: &GuildModel) -> ServerSyncResult<String> {
     let deadlock_rang = require_channel_mention(model, DEADLOCK_RANG_CHANNEL_ID, "deadlock-rang")?;
     let support_ticket = format!("<#{SUPPORT_TICKET_CHANNEL_ID}>");
-    let server_bot_fragen = format!("<#{}>", faq_publish::FAQ_CHANNEL_ID);
+    let server_bot_fragen = format!("<#{}>", dl_community::faq::PANEL_CHANNEL_ID);
     let frag_die_community =
         require_channel_mention(model, FRAG_DIE_COMMUNITY_CHANNEL_ID, "frag-die-community")?;
 
@@ -6699,10 +6577,6 @@ pub fn register_regelwerk_components(router: &mut dl_discord::InteractionRouter)
     regelwerk_publish::register_components(router);
 }
 
-pub fn register_faq_components(router: &mut dl_discord::InteractionRouter) {
-    faq_publish::register_components(router);
-}
-
 pub fn register_welcome_components(
     router: &mut dl_discord::InteractionRouter,
     service: Arc<ServerSyncService>,
@@ -7233,7 +7107,6 @@ pub fn router(service: SharedServerSync, token: Option<String>) -> Router {
         )
         .route("/serversync/regelwerk-apply", post(http_regelwerk_apply))
         .route("/serversync/support-apply", post(http_support_apply))
-        .route("/serversync/faq-apply", post(http_faq_apply))
         .route("/serversync/welcome-preview", post(http_welcome_preview))
         .route("/serversync/welcome-apply", post(http_welcome_apply))
         .route("/serversync/rang-guide-apply", post(http_rang_guide_apply))
@@ -7518,29 +7391,6 @@ async fn http_support_apply(
         }
     };
     match state.service.support_apply(body.confirm).await {
-        Ok(output) => json_ok(json!(output)),
-        Err(error) => json_error(error),
-    }
-}
-
-async fn http_faq_apply(
-    State(state): State<HttpState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(error) = authorize(&state, &peer, &headers) {
-        return json_error(error);
-    }
-    let body = if body.is_empty() {
-        ConfirmRequest::default()
-    } else {
-        match parse_json_body(body) {
-            Ok(body) => body,
-            Err(error) => return json_error(error),
-        }
-    };
-    match state.service.faq_apply(body.confirm).await {
         Ok(output) => json_ok(json!(output)),
         Err(error) => json_error(error),
     }
@@ -7934,7 +7784,6 @@ mod tests {
         regelwerk_calls: Mutex<Vec<ConfirmCall>>,
         regelwerk_apply_calls: Mutex<Vec<ConfirmCall>>,
         support_apply_calls: Mutex<Vec<ConfirmCall>>,
-        faq_apply_calls: Mutex<Vec<ConfirmCall>>,
         welcome_apply_calls: Mutex<Vec<WelcomeApplyCall>>,
         rang_guide_apply_calls: Mutex<Vec<ConfirmCall>>,
         router_apply_calls: Mutex<Vec<RouterApplyCall>>,
@@ -8177,14 +8026,6 @@ mod tests {
                 .expect("support apply calls")
                 .push(confirm);
             Ok(mock_support_output(!confirm))
-        }
-
-        async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput> {
-            self.faq_apply_calls
-                .lock()
-                .expect("faq apply calls")
-                .push(confirm);
-            Ok(mock_faq_output(!confirm))
         }
 
         async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput> {
@@ -8725,29 +8566,6 @@ thanks = "Danke fürs Mittragen"
         std::fs::write(banner_path, b"support-banner").expect("write banner");
     }
 
-    fn write_test_faq_repo(repo_root: &std::path::Path) {
-        let texts_path = repo_root.join(faq_publish::FAQ_TEXTS_FILE);
-        std::fs::create_dir_all(texts_path.parent().expect("texts parent"))
-            .expect("mkdir texts parent");
-        std::fs::write(
-            texts_path,
-            r#"
-[texts]
-title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
-body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
-"#,
-        )
-        .expect("write texts");
-        let banner_path = repo_root.join(format!(
-            "{}/{}",
-            faq_publish::FAQ_BANNER_DIR,
-            faq_publish::FAQ_HERO_FILENAME
-        ));
-        std::fs::create_dir_all(banner_path.parent().expect("banner parent"))
-            .expect("mkdir banner parent");
-        std::fs::write(banner_path, b"faq-banner").expect("write banner");
-    }
-
     fn write_test_voice_ux_repo(repo_root: &std::path::Path, bytes: &[u8]) {
         for filename in [
             voice_ux_publish::VOICE_UX_GUIDE_BANNER_FILENAME,
@@ -8967,86 +8785,6 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
             }
         }
         output
-    }
-
-    fn mock_faq_output(dry_run: bool) -> FaqPublishOutput {
-        let payload = faq_publish::FaqMessagePayload {
-            flags: faq_publish::FAQ_COMPONENTS_V2_FLAG,
-            allowed_mentions: faq_publish::FaqAllowedMentions { parse: Vec::new() },
-            components: vec![json!({
-                "type": 17,
-                "id": faq_publish::FAQ_COMPONENT_ID_MAIN_CONTAINER,
-                "accent_color": faq_publish::FAQ_ACCENT_GOLD,
-                "components": [
-                    {
-                        "type": 12,
-                        "id": faq_publish::FAQ_COMPONENT_ID_HERO_MEDIA,
-                        "items": [{"media": {"url": "attachment://faq-hero.png"}}],
-                    },
-                    {
-                        "type": 10,
-                        "content": format!(
-                            "{}\n{}",
-                            faq_publish::FAQ_MAIN_TITLE,
-                            faq_publish::FAQ_MAIN_BODY
-                        ),
-                    },
-                    {
-                        "type": 1,
-                        "id": faq_publish::FAQ_COMPONENT_ID_ACTION_ROW,
-                        "components": [{
-                            "type": 3,
-                            "id": faq_publish::FAQ_COMPONENT_ID_SELECT,
-                            "custom_id": faq_publish::FAQ_SELECT_CUSTOM_ID,
-                            "placeholder": faq_publish::FAQ_SELECT_PLACEHOLDER,
-                            "min_values": 1,
-                            "max_values": 1,
-                            "options": faq_publish::FAQ_DEFAULT_ENTRIES.iter().map(|entry| json!({
-                                "label": entry.label,
-                                "value": entry.value,
-                            })).collect::<Vec<_>>(),
-                        }],
-                    },
-                ],
-            })],
-            attachments: vec![faq_publish::FaqPayloadAttachment {
-                id: 0,
-                filename: faq_publish::FAQ_HERO_FILENAME.to_string(),
-                bytes: Vec::new(),
-            }],
-        };
-        FaqPublishOutput {
-            guild_id: GUILD_ID,
-            channel_id: faq_publish::FAQ_CHANNEL_ID,
-            channel_name: faq_publish::FAQ_CHANNEL_NAME.to_string(),
-            dry_run,
-            payload_format: faq_publish::FAQ_PAYLOAD_FORMAT.to_string(),
-            stored_payload_format: Some(faq_publish::FAQ_PAYLOAD_FORMAT.to_string()),
-            payload_hash: "faq-hash".to_string(),
-            stored_payload_hash: Some("faq-hash".to_string()),
-            warnings: Vec::new(),
-            messages: vec![faq_publish::FaqMessageOutput {
-                message_index: 0,
-                message_key: "faq".to_string(),
-                action: if dry_run { "planned_edit" } else { "no_op" }.to_string(),
-                stored_message_id: Some(8501),
-                message_id: Some(8501),
-                banner: Some(faq_publish::FaqBannerOutput {
-                    filename: faq_publish::FAQ_HERO_FILENAME.to_string(),
-                    relative_path: format!(
-                        "{}/{}",
-                        faq_publish::FAQ_BANNER_DIR,
-                        faq_publish::FAQ_HERO_FILENAME
-                    ),
-                    present: true,
-                }),
-                payload,
-            }],
-            stored_message_ids: vec![8501],
-            posted_message_ids: Vec::new(),
-            edited_message_ids: Vec::new(),
-            surplus_message_ids: Vec::new(),
-        }
     }
 
     fn mock_router_output(dry_run: bool) -> RouterApplyOutput {
@@ -9479,7 +9217,7 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
         );
         for (channel_id, name) in [
             (welcome_publish::WELCOME_CHANNEL_ID, "willkommen"),
-            (faq_publish::FAQ_CHANNEL_ID, "server-faq"),
+            (dl_community::faq::PANEL_CHANNEL_ID, "server-faq"),
             (dl_voice::router::ROUTER_VC_ID, "Sprachkanal erstellen"),
         ] {
             model
@@ -10806,11 +10544,10 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
         let _held = service.panel_apply_lock.lock().await;
         let wait = std::time::Duration::from_secs(1);
 
-        let (regelwerk_publish, regelwerk, support, faq, welcome, rang_guide, router) = tokio::join!(
+        let (regelwerk_publish, regelwerk, support, welcome, rang_guide, router) = tokio::join!(
             tokio::time::timeout(wait, service.regelwerk_publish(false)),
             tokio::time::timeout(wait, service.regelwerk_apply(false)),
             tokio::time::timeout(wait, service.support_apply(false)),
-            tokio::time::timeout(wait, service.faq_apply(false)),
             tokio::time::timeout(wait, service.welcome_apply(false)),
             tokio::time::timeout(wait, service.rang_guide_apply(false)),
             tokio::time::timeout(wait, service.router_apply(false)),
@@ -10819,7 +10556,6 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
         assert!(regelwerk_publish.is_err(), "regelwerk_publish");
         assert!(regelwerk.is_err(), "regelwerk_apply");
         assert!(support.is_err(), "support_apply");
-        assert!(faq.is_err(), "faq_apply");
         assert!(welcome.is_err(), "welcome_apply");
         assert!(rang_guide.is_err(), "rang_guide_apply");
         assert!(router.is_err(), "router_apply");
@@ -10927,65 +10663,6 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
                 .support_apply_calls
                 .lock()
                 .expect("support apply calls")
-                .as_slice(),
-            &[false, true]
-        );
-    }
-
-    #[tokio::test]
-    async fn faq_apply_http_ist_dry_run_default_und_liefert_v2_select_payload() {
-        let service = Arc::new(MockServerSync::default());
-        let app = router(service.clone(), Some("secret".to_string()));
-
-        let dry_run = app
-            .clone()
-            .oneshot(request_raw("/serversync/faq-apply", Some("secret"), ""))
-            .await
-            .expect("faq dry-run response");
-        let (status, body) = response_json(dry_run).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["messages"][0]["action"], "planned_edit");
-        assert_eq!(
-            body["result"]["payload_format"],
-            faq_publish::FAQ_PAYLOAD_FORMAT
-        );
-        assert_eq!(
-            body["result"]["messages"][0]["payload"]["flags"],
-            faq_publish::FAQ_COMPONENTS_V2_FLAG
-        );
-        assert_eq!(
-            body["result"]["messages"][0]["payload"]["allowed_mentions"]["parse"]
-                .as_array()
-                .expect("parse")
-                .len(),
-            0
-        );
-        let select = &body["result"]["messages"][0]["payload"]["components"][0]["components"][2]
-            ["components"][0];
-        assert_eq!(select["custom_id"], faq_publish::FAQ_SELECT_CUSTOM_ID);
-        assert_eq!(select["placeholder"], faq_publish::FAQ_SELECT_PLACEHOLDER);
-        assert_eq!(select["options"].as_array().expect("options").len(), 15);
-        assert_eq!(select["options"][0]["value"], "f1");
-        assert_eq!(select["options"][14]["value"], "f15");
-
-        let confirmed = app
-            .oneshot(request(
-                "/serversync/faq-apply",
-                Some("secret"),
-                json!({"confirm": true}),
-            ))
-            .await
-            .expect("faq confirm response");
-        let (status, body) = response_json(confirmed).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["dry_run"], false);
-        assert_eq!(body["result"]["messages"][0]["action"], "no_op");
-        assert_eq!(
-            service
-                .faq_apply_calls
-                .lock()
-                .expect("faq apply calls")
                 .as_slice(),
             &[false, true]
         );
@@ -12650,17 +12327,6 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
             true
         );
         static_panel_scan_edges!(
-            write_test_faq_repo,
-            faq_publish::build_faq_publish_output,
-            faq_apply,
-            faq_publish::faq_message_id_key,
-            faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-            faq_publish::FAQ_PAYLOAD_FORMAT,
-            faq_publish::FAQ_PAYLOAD_HASH_KEY,
-            faq_publish::FAQ_COMPONENTS_V2_FLAG,
-            false
-        );
-        static_panel_scan_edges!(
             write_test_rang_repo_default,
             rang_guide_publish::build_rang_guide_publish_output,
             rang_guide_apply,
@@ -12686,58 +12352,6 @@ body = "Wähl unten deine Frage aus. Die Antwort siehst nur du."
 
     fn write_test_rang_repo_default(repo_root: &std::path::Path) {
         write_test_rang_repo(repo_root, None);
-    }
-
-    #[tokio::test]
-    async fn service_faq_fremde_nachricht_bleibt_unangetastet() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let repo = tempfile::tempdir().expect("repo");
-        write_test_faq_repo(repo.path());
-        set_serversync_kv(db.pool(), &faq_publish::faq_message_id_key(0), "9501").await;
-        set_serversync_kv(db.pool(), faq_publish::FAQ_PAYLOAD_FORMAT_KEY, "1").await;
-        let fake = spawn_fake_discord(
-            42,
-            vec![fake_discord_message(
-                9501,
-                99,
-                faq_publish::FAQ_COMPONENTS_V2_FLAG,
-                Vec::new(),
-                Vec::new(),
-            )],
-            Vec::new(),
-        )
-        .await;
-        fake.state
-            .patch_overrides
-            .lock()
-            .expect("patch overrides")
-            .insert(9501, StatusCode::FORBIDDEN);
-        let service = ServerSyncService::new_for_test(
-            db.pool().clone(),
-            fake.base_url.clone(),
-            repo.path().to_path_buf(),
-        );
-
-        service
-            .faq_apply(true)
-            .await
-            .expect_err("fremde Nachricht lässt sich nicht bearbeiten");
-
-        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
-        assert!(fake
-            .state
-            .delete_calls
-            .lock()
-            .expect("delete calls")
-            .is_empty());
-        assert_eq!(
-            get_serversync_kv(db.pool(), &faq_publish::faq_message_id_key(0))
-                .await
-                .as_deref(),
-            Some("9501")
-        );
     }
 
     #[tokio::test]

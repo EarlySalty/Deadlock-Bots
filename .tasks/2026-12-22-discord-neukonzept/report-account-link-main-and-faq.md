@@ -1,0 +1,53 @@
+# Report: account-link merged with main, static FAQ panel removed
+
+Branch `discord-neukonzept/account-link`. Brief: `BRIEF-account-link-main-and-faq.md`.
+
+## Merge of origin/main (`ba9e0c4fa`, main at `3d0047339`)
+
+- Support panel: main's text-hash comparison and this branch's one-message layout (format "4") are both in.
+- Behaviour change for this branch: a deployed but unpublished banner now goes out with the next amount change, as on main. The branch rule "a new banner is never published by the funding refresh" is gone. Unpublished text still blocks the full rewrite, and then only the amount is patched and the published banner stays. The branch test now covers that second case (`service_support_unveroeffentlichter_text_haelt_das_veroeffentlichte_banner`).
+- Banner PNGs, `generate.py`, plates, serverguide and onboarding builders: main's version. `rang-guide-schritt-1..4.png` and `rang-guide-hilfe.png` are deleted and nothing references them.
+- `FAQ_ANSWER` f15/f7 and `assets/faq_texts.toml`: moot, both answers were only used by the removed panel.
+
+## FAQ panel
+
+Removed: `serversync/faq_publish.rs`, `POST /serversync/faq-apply`, the `faq:show` handler, `assets/faq_texts.toml`, `faq-hero.png` and its generator entry, the FAQ source in the MCP facts.
+
+Stays: the concierge panel with "Frage stellen" (`faq_chat:start`) and the server guide entry for `server-faq`.
+
+Stored KV rows `faq_v2_*` are no longer read by any code path.
+
+Consumers of the FAQ texts: only the removed publisher, its tests, the dash test over shipped text assets and the MCP source that read the published Discord message.
+
+### 404 on registered messages
+
+`facts_for` now skips a registered message that Discord answers with 404 and logs a warning with channel and message id. Every other error still fails the call. Test: `geloeschte_registrierte_nachricht_faellt_weg_jeder_andere_fehler_bleibt`.
+
+Other readers of stored message ids: none of them lets one 404 abort a collected result. The serversync edit, delete and cleanup paths and `pinned_message` handle 404 themselves. `pin_voice_ux_message_best_effort`, changelog `fetch_message`, the reaction fetch and the bridge review finalisation return an error for that single action only.
+
+## German texts
+
+No German text had to be changed. The remaining mentions of `server-faq` ("Fragen über Server, Bots und Concierge", the concierge room tour) already fit the button. Removed: the whole FAQ panel text with its 15 answers.
+
+Added a test instead: the rules signpost names the invite lounge (`wegweiser_nennt_die_invite_lounge`).
+
+## Checks
+
+All through `cargo-slot` on the build machines, database tests through `test-db-run deadlock_test`.
+
+| Check | Result |
+|---|---|
+| `test -p dl-bot` | 618 passed, 0 failed, 11 ignored |
+| `test -p dl-voice` | 517 passed, 0 failed, 2 ignored |
+| `test -p dl-community --features testing -- --include-ignored` | 770 passed (+1 in a second target), 0 failed |
+| `clippy -p dl-bot -p dl-community -p dl-voice --all-targets` | exit 0; 4 dead-code warnings in `dl-community` test code, all in lines already on main |
+| `cargo fmt --all -- --check`, `git diff --check` | clean |
+
+One `dl-bot` test from main, `every_route_gives_the_general_notice_when_no_answer_arrives`, failed once in the first run (route `brain_private`, 2 requests instead of 1 against the hanging server, 500 ms budget) and passed on the rerun and on the merge-only run before. This branch does not touch that path. It looks timing-sensitive under load and was not changed here.
+
+## Open points
+
+- After the deploy, the integrator deletes Discord message `1523251449411403786` (server-faq).
+- The 15 written answers no longer exist as bot-readable text. Whether the concierge answers all of them from its other knowledge was not checked.
+- Nothing was run against Discord: no deploy, no apply call, no Discord write.
+- `docs/onboarding-redesign/2026-07-05-server-faq-v2-texte.md` and `WORKFLOW.md` still describe the old panel as history and were left as they are.

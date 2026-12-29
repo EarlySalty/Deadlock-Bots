@@ -31,7 +31,6 @@ BANNERS = {
     "divider-lane-verwalten": ("geist", "SPRACHKANAL", "VERWALTEN"),
     "divider-mitspieler-finden": ("bar", "MITSPIELER", "FINDEN"),
     "divider-coaching": ("laden", "DEADLOCK", "COACHING"),
-    "faq-hero": ("ubahn", "SERVER", "FAQ"),
 }
 
 

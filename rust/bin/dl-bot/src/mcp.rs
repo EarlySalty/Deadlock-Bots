@@ -565,6 +565,26 @@ fn tool_definitions() -> Value {
 
 // ───────────────────────────── Discord-REST-Kern ─────────────────────────────
 
+#[derive(Debug)]
+struct DiscordStatusError {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for DiscordStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DiscordStatusError {}
+
+fn is_discord_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DiscordStatusError>()
+        .is_some_and(|failure| failure.status == reqwest::StatusCode::NOT_FOUND)
+}
+
 async fn discord_call(
     st: &McpState,
     method: &str,
@@ -624,10 +644,11 @@ async fn discord_call(
         }
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!(
+            let message = format!(
                 "Discord {status}: {} ({method} {path})",
                 truncate_str(&text, 600)
             );
+            return Err(DiscordStatusError { status, message }.into());
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);

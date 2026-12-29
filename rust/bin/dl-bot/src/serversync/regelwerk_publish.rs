@@ -825,6 +825,12 @@ mod tests {
     }
 
     #[test]
+    fn wegweiser_nennt_die_invite_lounge() {
+        let lounge = format!("<#{}>", dl_community::invite_lounge::CHECK_IN_CHANNEL_ID);
+        assert!(REGELWERK_SECTION_WEGWEISER.contains(&lounge));
+    }
+
+    #[test]
     fn regelwerk_texts_temp_toml_mergt_fehlende_felder_auf_compile_defaults() {
         let temp = tempfile::tempdir().expect("tempdir");
         write_regelwerk_texts_file(
