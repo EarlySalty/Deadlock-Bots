@@ -1678,6 +1678,20 @@ impl TempVoiceEngine {
         *self.tags.write().await = Some(tags);
     }
 
+    pub async fn recheck_tag_filters(&self) {
+        let lanes = match self.store.all_lanes().await {
+            Ok(lanes) => lanes,
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: Lanes nicht lesbar, Tag-Filter greift erst beim nächsten Beitritt");
+                return;
+            }
+        };
+        for lane in lanes {
+            self.apply_tag_filter(lane.guild_id, lane.channel_id, None, true)
+                .await;
+        }
+    }
+
     pub async fn set_adaptive(&self, adaptive: Arc<crate::adaptive::AdaptiveLanes>) {
         *self.adaptive.write().await = Some(adaptive);
     }
@@ -2010,13 +2024,13 @@ impl TempVoiceEngine {
         Ok(())
     }
 
-    pub async fn rank_gate_active(&self, channel_id: u64) -> bool {
-        crate::rank::RankStore {
+    pub async fn rank_gate_active(&self, channel_id: u64) -> crate::db::VoiceDbResult<bool> {
+        let anchors = crate::rank::RankStore {
             pool: self.store.pool.clone(),
         }
         .load_anchors()
-        .await
-        .contains_key(&channel_id)
+        .await?;
+        Ok(anchors.contains_key(&channel_id))
     }
 
     pub async fn apply_rank_gate(
@@ -2066,7 +2080,8 @@ impl TempVoiceEngine {
                 score_max,
             },
         )
-        .await;
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2091,7 +2106,8 @@ impl TempVoiceEngine {
             pool: self.store.pool.clone(),
         }
         .delete_anchor(channel_id)
-        .await;
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -3287,7 +3303,7 @@ mod tests {
             .apply_rank_gate(1, lane_id, 100, "archon", 3, 9)
             .await
             .expect("gate on");
-        assert!(engine.rank_gate_active(lane_id).await);
+        assert!(engine.rank_gate_active(lane_id).await.expect("gate"));
 
         let batches = port.role_overwrite_batches.lock().expect("lock").clone();
         assert_eq!(batches.len(), 1);
@@ -3298,7 +3314,7 @@ mod tests {
         assert!(port.disconnects.lock().expect("lock").is_empty());
 
         engine.clear_rank_gate(1, lane_id).await.expect("gate off");
-        assert!(!engine.rank_gate_active(lane_id).await);
+        assert!(!engine.rank_gate_active(lane_id).await.expect("gate"));
 
         let batches = port.role_overwrite_batches.lock().expect("lock").clone();
         assert_eq!(batches.len(), 2);

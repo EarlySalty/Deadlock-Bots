@@ -53,25 +53,35 @@ impl Default for TrackerConfig {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum TrackerConfigError {
+    #[error("gespeicherte Konfiguration nicht lesbar: {0}")]
+    Read(#[from] dl_central_db::CentralDbError),
+    #[error("gespeicherte Konfiguration ist ungültig")]
+    Invalid,
+}
+
 impl TrackerConfig {
-    fn from_json(raw: &str, defaults: &Self) -> Self {
-        let data: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    fn from_json(raw: &str, defaults: &Self) -> Result<Self, TrackerConfigError> {
+        let data: serde_json::Map<String, Value> =
+            serde_json::from_str(raw).map_err(|_| TrackerConfigError::Invalid)?;
         let int = |key: &str, default: i64| {
-            data.get(key)
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
-                .unwrap_or(default)
+            let Some(value) = data.get(key) else {
+                return Ok(default);
+            };
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                .ok_or(TrackerConfigError::Invalid)
         };
-        Self {
-            min_users_for_tracking: int("min_users_for_tracking", defaults.min_users_for_tracking),
-            grace_period_duration: int("grace_period_duration", defaults.grace_period_duration),
-            session_timeout: int("session_timeout", defaults.session_timeout),
-            afk_timeout: int("afk_timeout", defaults.afk_timeout),
-            special_role_id: int("special_role_id", defaults.special_role_id as i64) as u64,
-            max_sessions_per_user: int("max_sessions_per_user", defaults.max_sessions_per_user),
-        }
+        Ok(Self {
+            min_users_for_tracking: int("min_users_for_tracking", defaults.min_users_for_tracking)?,
+            grace_period_duration: int("grace_period_duration", defaults.grace_period_duration)?,
+            session_timeout: int("session_timeout", defaults.session_timeout)?,
+            afk_timeout: int("afk_timeout", defaults.afk_timeout)?,
+            special_role_id: int("special_role_id", defaults.special_role_id as i64)? as u64,
+            max_sessions_per_user: int("max_sessions_per_user", defaults.max_sessions_per_user)?,
+        })
     }
 
     fn to_json(&self) -> String {
@@ -205,20 +215,22 @@ impl VoiceTracker {
 
     /// Konfiguration pro Guild aus kv_store (ns voice_cfg) — Default wird
     /// beim ersten Zugriff zurückgeschrieben (wie ConfigManager.get).
-    pub async fn config(&self, guild_id: u64) -> TrackerConfig {
+    pub async fn config(&self, guild_id: u64) -> Result<TrackerConfig, TrackerConfigError> {
         {
             let state = self.state.lock().await;
             if let Some(cfg) = state.config_cache.get(&guild_id) {
-                return cfg.clone();
+                return Ok(cfg.clone());
             }
         }
         let defaults = TrackerConfig::default();
         let key = guild_id.to_string();
-        let stored = kv::get(&self.pool, KV_NAMESPACE, &key).await.ok().flatten();
-        let cfg = match stored {
-            Some(raw) => TrackerConfig::from_json(&raw, &defaults),
+        let cfg = match kv::get(&self.pool, KV_NAMESPACE, &key).await? {
+            Some(raw) => TrackerConfig::from_json(&raw, &defaults)?,
             None => {
-                let _ = self.store_config_value(guild_id, defaults.to_json()).await;
+                if let Err(err) = self.store_config_value(guild_id, defaults.to_json()).await {
+                    tracing::warn!(%err, guild_id, "VoiceTracker: Standardkonfiguration nicht gespeichert, nächster Zugriff versucht es erneut");
+                    return Ok(defaults);
+                }
                 defaults
             }
         };
@@ -227,7 +239,7 @@ impl VoiceTracker {
             .await
             .config_cache
             .insert(guild_id, cfg.clone());
-        cfg
+        Ok(cfg)
     }
 
     pub async fn store_config(
@@ -275,15 +287,15 @@ impl VoiceTracker {
 
     /// Konfigurierte Grace-/Spezialrolle der Guild (für die Grace-Anzeige in
     /// `!vstats`). Geht über denselben Cache wie [`Self::config`].
-    pub async fn special_role_id(&self, guild_id: u64) -> u64 {
-        self.config(guild_id).await.special_role_id
+    pub async fn special_role_id(&self, guild_id: u64) -> Result<u64, TrackerConfigError> {
+        Ok(self.config(guild_id).await?.special_role_id)
     }
 
-    async fn is_opted_out(&self, user_id: u64) -> bool {
+    pub(crate) async fn is_opted_out(&self, user_id: u64) -> Result<bool, sqlx::Error> {
         let Ok(user_id) = u64_to_i64("user_privacy.user_id", user_id) else {
-            return false;
+            return Ok(false);
         };
-        sqlx::query_scalar!(
+        let opted_out = sqlx::query_scalar!(
             r#"
             SELECT opted_out
               FROM core.user_privacy
@@ -292,10 +304,8 @@ impl VoiceTracker {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+        .await?;
+        Ok(opted_out.unwrap_or(false))
     }
 
     async fn opted_out_among(&self, user_ids: &[u64]) -> HashSet<u64> {
@@ -320,7 +330,10 @@ impl VoiceTracker {
         }
         let mut opted_out = HashSet::new();
         for &user_id in user_ids {
-            if self.is_opted_out(user_id).await {
+            if self.is_opted_out(user_id).await.unwrap_or_else(|err| {
+                tracing::warn!(%err, user_id, "VoiceTracker: Opt-out nicht lesbar, in diesem Lauf nicht erfasst");
+                true
+            }) {
                 opted_out.insert(user_id);
             }
         }
@@ -358,9 +371,15 @@ impl VoiceTracker {
                 to_channel_id,
             } => (guild_id, user_id, vec![from_channel_id, to_channel_id]),
         };
-        if self.is_opted_out(user_id).await {
-            self.drop_runtime_state(user_id).await;
-            return;
+        match self.is_opted_out(user_id).await {
+            Ok(true) => {
+                self.drop_runtime_state(user_id).await;
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, user_id, "VoiceTracker: Opt-out nicht lesbar");
+            }
         }
         for channel in channels {
             self.update_channel(guild_id, channel).await;
@@ -403,7 +422,13 @@ impl VoiceTracker {
             tracing::debug!(%error, guild_id, "Voice-Fortschreibung wartet auf bestätigten Session-Abschluss");
             return;
         }
-        let cfg = self.config(guild_id).await;
+        let cfg = match self.config(guild_id).await {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, channel_id, "VoiceTracker: Konfiguration nicht lesbar, Kanal bleibt bis zum nächsten Abgleich unverändert");
+                return;
+            }
+        };
         let states = self
             .snapshot
             .channel_states(guild_id, channel_id, cfg.special_role_id)
@@ -578,7 +603,7 @@ impl VoiceTracker {
         }
         // Erste Session? (VOR dem Insert prüfen, wie das Original)
         let check_user = session.user_id;
-        let was_first_session = self.was_first_session(check_user).await.unwrap_or(false);
+        let was_first_session = self.was_first_session(check_user).await;
         let points = calculate_points(seconds, session.peak_users.max(1));
         // Feedback-Daten VOR dem Move in den Write-Closure sichern
         let feedback_data = (
@@ -586,9 +611,7 @@ impl VoiceTracker {
             session.user_id,
             session.channel_id,
             session.channel_name.clone(),
-            self.visible_co_players(&session.co_player_ids)
-                .await
-                .unwrap_or_default(),
+            self.visible_co_players(&session.co_player_ids).await,
         );
 
         let result = self
@@ -596,9 +619,24 @@ impl VoiceTracker {
             .await;
         if let Err(err) = result {
             tracing::error!(%err, user_id = check_user, "Voice-Session-Persistierung fehlgeschlagen");
+            return;
         }
+        let was_first_session = match was_first_session {
+            Ok(was_first_session) => was_first_session,
+            Err(err) => {
+                tracing::warn!(%err, user_id = check_user, "Voice-Session: Vorgeschichte nicht lesbar, kein Feedback");
+                return;
+            }
+        };
+        let (guild_id, user_id, channel_id, channel_name, co_player_ids) = feedback_data;
+        let co_player_ids = match co_player_ids {
+            Ok(co_player_ids) => co_player_ids,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Voice-Session: Mitspieler nicht lesbar, kein Feedback");
+                return;
+            }
+        };
         if let Some(feedback) = self.feedback.read().await.clone() {
-            let (guild_id, user_id, channel_id, channel_name, co_player_ids) = feedback_data;
             feedback
                 .on_session_end(
                     guild_id,
@@ -1628,7 +1666,7 @@ mod tests {
     #[tokio::test]
     async fn config_default_wird_persistiert_und_gelesen() {
         let (_dir, tracker, _snapshot) = setup().await;
-        let cfg = tracker.config(1).await;
+        let cfg = tracker.config(1).await.expect("config");
         assert_eq!(cfg, TrackerConfig::default());
         let raw = dl_central_db::kv::get(&tracker.pool, KV_NAMESPACE, "1")
             .await
@@ -1646,7 +1684,7 @@ mod tests {
         .await
         .expect("set");
         let fresh = VoiceTracker::new(tracker.pool.clone(), tracker.snapshot.clone());
-        let cfg = fresh.config(1).await;
+        let cfg = fresh.config(1).await.expect("config");
         assert_eq!(cfg.min_users_for_tracking, 3);
         assert_eq!(cfg.grace_period_duration, 180); // Default bleibt
     }
@@ -1703,7 +1741,7 @@ mod tests {
         for user_id in user_ids {
             assert_eq!(
                 batched.contains(&user_id),
-                tracker.is_opted_out(user_id).await,
+                tracker.is_opted_out(user_id).await.expect("opt out"),
                 "user {user_id}"
             );
         }

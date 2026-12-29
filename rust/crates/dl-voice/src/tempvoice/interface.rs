@@ -1322,7 +1322,11 @@ impl InteractionHandler for PanelHandler {
                     Ok(lane) => lane,
                     Err(reply) => return *reply,
                 };
-                if engine.rank_gate_active(lane).await {
+                let active = match engine.rank_gate_active(lane).await {
+                    Ok(active) => active,
+                    Err(err) => return failed_reply(err, &interaction, TV_RANK_GATE_FAILED),
+                };
+                if active {
                     return match engine.clear_rank_gate(interaction.guild_id, lane).await {
                         Ok(()) => BridgeReply::ephemeral_text(TV_RANK_GATE_OFF),
                         Err(err) => failed_reply(err, &interaction, TV_RANK_GATE_FAILED),
@@ -3958,7 +3962,7 @@ mod tests {
             assert_eq!(reply.content.as_deref(), Some(TV_RANK_GATE_DISABLED));
         }
         assert!(handler.pending_rank_gate.lock().await.is_empty());
-        assert!(!handler.engine.rank_gate_active(4242).await);
+        assert!(!handler.engine.rank_gate_active(4242).await.expect("gate"));
     }
 
     #[tokio::test]
