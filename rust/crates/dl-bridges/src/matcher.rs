@@ -756,7 +756,11 @@ impl Matcher {
 
             let can_auto = score >= self.config.auto_threshold && !is_monitored;
             if can_auto {
-                let (linked, saved) = self.auto_link(&login, member, score, &reason).await;
+                let Some((linked, saved)) = self.auto_link(&login, member, score, &reason).await
+                else {
+                    drop_entry(&mut stats);
+                    continue;
+                };
                 if linked {
                     used_member_ids.insert(member.user_id);
                     stats.auto += 1;
@@ -825,7 +829,7 @@ impl Matcher {
         member: &MemberLite,
         score: i64,
         reason: &str,
-    ) -> (bool, bool) {
+    ) -> Option<(bool, bool)> {
         match self
             .client
             .link_discord_profile_checked(
@@ -842,11 +846,11 @@ impl Matcher {
                     login,
                     "Matcher: Auto-Link wegen Datenschutz nicht ausgeführt"
                 );
-                return (false, true);
+                return None;
             }
             DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
                 tracing::error!(%detail, login, "Matcher: Privacy-Stand nicht lesbar");
-                return (false, true);
+                return Some((false, true));
             }
             outcome => {
                 tracing::error!(
@@ -877,7 +881,7 @@ impl Matcher {
                     ),
                 };
                 self.notifier.notify(error_embed(&text), None).await;
-                return (false, true);
+                return Some((false, true));
             }
         }
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
@@ -901,7 +905,7 @@ impl Matcher {
             "color": 0x2ECC71,
         });
         self.notifier.notify(embed, None).await;
-        (true, saved)
+        Some((true, saved))
     }
 
     async fn post_review(

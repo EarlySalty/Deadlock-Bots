@@ -101,6 +101,13 @@ pub enum IntentRecord {
     OptedOut,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Linked,
+    Blocked { until: i64 },
+    NotSent,
+}
+
 impl StreamerIntents {
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -134,14 +141,44 @@ impl StreamerIntents {
     ) -> Result<IntentRecord, StreamerIntentError> {
         let outcome = self.store_intent(discord_id, discord_name, now).await;
         if outcome.is_err() {
-            let until = now.saturating_add(INTENT_TTL_SECS);
-            if let Err(err) = raise_block_marker(&self.pool, until).await {
-                tracing::warn!(%err, "Sperre für die Zeit-Zuordnung nur im Speicher gehalten");
-                self.unpersisted_block_until
-                    .fetch_max(until, Ordering::SeqCst);
-            }
+            self.block_time_only(now.saturating_add(INTENT_TTL_SECS))
+                .await;
         }
         outcome
+    }
+
+    async fn block_time_only(&self, until: i64) {
+        if let Err(err) = raise_block_marker(&self.pool, until).await {
+            tracing::warn!(%err, "Sperre für die Zeit-Zuordnung nur im Speicher gehalten");
+            self.unpersisted_block_until
+                .fetch_max(until, Ordering::SeqCst);
+        }
+    }
+
+    async fn resolve_attempt(
+        &self,
+        outcome: &DiscordProfileLinkOutcome,
+        discord_id: u64,
+        login: &str,
+        now: i64,
+    ) -> Attempt {
+        match outcome {
+            DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => return Attempt::NotSent,
+            DiscordProfileLinkOutcome::Done => match self.mark_linked(discord_id, login).await {
+                Ok(()) => return Attempt::Linked,
+                Err(err) => {
+                    tracing::warn!(%err, "Verknüpfte Streamer-Absicht nicht abgeschlossen");
+                }
+            },
+            DiscordProfileLinkOutcome::NotFound
+            | DiscordProfileLinkOutcome::Unauthorized
+            | DiscordProfileLinkOutcome::Rejected { .. }
+            | DiscordProfileLinkOutcome::Unknown { .. }
+            | DiscordProfileLinkOutcome::OptedOut => {}
+        }
+        let until = now.saturating_add(INTENT_TTL_SECS);
+        self.block_time_only(until).await;
+        Attempt::Blocked { until }
     }
 
     async fn store_intent(
@@ -465,6 +502,7 @@ pub fn spawn_watcher(
                 }
                 Err(err) => {
                     tracing::warn!(%err, "link-candidates-Abruf fehlgeschlagen");
+                    intents.persist_pending_block().await;
                 }
             }
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -507,6 +545,7 @@ async fn link_new_streamers(
     };
     let mut pending = waiting.intents;
     let mut alive = waiting.alive;
+    let mut blocked_until = waiting.blocked_until;
     for (login, window) in unseen {
         if !watch.seen.insert(login.clone()) {
             continue;
@@ -515,7 +554,7 @@ async fn link_new_streamers(
         if pending.is_empty() {
             continue;
         }
-        let time_only_allowed = window.allows_time_only(waiting.blocked_until, &alive);
+        let time_only_allowed = window.allows_time_only(blocked_until, &alive);
         let Some(discord_id) = correlate(&login, &pending, FUZZY_FLOOR, time_only_allowed) else {
             continue;
         };
@@ -524,17 +563,14 @@ async fn link_new_streamers(
             .find(|i| i.discord_id == discord_id)
             .map(|i| i.discord_name.clone())
             .unwrap_or_default();
-        match client
+        let outcome = client
             .link_discord_profile_checked(&intents.pool, &login, discord_id, &name)
+            .await;
+        match intents
+            .resolve_attempt(&outcome, discord_id, &login, now)
             .await
         {
-            DiscordProfileLinkOutcome::Done => {
-                if let Err(err) = intents.mark_linked(discord_id, &login).await {
-                    tracing::warn!(%err, "Verknüpfte Streamer-Absicht nicht abgeschlossen");
-                    intents
-                        .unpersisted_block_until
-                        .fetch_max(now.saturating_add(INTENT_TTL_SECS), Ordering::SeqCst);
-                }
+            Attempt::Linked => {
                 pending.retain(|i| i.discord_id != discord_id);
                 alive.retain(|i| i.discord_id != discord_id);
                 tracing::info!(
@@ -543,18 +579,20 @@ async fn link_new_streamers(
                     "Streamer-Absicht automatisch verknüpft"
                 );
             }
-            outcome => {
-                if matches!(
-                    outcome,
-                    DiscordProfileLinkOutcome::PrivacyUnavailable { .. }
-                ) {
-                    watch.seen.remove(&login);
-                    watch.deferred.insert(login.clone(), window);
-                }
+            Attempt::Blocked { until } => {
+                blocked_until = blocked_until.max(until);
                 tracing::warn!(
                     ?outcome, login = %login,
-                    "Streamer-Verknüpfung fehlgeschlagen"
+                    "Streamer-Verknüpfung nicht bestätigt, Zeit-Zuordnung gesperrt"
                 );
+            }
+            Attempt::NotSent => {
+                tracing::warn!(
+                    ?outcome, login = %login,
+                    "Streamer-Verknüpfung verschoben"
+                );
+                watch.seen.remove(&login);
+                watch.deferred.insert(login, window);
             }
         }
     }
@@ -699,6 +737,13 @@ mod tests {
 
     #[cfg(feature = "testing")]
     async fn twitch_mock() -> Result<(Arc<TwitchApiClient>, Posted), Box<dyn std::error::Error>> {
+        twitch_mock_answering(Some((200, r#"{"ok":true}"#))).await
+    }
+
+    #[cfg(feature = "testing")]
+    async fn twitch_mock_answering(
+        answer: Option<(u16, &'static str)>,
+    ) -> Result<(Arc<TwitchApiClient>, Posted), Box<dyn std::error::Error>> {
         let posted = Posted::default();
         let sink = posted.clone();
         let app = axum::Router::new().route(
@@ -710,7 +755,12 @@ mod tests {
                         let id = body.0["discord_user_id"].as_str().unwrap_or_default();
                         sent.push(id.to_string());
                     }
-                    axum::Json(json!({ "ok": true }))
+                    let Some((status, text)) = answer else {
+                        return std::future::pending().await;
+                    };
+                    let status = axum::http::StatusCode::from_u16(status)
+                        .unwrap_or(axum::http::StatusCode::IM_A_TEAPOT);
+                    (status, text)
                 }
             }),
         );
@@ -1067,10 +1117,45 @@ mod tests {
              ADD CONSTRAINT refuse_linked CHECK (status <> 'linked')",
         )
         .await?;
-        run_step(&store, &client, "beispiel", now).await;
+        let logins = vec!["beispiel".to_string(), "zweiter".to_string()];
+        link_new_streamers(&store, &client, logins, &mut polled_at(now - 180), now).await;
         assert_eq!(sent(&posted).len(), 1);
-        run_step(&store, &client, "zweiter", now + 60).await;
+        run_step(&store, &client, "dritter", now + 60).await;
         assert_eq!(sent(&posted).len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn an_unwritable_block_holds_in_memory_after_an_unconfirmed_link(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock_answering(Some((500, ""))).await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "wwwwwwww".into(), now).await?;
+        sql(
+            db.pool(),
+            "ALTER FUNCTION bot.raise_streamer_intent_marker(BIGINT) RENAME TO marker_away",
+        )
+        .await?;
+        let mut watch = polled_at(now - 180);
+        let mut logins = vec!["beispiel".to_string(), "zweiter".to_string()];
+        link_new_streamers(&store, &client, logins.clone(), &mut watch, now).await;
+        assert_eq!(sent(&posted).len(), 1);
+        assert_eq!(marker(db.pool()).await?, None);
+        sql(
+            db.pool(),
+            "ALTER FUNCTION bot.marker_away(BIGINT) RENAME TO raise_streamer_intent_marker",
+        )
+        .await?;
+        logins.push("dritter".to_string());
+        link_new_streamers(&store, &client, logins, &mut watch, now + 180).await;
+        assert_eq!(sent(&posted).len(), 1);
+        assert_eq!(
+            marker(db.pool()).await?,
+            Some((now + INTENT_TTL_SECS).to_string())
+        );
         Ok(())
     }
 
@@ -1239,6 +1324,92 @@ mod tests {
         store.record_intent(1, "wwwwwwww".into(), now + 60).await?;
         run_watch(&store, &client, "beispiel", &mut watch, now + 120).await;
         assert_eq!(sent(&posted), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn an_unconfirmed_link_blocks_every_later_time_only_link(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for answer in [
+            None,
+            Some((200, r#"{"ok":false}"#)),
+            Some((200, "kaputt")),
+            Some((401, "")),
+            Some((404, "")),
+            Some((409, "")),
+            Some((500, "")),
+            Some((503, "")),
+        ] {
+            let (db, store) = mk().await?;
+            let (client, posted) = twitch_mock_answering(answer).await?;
+            let now = 1_000_000_000;
+            store.record_intent(42, "wwwwwwww".into(), now).await?;
+            let mut watch = polled_at(now - 180);
+            let mut logins = vec!["beispiel".to_string(), "zweiter".to_string()];
+            link_new_streamers(&store, &client, logins.clone(), &mut watch, now).await;
+            assert_eq!(sent(&posted).len(), 1, "same pass {answer:?}");
+            assert_eq!(store.waiting(now).await?.intents.len(), 1, "{answer:?}");
+            assert_eq!(
+                marker(db.pool()).await?,
+                Some((now + INTENT_TTL_SECS).to_string()),
+                "{answer:?}"
+            );
+            logins.push("dritter".to_string());
+            link_new_streamers(&store, &client, logins, &mut watch, now + 180).await;
+            assert_eq!(sent(&posted).len(), 1, "next poll {answer:?}");
+            let restarted = StreamerIntents::new(db.pool().clone());
+            run_step(&restarted, &client, "vierter", now + 360).await;
+            assert_eq!(sent(&posted).len(), 1, "after restart {answer:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn an_opted_out_link_attempt_blocks_time_only_linking(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "wwwwwwww".into(), now).await?;
+        dl_central_db::testing::block_member(db.pool(), 42, false).await?;
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        assert_eq!(
+            marker(db.pool()).await?,
+            Some((now + INTENT_TTL_SECS).to_string())
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn an_unreadable_privacy_state_leaves_the_login_linkable_by_time(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(42, "wwwwwwww".into(), now).await?;
+        let mut watch = polled_at(now - 180);
+        sql(
+            db.pool(),
+            "ALTER TABLE core.user_privacy RENAME TO user_privacy_away",
+        )
+        .await?;
+        run_watch(&store, &client, "beispiel", &mut watch, now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        sql(
+            db.pool(),
+            "ALTER TABLE core.user_privacy_away RENAME TO user_privacy",
+        )
+        .await?;
+        run_watch(&store, &client, "beispiel", &mut watch, now + 180).await;
+        assert_eq!(sent(&posted), vec!["42".to_string()]);
+        assert_eq!(marker(db.pool()).await?, None);
         Ok(())
     }
 
