@@ -1086,6 +1086,10 @@ async fn abbrechen_schliesst_den_thread_mit_no_show() {
     assert_eq!(sessions[0].1, "cancelled");
     assert_eq!(sessions[0].2.as_deref(), Some("no_show"));
     assert_eq!(
+        port.channel_texts.lock().expect("channel_texts lock").len(),
+        1
+    );
+    assert_eq!(
         port.locked_threads
             .lock()
             .expect("locked_threads lock")
@@ -1104,6 +1108,36 @@ async fn abbrechen_schliesst_den_thread_mit_no_show() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn abbrechen_im_thread_postet_eine_karte() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "no-show-card").await;
+    let session_id = session_id_of(&db, request_id).await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let mut cancel = click(
+        format!("coach_cancel_{session_id}_{PLAYER}"),
+        MATCH_COACH,
+        1,
+    );
+    cancel.channel_id = thread_id;
+
+    handler.handle(cancel).await;
+
+    let posted = port.posted.lock().expect("posted lock");
+    let notice = posted.last().expect("cancel notice");
+    assert_eq!(notice.channel_id, thread_id);
+    assert!(notice.body.get("content").is_none());
+    assert!(message_text(&notice.body).contains("abgebrochen"));
+    assert!(port
+        .channel_texts
+        .lock()
+        .expect("channel_texts lock")
+        .is_empty());
 }
 
 #[tokio::test]

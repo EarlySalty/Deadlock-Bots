@@ -3166,7 +3166,7 @@ impl InteractionHandler for CoachingHandler {
             let session = sqlx::query(&format!(
                 r#"
                 SELECT {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                       s.bot_request_id, s.discord_user_id
+                       s.bot_request_id, s.discord_user_id, s.discord_thread_id
                   FROM coaching.sessions s
                   LEFT JOIN coaching.coaches c ON c.id = s.coach_id
                  WHERE s.id = $1
@@ -3189,9 +3189,13 @@ impl InteractionHandler for CoachingHandler {
                         "discord_user_id",
                     )
                     .ok()?,
+                    row.try_get::<Option<i64>, _>("discord_thread_id")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| pg_i64_to_u64(value, "discord_thread_id").ok()),
                 ))
             });
-            let Some((coach_id, request_id, author_id)) = session else {
+            let Some((coach_id, request_id, author_id, thread_id)) = session else {
                 return BridgeReply::ephemeral_text("❌ Session nicht gefunden.");
             };
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
@@ -3262,12 +3266,16 @@ impl InteractionHandler for CoachingHandler {
                     )
                     .await;
             }
-            c.post_thread_notice(
-                interaction.channel_id,
-                COACHING_ACCENT_CANCELLED,
-                format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
-            )
-            .await;
+            let notice =
+                format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen.");
+            if thread_id == Some(interaction.channel_id) {
+                c.post_thread_notice(interaction.channel_id, COACHING_ACCENT_CANCELLED, notice)
+                    .await;
+            } else {
+                c.port
+                    .send_channel_text(interaction.channel_id, &notice)
+                    .await;
+            }
             // Website-Mirror (Python `CoachCancelButton`:213): Session als
             // 'cancelled' mit dem abbrechenden Coach spiegeln.
             c.update_request_message_terminal(
