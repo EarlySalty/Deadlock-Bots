@@ -39,3 +39,11 @@
 - Panel in the chat of "➕Sprachkanal erstellen" (integrator, 2026-12-29): with `voice_lane_panel_enabled` on it stays as it is and serversync keeps publishing it. The concept does not mention this chat. To revert: change the maintainer in the ownership declaration. Name it when the owner is asked about the switch.
 - The `link_origin` migration goes to main on its own branch (2026-12-29), so "Account verknüpfen" does not wait for the voice panel.
 - Central panel with the switch off (integrator, 2026-12-29): the bot no longer rewrites it at every start, serversync is its only writer. The live text stays until the next `router-apply`. After switching the lane panel on and off again, run `router-apply` once. To revert: restore the old body from `d3721ee60`.
+
+## Owner answers, 2026-12-29
+
+- "Erstmal keine neuen DMs": the voice nudge DM stays switched off (it is off live, `DL_STEAM_VOICE_NUDGE_ENABLED` unset). No new DM goes live.
+- "Faq wird der bot sein kein statisches FAQ Panel": no publish of the new server-faq card. The bot answers in server-faq; the static panel goes.
+- Coaching: "einfach das gleiche embed in den threads haben die aufgemacht sind keinen nackten text": every bot post in a coaching thread uses the request card layout instead of plain `content`. Members: `claim.rs` `ensure_thread_for_claimed`, `launch.rs` legacy message, `deadline_runner.rs` 14 day reminder, `completion.rs` dashboard post.
+- Asked to see the lane panel in the Deadlock style: mockups A (gold frame, city) and B (art deco) shown; choice open.
+- Still open: other cards of question 1, Streams ping, Spielersuche ping.
