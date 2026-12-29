@@ -124,7 +124,10 @@ pub const LFG_ERR_OPEN_NICHT_IN_VOICE: &str =
 pub const LFG_ERR_OPEN_LANE_SCHON_VERKNUEPFT: &str = "Zu dem Gesuch läuft schon eine Lane.";
 pub const LFG_BTN_PUBLISH_LANE: &str = "🔎 Mitspieler suchen";
 pub const LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT: &str =
-    "Für diese Lane läuft schon ein Gesuch.";
+    "Für diese Lane gab es schon ein Gesuch. Pro Lane geht nur eins.";
+pub const LFG_ERR_OWN_OPEN_SEARCH: &str = "Du hast schon ein offenes Gesuch.";
+pub const LFG_ERR_OWNER_OPEN_SEARCH: &str = "Der Lane-Owner hat schon ein offenes Gesuch.";
+const LFG_OWNER_ACTIVE_INDEX: &str = "lfg_posts_owner_active_uidx";
 pub const LFG_PRESETS_SUBMENU_TEXT: &str =
     "Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt.\nLaden legt genau diesen Stand später wieder drauf.";
 pub const LFG_PRESETS_SUBMENU_TEXT_WITHOUT_RANK: &str =
@@ -1788,12 +1791,14 @@ fn lfg_edit_delay_from_last(now: DateTime<Utc>, last: Option<DateTime<Utc>>) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LfgReservationError {
     AlreadyOpen,
+    OwnerBusy,
     Db(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LfgPostCreateError {
     AlreadyOpen,
+    OwnerBusy,
     Failed,
 }
 
@@ -1829,6 +1834,11 @@ impl LfgPostRecord {
     fn forum_tag_ids(&self, lane_attached: bool) -> Vec<u64> {
         derive_lfg_forum_tag_ids(self.mode, self.rank_range, lane_attached)
     }
+}
+
+fn violated_constraint(err: &sqlx::Error) -> Option<&str> {
+    err.as_database_error()
+        .and_then(|db_err| db_err.constraint())
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -2164,6 +2174,13 @@ impl LfgPanelInterface {
             Err(LfgPostCreateError::AlreadyOpen) => {
                 return BridgeReply::ephemeral_text(LFG_ERR_SCHON_AKTIVE_SUCHE);
             }
+            Err(LfgPostCreateError::OwnerBusy) => {
+                return BridgeReply::ephemeral_text(match draft.lane_id {
+                    None => LFG_ERR_SCHON_AKTIVE_SUCHE,
+                    Some(_) if owner_id == interaction.user_id => LFG_ERR_OWN_OPEN_SEARCH,
+                    Some(_) => LFG_ERR_OWNER_OPEN_SEARCH,
+                });
+            }
             Err(LfgPostCreateError::Failed) => {
                 return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
             }
@@ -2245,7 +2262,9 @@ impl LfgPanelInterface {
         .fetch_one(&self.pool)
         .await
         .map_err(|err| {
-            if is_unique_violation(&err) {
+            if violated_constraint(&err) == Some(LFG_OWNER_ACTIVE_INDEX) {
+                LfgReservationError::OwnerBusy
+            } else if is_unique_violation(&err) {
                 LfgReservationError::AlreadyOpen
             } else {
                 LfgReservationError::Db(err.to_string())
@@ -2283,6 +2302,7 @@ impl LfgPanelInterface {
         {
             Ok(post_id) => post_id,
             Err(LfgReservationError::AlreadyOpen) => return Err(LfgPostCreateError::AlreadyOpen),
+            Err(LfgReservationError::OwnerBusy) => return Err(LfgPostCreateError::OwnerBusy),
             Err(LfgReservationError::Db(err)) => {
                 tracing::error!(
                     %err,
@@ -5165,6 +5185,73 @@ mod tests {
             .await
             .expect("second render"));
         assert_eq!(port.starter_edits.lock().expect("starter edits").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lane_publish_refusal_names_the_violated_constraint() {
+        for (lane_id, status, expected) in [
+            (None, "open", LFG_ERR_OWN_OPEN_SEARCH),
+            (
+                Some(7777_i64),
+                "closed",
+                LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT,
+            ),
+        ] {
+            let db = dl_central_db::testing::test_pool()
+                .await
+                .expect("test_pool");
+            let pool = db.pool().clone();
+            sqlx::query(
+                "INSERT INTO voice.tempvoice_lanes (
+                     channel_id, guild_id, owner_id, base_name, category_id, source_staging_id, initial_owner_id
+                 )
+                 VALUES (7777, $1, 42, 'Chill Lane 1', $2, NULL, 42)",
+            )
+            .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+            .bind(i64::try_from(crate::router::mode_to_category("casual")).expect("category"))
+            .execute(&pool)
+            .await
+            .expect("lane");
+            sqlx::query(
+                "INSERT INTO voice.lfg_posts (guild_id, forum_channel_id, lane_id, owner_id, mode, requested_slots, status, expires_at)
+                 VALUES ($1, 777, $2, 42, 'casual', 2, $3, now() + INTERVAL '1 day')",
+            )
+            .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+            .bind(lane_id)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("post");
+            let port = Arc::new(MockLfgPanelPort::default());
+            port.categories
+                .lock()
+                .expect("categories")
+                .insert(7777, crate::router::mode_to_category("casual"));
+            port.occupancy.lock().expect("occupancy").insert(
+                7777,
+                LfgLaneOccupancy {
+                    member_count: 1,
+                    user_limit: 4,
+                },
+            );
+            let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+            interface
+                .handle_publish_lane_start(
+                    BridgeInteraction {
+                        guild_id: LFG_GUILD_ID,
+                        user_id: 42,
+                        ..BridgeInteraction::default()
+                    },
+                    7777,
+                )
+                .await;
+            fill_lfg_draft(&interface, 42, LFG_RANK_ANY_VALUE, LFG_RANK_ANY_VALUE, "2").await;
+
+            let reply = post_lfg_draft(&interface, LfgMode::Casual, 42).await;
+
+            assert_eq!(reply.content.as_deref(), Some(expected));
+            assert!(port.forum_posts.lock().expect("forum posts").is_empty());
+        }
     }
 
     #[tokio::test]

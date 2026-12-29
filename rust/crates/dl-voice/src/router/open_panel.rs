@@ -79,7 +79,10 @@ impl RouterInterface {
             .map(open_panel_candidates)
             .unwrap_or_default();
         let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await;
-        let target = candidates.first().copied().or(kv_message_id);
+        let target = kv_message_id
+            .filter(|stored| candidates.contains(stored))
+            .or_else(|| candidates.first().copied())
+            .or(kv_message_id);
         let body = open_panel_body();
         let mut output = RouterApplyOutput {
             guild_id: self.guild_id(),
@@ -97,7 +100,7 @@ impl RouterInterface {
             message_id: target,
             warnings: candidates
                 .iter()
-                .skip(1)
+                .filter(|candidate| Some(**candidate) != target)
                 .map(|surplus| {
                     format!("Offenes Panel: überzählige Nachricht {surplus} wird nicht gelöscht.")
                 })

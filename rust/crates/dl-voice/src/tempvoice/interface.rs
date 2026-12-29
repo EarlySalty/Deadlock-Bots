@@ -374,7 +374,7 @@ fn global_panel_embed(rank_gate_enabled: bool) -> Value {
             "• **Normale Lane:** Setzt die Berechtigungen wieder auf offen.\n",
             "• **Lurker-Rolle:** Für Zuhörer; schafft einen zusätzlichen Platz für Mitspieler.\n",
             "• **Limit & Sprache:** Setze Teilnehmerlimit (0–99) und Deutsch/Offen-Filter.\n",
-            "• **Owner Claim:** Übernimm die Lane, wenn der Owner weg ist.{}"
+            "• **Owner Claim:** Geht der Owner, übernimmt automatisch, wer am längsten im Kanal ist. Der Button hilft nur, wenn niemand nachgerückt ist.{}"
         ), rank_gate),
         "color": 0x2ECC71,
         "footer": {"text": "Deutsche Deadlock Community • Sprachkanäle"},

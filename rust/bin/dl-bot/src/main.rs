@@ -1176,7 +1176,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         router_lobby_fill_enabled,
         "Router: Lobby-Fill-Konfiguration geladen"
     );
-    dl_voice::router::register(&mut router, lane_router.clone());
+    dl_voice::router::register(&mut router, lane_router.clone(), voice_lane_panel_enabled);
 
     retired_buttons::register(&mut router, central_pool.clone());
 

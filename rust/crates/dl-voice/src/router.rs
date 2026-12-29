@@ -93,7 +93,7 @@ pub const ROUTER_SELECT_MODE_BEFORE_AUTOJOIN: &str = "Wähle zuerst einen Spielm
 pub const ROUTER_PANEL_INTRO: &str =
     "Wähle deinen Modus — der Bot erstellt dir eine eigene Voice-Lane in der passenden Kategorie und zieht dich direkt rüber. Dafür musst du in einem Sprachkanal sitzen, zum Beispiel im Deadlock Router.";
 pub const ROUTER_PANEL_MANAGE_INTRO: &str =
-    "Die Buttons wirken auf die Lane, in der du gerade sitzt. Verwalten kann sie nur ihr Owner — ist der weg, holst du sie dir mit <:dl_crown:1522518265421631538> Owner übernehmen.";
+    "Die Buttons wirken auf die Lane, in der du gerade sitzt. Verwalten kann sie nur ihr Owner. Geht der, wird automatisch Owner, wer am längsten drin ist. <:dl_crown:1522518265421631538> Owner übernehmen brauchst du nur, wenn dabei niemand nachgerückt ist.";
 pub const ROUTER_BUTTON_CASUAL: &str = "Casual";
 pub const ROUTER_BUTTON_RANKED: &str = "Ranked";
 pub const ROUTER_BUTTON_STREET_BRAWL: &str = "Street Brawl";
@@ -160,7 +160,9 @@ pub const ROUTER_PANEL_LANE_CAPTION: &str = "-# Deine Lane";
 pub const ROUTER_PANEL_MOD_CAPTION: &str = "-# Moderation";
 pub const ROUTER_PANEL_GUIDE_CREATE: &str = "**Lane erstellen**\nKlick auf einen der drei Modus-Buttons — der Bot erstellt dir eine eigene Lane und zieht dich automatisch rüber. Du musst dafür in einem Sprachkanal sitzen; der Deadlock-Router-VC ist genau dafür da.";
 pub const ROUTER_PANEL_GUIDE_OWNER: &str = "**Deine Lane gehört dir**\nWer die Lane erstellt, ist ihr Owner: Nur der Owner kann umbenennen, das Limit setzen oder Leute rauswerfen. Verlässt der Owner die Lane, wird automatisch Owner, wer am längsten drin ist. Leere Lanes räumt der Bot automatisch weg.";
-pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen**: macht dich zum Owner, wenn der bisherige weg ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
+pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen**: Die Nachfolge läuft automatisch. Der Button hilft nur, wenn der Owner weg ist und niemand nachgerückt ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
+const ROUTER_OPEN_GUIDE_CONTROLS: &str = "**Wo du deine Lane steuerst**\nDie Buttons deiner Lane stehen im Textchat deines Sprachkanals. „Mein Kanal“ im zentralen Panel bringt dich hin.";
+const ROUTER_OPEN_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Übernehmen**: Die Nachfolge läuft automatisch. Der Button hilft nur, wenn der Owner weg ist und niemand nachgerückt ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Entbannen**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
 const ROUTER_GUIDE_RANK_GATE_HINT: &str = " Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).";
 const ROUTER_PANEL_GUIDE_RANK_GATE: &str = "\n🔓 **Rang-Gate** *(nur Ranked, nur Owner)* — macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus, wirkt nur auf neue Joins; nochmal drücken schaltet es aus";
 pub const ROUTER_REPLY_NOT_IN_VOICE: &str =
@@ -602,8 +604,12 @@ fn router_emoji_button(label: &str, style: u8, custom_id: &str, emoji: (&str, &s
     })
 }
 
-pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: bool) -> String {
-    let (gate_hint, gate_button) = if rank_gate_enabled {
+pub fn voice_guide_detail_text_for(
+    lobby_fill_enabled: bool,
+    rank_gate_enabled: bool,
+    open_panel: bool,
+) -> String {
+    let (gate_hint, gate_button) = if rank_gate_enabled && !open_panel {
         (ROUTER_GUIDE_RANK_GATE_HINT, ROUTER_PANEL_GUIDE_RANK_GATE)
     } else {
         ("", "")
@@ -618,20 +624,33 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: 
     } else {
         "Router-VC-Join: Der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual)."
     };
+    let (controls, buttons, preset_memory, search) = if open_panel {
+        (
+            format!("\n{ROUTER_OPEN_GUIDE_CONTROLS}"),
+            ROUTER_OPEN_GUIDE_BUTTONS,
+            String::new(),
+            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 im Info-Post dort benachrichtigt dich bei passenden Gesuchen.",
+        )
+    } else {
+        (
+            String::new(),
+            ROUTER_PANEL_GUIDE_BUTTONS,
+            format!(" 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf."),
+            "Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        )
+    };
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
-        ROUTER_PANEL_GUIDE_CREATE,
-        router_join_line,
-        ROUTER_PANEL_GUIDE_OWNER,
-        ROUTER_PANEL_GUIDE_BUTTONS,
+        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}{controls}\n{buttons}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane.{preset_memory}\n**Mitspieler finden:** {search}",
+        ROUTER_PANEL_GUIDE_CREATE, router_join_line, ROUTER_PANEL_GUIDE_OWNER,
     )
 }
 
 pub fn voice_guide_detail_reply_for(
     lobby_fill_enabled: bool,
     rank_gate_enabled: bool,
+    open_panel: bool,
 ) -> BridgeReply {
-    let text = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+    let text = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled, open_panel);
     let banner_path = router_repo_root()
         .join(ROUTER_BANNER_DIR)
         .join(ROUTER_GUIDE_BANNER_FILENAME);
@@ -2429,6 +2448,7 @@ fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) 
 /// Panel-Buttons: router_mode_{mode} + router_autojoin_toggle.
 struct RouterPanelHandler {
     router: Arc<LaneRouter>,
+    open_panel: bool,
 }
 
 #[async_trait::async_trait]
@@ -2438,6 +2458,7 @@ impl InteractionHandler for RouterPanelHandler {
             return voice_guide_detail_reply_for(
                 self.router.auto_move.lobby_fill_enabled,
                 crate::tempvoice::RANK_GATE_ENABLED,
+                self.open_panel,
             );
         }
         if interaction.custom_id == ROUTER_FEEDBACK_START_CUSTOM_ID {
@@ -2607,8 +2628,8 @@ impl InteractionHandler for RouterPanelHandler {
     }
 }
 
-pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>) {
-    let handler = Arc::new(RouterPanelHandler { router });
+pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>, open_panel: bool) {
+    let handler = Arc::new(RouterPanelHandler { router, open_panel });
     router_panel.on_prefix("router_spawn_", handler.clone());
     router_panel.on_prefix("router_mode_", handler.clone());
     router_panel.on_custom_id("router_autojoin_toggle", handler.clone());
@@ -2935,8 +2956,8 @@ mod tests {
         for (lobby_fill_enabled, rank_gate_enabled) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
-            let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled);
-            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+            let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled, false);
+            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled, false);
             for rank_promise in ["Rang-Gate", "Rang-Bereich", "Plätze und Rang"] {
                 assert_eq!(guide.contains(rank_promise), rank_gate_enabled, "{guide}");
             }
@@ -3051,6 +3072,67 @@ mod tests {
                 return Err("history failed".to_string());
             }
             Ok(self.recent.lock().expect("recent").clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn open_panel_prefers_the_stored_message_over_an_older_candidate() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = [12_u64, 11]
+            .map(|message_id| RouterPanelMessage {
+                message_id,
+                has_embeds: false,
+                has_components: true,
+                custom_ids: vec!["tv_guide".to_string()],
+            })
+            .to_vec();
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(12));
+        assert_eq!(output.warnings.len(), 1);
+        assert!(output.warnings[0].contains("11"));
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+    }
+
+    #[test]
+    fn voice_guide_follows_the_panel_switch() {
+        let live = voice_guide_detail_text_for(false, false, false);
+        assert!(live.contains("Speichern") && live.contains("Laden"));
+        assert!(live.contains("**Limit setzen**"));
+        assert!(!live.contains("Textchat"));
+
+        let open = voice_guide_detail_text_for(true, true, true);
+        for gone in [
+            "Speichern",
+            "Laden",
+            "Rang-Gate",
+            "**Limit setzen**",
+            "**Unban**",
+        ] {
+            assert!(!open.contains(gone), "{gone}");
+        }
+        for present in ["Textchat", "Mein Kanal", "Gesuch posten", "**Entbannen**"] {
+            assert!(open.contains(present), "{present}");
+        }
+        for text in [
+            voice_guide_detail_text_for(true, true, false),
+            open,
+            ROUTER_PANEL_MANAGE_INTRO.to_string(),
+        ] {
+            assert!(text.chars().count() < 4000, "{}", text.chars().count());
         }
     }
 
@@ -3918,7 +4000,10 @@ mod tests {
             test_engine(pool),
             None,
         );
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -3955,7 +4040,10 @@ mod tests {
         *port.voice_channel.lock().expect("voice") = Some(555);
         let engine = test_engine(pool.clone());
         let router = LaneRouter::new(pool, port, engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -3996,7 +4084,10 @@ mod tests {
         *port.voice_channel.lock().expect("voice") = Some(555);
         let engine = test_engine(pool.clone());
         let router = LaneRouter::new(pool, port, engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -4918,7 +5009,10 @@ mod tests {
         let port = Arc::new(LobbyFillMockPort::default());
         port.voice_channels.lock().expect("vc").insert(42, 8700);
         let router = LaneRouter::new(pool, port.clone(), engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -5089,8 +5183,8 @@ mod tests {
             .iter()
             .any(|l| l.channel_id == 9001 && l.owner_id == 43));
 
-        assert!(!voice_guide_detail_text_for(false, false).contains("offenen Lane"));
-        assert!(voice_guide_detail_text_for(true, false).contains("offenen Lane"));
+        assert!(!voice_guide_detail_text_for(false, false, false).contains("offenen Lane"));
+        assert!(voice_guide_detail_text_for(true, false, false).contains("offenen Lane"));
     }
 
     #[tokio::test]

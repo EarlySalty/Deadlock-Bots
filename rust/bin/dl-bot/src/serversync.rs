@@ -5417,7 +5417,9 @@ impl ServerSyncOps for ServerSyncService {
         }
 
         output.warnings.extend(output.forum_post.warnings.clone());
-        self.cleanup_voice_ux_legacy_messages(&mut output).await?;
+        if !panel_owned_by_bot {
+            self.cleanup_voice_ux_legacy_messages(&mut output).await?;
+        }
         output.dry_run = false;
         Ok(output)
     }
@@ -12991,6 +12993,119 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .as_deref(),
             Some("9101")
         );
+    }
+
+    struct UnusedPanelPort;
+
+    #[async_trait::async_trait]
+    impl dl_voice::router::RouterInterfacePort for UnusedPanelPort {
+        async fn post_rich(
+            &self,
+            _channel_id: u64,
+            _body: serde_json::Map<String, serde_json::Value>,
+            _attachments: &[dl_voice::router::RouterPanelAttachment],
+        ) -> Result<u64, String> {
+            Err("unused".to_string())
+        }
+
+        async fn edit_rich(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _body: serde_json::Map<String, serde_json::Value>,
+            _attachments: &[dl_voice::router::RouterPanelAttachment],
+        ) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+
+        async fn delete_message(
+            &self,
+            _channel_id: u64,
+            _message_id: u64,
+            _reason: &str,
+        ) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+
+        async fn recent_bot_messages(
+            &self,
+            _channel_id: u64,
+            _limit: u8,
+        ) -> Result<Vec<dl_voice::router::RouterPanelMessage>, String> {
+            Err("unused".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn service_voice_ux_apply_keeps_the_bot_owned_panel_and_its_stored_ids() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_voice_ux_repo(repo.path(), b"voice-ux-banner");
+        let stored = [
+            (
+                dl_voice::router::ROUTER_PANEL_KV_NS,
+                dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
+                voice_ux_publish::VOICE_UX_OLD_ROUTER_PANEL_MESSAGE_ID,
+            ),
+            (
+                dl_voice::lfg_panel::LFG_PANEL_KV_NS,
+                dl_voice::lfg_panel::LFG_PANEL_MESSAGE_KEY,
+                voice_ux_publish::VOICE_UX_OLD_LFG_PANEL_MESSAGE_ID,
+            ),
+        ];
+        for (namespace, key, message_id) in stored {
+            dl_central_db::kv::set(db.pool(), namespace, key, &message_id.to_string())
+                .await
+                .expect("set kv");
+        }
+        let fake = spawn_fake_discord(
+            42,
+            vec![fake_discord_message(
+                voice_ux_publish::VOICE_UX_OLD_ROUTER_PANEL_MESSAGE_ID,
+                42,
+                0,
+                vec![json!({
+                    "type": 1,
+                    "components": [{
+                        "type": 2,
+                        "custom_id": "router_spawn_casual",
+                    }],
+                })],
+                Vec::new(),
+            )],
+            (9201_u64..=9209).map(FakePostResponse::Ok).collect(),
+        )
+        .await;
+        let service = ServerSyncService::new_for_test(
+            db.pool().clone(),
+            fake.base_url.clone(),
+            repo.path().to_path_buf(),
+        );
+        service
+            .set_router_interface(dl_voice::router::RouterInterface::with_open_panel(
+                db.pool().clone(),
+                Arc::new(UnusedPanelPort),
+                true,
+            ))
+            .await;
+
+        for confirm in [false, true] {
+            let output = service.router_apply(confirm).await.expect("apply");
+            assert!(output.targets.is_empty());
+            assert!(output.deleted_legacy_message_ids.is_empty());
+            assert!(output.cleared_legacy_kv_keys.is_empty());
+        }
+
+        for (namespace, key, message_id) in stored {
+            assert_eq!(
+                dl_central_db::kv::get(db.pool(), namespace, key)
+                    .await
+                    .expect("get kv"),
+                Some(message_id.to_string())
+            );
+        }
     }
 
     #[tokio::test]

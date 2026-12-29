@@ -191,7 +191,7 @@ pub fn lane_panel_components(state: &LanePanelState) -> Vec<Value> {
         LanePanelView::Free { claim_ready } => vec![kit::container(vec![
             kit::text(&heading),
             kit::text(
-                "#### Dieser Kanal ist frei\nDer Owner ist weg. Wer übernimmt, kann den Kanal verwalten.",
+                "#### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
             ),
             kit::action_row(vec![buttons.button(
                 "Übernehmen",

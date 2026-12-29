@@ -398,24 +398,26 @@ impl LanePanels {
             can_unban,
             can_publish: self.lfg_channel_id.is_some()
                 && !off_topic
-                && !self.has_open_search(lane_id).await,
+                && !self.publish_blocked(lane_id, owner_id).await,
             lfg_channel_id: self.lfg_channel_id,
         }
     }
 
-    async fn has_open_search(&self, lane_id: u64) -> bool {
-        let Ok(lane_id) = i64::try_from(lane_id) else {
-            return false;
+    async fn publish_blocked(&self, lane_id: u64, owner_id: u64) -> bool {
+        let (Ok(lane_id), Ok(owner_id)) = (i64::try_from(lane_id), i64::try_from(owner_id)) else {
+            return true;
         };
-        let open = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts WHERE lane_id = $1 AND status = 'open')",
+        let blocked = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts
+              WHERE lane_id = $1 OR (owner_id = $2 AND status IN ('creating', 'open')))",
         )
         .bind(lane_id)
+        .bind(owner_id)
         .fetch_one(&self.engine.store.pool)
         .await;
-        open.unwrap_or_else(|err| {
-            tracing::warn!(%err, lane_id, "Lane-Panel: offene Gesuche nicht lesbar");
-            false
+        blocked.unwrap_or_else(|err| {
+            tracing::warn!(%err, lane_id, "Lane-Panel: Gesuche nicht lesbar");
+            true
         })
     }
 }

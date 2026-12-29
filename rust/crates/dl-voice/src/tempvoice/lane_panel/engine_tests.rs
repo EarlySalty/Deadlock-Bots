@@ -223,6 +223,94 @@ mod lane_panel_service {
         assert!(edits[1].contains("3 von 6"));
     }
 
+    fn publish_disabled(body: &str) -> bool {
+        fn find(value: &Value) -> Option<bool> {
+            let id = value["custom_id"].as_str().unwrap_or_default();
+            if id.ends_with(crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID) {
+                return Some(value["disabled"] == true);
+            }
+            match value {
+                Value::Array(items) => items.iter().find_map(find),
+                Value::Object(entries) => entries.values().find_map(find),
+                _ => None,
+            }
+        }
+        find(&serde_json::from_str(body).expect("json")).expect("publish button")
+    }
+
+    async fn reservation_fails(engine: &TempVoiceEngine) -> bool {
+        let mut probe = engine.store.pool.begin().await.expect("begin");
+        let inserted = sqlx::query(
+            "INSERT INTO voice.lfg_posts (guild_id, forum_channel_id, lane_id, owner_id, mode, requested_slots, status, expires_at)
+             VALUES (1, 900, $1, $2, 'casual', 2, 'creating', now() + INTERVAL '1 day')",
+        )
+        .bind(LANE as i64)
+        .bind(OWNER as i64)
+        .execute(&mut *probe)
+        .await;
+        probe.rollback().await.expect("rollback");
+        inserted.is_err()
+    }
+
+    async fn add_post(engine: &TempVoiceEngine, lane_id: Option<i64>, owner_id: u64, status: &str) {
+        sqlx::query(
+            "INSERT INTO voice.lfg_posts (guild_id, forum_channel_id, lane_id, owner_id, mode, requested_slots, status, expires_at)
+             VALUES (1, 900, $1, $2, 'casual', 2, $3, now() + INTERVAL '1 day')",
+        )
+        .bind(lane_id)
+        .bind(owner_id as i64)
+        .bind(status)
+        .execute(&engine.store.pool)
+        .await
+        .expect("post");
+    }
+
+    async fn clear_posts(engine: &TempVoiceEngine) {
+        sqlx::query("DELETE FROM voice.lfg_posts")
+            .execute(&engine.store.pool)
+            .await
+            .expect("clear");
+    }
+
+    #[tokio::test]
+    async fn publishing_is_enabled_exactly_while_a_reservation_can_succeed() {
+        let (_db, engine, _port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        queue(&panels).await;
+        assert!(!publish_disabled(
+            &serde_json::to_string(&panel_port.posts.lock().expect("lock")[0].1).expect("json")
+        ));
+
+        let cases: [(Option<i64>, u64, &str); 4] = [
+            (None, OWNER, "creating"),
+            (Some(6000), OWNER, "open"),
+            (Some(LANE as i64), 999, "open"),
+            (Some(LANE as i64), OWNER, "closed"),
+        ];
+        for (lane_id, owner_id, status) in cases {
+            add_post(&engine, lane_id, owner_id, status).await;
+            panels.sync().await;
+            let grey = panel_port.edits().pop().expect("grey edit");
+            assert!(publish_disabled(&grey), "{status} {lane_id:?}");
+            assert!(reservation_fails(&engine).await, "{status} {lane_id:?}");
+
+            clear_posts(&engine).await;
+            panels.sync().await;
+            let ready = panel_port.edits().pop().expect("ready edit");
+            assert!(!publish_disabled(&ready), "{status} {lane_id:?}");
+            assert!(!reservation_fails(&engine).await, "{status} {lane_id:?}");
+        }
+
+        add_post(&engine, None, OWNER, "open").await;
+        panels.sync().await;
+        assert!(publish_disabled(&panel_port.edits().pop().expect("grey")));
+        sqlx::query("UPDATE voice.lfg_posts SET status = 'expired'")
+            .execute(&engine.store.pool)
+            .await
+            .expect("expire");
+        panels.sync().await;
+        assert!(!publish_disabled(&panel_port.edits().pop().expect("ready")));
+    }
+
     #[tokio::test]
     async fn an_absent_owner_frees_the_panel_until_the_claim() {
         let (_db, engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
