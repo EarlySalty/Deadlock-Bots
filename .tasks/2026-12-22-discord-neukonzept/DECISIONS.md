@@ -69,3 +69,10 @@
 - Owner: "Können wir nicht einfach mehr solcher verwenden und einfach dis styles variieren Pro Kategorie oder Kanal lass noch mal 2 generieren". This replaces the all-green banner set. Two more looks: `ring` (boxing arena), `bar` (jazz club).
 - Mapping is my proposal, shown to the owner, not confirmed: Information `code`, Voice `geist`, Community `bar`, Neue Spieler `abend`, Coaching `laden`, Streamer `rot`, Turniere/Scrims `ring`, Custom Games `plakat`, Support `ubahn`. Logo and layout stay the same everywhere (`plakat` has no logo). Script: `looks/bereiche.py`.
 - Some previewed titles have no message on the server yet (Frag die Community, Neue Spieler, Streamer, Turniere, Custom Games, Support Ticket); they are examples, new messages need the owner's yes.
+
+## 2026-12-29: looks approved, website
+
+- Owner on the per-category looks: „Die looks sind gut . Like it“. Taken as the yes for the mapping above and for swapping the banners in existing messages, without pings. Areas without a banner message stay as they are.
+- Owner on the website: „Die styles sind geil das gold will ich eigentlich auch los bekommen aber dann hatten wir immer sie gleichen Websiten Bilder und styles“. Gold goes, images and styles differ per page.
+- First drafts rejected: „Alles hat diesen vibe code look“, „Auch wenn die Grafiken schick sind“. Second layouts rejected: „genauso grausam auch wenn die Grafik bei Abrams der box ring und der U Bahn Tunnel interessant ist“.
+- Third round, hero page only, built from the game's own hero art and lettering (`website/`): 1 hero select, 2 poster wall, 3 line-up by role. Recommendation: 1 on top, 2 below. Not decided, nothing live.
