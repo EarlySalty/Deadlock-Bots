@@ -241,6 +241,42 @@ fn crew_radar_components(payload: &CrewRadar) -> Option<Value> {
     }]))
 }
 
+fn spam_correction_button(payload: &SpamLearningV2) -> Option<Value> {
+    let custom_id = match (payload.learned.first(), payload.review_id) {
+        (Some(learned), review_id) => correct_custom_id(learned.id, review_id),
+        (None, Some(review_id)) => format!("spam-learning:safe-review:{review_id}"),
+        (None, None) => format!(
+            "spam-learning:safe:{}",
+            payload.safe_feedback_pattern.as_ref()?
+        ),
+    };
+    Some(json!({
+        "type": 2,
+        "style": 3,
+        "label": "Als harmlos korrigieren",
+        "custom_id": custom_id,
+    }))
+}
+
+fn spam_learn_button(payload: &SpamLearningV2) -> Option<Value> {
+    let custom_id = match payload.review_id {
+        Some(review_id) => format!("spam-learning:learn-review:{review_id}"),
+        None => format!(
+            "spam-learning:learn:{}",
+            payload
+                .learn_pattern
+                .as_ref()
+                .or(payload.safe_feedback_pattern.as_ref())?
+        ),
+    };
+    Some(json!({
+        "type": 2,
+        "style": 4,
+        "label": "Als Spam korrigieren",
+        "custom_id": custom_id,
+    }))
+}
+
 fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
     let payload = parse_spam_learning(data.get("spam_learning"))?;
     // Genau EIN Button pro Meldung: Der Twitch-Judge lernt höchstens ein
@@ -254,37 +290,11 @@ fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
         );
     }
     let button = if payload.verdict == "spam" {
-        if let Some(learned) = payload.learned.first() {
-            // AI-Spam rückgängig korrigieren: Die Twitch-API holt über die
-            // Row-ID die vollständige Originalnachricht und lernt sie safe.
-            json!({
-                "type": 2,
-                "style": 3,
-                "label": "Als harmlos korrigieren",
-                "custom_id": correct_custom_id(learned.id, payload.review_id),
-            })
-        } else {
-            let pattern = payload.safe_feedback_pattern.as_ref()?;
-            json!({
-                "type": 2,
-                "style": 3,
-                "label": "Als harmlos korrigieren",
-                "custom_id": format!("spam-learning:safe:{pattern}"),
-            })
-        }
+        spam_correction_button(&payload)?
     } else {
-        let pattern = payload
-            .learn_pattern
-            .as_ref()
-            .or(payload.safe_feedback_pattern.as_ref())?;
         // AI harmlos/Review nicht verfügbar: menschlicher Gegen-Override als
         // Spam lernen.
-        json!({
-            "type": 2,
-            "style": 4,
-            "label": "Als Spam korrigieren",
-            "custom_id": format!("spam-learning:learn:{pattern}"),
-        })
+        spam_learn_button(&payload)?
     };
     Some(json!([{ "type": 1, "components": [button] }]))
 }
@@ -1139,6 +1149,96 @@ mod tests {
                 .as_ref()
                 .and_then(|components| components[0]["components"][0]["custom_id"].as_str());
             assert_eq!(custom_id, expected, "review_id {review_id}");
+        }
+    }
+
+    async fn sent_spam_button(spam_learning: Value) -> Option<String> {
+        let (app, mock) = test_app();
+        let (status, _) = post_json(
+            app,
+            "/changelog",
+            json!({
+                "token": "test-token",
+                "channel_id": "42",
+                "title": "Verdächtige Nachricht",
+                "content": "x",
+                "spam_learning": spam_learning,
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let sent = mock.sent.lock().expect("lock");
+        sent[0].3.as_ref().and_then(|components| {
+            components[0]["components"][0]["custom_id"]
+                .as_str()
+                .map(str::to_string)
+        })
+    }
+
+    #[tokio::test]
+    async fn spam_learning_v2_review_id_ersetzt_das_gekuerzte_muster() {
+        for (verdict, learned, review_id, pattern, expected) in [
+            (
+                "safe",
+                json!([]),
+                Some(456),
+                Some("aha, so sammelt man"),
+                Some("spam-learning:learn-review:456"),
+            ),
+            (
+                "safe",
+                json!([]),
+                Some(456),
+                None,
+                Some("spam-learning:learn-review:456"),
+            ),
+            (
+                "safe",
+                json!([]),
+                None,
+                Some("aha, so sammelt man"),
+                Some("spam-learning:learn:aha, so sammelt man"),
+            ),
+            (
+                "spam",
+                json!([]),
+                Some(456),
+                Some("aha, so sammelt man"),
+                Some("spam-learning:safe-review:456"),
+            ),
+            (
+                "spam",
+                json!([]),
+                Some(456),
+                None,
+                Some("spam-learning:safe-review:456"),
+            ),
+            (
+                "spam",
+                json!([]),
+                None,
+                Some("aha, so sammelt man"),
+                Some("spam-learning:safe:aha, so sammelt man"),
+            ),
+            ("spam", json!([]), None, None, None),
+            (
+                "spam",
+                json!([{ "table": "spam", "id": 123, "pattern": "x" }]),
+                Some(456),
+                None,
+                Some("spam-learning:correct:spam:123:456"),
+            ),
+        ] {
+            let custom_id = sent_spam_button(json!({
+                "v": 2,
+                "verdict": verdict,
+                "learned": learned,
+                "review_id": review_id,
+                "learn_pattern": pattern.filter(|_| verdict != "spam"),
+                "safe_feedback_pattern": pattern.filter(|_| verdict == "spam"),
+            }))
+            .await;
+            assert_eq!(custom_id.as_deref(), expected, "{verdict} {review_id:?}");
         }
     }
 

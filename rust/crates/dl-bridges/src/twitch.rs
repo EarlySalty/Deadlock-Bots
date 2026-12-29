@@ -38,6 +38,9 @@ const CREW_BAN_REASON: &str =
 const DEFAULT_BUTTON_LABEL: &str = "Auf Twitch ansehen";
 const SPAM_BUTTON_LABEL_SAFE: &str = "Korrigiert: als harmlos gelernt";
 const SPAM_BUTTON_LABEL_SPAM: &str = "Korrigiert: als Spam gelernt";
+const SPAM_BUTTON_LABEL_UNDO: &str = "Als Spam korrigieren";
+const SPAM_LEARN_REASON: &str = "Manuelle Korrektur (Discord)";
+const SPAM_SAFE_REASON: &str = "Manuelle Harmlos-Korrektur (Discord)";
 const CREW_BAN_BUTTON_LABEL_DONE: &str = "Auf Banliste gesetzt";
 
 const MSG_SPAM_DENIED: &str = "Keine Berechtigung.";
@@ -462,17 +465,31 @@ impl TwitchApiClient {
     }
 
     pub async fn learn_spam_pattern(&self, pattern: &str, reason: &str) -> SpamLearningApiOutcome {
+        self.post_spam_learn(json!({
+            "verdict": "spam",
+            "pattern": pattern,
+            "patternType": "phrase",
+            "reason": reason,
+        }))
+        .await
+    }
+
+    pub async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome {
+        self.post_spam_learn(json!({
+            "verdict": "spam",
+            "review_id": review_id,
+            "reason": reason,
+        }))
+        .await
+    }
+
+    async fn post_spam_learn(&self, payload: Value) -> SpamLearningApiOutcome {
         match post_internal_json(
             &self.http,
             &self.base_url,
             &self.token,
             "/spam-learning",
-            &json!({
-                "verdict": "spam",
-                "pattern": pattern,
-                "patternType": "phrase",
-                "reason": reason,
-            }),
+            &payload,
         )
         .await
         {
@@ -492,17 +509,35 @@ impl TwitchApiClient {
         pattern: &str,
         reason: &str,
     ) -> SpamLearningApiOutcome {
+        self.post_safe_feedback(json!({
+            "verdict": "clean",
+            "pattern": pattern,
+            "sourceChannel": "discord-correction",
+            "reason": reason,
+        }))
+        .await
+    }
+
+    pub async fn record_safe_spam_review(
+        &self,
+        review_id: i64,
+        reason: &str,
+    ) -> SpamLearningApiOutcome {
+        self.post_safe_feedback(json!({
+            "verdict": "clean",
+            "review_id": review_id,
+            "reason": reason,
+        }))
+        .await
+    }
+
+    async fn post_safe_feedback(&self, payload: Value) -> SpamLearningApiOutcome {
         match post_internal_json(
             &self.http,
             &self.base_url,
             &self.token,
             "/spam-learning/safe",
-            &json!({
-                "verdict": "clean",
-                "pattern": pattern,
-                "sourceChannel": "discord-correction",
-                "reason": reason,
-            }),
+            &payload,
         )
         .await
         {
@@ -695,6 +730,9 @@ pub trait SpamLearningClient: Send + Sync {
         pattern: &str,
         reason: &str,
     ) -> SpamLearningApiOutcome;
+    async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome;
+    async fn record_safe_spam_review(&self, review_id: i64, reason: &str)
+        -> SpamLearningApiOutcome;
     async fn correct_spam_pattern(
         &self,
         table: &str,
@@ -715,6 +753,18 @@ impl SpamLearningClient for TwitchApiClient {
         reason: &str,
     ) -> SpamLearningApiOutcome {
         TwitchApiClient::record_safe_spam_feedback(self, pattern, reason).await
+    }
+
+    async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome {
+        TwitchApiClient::learn_spam_review(self, review_id, reason).await
+    }
+
+    async fn record_safe_spam_review(
+        &self,
+        review_id: i64,
+        reason: &str,
+    ) -> SpamLearningApiOutcome {
+        TwitchApiClient::record_safe_spam_review(self, review_id, reason).await
     }
 
     async fn correct_spam_pattern(
@@ -1020,6 +1070,7 @@ impl InteractionHandler for TrackingClickHandler {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompletedSpamLearning {
     button_label: &'static str,
+    undo_review_id: Option<i64>,
 }
 
 pub struct SpamLearningHandler {
@@ -1076,6 +1127,12 @@ enum SpamLearningAction<'a> {
     Learn {
         pattern: &'a str,
     },
+    SafeReview {
+        review_id: i64,
+    },
+    LearnReview {
+        review_id: i64,
+    },
     Legacy,
 }
 
@@ -1101,6 +1158,14 @@ fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'
             review_id,
         });
     }
+    if let Some(review_id) = rest.strip_prefix("safe-review:") {
+        let review_id = parse_positive_id(review_id)?;
+        return Some(SpamLearningAction::SafeReview { review_id });
+    }
+    if let Some(review_id) = rest.strip_prefix("learn-review:") {
+        let review_id = parse_positive_id(review_id)?;
+        return Some(SpamLearningAction::LearnReview { review_id });
+    }
     if let Some(pattern) = rest.strip_prefix("safe:") {
         return (pattern.trim().chars().count() >= 4)
             .then_some(SpamLearningAction::Safe { pattern });
@@ -1118,8 +1183,20 @@ fn card_click_key(interaction: &BridgeInteraction) -> CardClickKey {
     (interaction.message_id, interaction.custom_id.clone())
 }
 
-fn corrected_components(label: &str) -> Value {
-    disabled_button_components(2, label, "spam-learning:done")
+fn corrected_components(done: &CompletedSpamLearning) -> Value {
+    let mut components = disabled_button_components(2, done.button_label, "spam-learning:done");
+    if let (Some(review_id), Some(buttons)) = (
+        done.undo_review_id,
+        components[0]["components"].as_array_mut(),
+    ) {
+        buttons.push(json!({
+            "type": 2,
+            "style": 4,
+            "label": SPAM_BUTTON_LABEL_UNDO,
+            "custom_id": format!("{SPAM_LEARNING_PREFIX}learn-review:{review_id}"),
+        }));
+    }
+    components
 }
 
 fn parse_crew_ban_custom_id(custom_id: &str) -> Option<(&str, &str)> {
@@ -1192,7 +1269,7 @@ impl InteractionHandler for SpamLearningHandler {
                     && disable_card_components(
                         &*self.card_editor,
                         &interaction,
-                        corrected_components(done.value.button_label),
+                        corrected_components(&done.value),
                         "spam_learning",
                     )
                     .await
@@ -1211,7 +1288,7 @@ impl InteractionHandler for SpamLearningHandler {
             }
         };
 
-        let (outcome, button_label, done_text) = match action {
+        let (outcome, button_label, done_text, undo_review_id) = match action {
             SpamLearningAction::Correct {
                 table,
                 id,
@@ -1220,31 +1297,51 @@ impl InteractionHandler for SpamLearningHandler {
                 client.correct_spam_pattern(table, id, review_id).await,
                 SPAM_BUTTON_LABEL_SAFE,
                 MSG_SPAM_DONE_SAFE,
+                review_id,
             ),
             SpamLearningAction::Safe { pattern } => (
                 client
-                    .record_safe_spam_feedback(pattern, "Manuelle Harmlos-Korrektur (Discord)")
+                    .record_safe_spam_feedback(pattern, SPAM_SAFE_REASON)
                     .await,
                 SPAM_BUTTON_LABEL_SAFE,
                 MSG_SPAM_DONE_SAFE,
+                None,
+            ),
+            SpamLearningAction::SafeReview { review_id } => (
+                client
+                    .record_safe_spam_review(review_id, SPAM_SAFE_REASON)
+                    .await,
+                SPAM_BUTTON_LABEL_SAFE,
+                MSG_SPAM_DONE_SAFE,
+                Some(review_id),
             ),
             SpamLearningAction::Learn { pattern } => (
-                client
-                    .learn_spam_pattern(pattern, "Manuelle Korrektur (Discord)")
-                    .await,
+                client.learn_spam_pattern(pattern, SPAM_LEARN_REASON).await,
                 SPAM_BUTTON_LABEL_SPAM,
                 MSG_SPAM_DONE_SPAM,
+                None,
+            ),
+            SpamLearningAction::LearnReview { review_id } => (
+                client.learn_spam_review(review_id, SPAM_LEARN_REASON).await,
+                SPAM_BUTTON_LABEL_SPAM,
+                MSG_SPAM_DONE_SPAM,
+                None,
             ),
             SpamLearningAction::Legacy => return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY),
         };
 
         match outcome {
             SpamLearningApiOutcome::Done => {
-                claim_guard.mark_completed(CompletedSpamLearning { button_label });
+                let done = CompletedSpamLearning {
+                    button_label,
+                    undo_review_id,
+                };
+                let components = corrected_components(&done);
+                claim_guard.mark_completed(done);
                 let card_updated = disable_card_components(
                     &*self.card_editor,
                     &interaction,
-                    corrected_components(button_label),
+                    components,
                     "spam_learning",
                 )
                 .await;
@@ -1646,6 +1743,28 @@ mod tests {
             _table: &str,
             _id: i64,
             _review_id: Option<i64>,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn learn_spam_review(
+            &self,
+            _review_id: i64,
+            _reason: &str,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn record_safe_spam_review(
+            &self,
+            _review_id: i64,
+            _reason: &str,
         ) -> SpamLearningApiOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_waiters();
@@ -2214,6 +2333,162 @@ mod tests {
             .await;
             assert_eq!(content.as_deref(), Some(MSG_SPAM_REJECTED), "{status}");
             assert_eq!(edited, 0);
+        }
+    }
+
+    #[test]
+    fn review_custom_ids_nehmen_nur_positive_ids() {
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:safe-review:456"),
+            Some(SpamLearningAction::SafeReview { review_id: 456 })
+        );
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:learn-review:456"),
+            Some(SpamLearningAction::LearnReview { review_id: 456 })
+        );
+        for prefix in ["safe-review", "learn-review"] {
+            for broken in ["", "0", "-1", "abc", "456:7"] {
+                let custom_id = format!("spam-learning:{prefix}:{broken}");
+                assert!(
+                    parse_spam_learning_custom_id(&custom_id).is_none(),
+                    "{custom_id}"
+                );
+            }
+        }
+    }
+
+    fn undo_row(review_id: i64) -> Value {
+        json!([{
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": SPAM_BUTTON_LABEL_SAFE,
+                    "custom_id": "spam-learning:done",
+                    "disabled": true,
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": SPAM_BUTTON_LABEL_UNDO,
+                    "custom_id": format!("spam-learning:learn-review:{review_id}"),
+                },
+            ],
+        }])
+    }
+
+    #[tokio::test]
+    async fn harmlos_klick_mit_review_id_laesst_sich_zuruecknehmen() {
+        for (custom_id, path) in [
+            (
+                "spam-learning:correct:spam:123:456",
+                "/internal/twitch/v1/spam-learning/correct",
+            ),
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::OK,
+                json!({"ok": true, "recorded": true}).to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            editor.set_fail(true);
+            handler.handle(spam_mod_click(custom_id)).await;
+            editor.set_fail(false);
+            let repeated = handler.handle(spam_mod_click(custom_id)).await;
+
+            assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+            let edits = editor.edits();
+            assert_eq!(edits.len(), 1, "{custom_id}");
+            assert_eq!(edits[0].2, undo_row(456), "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_klicks_senden_die_review_id_statt_eines_musters() {
+        for (custom_id, path, body, verdict, reason, components) in [
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+                json!({"ok": true, "recorded": true}),
+                "clean",
+                SPAM_SAFE_REASON,
+                undo_row(456),
+            ),
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+                json!({"ok": true, "learned": true}),
+                "spam",
+                SPAM_LEARN_REASON,
+                disabled_button_components(2, SPAM_BUTTON_LABEL_SPAM, "spam-learning:done"),
+            ),
+        ] {
+            let (url, received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::OK,
+                body.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            handler.handle(spam_mod_click(custom_id)).await;
+
+            let sent: Value =
+                serde_json::from_str(&received.lock().expect("lock")[0].1).expect("json");
+            assert_eq!(
+                sent,
+                json!({"verdict": verdict, "review_id": 456, "reason": reason})
+            );
+            assert_eq!(editor.edits()[0].2, components, "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_klick_mit_unbekannter_id_meldet_ablehnung() {
+        for (custom_id, path) in [
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+            ),
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::CONFLICT,
+                json!({"ok": false}).to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            let reply = handler.handle(spam_mod_click(custom_id)).await;
+
+            assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_REJECTED));
+            assert!(editor.edits().is_empty());
+            server.abort();
         }
     }
 
