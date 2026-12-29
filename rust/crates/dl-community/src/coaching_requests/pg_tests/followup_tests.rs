@@ -574,3 +574,70 @@ async fn unclear_takeaway_dm_keeps_marker_for_reminder_and_never_retries() {
     );
     assert_eq!(dm_texts_to(&port, COACH_A).len(), 2);
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_welcome_dm_stays_sending_and_is_not_repeated() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    mark_onboarding_armed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A]);
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_A, DmOutcome::Uncertain);
+
+    coaching.on_coach_role_gained(COACH_A).await;
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+    coaching.on_coach_role_gained(COACH_A).await;
+    for _ in 0..3 {
+        clock.advance(Duration::hours(6));
+        coaching.run_coaching_tick().await;
+    }
+
+    assert_eq!(dm_texts_to(&port, COACH_A), vec![welcome_new(COACH_A)]);
+    let (_, channel, _) = onboarding_row(&db, COACH_A).await.expect("onboarding row");
+    assert_eq!(channel.as_deref(), Some("sending"));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_reminder_dms_are_given_up_and_not_marked_sent() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    mark_onboarding_armed(&db).await;
+    port.coach_ids
+        .lock()
+        .expect("coach_ids lock")
+        .extend([COACH_A]);
+    coaching.on_coach_role_gained(COACH_A).await;
+    seed_session(&db, "s-unclear", COACH_B, clock.now()).await;
+    enable_takeaway_reminder(&port);
+    port.dm_outcomes.lock().expect("dm_outcomes lock").extend([
+        (COACH_A, DmOutcome::Uncertain),
+        (COACH_B, DmOutcome::Uncertain),
+    ]);
+
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+    for _ in 0..3 {
+        clock.advance(Duration::hours(6));
+        coaching.run_coaching_tick().await;
+    }
+
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 2);
+    assert_eq!(dm_texts_to(&port, COACH_B).len(), 1);
+    assert_eq!(takeaway_reminder_at(&db, "s-unclear").await, None);
+    assert!(takeaway_reminder_given_up(&db, "s-unclear").await);
+    let state: (bool, bool) = sqlx::query_as(
+        "SELECT reminder_sent_at IS NULL, reminder_given_up_at IS NOT NULL \
+         FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+    )
+    .bind(COACH_A.to_string())
+    .fetch_one(db.pool())
+    .await
+    .expect("onboarding row");
+    assert_eq!(state, (true, true));
+}

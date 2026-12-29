@@ -617,6 +617,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestCoachingPort {
+        dm_unclear: bool,
         cached: Vec<(u64, String, String, String)>,
         fetched: Vec<(u64, String, String, String)>,
         fetch_calls: Mutex<usize>,
@@ -691,6 +692,9 @@ mod tests {
 
         async fn send_dm(&self, user_id: u64, text: String) -> Result<CoachingDmOutcome, String> {
             self.dm_calls.lock().await.push((user_id, text));
+            if self.dm_unclear {
+                return Ok(CoachingDmOutcome::Uncertain("timeout".to_string()));
+            }
             Ok(CoachingDmOutcome::Sent)
         }
     }
@@ -852,6 +856,35 @@ mod tests {
 
         assert!(client.acked.lock().await.is_empty());
         assert!(client.acked_request_ids.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unklare_termin_dm_wird_geackt_und_nicht_wiederholt() {
+        let item = json!({
+            "type": "created",
+            "discord_user_id": 42,
+            "coach_display": "Nani",
+            "scheduled_at": "2026-06-10T17:00:00Z",
+        });
+        let client = Arc::new(TestPlatformClient::default());
+        client.due.lock().await.push(item.clone());
+        let port = Arc::new(TestCoachingPort {
+            dm_unclear: true,
+            ..TestCoachingPort::default()
+        });
+        let sync = CoachingSync {
+            client: client.clone(),
+            port: port.clone(),
+            request_sink: None,
+        };
+
+        sync.process_notifications().await;
+
+        assert_eq!(port.dm_calls.lock().await.len(), 1);
+        assert_eq!(
+            client.acked.lock().await.as_slice(),
+            std::slice::from_ref(&item)
+        );
     }
 
     #[tokio::test]

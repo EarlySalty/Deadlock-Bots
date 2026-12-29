@@ -9947,6 +9947,123 @@ mod pg_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+    async fn legacy_claim_unclear_dm_is_recorded_and_never_repeated() {
+        let (db, port, coaching) = test_coaching().await;
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-claim-unclear", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'analyzed', message_id = 8831, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed analyzed request");
+        port.dm_outcomes
+            .lock()
+            .expect("dm_outcomes lock")
+            .insert(100, DmOutcome::Uncertain);
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let click = || BridgeInteraction {
+            custom_id: format!("coach_claim_{request_id}"),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            role_ids: vec![COACH_ROLE_ID],
+            ..BridgeInteraction::default()
+        };
+
+        let first = handler.handle(click()).await;
+        assert_eq!(
+            first.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet! (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)")
+        );
+        port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+        handler.handle(click()).await;
+
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT claim_player_dm_at IS NOT NULL, claim_player_dm_unclear_at IS NOT NULL FROM coaching.sessions WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+    async fn legacy_cancel_unclear_dm_is_recorded_and_never_repeated() {
+        let (db, port, coaching) = test_coaching().await;
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((100, vec![COACHING_ACTIVE_ROLE_ID]));
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-unclear", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'matched', message_id = 8833, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed matched request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, bot_request_id, coach_id, discord_user_id, discord_username, discord_channel_id, status, created_at) VALUES ('sess-cancel-unclear', $1, '200', 100, 'Player100', 500, 'active', now())",
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed active session");
+        port.dm_outcomes
+            .lock()
+            .expect("dm_outcomes lock")
+            .insert(100, DmOutcome::Uncertain);
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let click = || BridgeInteraction {
+            custom_id: "coach_cancel_sess-cancel-unclear_100".to_string(),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            ..BridgeInteraction::default()
+        };
+
+        let first = handler.handle(click()).await;
+        let text = first.content.as_deref().unwrap_or_default();
+        assert!(
+            text.ends_with(
+                "Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("kam nicht an"), "{text}");
+        port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+        handler.handle(click()).await;
+
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT cancel_player_dm_at IS NOT NULL, cancel_player_dm_unclear_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-cancel-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
+    }
+
+    #[tokio::test]
     async fn legacy_cancel_parallel_second_clicks_send_one_dm_and_one_notice() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids

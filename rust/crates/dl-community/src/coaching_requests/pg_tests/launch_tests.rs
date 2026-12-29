@@ -856,3 +856,30 @@ async fn out_of_range_numeric_coach_id_resolves_to_no_coach_instead_of_an_error(
     assert_eq!(session.id, "s41");
     assert_eq!(session.coach_id, None);
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_collected_dm_keeps_its_step_and_is_not_repeated() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    for step in ["close_76", "legacy_cards", "legacy_threads"] {
+        coaching.run_launch_step(step).await.expect(step);
+    }
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_B, DmOutcome::Uncertain);
+
+    let first = coaching
+        .run_launch_step("collected_dm")
+        .await
+        .expect("collected_dm");
+    assert!(matches!(first, LaunchStepOutcome::Done { .. }), "{first:?}");
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+    assert_eq!(
+        coaching.run_launch_step("collected_dm").await,
+        Ok(LaunchStepOutcome::AlreadyDone)
+    );
+
+    assert_eq!(dm_texts_to(&port, COACH_B), vec![collected(COACH_B, 1)]);
+}
