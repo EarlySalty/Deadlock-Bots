@@ -82,6 +82,25 @@ pub enum DiscordProfileLinkOutcome {
     PrivacyUnavailable { detail: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkResolution {
+    Linked,
+    Blocked { until: i64 },
+    Untouched,
+    NotSent,
+}
+
+#[async_trait::async_trait]
+pub trait LinkResolver: Send + Sync {
+    async fn resolve_link(
+        &self,
+        outcome: &DiscordProfileLinkOutcome,
+        discord_user_id: u64,
+        login: &str,
+        now: i64,
+    ) -> LinkResolution;
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TwitchBridgeError {
     #[error("{0}")]
@@ -271,6 +290,25 @@ impl TwitchApiClient {
     pub async fn link_discord_profile_checked<P: MemberPrivacy + ?Sized>(
         &self,
         privacy: &P,
+        resolver: &dyn LinkResolver,
+        login: &str,
+        discord_user_id: u64,
+        discord_display_name: &str,
+        now: i64,
+    ) -> (DiscordProfileLinkOutcome, LinkResolution) {
+        let login = login.to_lowercase();
+        let outcome = self
+            .post_discord_profile(privacy, &login, discord_user_id, discord_display_name)
+            .await;
+        let resolution = resolver
+            .resolve_link(&outcome, discord_user_id, &login, now)
+            .await;
+        (outcome, resolution)
+    }
+
+    async fn post_discord_profile<P: MemberPrivacy + ?Sized>(
+        &self,
+        privacy: &P,
         login: &str,
         discord_user_id: u64,
         discord_display_name: &str,
@@ -286,7 +324,7 @@ impl TwitchApiClient {
                 };
             }
         }
-        let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
+        let path = format!("/streamers/{login}/discord-profile");
         let payload = json!({
             "discord_user_id": discord_user_id.to_string(),
             "discord_display_name": discord_display_name,

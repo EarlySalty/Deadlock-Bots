@@ -372,6 +372,7 @@ pub(crate) struct MemoryLinkStore {
     pub(crate) fail_apply: std::sync::atomic::AtomicBool,
     pub(crate) fail_set_card: std::sync::atomic::AtomicBool,
     pub(crate) fail_hidden: std::sync::atomic::AtomicBool,
+    pub(crate) clean_reads: std::sync::atomic::AtomicUsize,
     pub(crate) not_taken_over: std::sync::atomic::AtomicBool,
 }
 
@@ -403,7 +404,13 @@ impl MemoryLinkStore {
 #[async_trait]
 impl MemberPrivacy for MemoryLinkStore {
     async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
         Self::down(&self.fail_load)?;
+        let clean = self.clean_reads.load(SeqCst);
+        if clean > 0 {
+            self.clean_reads.store(clean - 1, SeqCst);
+            return Ok(HashSet::new());
+        }
         Self::down(&self.fail_hidden)?;
         let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
         Ok(user_ids

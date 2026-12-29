@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use sqlx::{PgExecutor, PgPool, Row};
 
 use crate::matcher::{norm_key, similarity};
-use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
+use crate::twitch::{DiscordProfileLinkOutcome, LinkResolution, LinkResolver, TwitchApiClient};
 
 /// Website, auf der der Streamer seinen Twitch-Account verbindet.
 pub const STREAMER_ONBOARDING_URL: &str =
@@ -101,13 +101,6 @@ pub enum IntentRecord {
     OptedOut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Attempt {
-    Linked,
-    Blocked { until: i64 },
-    NotSent,
-}
-
 impl StreamerIntents {
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -155,30 +148,20 @@ impl StreamerIntents {
         }
     }
 
-    async fn resolve_attempt(
+    async fn has_pending_intent(
         &self,
-        outcome: &DiscordProfileLinkOutcome,
         discord_id: u64,
-        login: &str,
         now: i64,
-    ) -> Attempt {
-        match outcome {
-            DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => return Attempt::NotSent,
-            DiscordProfileLinkOutcome::Done => match self.mark_linked(discord_id, login).await {
-                Ok(()) => return Attempt::Linked,
-                Err(err) => {
-                    tracing::warn!(%err, "Verknüpfte Streamer-Absicht nicht abgeschlossen");
-                }
-            },
-            DiscordProfileLinkOutcome::NotFound
-            | DiscordProfileLinkOutcome::Unauthorized
-            | DiscordProfileLinkOutcome::Rejected { .. }
-            | DiscordProfileLinkOutcome::Unknown { .. }
-            | DiscordProfileLinkOutcome::OptedOut => {}
-        }
-        let until = now.saturating_add(INTENT_TTL_SECS);
-        self.block_time_only(until).await;
-        Attempt::Blocked { until }
+    ) -> Result<bool, StreamerIntentError> {
+        let pending = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM bot.streamer_link_intents
+              WHERE discord_id = $1 AND status = 'pending' AND expires_at >= $2)",
+        )
+        .bind(discord_id_to_i64(discord_id)?)
+        .bind(utc_from_unix_seconds(now)?)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(pending)
     }
 
     async fn store_intent(
@@ -244,7 +227,8 @@ impl StreamerIntents {
 
     /// Noch offene Absichten im Fenster (jüngste zuerst — wer gerade `/streamer`
     /// gemacht hat, ist am wahrscheinlichsten der, der gerade autorisiert).
-    pub async fn waiting(&self, now: i64) -> Result<Waiting, StreamerIntentError> {
+    #[cfg(all(test, feature = "testing"))]
+    async fn waiting(&self, now: i64) -> Result<Waiting, StreamerIntentError> {
         self.waiting_since(now, now).await
     }
 
@@ -297,12 +281,7 @@ impl StreamerIntents {
         })
     }
 
-    /// Markiert eine Absicht als verknüpft (vom Watcher aufgerufen).
-    pub async fn mark_linked(
-        &self,
-        discord_id: u64,
-        login: &str,
-    ) -> Result<(), StreamerIntentError> {
+    async fn mark_linked(&self, discord_id: u64, login: &str) -> Result<(), StreamerIntentError> {
         let discord_id = discord_id_to_i64(discord_id)?;
         let login = login.to_string();
         sqlx::query!(
@@ -337,6 +316,44 @@ impl StreamerIntents {
         )
         .execute(&self.pool)
         .await;
+    }
+}
+
+#[async_trait::async_trait]
+impl LinkResolver for StreamerIntents {
+    async fn resolve_link(
+        &self,
+        outcome: &DiscordProfileLinkOutcome,
+        discord_user_id: u64,
+        login: &str,
+        now: i64,
+    ) -> LinkResolution {
+        match outcome {
+            DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => return LinkResolution::NotSent,
+            DiscordProfileLinkOutcome::Done => {
+                match self.mark_linked(discord_user_id, login).await {
+                    Ok(()) => return LinkResolution::Linked,
+                    Err(err) => {
+                        tracing::warn!(%err, "Verknüpfte Streamer-Absicht nicht abgeschlossen");
+                    }
+                }
+            }
+            DiscordProfileLinkOutcome::NotFound
+            | DiscordProfileLinkOutcome::Unauthorized
+            | DiscordProfileLinkOutcome::Rejected { .. }
+            | DiscordProfileLinkOutcome::Unknown { .. }
+            | DiscordProfileLinkOutcome::OptedOut => {}
+        }
+        match self.has_pending_intent(discord_user_id, now).await {
+            Ok(false) => return LinkResolution::Untouched,
+            Ok(true) => {}
+            Err(err) => {
+                tracing::warn!(%err, "Streamer-Absicht nicht lesbar, Zeit-Zuordnung gesperrt");
+            }
+        }
+        let until = now.saturating_add(INTENT_TTL_SECS);
+        self.block_time_only(until).await;
+        LinkResolution::Blocked { until }
     }
 }
 
@@ -563,14 +580,11 @@ async fn link_new_streamers(
             .find(|i| i.discord_id == discord_id)
             .map(|i| i.discord_name.clone())
             .unwrap_or_default();
-        let outcome = client
-            .link_discord_profile_checked(&intents.pool, &login, discord_id, &name)
+        let (outcome, resolution) = client
+            .link_discord_profile_checked(&intents.pool, intents, &login, discord_id, &name, now)
             .await;
-        match intents
-            .resolve_attempt(&outcome, discord_id, &login, now)
-            .await
-        {
-            Attempt::Linked => {
+        match resolution {
+            LinkResolution::Linked => {
                 pending.retain(|i| i.discord_id != discord_id);
                 alive.retain(|i| i.discord_id != discord_id);
                 tracing::info!(
@@ -579,14 +593,20 @@ async fn link_new_streamers(
                     "Streamer-Absicht automatisch verknüpft"
                 );
             }
-            Attempt::Blocked { until } => {
+            LinkResolution::Blocked { until } => {
                 blocked_until = blocked_until.max(until);
                 tracing::warn!(
                     ?outcome, login = %login,
                     "Streamer-Verknüpfung nicht bestätigt, Zeit-Zuordnung gesperrt"
                 );
             }
-            Attempt::NotSent => {
+            LinkResolution::Untouched => {
+                tracing::warn!(
+                    ?outcome, login = %login,
+                    "Streamer-Verknüpfung nicht bestätigt, keine offene Absicht mehr"
+                );
+            }
+            LinkResolution::NotSent => {
                 tracing::warn!(
                     ?outcome, login = %login,
                     "Streamer-Verknüpfung verschoben"
@@ -601,6 +621,8 @@ async fn link_new_streamers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "testing")]
+    use crate::matcher::tests::{matcher_with_intents, member, put_pending, submit_of};
 
     #[cfg(feature = "testing")]
     async fn mk() -> Result<(dl_central_db::TestDb, StreamerIntents), Box<dyn std::error::Error>> {
@@ -762,6 +784,12 @@ mod tests {
                         .unwrap_or(axum::http::StatusCode::IM_A_TEAPOT);
                     (status, text)
                 }
+            }),
+        );
+        let app = app.route(
+            "/internal/twitch/v1/streamers/link-candidates",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "entries": [{ "twitch_login": "cara" }] }))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1410,6 +1438,174 @@ mod tests {
         run_watch(&store, &client, "beispiel", &mut watch, now + 180).await;
         assert_eq!(sent(&posted), vec!["42".to_string()]);
         assert_eq!(marker(db.pool()).await?, None);
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[derive(Debug, Clone, Copy)]
+    enum MatcherPath {
+        Auto,
+        Confirm,
+        Manual,
+    }
+
+    #[cfg(feature = "testing")]
+    const CONFIRMED: (u16, &str) = (200, r#"{"ok":true}"#);
+
+    #[cfg(feature = "testing")]
+    const UNCONFIRMED: (u16, &str) = (500, "");
+
+    #[cfg(feature = "testing")]
+    async fn link_through_matcher(
+        intents: &StreamerIntents,
+        client: Arc<TwitchApiClient>,
+        path: MatcherPath,
+    ) {
+        let (store, matcher) =
+            matcher_with_intents(client, vec![member(42, "cara")], Arc::new(intents.clone()));
+        match path {
+            MatcherPath::Auto => {
+                matcher.run_scan("Test").await;
+            }
+            MatcherPath::Confirm => {
+                let proposal = json!({ "login": "cara", "discord_user_id": "42" });
+                put_pending(&store, "tok", proposal).await;
+                matcher.confirm_pending("tok", true, "<@99>").await;
+            }
+            MatcherPath::Manual => {
+                matcher.handle_manual_submit("cara", &submit_of("42")).await;
+            }
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    async fn unrelated_login_after_a_matcher_link(
+        path: MatcherPath,
+        answer: (u16, &'static str),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock_answering(Some(answer)).await?;
+        let now = chrono::Utc::now().timestamp();
+        store.record_intent(42, "wwwwwwww".into(), now).await?;
+        link_through_matcher(&store, client.clone(), path).await;
+        assert_eq!(sent(&posted), vec!["42".to_string()]);
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), vec!["42".to_string()]);
+        let confirmed = answer == CONFIRMED;
+        assert_eq!(store.waiting(now).await?.intents.is_empty(), confirmed);
+        assert_eq!(marker(db.pool()).await?.is_none(), confirmed);
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn confirmed_auto_link_resolves_the_members_intent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Auto, CONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn unconfirmed_auto_link_blocks_time_only_linking(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Auto, UNCONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn confirmed_proposal_resolves_the_members_intent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Confirm, CONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn unconfirmed_proposal_blocks_time_only_linking(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Confirm, UNCONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn confirmed_manual_link_resolves_the_members_intent(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Manual, CONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn unconfirmed_manual_link_blocks_time_only_linking(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        unrelated_login_after_a_matcher_link(MatcherPath::Manual, UNCONFIRMED).await
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn matcher_link_without_an_intent_leaves_time_only_linking_on(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for path in [MatcherPath::Auto, MatcherPath::Confirm, MatcherPath::Manual] {
+            for answer in [CONFIRMED, UNCONFIRMED] {
+                let (db, store) = mk().await?;
+                let (client, posted) = twitch_mock_answering(Some(answer)).await?;
+                let now = chrono::Utc::now().timestamp();
+                store.record_intent(1, "wwwwwwww".into(), now).await?;
+                link_through_matcher(&store, client.clone(), path).await;
+                assert_eq!(marker(db.pool()).await?, None, "{path:?} {answer:?}");
+                run_step(&store, &client, "beispiel", now).await;
+                assert_eq!(
+                    sent(&posted),
+                    vec!["42".to_string(), "1".to_string()],
+                    "{path:?} {answer:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn matcher_link_blocks_time_only_when_the_intent_cannot_be_read(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for answer in [CONFIRMED, UNCONFIRMED] {
+            let (db, store) = mk().await?;
+            let (client, _posted) = twitch_mock_answering(Some(answer)).await?;
+            sql(
+                db.pool(),
+                "ALTER TABLE bot.streamer_link_intents RENAME TO away",
+            )
+            .await?;
+            link_through_matcher(&store, client, MatcherPath::Confirm).await;
+            assert!(marker(db.pool()).await?.is_some(), "{answer:?}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn matcher_block_held_in_memory_reaches_the_watcher(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock_answering(Some(UNCONFIRMED)).await?;
+        let now = chrono::Utc::now().timestamp();
+        store.record_intent(42, "wwwwwwww".into(), now).await?;
+        sql(
+            db.pool(),
+            "ALTER FUNCTION bot.raise_streamer_intent_marker(BIGINT) RENAME TO marker_away",
+        )
+        .await?;
+        link_through_matcher(&store, client.clone(), MatcherPath::Manual).await;
+        assert_eq!(marker(db.pool()).await?, None);
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), vec!["42".to_string()]);
         Ok(())
     }
 
