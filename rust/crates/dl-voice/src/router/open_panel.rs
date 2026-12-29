@@ -99,7 +99,7 @@ impl RouterInterface {
         body: Map<String, Value>,
     ) -> Result<(), String> {
         self.port
-            .edit_rich(ROUTER_TEXT_CHANNEL_ID, message_id, body, &[])
+            .edit_rich(ROUTER_TEXT_CHANNEL_ID, message_id, body)
             .await?;
         self.store_panel_metadata(message_id).await;
         Ok(())
@@ -183,7 +183,7 @@ impl RouterInterface {
         }
         let message_id = self
             .port
-            .post_rich(ROUTER_TEXT_CHANNEL_ID, body, &[])
+            .post_rich(ROUTER_TEXT_CHANNEL_ID, body)
             .await
             .map_err(|err| format!("Offenes Panel konnte nicht gepostet werden: {err}"))?;
         self.store_panel_metadata(message_id).await;

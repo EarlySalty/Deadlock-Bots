@@ -6,7 +6,9 @@ Scope searched: `git diff origin/main...HEAD` and the files it touches. Brief: `
 
 The declaration is `dl-voice/src/voice_surfaces.rs`.
 
-**Not fulfilled with the switch off:** the manage channel still has a second writer, the bot. `RouterInterface::ensure_panel()` (`main.rs:1192`, `router.rs:783`) edits or posts its panel there at start, and the serversync legacy cleanup (`serversync.rs:4931`, `:5029`) treats that panel as legacy and deletes the message and its KV id. Both are unchanged from `origin/main`. The brief's table names serversync alone and also asks that switch off stays exactly as today; today's behaviour was kept. With the switch on there is one writer per surface.
+**Closed by the integrator after the rebuild:** with the switch off the bot used to edit the serversync panel in the manage channel at every start (`RouterInterface::ensure_panel`, live: KV id and `voice_ux_message_id_..._1` named the same message). `ensure_panel` now returns unless the declaration names `BotOpenPanel`; the old bot-owned body, its adoption, its legacy cleanup and their tests are removed. Test: `switch_off_leaves_the_central_panel_to_serversync`. The serversync legacy cleanup never deleted that live panel: `is_voice_ux_legacy_cleanup_candidate` accepts only the two fixed old message ids, everything else only loses its KV key.
+
+Consequence: the text of the central panel changes only through `router-apply`. Turning the switch off again after it was on needs one `router-apply`, otherwise the open panel stays; its "Mein Kanal" button then answers that there is no panel.
 
 | Surface | Switch off | Switch on |
 |---|---|---|
@@ -24,14 +26,13 @@ Search: `VOICE_UX_TARGET_CHANNEL_IDS`, `voice_lane_panel_enabled`, `owns_open_pa
 | `cleanup_voice_ux_legacy_messages` | skipped when the bot owns the manage channel. Every candidate is a manage channel message, so with the switch on the declaration marks nothing as legacy. The two fixed old panel ids stay; if present they are reported as surplus by the open panel |
 | stored serversync messages left in the manage channel after switching on | reported with their ids, never deleted |
 | `build_voice_ux_publish_output` order and last target | fixed, `last_target` follows the list length |
-| `RouterInterface::apply_panel`, `LanePanels` creation in `main.rs`, guide variant, "already own lane" reply | fixed, ask the declaration |
+| `RouterInterface::ensure_panel`, `LanePanels` creation in `main.rs`, guide variant, "already own lane" reply | fixed, ask the declaration |
 | `apply_open_panel` adoption | fixed: stored id is edited first, also outside the last 15 messages; another message is adopted only with `router_spawn_`; a `tv_` button alone never |
 | load of stored ids, formats and hashes in serversync (both channels) | exempt, reads only |
 | `mcp/public.rs` `static_sources` | exempt, read allow list |
 | `lfg_panel_apply` | exempt, blocked, writes nothing |
-| `RouterInterface::cleanup_legacy_panels` | exempt, only reached with the switch off |
 | `tempvoice/interface.rs` panel refresh | exempt, edits stored ids only |
-| `RouterInterface::ensure_panel` with the switch off | open, see the note above the table |
+| `RouterInterface::ensure_panel` with the switch off | fixed, writes nothing |
 | `VOICE_UX_TARGET_CHANNEL_IDS` in serversync and publish tests | the switch-off list of the declaration is asserted equal to it |
 
 ### Panel in the router voice chat with the switch on
