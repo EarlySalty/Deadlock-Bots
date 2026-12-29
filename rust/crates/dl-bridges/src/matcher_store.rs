@@ -117,7 +117,27 @@ pub enum Claim {
 }
 
 #[async_trait]
-pub trait LinkStore: Send + Sync {
+pub trait MemberPrivacy: Send + Sync {
+    async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError>;
+}
+
+#[async_trait]
+impl MemberPrivacy for PgPool {
+    async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
+        let ids: Vec<i64> = user_ids
+            .iter()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .collect();
+        let hidden = dl_central_db::hidden_privacy_users(self, &ids).await?;
+        Ok(hidden
+            .into_iter()
+            .filter_map(|id| u64::try_from(id).ok())
+            .collect())
+    }
+}
+
+#[async_trait]
+pub trait LinkStore: MemberPrivacy {
     async fn load(&self) -> Result<LinkState, StoreError>;
     async fn claim(&self, login: &str, changes: &[Change]) -> Result<Claim, StoreError>;
     async fn apply(&self, changes: &[Change]) -> Result<(), StoreError>;
@@ -129,7 +149,6 @@ pub trait LinkStore: Send + Sync {
         channel_id: u64,
         message_id: u64,
     ) -> Result<(), StoreError>;
-    async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError>;
 }
 
 fn delivered(record: &Value) -> bool {
@@ -335,17 +354,12 @@ impl LinkStore for PgLinkStore {
         tx.commit().await?;
         Ok(())
     }
+}
 
+#[async_trait]
+impl MemberPrivacy for PgLinkStore {
     async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
-        let ids: Vec<i64> = user_ids
-            .iter()
-            .filter_map(|id| i64::try_from(*id).ok())
-            .collect();
-        let hidden = dl_central_db::hidden_privacy_users(&self.pool, &ids).await?;
-        Ok(hidden
-            .into_iter()
-            .filter_map(|id| u64::try_from(id).ok())
-            .collect())
+        self.pool.hidden_members(user_ids).await
     }
 }
 
@@ -358,6 +372,7 @@ pub(crate) struct MemoryLinkStore {
     pub(crate) fail_apply: std::sync::atomic::AtomicBool,
     pub(crate) fail_set_card: std::sync::atomic::AtomicBool,
     pub(crate) fail_hidden: std::sync::atomic::AtomicBool,
+    pub(crate) clean_reads: std::sync::atomic::AtomicUsize,
     pub(crate) not_taken_over: std::sync::atomic::AtomicBool,
 }
 
@@ -382,6 +397,27 @@ impl MemoryLinkStore {
             return Err(StoreError::NotTakenOver);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl MemberPrivacy for MemoryLinkStore {
+    async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        Self::down(&self.fail_load)?;
+        let clean = self.clean_reads.load(SeqCst);
+        if clean > 0 {
+            self.clean_reads.store(clean - 1, SeqCst);
+            return Ok(HashSet::new());
+        }
+        Self::down(&self.fail_hidden)?;
+        let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
+        Ok(user_ids
+            .iter()
+            .copied()
+            .filter(|id| hidden.contains(id))
+            .collect())
     }
 }
 
@@ -452,17 +488,6 @@ impl LinkStore for MemoryLinkStore {
             }
         }
         Ok(())
-    }
-
-    async fn hidden_members(&self, user_ids: &[u64]) -> Result<HashSet<u64>, StoreError> {
-        Self::down(&self.fail_load)?;
-        Self::down(&self.fail_hidden)?;
-        let hidden = self.hidden.lock().map(|h| h.clone()).unwrap_or_default();
-        Ok(user_ids
-            .iter()
-            .copied()
-            .filter(|id| hidden.contains(id))
-            .collect())
     }
 }
 

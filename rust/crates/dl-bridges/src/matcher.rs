@@ -23,9 +23,9 @@ use crate::card_action::{
     MSG_UNAUTHORIZED,
 };
 pub use crate::matcher_store::{
-    Bucket, Change, Claim, LinkState, LinkStore, PgLinkStore, StoreError,
+    Bucket, Change, Claim, LinkState, LinkStore, MemberPrivacy, PgLinkStore, StoreError,
 };
-use crate::twitch::{DiscordProfileLinkOutcome, TwitchApiClient};
+use crate::twitch::{DiscordProfileLinkOutcome, LinkResolver, TwitchApiClient};
 
 const MSG_SLM_STATE_UNAVAILABLE: &str =
     "Der gespeicherte Stand ist gerade nicht erreichbar. Es wurde nichts geändert. Bitte versuch es gleich noch einmal.";
@@ -443,6 +443,7 @@ pub struct Matcher {
     pub notifier: Arc<dyn Notifier>,
     pub scorer: Arc<dyn AiScorer>,
     store: Arc<dyn LinkStore>,
+    intents: Arc<dyn LinkResolver>,
     scan_lock: tokio::sync::Mutex<()>,
     action_guard: Arc<ActionGuardState<String, MatcherCompleted>>,
 }
@@ -455,6 +456,7 @@ impl Matcher {
         notifier: Arc<dyn Notifier>,
         scorer: Arc<dyn AiScorer>,
         store: Arc<dyn LinkStore>,
+        intents: Arc<dyn LinkResolver>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -463,6 +465,7 @@ impl Matcher {
             notifier,
             scorer,
             store,
+            intents,
             scan_lock: tokio::sync::Mutex::new(()),
             action_guard: ActionGuardState::new(),
         })
@@ -756,7 +759,11 @@ impl Matcher {
 
             let can_auto = score >= self.config.auto_threshold && !is_monitored;
             if can_auto {
-                let (linked, saved) = self.auto_link(&login, member, score, &reason).await;
+                let Some((linked, saved)) = self.auto_link(&login, member, score, &reason).await
+                else {
+                    drop_entry(&mut stats);
+                    continue;
+                };
                 if linked {
                     used_member_ids.insert(member.user_id);
                     stats.auto += 1;
@@ -825,13 +832,31 @@ impl Matcher {
         member: &MemberLite,
         score: i64,
         reason: &str,
-    ) -> (bool, bool) {
-        match self
+    ) -> Option<(bool, bool)> {
+        let (outcome, _) = self
             .client
-            .link_discord_profile_checked(login, member.user_id, member.display())
-            .await
-        {
+            .link_discord_profile_checked(
+                self.store.as_ref(),
+                self.intents.as_ref(),
+                login,
+                member.user_id,
+                member.display(),
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        match outcome {
             DiscordProfileLinkOutcome::Done => {}
+            DiscordProfileLinkOutcome::OptedOut => {
+                tracing::warn!(
+                    login,
+                    "Matcher: Auto-Link wegen Datenschutz nicht ausgeführt"
+                );
+                return None;
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, login, "Matcher: Privacy-Stand nicht lesbar");
+                return Some((false, true));
+            }
             outcome => {
                 tracing::error!(
                     ?outcome,
@@ -853,13 +878,15 @@ impl Matcher {
                         member.user_id
                     ),
                     DiscordProfileLinkOutcome::Unknown { .. }
-                    | DiscordProfileLinkOutcome::Done => format!(
+                    | DiscordProfileLinkOutcome::Done
+                    | DiscordProfileLinkOutcome::OptedOut
+                    | DiscordProfileLinkOutcome::PrivacyUnavailable { .. } => format!(
                         "Auto-Link für **{login}** → <@{}>: Ausgang unbekannt (Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet). Bitte im Dashboard prüfen.",
                         member.user_id
                     ),
                 };
                 self.notifier.notify(error_embed(&text), None).await;
-                return (false, true);
+                return Some((false, true));
             }
         }
         let role_note = "Die Streamer-Rolle folgt automatisch deiner Bot-Einbindung.";
@@ -883,7 +910,7 @@ impl Matcher {
             "color": 0x2ECC71,
         });
         self.notifier.notify(embed, None).await;
-        (true, saved)
+        Some((true, saved))
     }
 
     async fn post_review(
@@ -1075,11 +1102,25 @@ impl Matcher {
             Err(err) => return BridgeReply::ephemeral_text(state_message(&err)),
         }
 
-        match self
+        let (outcome, _) = self
             .client
-            .link_discord_profile_checked(&login, user_id, &display_name)
-            .await
-        {
+            .link_discord_profile_checked(
+                self.store.as_ref(),
+                self.intents.as_ref(),
+                &login,
+                user_id,
+                &display_name,
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        match outcome {
+            DiscordProfileLinkOutcome::OptedOut => {
+                return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT);
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, "Matcher: Privacy-Stand nicht lesbar");
+                return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
+            }
             DiscordProfileLinkOutcome::Done => {}
             DiscordProfileLinkOutcome::NotFound => {
                 tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Streamer im Twitch-Bot nicht gefunden");
@@ -1281,11 +1322,25 @@ impl Matcher {
             Err(err) => return BridgeReply::ephemeral_text(state_message(&err)),
         }
 
-        match self
+        let (outcome, _) = self
             .client
-            .link_discord_profile_checked(login, user_id, &display)
-            .await
-        {
+            .link_discord_profile_checked(
+                self.store.as_ref(),
+                self.intents.as_ref(),
+                login,
+                user_id,
+                &display,
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        match outcome {
+            DiscordProfileLinkOutcome::OptedOut => {
+                return BridgeReply::ephemeral_text(MSG_SLM_OPTED_OUT);
+            }
+            DiscordProfileLinkOutcome::PrivacyUnavailable { detail } => {
+                tracing::error!(%detail, "Matcher: Privacy-Stand nicht lesbar");
+                return BridgeReply::ephemeral_text(MSG_SLM_STATE_UNAVAILABLE);
+            }
             DiscordProfileLinkOutcome::Done => {}
             DiscordProfileLinkOutcome::NotFound => {
                 tracing::warn!(login = %login, user_id, result = "not_found", "Matcher: Manueller Link nicht gefunden");
@@ -1558,9 +1613,10 @@ pub fn spawn_command_listener(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::matcher_store::MemoryLinkStore;
+    use crate::twitch::LinkResolution;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -1676,6 +1732,21 @@ mod tests {
         let embed = summary_embed(&ScanStats::default(), "Test");
         let desc = embed["description"].as_str().expect("description");
         assert!(!desc.contains("Neue Streamer"));
+    }
+
+    struct UntrackedIntents;
+
+    #[async_trait::async_trait]
+    impl LinkResolver for UntrackedIntents {
+        async fn resolve_link(
+            &self,
+            _outcome: &DiscordProfileLinkOutcome,
+            _discord_user_id: u64,
+            _login: &str,
+            _now: i64,
+        ) -> LinkResolution {
+            LinkResolution::Untouched
+        }
     }
 
     struct MockGuild {
@@ -1803,6 +1874,7 @@ mod tests {
             notifier.clone(),
             scorer.clone(),
             Arc::new(MemoryLinkStore::default()),
+            Arc::new(UntrackedIntents),
         );
 
         let stats = matcher.run_scan("Test").await;
@@ -1853,6 +1925,7 @@ mod tests {
             notifier.clone(),
             Arc::new(NoAi),
             store.clone(),
+            Arc::new(UntrackedIntents),
         );
         put_pending(
             &store,
@@ -1882,7 +1955,7 @@ mod tests {
         assert!(!statuses[0].contains("Moderator"));
     }
 
-    async fn put_pending(store: &MemoryLinkStore, token: &str, record: Value) {
+    pub(crate) async fn put_pending(store: &MemoryLinkStore, token: &str, record: Value) {
         store
             .apply(&[Change::Put {
                 bucket: Bucket::Pending,
@@ -2127,7 +2200,7 @@ mod tests {
         (format!("http://{addr}"), links, server)
     }
 
-    fn member(user_id: u64, name: &str) -> MemberLite {
+    pub(crate) fn member(user_id: u64, name: &str) -> MemberLite {
         MemberLite {
             user_id,
             name: name.to_string(),
@@ -2135,7 +2208,7 @@ mod tests {
         }
     }
 
-    fn submit_of(input: &str) -> BridgeInteraction {
+    pub(crate) fn submit_of(input: &str) -> BridgeInteraction {
         BridgeInteraction {
             user_id: 7,
             author_can_manage_roles: true,
@@ -2206,6 +2279,7 @@ mod tests {
             silent_notifier(),
             scorer.clone(),
             store,
+            Arc::new(UntrackedIntents),
         );
 
         let stats = matcher.run_scan("Test").await;
@@ -2561,16 +2635,71 @@ mod tests {
         members: Vec<MemberLite>,
         notifier: Arc<dyn Notifier>,
     ) -> (Arc<MemoryLinkStore>, Arc<Matcher>) {
+        let client = TwitchApiClient::new(url, "tok", timeout);
+        build_matcher(client, members, notifier, Arc::new(UntrackedIntents))
+    }
+
+    fn build_matcher(
+        client: Arc<TwitchApiClient>,
+        members: Vec<MemberLite>,
+        notifier: Arc<dyn Notifier>,
+        intents: Arc<dyn LinkResolver>,
+    ) -> (Arc<MemoryLinkStore>, Arc<Matcher>) {
         let store = Arc::new(MemoryLinkStore::default());
         let matcher = Matcher::new(
             test_config(),
-            TwitchApiClient::new(url, "tok", timeout),
+            client,
             Arc::new(MockGuild { members }),
             notifier,
             Arc::new(NoAi),
             store.clone(),
+            intents,
         );
         (store, matcher)
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn matcher_with_intents(
+        client: Arc<TwitchApiClient>,
+        members: Vec<MemberLite>,
+        intents: Arc<dyn LinkResolver>,
+    ) -> (Arc<MemoryLinkStore>, Arc<Matcher>) {
+        build_matcher(client, members, silent_notifier(), intents)
+    }
+
+    #[tokio::test]
+    async fn an_opt_out_or_failed_privacy_read_at_the_link_call_stores_and_posts_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for read_fails in [false, true] {
+            let (url, links, server) =
+                mock_twitch_counting_links(json!([{ "twitch_login": "alice" }])).await;
+            let notifier = silent_notifier();
+            let (store, matcher) = matcher_for_test(
+                url,
+                std::time::Duration::from_secs(2),
+                vec![member(1, "alice")],
+                notifier.clone(),
+            );
+            store.clean_reads.store(2, SeqCst);
+            if read_fails {
+                store.fail_hidden.store(true, SeqCst);
+            } else {
+                store.hidden.lock().expect("lock").insert(1);
+            }
+
+            let stats = matcher.run_scan("Test").await;
+            let expected = if read_fails { (0, 1, 1) } else { (0, 0, 0) };
+            assert_eq!(
+                (stats.auto, stats.errors, stats.checked),
+                expected,
+                "read_fails={read_fails}"
+            );
+            assert_eq!(links.load(SeqCst), 0);
+            assert!(store.snapshot().processed.is_empty());
+            assert!(store.snapshot().pending.is_empty());
+            assert_eq!(notifier.embeds.lock().expect("lock").len(), 1);
+            server.abort();
+        }
     }
 
     #[tokio::test]

@@ -8398,6 +8398,7 @@ mod tests {
 
     use super::*;
     use crate::answer_support::test_brain::{evidence_reply, ScriptedBrain};
+    #[cfg(feature = "testing")]
     use std::sync::atomic::AtomicUsize;
 
     async fn knowledge_server(
@@ -8412,6 +8413,7 @@ mod tests {
         (brain, requests, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_knowledge_server(
         json: &'static str,
     ) -> (
@@ -8425,6 +8427,7 @@ mod tests {
         (brain, started, release, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_two_response_knowledge_server(
         first_json: &'static str,
         second_json: &'static str,
@@ -9430,6 +9433,7 @@ mod tests {
         Arc::new(MockConciergePort::default())
     }
 
+    #[cfg(feature = "testing")]
     fn block_next_port_call(
         port: &MockConciergePort,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
