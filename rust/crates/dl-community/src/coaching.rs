@@ -362,6 +362,13 @@ impl CoachingPlatformClient for WebsiteClient {
 
 // ── Discord-Seite ──────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoachingDmOutcome {
+    Sent,
+    Blocked,
+    Uncertain(String),
+}
+
 #[async_trait::async_trait]
 pub trait CoachingPort: Send + Sync {
     /// Mitglieder mit der Coach-Rolle: (user_id, username, display_name, avatar_url).
@@ -373,8 +380,7 @@ pub trait CoachingPort: Send + Sync {
     ) -> Vec<(u64, String, String, String)> {
         Vec::new()
     }
-    /// DM senden — Ok(false) = DMs deaktiviert (ackbar), Err = später erneut.
-    async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String>;
+    async fn send_dm(&self, user_id: u64, text: String) -> Result<CoachingDmOutcome, String>;
 }
 
 #[async_trait::async_trait]
@@ -441,9 +447,17 @@ impl CoachingSync {
                 continue;
             };
             match self.port.send_dm(user_id, text).await {
-                Ok(true) => item_acks.push(item),
-                Ok(false) => {
+                Ok(CoachingDmOutcome::Sent) => item_acks.push(item),
+                Ok(CoachingDmOutcome::Blocked) => {
                     tracing::warn!(user_id, "DMs deaktiviert – wird geackt ohne Zustellung");
+                    item_acks.push(item);
+                }
+                Ok(CoachingDmOutcome::Uncertain(err)) => {
+                    tracing::warn!(
+                        %err,
+                        user_id,
+                        "DM-Zustellung unklar – Notification wird geackt, kein Neuversuch"
+                    );
                     item_acks.push(item);
                 }
                 Err(err) => {
@@ -675,9 +689,9 @@ mod tests {
             self.fetched.clone()
         }
 
-        async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+        async fn send_dm(&self, user_id: u64, text: String) -> Result<CoachingDmOutcome, String> {
             self.dm_calls.lock().await.push((user_id, text));
-            Ok(true)
+            Ok(CoachingDmOutcome::Sent)
         }
     }
 

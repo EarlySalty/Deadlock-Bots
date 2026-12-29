@@ -33,19 +33,31 @@ pub const EXEMPT_ROLE_IDS: [u64; 1] = [1309741866098491479];
 
 const DM_DESCRIPTION: &str = "Schön, dass du so oft in unseren Voice-Lanes bist. Ein Tipp von mir: Verknüpf einmal kurz deinen Steam-Account, dann bekommst du deinen Deadlock-Rang als Rolle, wirst in der Spielersuche richtig einsortiert und dein Live-Status in den Lanes stimmt. Dauert keine Minute, der Knopf unten bringt dich direkt hin. Und wenn du dabei Fragen hast, schreib mir einfach, ich bin per DM da.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NudgeDmOutcome {
+    Sent { channel_id: u64, message_id: u64 },
+    Uncertain(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NudgeSendResult {
+    Sent,
+    Uncertain,
+    NotSent,
+}
+
 /// Discord-Seite des Nudges (Tests mocken sie).
 #[async_trait::async_trait]
 pub trait NudgePort: Send + Sync {
     /// Ist der User aktuell in irgendeinem Voice-Kanal?
     async fn is_in_voice(&self, guild_id: u64, user_id: u64) -> bool;
     async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String>;
-    /// DM senden → (dm_channel_id, message_id).
     async fn send_dm(
         &self,
         user_id: u64,
         embeds: &[Value],
         components: &Value,
-    ) -> Result<(u64, u64), String>;
+    ) -> Result<NudgeDmOutcome, String>;
     async fn send_log(&self, text: String);
     /// Frische Steam-Login-URL (Einmal-Link) vom Rust-Steam-Bot.
     async fn fetch_steam_link_url(&self, user_id: u64) -> Option<String>;
@@ -93,6 +105,46 @@ impl VoiceNudge {
             .await
             .ok()
             .flatten()
+    }
+
+    async fn reserve_nudge_done(&self, user_id: u64, force: bool) -> Result<Option<bool>, String> {
+        let id = u64_to_i64("bot.kv_store.k", user_id).map_err(|err| err.to_string())?;
+        let mut tx = self.pool.begin().await.map_err(|err| err.to_string())?;
+        if dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, id)
+            .await
+            .map_err(|err| err.to_string())?
+        {
+            tx.commit().await.map_err(|err| err.to_string())?;
+            return Ok(None);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO bot.kv_store (ns, k, v) VALUES ($1, $2, 'uncertain') \
+             ON CONFLICT (ns, k) DO NOTHING",
+        )
+        .bind(DONE_NS)
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected()
+            == 1;
+        tx.commit().await.map_err(|err| err.to_string())?;
+        if !inserted && !force {
+            return Ok(None);
+        }
+        Ok(Some(inserted))
+    }
+
+    async fn release_nudge_done(&self, user_id: u64) {
+        if let Err(err) =
+            sqlx::query("DELETE FROM bot.kv_store WHERE ns = $1 AND k = $2 AND v = 'uncertain'")
+                .bind(DONE_NS)
+                .bind(user_id.to_string())
+                .execute(&self.pool)
+                .await
+        {
+            tracing::warn!(%err, user_id, "Nudge: Reservierungs-Merker konnte nicht freigegeben werden");
+        }
     }
 
     async fn remember(&self, ns: &'static str, user_id: u64, value: &str) {
@@ -280,41 +332,59 @@ impl VoiceNudge {
 
     /// DM bauen + senden + persistieren (Normalpfad; dupliziert aktive States nicht).
     pub async fn send_nudge(&self, user_id: u64) -> bool {
-        self.send_nudge_inner(user_id, false).await
+        self.send_nudge_inner(user_id, false).await == NudgeSendResult::Sent
     }
 
-    async fn send_nudge_inner(&self, user_id: u64, force: bool) -> bool {
+    async fn send_nudge_inner(&self, user_id: u64, force: bool) -> NudgeSendResult {
         if self.is_opted_out(user_id).await {
-            return false;
+            return NudgeSendResult::NotSent;
         }
         if !force {
             if self.has_steam_link(user_id).await {
-                return false;
+                return NudgeSendResult::NotSent;
             }
             if let Some(state) = self.load_nudge_state(user_id).await {
                 if self.refresh_existing_state(&state, false).await {
-                    return false;
+                    return NudgeSendResult::NotSent;
                 }
                 self.clear_nudge_message_ref(user_id).await;
                 if state.notified {
-                    return false;
+                    return NudgeSendResult::NotSent;
                 }
             }
         }
         let (embed, components) = self.build_dm_payload(user_id).await;
+        let reserved_fresh = match self.reserve_nudge_done(user_id, force).await {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => return NudgeSendResult::NotSent,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Nudge: Reservierung vor DM-Versand fehlgeschlagen");
+                return NudgeSendResult::NotSent;
+            }
+        };
 
         match self.port.send_dm(user_id, &[embed], &components).await {
-            Ok((channel_id, message_id)) => {
+            Ok(NudgeDmOutcome::Sent {
+                channel_id,
+                message_id,
+            }) => {
                 self.mark_notified(user_id, channel_id, message_id).await;
                 self.remember(DONE_NS, user_id, "sent").await;
                 self.port
                     .send_log(format!("📨 Steam-Nudge gesendet an <@{user_id}>"))
                     .await;
-                true
+                NudgeSendResult::Sent
+            }
+            Ok(NudgeDmOutcome::Uncertain(err)) => {
+                tracing::warn!(%err, user_id, "Nudge: DM-Zustellung unklar, wird nicht wiederholt");
+                NudgeSendResult::Uncertain
             }
             Err(err) => {
+                if reserved_fresh {
+                    self.release_nudge_done(user_id).await;
+                }
                 tracing::info!(%err, user_id, "Nudge: DM fehlgeschlagen (DMs zu?)");
-                false
+                NudgeSendResult::NotSent
             }
         }
     }
@@ -589,10 +659,23 @@ impl VoiceNudge {
             return Some(NUDGE_TEST_TARGET_REQUIRED_TEXT.to_string());
         };
 
-        if self.is_opted_out(target).await {
-            return Some(
-                "⚠️ Nutzer hat ein Opt-out aktiviert; keine Nudge-DM gesendet.".to_string(),
-            );
+        let Ok(target_id) = u64_to_i64("core.user_privacy.user_id", target) else {
+            return Some("⚠️ Test abgebrochen: Diese Nutzer-ID ist ungültig.".to_string());
+        };
+        match dl_community::privacy::read_opted_out(&self.pool, target_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Some(
+                    "⚠️ Nutzer hat ein Opt-out aktiviert; keine Nudge-DM gesendet.".to_string(),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%err, guild_id, target, "Voice-Nudge-Test abgebrochen: Opt-out nicht lesbar");
+                return Some(
+                    "⚠️ Test abgebrochen: Opt-out konnte nicht geprüft werden, keine Nudge-DM gesendet."
+                        .to_string(),
+                );
+            }
         }
         let roles = match self.port.member_role_ids(guild_id, target).await {
             Ok(roles) => roles,
@@ -609,13 +692,15 @@ impl VoiceNudge {
 
         // force=True im Original: Steam-Link- und State-Check werden übersprungen,
         // die DM geht direkt raus.
-        if self.send_nudge_inner(target, true).await {
-            Some(format!("📨 Test-DM an <@{target}> gesendet."))
-        } else {
-            Some(
+        match self.send_nudge_inner(target, true).await {
+            NudgeSendResult::Sent => Some(format!("📨 Test-DM an <@{target}> gesendet.")),
+            NudgeSendResult::Uncertain => Some(format!(
+                "⚠️ Test-DM-Zustellung an <@{target}> ist unklar; bitte prüf direkt bei der Person, ob die Nachricht ankam."
+            )),
+            NudgeSendResult::NotSent => Some(
                 "⚠️ Test-DM konnte nicht gesendet werden (DMs aus? oder bereits benachrichtigt)."
                     .to_string(),
-            )
+            ),
         }
     }
 }
@@ -699,6 +784,7 @@ mod tests {
         roles: StdMutex<Vec<u64>>,
         fail_roles: StdMutex<bool>,
         fail_dm: StdMutex<bool>,
+        uncertain_dm: StdMutex<bool>,
         voice_returns: StdMutex<Vec<u64>>,
     }
 
@@ -718,12 +804,18 @@ mod tests {
             user_id: u64,
             _embeds: &[Value],
             _components: &Value,
-        ) -> Result<(u64, u64), String> {
+        ) -> Result<NudgeDmOutcome, String> {
             if *self.fail_dm.lock().expect("lock") {
                 return Err("forbidden".to_string());
             }
             self.dms.lock().expect("lock").push(user_id);
-            Ok((900, 901))
+            if *self.uncertain_dm.lock().expect("lock") {
+                return Ok(NudgeDmOutcome::Uncertain("503".to_string()));
+            }
+            Ok(NudgeDmOutcome::Sent {
+                channel_id: 900,
+                message_id: 901,
+            })
         }
         async fn send_log(&self, text: String) {
             self.logs.lock().expect("lock").push(text);
@@ -773,6 +865,7 @@ mod tests {
             roles: StdMutex::new(Vec::new()),
             fail_roles: StdMutex::new(false),
             fail_dm: StdMutex::new(false),
+            uncertain_dm: StdMutex::new(false),
             voice_returns: StdMutex::new(Vec::new()),
         });
         (db, VoiceNudge::new(pool, port.clone()), port)
@@ -798,6 +891,7 @@ mod tests {
             roles: StdMutex::new(Vec::new()),
             fail_roles: StdMutex::new(false),
             fail_dm: StdMutex::new(false),
+            uncertain_dm: StdMutex::new(false),
             voice_returns: StdMutex::new(Vec::new()),
         })
     }
@@ -1346,5 +1440,101 @@ mod tests {
             .expect("reply");
         assert!(reply.contains("Rollen"), "reply: {reply}");
         assert!(port.dms.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn unclear_nudge_dm_marks_done_and_does_not_repeat_on_next_join() {
+        let (_db, nudge, port) = setup(Some("https://s.test/login")).await;
+        *port.uncertain_dm.lock().expect("lock") = true;
+
+        assert!(!nudge.send_nudge(500).await);
+        assert_eq!(nudge.kv(DONE_NS, 500).await.as_deref(), Some("uncertain"));
+        assert_eq!(port.dms.lock().expect("lock").clone(), vec![500]);
+
+        kv::set(&nudge.pool, FIRST_SEEN_NS, "500", "2020-01-01")
+            .await
+            .expect("kv");
+        nudge
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 500,
+                channel_id: 5,
+            })
+            .await;
+        assert!(!nudge.running.lock().await.contains(&500));
+
+        let reply = nudge
+            .nudgesend_reply("!nudgesend <@501>", 1, 9)
+            .await
+            .expect("reply");
+        assert!(reply.contains("unklar"), "reply: {reply}");
+        assert!(
+            !reply.contains("konnte nicht gesendet werden"),
+            "reply: {reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nudge_done_marker_is_reserved_before_send_dm() {
+        struct InspectingPort {
+            pool: PgPool,
+            seen_before_return: StdMutex<Option<Option<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl NudgePort for InspectingPort {
+            async fn is_in_voice(&self, _guild_id: u64, _user_id: u64) -> bool {
+                false
+            }
+            async fn member_role_ids(
+                &self,
+                _guild_id: u64,
+                _user_id: u64,
+            ) -> Result<Vec<u64>, String> {
+                Ok(Vec::new())
+            }
+            async fn send_dm(
+                &self,
+                user_id: u64,
+                _embeds: &[Value],
+                _components: &Value,
+            ) -> Result<NudgeDmOutcome, String> {
+                let marker = kv::get(&self.pool, DONE_NS, &user_id.to_string())
+                    .await
+                    .expect("kv get");
+                *self.seen_before_return.lock().expect("lock") = Some(marker);
+                Ok(NudgeDmOutcome::Uncertain("503".to_string()))
+            }
+            async fn send_log(&self, _text: String) {}
+            async fn fetch_steam_link_url(&self, _user_id: u64) -> Option<String> {
+                Some("https://s.test/login".to_string())
+            }
+            async fn delete_message(&self, _channel_id: u64, _message_id: u64) {}
+            async fn refresh_dm(
+                &self,
+                _channel_id: u64,
+                _message_id: u64,
+                _embeds: &[Value],
+                _components: &Value,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(InspectingPort {
+            pool: db.pool().clone(),
+            seen_before_return: StdMutex::new(None),
+        });
+        let nudge = VoiceNudge::new(db.pool().clone(), port.clone());
+
+        assert!(!nudge.send_nudge(505).await);
+        assert_eq!(
+            *port.seen_before_return.lock().expect("lock"),
+            Some(Some("uncertain".to_string()))
+        );
+        assert_eq!(nudge.kv(DONE_NS, 505).await.as_deref(), Some("uncertain"));
     }
 }

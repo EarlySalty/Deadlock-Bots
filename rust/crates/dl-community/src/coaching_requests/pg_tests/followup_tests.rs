@@ -483,3 +483,94 @@ async fn unconfirmed_reminders_are_neither_marked_sent_nor_repeated() {
     .expect("onboarding row");
     assert_eq!(state, (true, true));
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_takeaway_dm_keeps_marker_for_reminder_and_never_retries() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    let created = clock.now();
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.requests(
+            request_uid, bot_request_id, discord_user_id, discord_username,
+            rank, subrank, hero, status, created_at
+        )
+        VALUES ('uid-takeaway-unclear', 7711, $1, 'player', 'Oracle 3', '3', 'Haze', 'completed', $2)
+        "#,
+    )
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .bind(created)
+    .execute(db.pool())
+    .await
+    .expect("seed request");
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, bot_request_id, coach_id, discord_user_id, status, end_reason,
+            created_at, completed_at, dashboard_posted_at, player_dashboard_dm_at
+        )
+        VALUES ('s-takeaway-unclear', 7711, $1, $2, 'completed', 'completed', $3, $3, $3, $3)
+        "#,
+    )
+    .bind(COACH_A.to_string())
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .bind(created)
+    .execute(db.pool())
+    .await
+    .expect("seed session");
+
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_A, DmOutcome::Uncertain);
+
+    coaching
+        .deliver_completion_effects(7711)
+        .await
+        .expect("first completion delivery");
+
+    let link_sent_at: Option<DateTime> = sqlx::query_scalar(
+        "SELECT takeaway_link_sent_at FROM coaching.sessions WHERE id = 's-takeaway-unclear'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("takeaway_link_sent_at");
+    assert!(
+        link_sent_at.is_some(),
+        "unclear takeaway DM must persist takeaway_link_sent_at for the reminder query"
+    );
+    let gave_up: bool = sqlx::query_scalar(
+        "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'takeaway_dm' AND subject = '7711'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("gave_up_at");
+    assert!(gave_up, "unclear takeaway DM must not retry");
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 1);
+
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .remove(&COACH_A);
+    coaching
+        .deliver_completion_effects(7711)
+        .await
+        .expect("second completion delivery");
+    assert_eq!(
+        dm_texts_to(&port, COACH_A).len(),
+        1,
+        "takeaway DM must not repeat on subsequent completion tick"
+    );
+
+    enable_takeaway_reminder(&port);
+    clock.advance(Duration::days(3));
+    coaching.run_coaching_tick().await;
+
+    assert!(
+        takeaway_reminder_at(&db, "s-takeaway-unclear")
+            .await
+            .is_some(),
+        "reminder query must pick up the unclear takeaway session"
+    );
+    assert_eq!(dm_texts_to(&port, COACH_A).len(), 2);
+}

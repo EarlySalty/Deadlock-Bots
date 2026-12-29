@@ -634,6 +634,7 @@ pub enum DmOutcome {
     Closed,
     OptedOut,
     Suppressed,
+    Uncertain,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1030,7 +1031,7 @@ pub trait CoachingPort: Send + Sync {
         files: Vec<RequestAttachment>,
     );
     async fn send_channel_text(&self, channel_id: u64, content: &str);
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool;
+    async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String>;
     async fn add_role(
         &self,
         guild_id: u64,
@@ -2461,8 +2462,19 @@ impl CoachingRequests {
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
             .await?;
-        if outcome != DmOutcome::Sent {
-            return Ok(effect_attempts::Attempt::Permanent);
+        match outcome {
+            DmOutcome::Sent => {}
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id,
+                    user_id,
+                    "Coaching-Survey-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
+            DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed => {
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
         }
         sqlx::query(
             "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
@@ -2962,7 +2974,7 @@ impl InteractionHandler for CoachingHandler {
                 .request_delivery_allowed(request_id)
                 .await
                 .unwrap_or(false);
-            let dm_ok = if dm_permitted {
+            let dm_outcome = if dm_permitted {
                 c.port
                     .send_dm(
                         request.user_id,
@@ -2972,7 +2984,7 @@ impl InteractionHandler for CoachingHandler {
                     )
                     .await
             } else {
-                false
+                Ok(DmOutcome::Suppressed)
             };
             c.port
                 .send_channel_text(
@@ -2999,10 +3011,15 @@ impl InteractionHandler for CoachingHandler {
             });
             let dm_note = if !dm_permitted {
                 " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
-            } else if dm_ok {
-                ""
             } else {
-                " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
+                match dm_outcome {
+                    Ok(DmOutcome::Sent) => "",
+                    Ok(DmOutcome::Uncertain) => {
+                        " (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)"
+                    }
+                    Ok(DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed)
+                    | Err(_) => " (DM an User fehlgeschlagen – bitte im Channel anpingen.)",
+                }
             };
             return BridgeReply::ephemeral_text(format!(
                 "✅ Session mit {} gestartet!{dm_note}",
@@ -3260,7 +3277,8 @@ impl InteractionHandler for CoachingHandler {
                 .await
                 .unwrap_or(false)
             {
-                c.port
+                let _ = c
+                    .port
                     .send_dm(
                         author_id,
                         "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
@@ -4061,12 +4079,12 @@ mod pg_tests {
                 .push((channel_id, content.to_string()));
         }
 
-        async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+        async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String> {
             self.dm_texts
                 .lock()
                 .expect("dm_texts lock")
                 .push((user_id, content.to_string()));
-            true
+            Ok(DmOutcome::Sent)
         }
 
         async fn add_role(

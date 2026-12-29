@@ -536,15 +536,15 @@ impl DiscordAdapter {
         match err {
             DmError::OptedOut => PortError::DmOptedOut,
             DmError::GateUnavailable(reason) => PortError::Discord(reason),
-            DmError::Discord(inner)
+            DmError::Discord { source, .. }
                 if matches!(
-                    inner.as_ref(),
+                    source.as_ref(),
                     serenity::Error::Other(DISCORD_CALL_TIMEOUT_MESSAGE)
                 ) =>
             {
                 PortError::Discord(DISCORD_CALL_TIMEOUT_MESSAGE.to_string())
             }
-            DmError::Discord(_) => PortError::DmOpenFailed,
+            DmError::Discord { .. } => PortError::DmOpenFailed,
         }
     }
 
