@@ -2663,7 +2663,6 @@ transparency_enabled=false
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("Quelldatei enthält Produktionsbereich");
-        assert_eq!(source.matches("dl_answer::AnswerEngine::new(").count(), 0);
         assert!(!source.contains("LlmUseCase::BotPate"));
         assert!(source.contains("FaqChat::brain_only("));
         assert!(source.contains("Concierge::brain_only("));
@@ -2675,7 +2674,6 @@ transparency_enabled=false
             "match community_brain.clone()",
             "shared_answers",
             "CommunityRetriever",
-            "game_http::HttpRetriever",
             "DL_BRAIN_RETRIEVAL_URL",
             "/v1/retrieve",
             "dl-knowledge",

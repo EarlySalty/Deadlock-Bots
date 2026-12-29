@@ -484,7 +484,6 @@ fn conversation_task(
             readable_channel_ids: bounded_readable(readable_channel_ids),
             member_facts: Vec::new(),
             images,
-            publish_origin: None,
             voice,
         },
         DiscordConversation::Faq {
@@ -1253,8 +1252,6 @@ mod tests {
                 ),
             };
             assert_eq!(request.validate(), Ok(()));
-            let wire = serde_json::to_value(&request).expect("Gesprächsaufgabe");
-            assert!(wire["task"].get("publish_origin").is_none());
         }
         let Ok(ConversationTask::DiscordConcierge { history, .. }) =
             conversation_task(&tasks[0], Vec::new(), false)
