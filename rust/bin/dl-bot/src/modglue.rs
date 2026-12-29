@@ -6387,12 +6387,12 @@ impl dl_activity::analyzer::MemberBackfillPort for ActivityBackfillGlue {
         self.adapter
             .gateway_ready
             .load(std::sync::atomic::Ordering::Relaxed)
-            && !self.adapter.cache().guilds().is_empty()
+            && !self.adapter.scoped_guild_ids().is_empty()
     }
 
     async fn current_members(&self) -> Vec<dl_activity::analyzer::BackfillMember> {
         let mut out = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -10036,7 +10036,10 @@ mod tests {
         );
         let handler = Arc::new(handler);
         let replies = Arc::new(RecordingBrainReplies::default());
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
         let listener = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
         dispatcher.publish_message(event.clone());
         tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
@@ -10260,7 +10263,10 @@ mod tests {
         ));
         handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
         let handler = Arc::new(handler);
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
         let listener = spawn_brain_command(handler.clone(), &dispatcher);
         dispatcher.publish_message(question);
         tokio::time::timeout(Duration::from_secs(2), answerer.started.notified())
@@ -10287,7 +10293,10 @@ mod tests {
             ..Default::default()
         });
         let (started, release) = replies.guide_hold.as_ref().expect("Haltepunkt");
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
         let listener =
             spawn_brain_command_with_replies(Arc::new(handler), &dispatcher, replies.clone());
         let question = guide_test_event("Wo finde ich Mitspieler?");

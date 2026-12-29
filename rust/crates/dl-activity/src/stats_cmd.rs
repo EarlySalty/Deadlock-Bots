@@ -1567,7 +1567,7 @@ mod tests {
         let day = now.weekday().num_days_from_monday();
         seed_ping_pattern(&pool, hour, day).await?;
 
-        let dispatcher = Dispatcher::new();
+        let dispatcher = Dispatcher::new(dl_discord::GuildScope::new(1, []));
         let sender = Arc::new(MockChannelSender::new(true));
         let task = spawn_command(commands(pool.clone()), &dispatcher, sender.clone());
         dispatcher.publish_message(message_event("!smartping <@42>"));

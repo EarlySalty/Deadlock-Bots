@@ -517,22 +517,27 @@ impl TwitchApiClient {
         }
     }
 
-    pub async fn correct_spam_pattern(&self, table: &str, id: i64) -> SpamLearningApiOutcome {
+    pub async fn correct_spam_pattern(
+        &self,
+        table: &str,
+        id: i64,
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome {
+        let mut payload = json!({ "table": table, "id": id });
+        if let Some(review_id) = review_id {
+            payload["review_id"] = json!(review_id);
+        }
         match post_internal_json(
             &self.http,
             &self.base_url,
             &self.token,
             "/spam-learning/correct",
-            &json!({ "table": table, "id": id }),
+            &payload,
         )
         .await
         {
-            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "deleted") {
-                Ok(true) => SpamLearningApiOutcome::Done,
-                Ok(false) => SpamLearningApiOutcome::AlreadyRemoved,
-                Err(detail) => SpamLearningApiOutcome::Unknown { detail },
-            },
-            other => map_spam_learning_http_error(other, true),
+            TwitchWriteHttpResult::OkBody(body) => map_correct_response(&body),
+            other => map_spam_learning_http_error(other, review_id.is_none()),
         }
     }
 
@@ -690,7 +695,12 @@ pub trait SpamLearningClient: Send + Sync {
         pattern: &str,
         reason: &str,
     ) -> SpamLearningApiOutcome;
-    async fn correct_spam_pattern(&self, table: &str, id: i64) -> SpamLearningApiOutcome;
+    async fn correct_spam_pattern(
+        &self,
+        table: &str,
+        id: i64,
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome;
 }
 
 #[async_trait::async_trait]
@@ -707,8 +717,13 @@ impl SpamLearningClient for TwitchApiClient {
         TwitchApiClient::record_safe_spam_feedback(self, pattern, reason).await
     }
 
-    async fn correct_spam_pattern(&self, table: &str, id: i64) -> SpamLearningApiOutcome {
-        TwitchApiClient::correct_spam_pattern(self, table, id).await
+    async fn correct_spam_pattern(
+        &self,
+        table: &str,
+        id: i64,
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome {
+        TwitchApiClient::correct_spam_pattern(self, table, id, review_id).await
     }
 }
 
@@ -740,6 +755,17 @@ fn parse_bool_field(body: &str, field: &str) -> Result<bool, String> {
         .get(field)
         .and_then(Value::as_bool)
         .ok_or_else(|| format!("missing boolean field {field}"))
+}
+
+fn map_correct_response(body: &str) -> SpamLearningApiOutcome {
+    if parse_bool_field(body, "recorded") == Ok(true) {
+        return SpamLearningApiOutcome::Done;
+    }
+    match parse_bool_field(body, "deleted") {
+        Ok(true) => SpamLearningApiOutcome::Done,
+        Ok(false) => SpamLearningApiOutcome::AlreadyRemoved,
+        Err(detail) => SpamLearningApiOutcome::Unknown { detail },
+    }
 }
 
 fn map_spam_learning_http_error(
@@ -1039,21 +1065,41 @@ impl CrewBanHandler {
 
 #[derive(Debug, PartialEq, Eq)]
 enum SpamLearningAction<'a> {
-    Correct { table: &'a str, id: i64 },
-    Safe { pattern: &'a str },
-    Learn { pattern: &'a str },
+    Correct {
+        table: &'a str,
+        id: i64,
+        review_id: Option<i64>,
+    },
+    Safe {
+        pattern: &'a str,
+    },
+    Learn {
+        pattern: &'a str,
+    },
     Legacy,
+}
+
+fn parse_positive_id(raw: &str) -> Option<i64> {
+    raw.parse().ok().filter(|id| *id > 0)
 }
 
 fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'_>> {
     let rest = custom_id.strip_prefix(SPAM_LEARNING_PREFIX)?;
     if let Some(rest) = rest.strip_prefix("correct:") {
-        let (table, id) = rest.split_once(':')?;
+        let (table, ids) = rest.split_once(':')?;
         if table != "spam" {
             return None;
         }
-        let id: i64 = id.parse().ok()?;
-        return (id > 0).then_some(SpamLearningAction::Correct { table, id });
+        let (id, review_id) = match ids.split_once(':') {
+            Some((id, review_id)) => (id, Some(parse_positive_id(review_id)?)),
+            None => (ids, None),
+        };
+        let id = parse_positive_id(id)?;
+        return Some(SpamLearningAction::Correct {
+            table,
+            id,
+            review_id,
+        });
     }
     if let Some(pattern) = rest.strip_prefix("safe:") {
         return (pattern.trim().chars().count() >= 4)
@@ -1166,8 +1212,12 @@ impl InteractionHandler for SpamLearningHandler {
         };
 
         let (outcome, button_label, done_text) = match action {
-            SpamLearningAction::Correct { table, id } => (
-                client.correct_spam_pattern(table, id).await,
+            SpamLearningAction::Correct {
+                table,
+                id,
+                review_id,
+            } => (
+                client.correct_spam_pattern(table, id, review_id).await,
                 SPAM_BUTTON_LABEL_SAFE,
                 MSG_SPAM_DONE_SAFE,
             ),
@@ -1591,7 +1641,12 @@ mod tests {
             SpamLearningApiOutcome::Done
         }
 
-        async fn correct_spam_pattern(&self, _table: &str, _id: i64) -> SpamLearningApiOutcome {
+        async fn correct_spam_pattern(
+            &self,
+            _table: &str,
+            _id: i64,
+            _review_id: Option<i64>,
+        ) -> SpamLearningApiOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.entered.notify_waiters();
             self.release.notified().await;
@@ -1890,9 +1945,33 @@ mod tests {
             parse_spam_learning_custom_id("spam-learning:correct:spam:123"),
             Some(SpamLearningAction::Correct {
                 table: "spam",
-                id: 123
+                id: 123,
+                review_id: None
             })
         );
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:correct:spam:123:456"),
+            Some(SpamLearningAction::Correct {
+                table: "spam",
+                id: 123,
+                review_id: Some(456)
+            })
+        );
+        for broken in [
+            "123:",
+            "123:0",
+            "123:-1",
+            "123:abc",
+            "123:456:7",
+            ":456",
+            "0:456",
+        ] {
+            assert!(
+                parse_spam_learning_custom_id(&format!("spam-learning:correct:spam:{broken}"))
+                    .is_none(),
+                "{broken}"
+            );
+        }
         assert_eq!(
             parse_spam_learning_custom_id("spam-learning:learn:eballo.com kaufen"),
             Some(SpamLearningAction::Learn {
@@ -2056,7 +2135,86 @@ mod tests {
         assert_eq!(sent[0].0, "correct");
         assert_eq!(sent[0].1["table"], "spam");
         assert_eq!(sent[0].1["id"], 123);
+        assert!(sent[0].1.get("review_id").is_none());
         server.abort();
+    }
+
+    async fn click_correct_against(
+        custom_id: &str,
+        status: axum::http::StatusCode,
+        body: Value,
+    ) -> (Option<String>, usize, Vec<Value>) {
+        let (url, received, server) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/correct",
+            status,
+            body.to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+        let reply = handler.handle(spam_mod_click(custom_id)).await;
+        let sent = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(_, raw)| serde_json::from_str(raw).expect("json"))
+            .collect();
+        server.abort();
+        (reply.content, editor.edits().len(), sent)
+    }
+
+    #[tokio::test]
+    async fn korrektur_klick_wertet_recorded_und_deleted_aus() {
+        for (body, message, edits) in [
+            (
+                json!({"ok": true, "deleted": false, "recorded": true}),
+                MSG_SPAM_DONE_SAFE,
+                1,
+            ),
+            (json!({"ok": true, "deleted": true}), MSG_SPAM_DONE_SAFE, 1),
+            (
+                json!({"ok": true, "deleted": true, "recorded": false}),
+                MSG_SPAM_DONE_SAFE,
+                1,
+            ),
+            (
+                json!({"ok": true, "deleted": false}),
+                MSG_SPAM_ALREADY_REMOVED,
+                0,
+            ),
+        ] {
+            let (content, edited, sent) = click_correct_against(
+                "spam-learning:correct:spam:123:456",
+                axum::http::StatusCode::OK,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(content.as_deref(), Some(message), "{body}");
+            assert_eq!(edited, edits, "{body}");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["id"], 123);
+            assert_eq!(sent[0]["review_id"], 456);
+        }
+    }
+
+    #[tokio::test]
+    async fn korrektur_klick_mit_unbekannter_review_id_meldet_ablehnung() {
+        for status in [
+            axum::http::StatusCode::NOT_FOUND,
+            axum::http::StatusCode::BAD_REQUEST,
+        ] {
+            let (content, edited, _) = click_correct_against(
+                "spam-learning:correct:spam:123:456",
+                status,
+                json!({"ok": false}),
+            )
+            .await;
+            assert_eq!(content.as_deref(), Some(MSG_SPAM_REJECTED), "{status}");
+            assert_eq!(edited, 0);
+        }
     }
 
     #[tokio::test]
