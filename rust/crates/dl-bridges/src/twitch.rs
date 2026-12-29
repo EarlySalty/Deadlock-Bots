@@ -39,6 +39,7 @@ const DEFAULT_BUTTON_LABEL: &str = "Auf Twitch ansehen";
 const SPAM_BUTTON_LABEL_SAFE: &str = "Korrigiert: als harmlos gelernt";
 const SPAM_BUTTON_LABEL_SPAM: &str = "Korrigiert: als Spam gelernt";
 const SPAM_BUTTON_LABEL_UNDO: &str = "Als Spam korrigieren";
+const SPAM_BUTTON_LABEL_LIFTED: &str = "Harmlos zurückgenommen";
 const SPAM_LEARN_REASON: &str = "Manuelle Korrektur (Discord)";
 const SPAM_SAFE_REASON: &str = "Manuelle Harmlos-Korrektur (Discord)";
 const CREW_BAN_BUTTON_LABEL_DONE: &str = "Auf Banliste gesetzt";
@@ -51,6 +52,7 @@ const MSG_SPAM_IN_FLIGHT: &str = "Diese Korrektur läuft bereits.";
 const MSG_SPAM_ALREADY_DONE: &str = "Diese Korrektur wurde bereits übernommen.";
 const MSG_SPAM_DONE_SAFE: &str = "Als harmlos gespeichert.";
 const MSG_SPAM_DONE_SPAM: &str = "Als Spam gelernt.";
+const MSG_SPAM_LIFTED: &str = "Die Harmlos-Korrektur ist zurückgenommen. Als Spam gelernt wurde nichts, weil das Muster zu allgemein ist.";
 const MSG_SPAM_ALREADY_REMOVED: &str = "Dieses Muster wurde bereits entfernt.";
 const MSG_SPAM_TOO_GENERIC: &str =
     "Nicht gelernt: Das Muster ist zu allgemein und besteht nur aus Allerweltswörtern.";
@@ -495,6 +497,9 @@ impl TwitchApiClient {
         {
             TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "learned") {
                 Ok(true) => SpamLearningApiOutcome::Done,
+                Ok(false) if parse_bool_field(&body, "lifted") == Ok(true) => {
+                    SpamLearningApiOutcome::Lifted
+                }
                 Ok(false) => SpamLearningApiOutcome::Refused {
                     reason: SpamLearningRefusal::PatternTooGeneric,
                 },
@@ -707,6 +712,7 @@ pub enum SpamLearningRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpamLearningApiOutcome {
     Done,
+    Lifted,
     AlreadyRemoved,
     Refused { reason: SpamLearningRefusal },
     Unauthorized,
@@ -1330,8 +1336,13 @@ impl InteractionHandler for SpamLearningHandler {
             SpamLearningAction::Legacy => return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY),
         };
 
+        let (button_label, done_text) = match outcome {
+            SpamLearningApiOutcome::Lifted => (SPAM_BUTTON_LABEL_LIFTED, MSG_SPAM_LIFTED),
+            _ => (button_label, done_text),
+        };
+
         match outcome {
-            SpamLearningApiOutcome::Done => {
+            SpamLearningApiOutcome::Done | SpamLearningApiOutcome::Lifted => {
                 let done = CompletedSpamLearning {
                     button_label,
                     undo_review_id,
@@ -2416,6 +2427,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harmlos_dann_zuruecknehmen_endet_im_spam_zustand() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        handler
+            .handle(spam_mod_click("spam-learning:correct:spam:123:456"))
+            .await;
+        handler
+            .handle(spam_mod_click("spam-learning:learn-review:456"))
+            .await;
+        let repeated = handler
+            .handle(spam_mod_click("spam-learning:learn-review:456"))
+            .await;
+
+        assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        let calls: Vec<String> = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        assert_eq!(calls, ["correct", "learn"]);
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(
+            edits[1].2,
+            disabled_button_components(2, SPAM_BUTTON_LABEL_SPAM, "spam-learning:done")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn review_klicks_senden_die_review_id_statt_eines_musters() {
         for (custom_id, path, body, verdict, reason, components) in [
             (
@@ -2456,6 +2502,57 @@ mod tests {
                 json!({"verdict": verdict, "review_id": 456, "reason": reason})
             );
             assert_eq!(editor.edits()[0].2, components, "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn zuruecknahme_ohne_lernen_ist_ein_erfolg_nur_wenn_etwas_aufgehoben_wurde() {
+        for (body, message, card) in [
+            (
+                json!({"ok": true, "learned": false, "lifted": true}),
+                MSG_SPAM_LIFTED,
+                Some(SPAM_BUTTON_LABEL_LIFTED),
+            ),
+            (
+                json!({"ok": true, "learned": false, "lifted": false}),
+                MSG_SPAM_TOO_GENERIC,
+                None,
+            ),
+            (
+                json!({"ok": true, "learned": false}),
+                MSG_SPAM_TOO_GENERIC,
+                None,
+            ),
+            (
+                json!({"ok": true, "learned": true, "lifted": true}),
+                MSG_SPAM_DONE_SPAM,
+                Some(SPAM_BUTTON_LABEL_SPAM),
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                "/internal/twitch/v1/spam-learning",
+                axum::http::StatusCode::OK,
+                body.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            let reply = handler
+                .handle(spam_mod_click("spam-learning:learn-review:456"))
+                .await;
+
+            assert_eq!(reply.content.as_deref(), Some(message), "{body}");
+            let cards: Vec<Value> = editor.edits().into_iter().map(|edit| edit.2).collect();
+            let expected: Vec<Value> = card
+                .into_iter()
+                .map(|label| disabled_button_components(2, label, "spam-learning:done"))
+                .collect();
+            assert_eq!(cards, expected, "{body}");
             server.abort();
         }
     }

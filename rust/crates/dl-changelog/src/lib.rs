@@ -279,10 +279,6 @@ fn spam_learn_button(payload: &SpamLearningV2) -> Option<Value> {
 
 fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
     let payload = parse_spam_learning(data.get("spam_learning"))?;
-    // Genau EIN Button pro Meldung: Der Twitch-Judge lernt höchstens ein
-    // Muster pro Fall, und der Klick-Handler ersetzt beim Korrigieren die
-    // komplette Button-Zeile durch einen disabled-Button — mehrere Buttons
-    // wären nach dem ersten Klick verloren.
     if payload.learned.len() > 1 {
         tracing::warn!(
             anzahl = payload.learned.len(),
