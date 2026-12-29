@@ -818,7 +818,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanalysable_images_do_not_become_ai_unavailable_but_high_damage_text_and_outages_still_win() {
+    async fn unanalysable_images_do_not_become_ai_unavailable_but_high_damage_text_and_outages_still_win(
+    ) {
         let harmless_text = Arc::new(RecordingText::default());
         harmless_text.responses.lock().await.push(
             r#"{"category":"game_related_ok","confidence":0.95,"reason":"normal"}"#.to_string(),
@@ -844,9 +845,11 @@ mod tests {
 
         // High-damage text still beats unanalysable images and is verified via text.
         let scam_text = Arc::new(RecordingText::default());
-        scam_text.responses.lock().await.push(
-            r#"{"category":"scam","confidence":0.96,"reason":"Fake-Giveaway"}"#.to_string(),
-        );
+        scam_text
+            .responses
+            .lock()
+            .await
+            .push(r#"{"category":"scam","confidence":0.96,"reason":"Fake-Giveaway"}"#.to_string());
         let verifier_text = Arc::new(RecordingText::default());
         verifier_text.responses.lock().await.push(
             r#"{"confirmed":true,"category":"scam","confidence":0.97,"reason":"Bestätigter Scam"}"#

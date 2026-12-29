@@ -749,9 +749,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let _web_cfg = WebConfig::from_env();
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool = dl_central_db::connect_pool(central_dsn)
-        .await
-        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    let central_pool =
+        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::BOT)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     dl_ai::usage::initialize(central_pool.clone(), "dl-bot").map_err(anyhow::Error::msg)?;
     tracing::info!("Zentrale DB verbunden");
 
@@ -830,12 +831,18 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     supporter_config.log_effective();
     let supporter_links = supporter::links::HttpSupporterLinks::new(&supporter_config)
         .context("HTTP-Client für die Unterstützer-Knöpfe")?;
+    let voice_lane_panel_enabled = operating
+        .runtime
+        .community
+        .voice_lane_panel_enabled
+        .unwrap_or(false);
     let serversync_concrete = serversync::ServerSyncService::new(
         central_pool.clone(),
         adapter.clone(),
         discord_token.clone(),
         serversync::GUILD_ID,
         supporter_links.clone(),
+        voice_lane_panel_enabled,
     )
     .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
@@ -1120,11 +1127,27 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let (lfg_panel_channel_id, lfg_panel_channel_reason) = lfg_panel_channel_id_from_env();
     let (lfg_forum_channel_id, lfg_forum_channel_reason) = lfg_forum_channel_id_from_env();
     let lfg_cutover_active = lfg_cutover_active(lfg_forum_cutover_enabled, lfg_forum_channel_id);
-    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::new(
+    let bot_maintains_lane_chats = dl_voice::voice_surfaces::VoiceSurface::LaneChats
+        .maintainer(voice_lane_panel_enabled)
+        == dl_voice::voice_surfaces::SurfaceMaintainer::BotLanePanels;
+    let lane_panels = bot_maintains_lane_chats.then(|| {
+        dl_voice::tempvoice::lane_panel::service::LanePanels::new(
+            tempvoice.clone(),
+            cache_snapshot.clone(),
+            lfg_forum_channel_id.filter(|_| lfg_cutover_active),
+        )
+    });
+    dl_voice::tempvoice::lane_panel::my_lane::register(
+        &mut router,
+        tempvoice.clone(),
+        lane_panels.clone(),
+    );
+    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::with_lane_panels(
         tempvoice.clone(),
         cache_snapshot.clone(),
         lfg_cutover_active,
         router_lobby_fill_enabled,
+        lane_panels,
     );
 
     // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
@@ -1157,16 +1180,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         router_lobby_fill_enabled,
         "Router: Lobby-Fill-Konfiguration geladen"
     );
-    dl_voice::router::register(&mut router, lane_router.clone());
+    dl_voice::router::register(&mut router, lane_router.clone(), voice_lane_panel_enabled);
 
     retired_buttons::register(&mut router, central_pool.clone());
 
-    let router_interface =
-        dl_voice::router::RouterInterface::new(central_pool.clone(), router_glue.clone());
+    let router_interface = dl_voice::router::RouterInterface::with_open_panel(
+        central_pool.clone(),
+        router_glue.clone(),
+        voice_lane_panel_enabled,
+    );
     router_interface.ensure_panel().await;
-    serversync_concrete
-        .set_router_interface(router_interface.clone())
-        .await;
     if lfg_forum_cutover_enabled && !lfg_cutover_active {
         let reason = lfg_forum_channel_reason
             .as_deref()

@@ -797,10 +797,7 @@ mod tests {
         };
 
         let afk = MemberTrustProfile::known(0, 0, 0);
-        assert_eq!(
-            policy.apply_member_trust(timeout.clone(), &afk, true),
-            ban
-        );
+        assert_eq!(policy.apply_member_trust(timeout.clone(), &afk, true), ban);
         let barely_inactive = MemberTrustProfile::known(4, 15 * 60 - 1, 0);
         assert_eq!(
             policy.apply_member_trust(timeout.clone(), &barely_inactive, true),

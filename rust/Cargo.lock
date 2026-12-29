@@ -1345,14 +1345,12 @@ dependencies = [
  "async-trait",
  "chrono",
  "dl-ai",
- "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "url",
- "zeroize",
 ]
 
 [[package]]
@@ -1938,6 +1936,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "dl-community",
+ "dl-core",
  "dl-discord",
  "hound",
  "libc",

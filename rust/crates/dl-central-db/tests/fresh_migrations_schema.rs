@@ -3032,7 +3032,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "refriend_attempted_at",
             "deadlock_rank_match_id",
             "deadlock_rank_match_started_at",
-            "deadlock_rank_reused"
+            "deadlock_rank_reused",
+            "link_origin"
         ]
     );
     assert_column(
@@ -3063,6 +3064,16 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
         "bool",
         "NO",
         Some("false"),
+    )
+    .await;
+    assert_column(
+        &pool,
+        "steam_links",
+        "link_origin",
+        "text",
+        "text",
+        "YES",
+        None,
     )
     .await;
     assert_eq!(
