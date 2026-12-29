@@ -1369,9 +1369,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 }
                 sanction_confirmed = facts.ban.is_done() || facts.timeout.is_done();
                 card_outcome = CaseCardOutcome::from_auto_execute(action, facts);
-                let allow_proposal =
-                    !matches!(action, ModerationAction::DeleteOnly) && !sanction_confirmed;
-                button_set = CaseButtonSet::from_facts(facts, allow_proposal);
+                button_set = CaseButtonSet::for_auto_execute(action, facts);
                 let final_action = auto_action_for_facts(action, facts);
                 if let Err(err) = self
                     .store
@@ -1395,7 +1393,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                 }
             } else {
                 card_outcome = CaseCardOutcome::Shadow;
-                button_set = CaseButtonSet::from_facts(CaseFacts::default(), true);
+                button_set = CaseButtonSet::for_auto_execute(action, CaseFacts::default());
                 executed_actions.push("shadow:no_action".to_string());
                 if let Err(err) = self
                     .store
@@ -1782,6 +1780,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                             message_id = review_msg_id,
                             "Moderation: Fallkarte konnte nach unklarem Timeout nicht aktualisiert werden"
                         );
+                        reply.push_str(card_update_failure_note(&card_err));
                     }
                 }
             }
@@ -1995,6 +1994,7 @@ impl<S: ModerationCaseStore + Clone + 'static> ModerationSystem<S> {
                             message_id = review_msg_id,
                             "Moderation: Fallkarte konnte nach unklarem Bann nicht aktualisiert werden"
                         );
+                        reply.push_str(card_update_failure_note(&card_err));
                     }
                 }
             }

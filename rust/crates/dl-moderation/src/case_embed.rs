@@ -89,6 +89,12 @@ impl CaseButtonSet {
         }
     }
 
+    pub fn for_auto_execute(action: ModerationAction, facts: CaseFacts) -> Self {
+        let sanction_confirmed = facts.ban.is_done() || facts.timeout.is_done();
+        let allow_proposal = !matches!(action, ModerationAction::DeleteOnly) && !sanction_confirmed;
+        Self::from_facts(facts, allow_proposal)
+    }
+
     pub fn from_facts(facts: CaseFacts, allow_proposal: bool) -> Self {
         match (
             allow_proposal,
@@ -774,5 +780,22 @@ mod tests {
             CaseFacts::new(FactState::Uncertain, FactState::Uncertain, FactState::None),
         );
         assert_eq!(uncertain_ban_partial_delete, CaseCardOutcome::Uncertain);
+    }
+
+    #[test]
+    fn auto_execute_buttons_offer_a_proposal_only_for_open_sanctions() {
+        let nothing_done = CaseFacts::default();
+        assert_eq!(
+            CaseButtonSet::for_auto_execute(ModerationAction::DeleteOnly, nothing_done),
+            CaseButtonSet::None
+        );
+        assert_eq!(
+            CaseButtonSet::for_auto_execute(ModerationAction::Timeout, nothing_done),
+            CaseButtonSet::Proposal
+        );
+        assert_eq!(
+            CaseButtonSet::for_auto_execute(ModerationAction::Ban, nothing_done),
+            CaseButtonSet::Proposal
+        );
     }
 }
