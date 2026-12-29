@@ -2517,10 +2517,66 @@ fn spawn_brain_command_with_replies(
     })
 }
 
+fn short_error_text(raw: &str) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "unbekannter Fehler".to_string();
+    }
+    if cleaned.chars().count() <= 220 {
+        return cleaned;
+    }
+    format!("{}…", cleaned.chars().take(219).collect::<String>())
+}
+
+fn classify_discord_error(err: &serenity::Error) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+            let status = resp.status_code.as_u16();
+            let detail = short_error_text(&format!(
+                "HTTP {status} (Code {}): {}",
+                resp.error.code, resp.error.message
+            ));
+            if status == 404 {
+                ModPortError::not_found(detail)
+            } else if status == 429 {
+                ModPortError::rate_limited(detail)
+            } else if (400..500).contains(&status) {
+                ModPortError::refused(detail)
+            } else {
+                ModPortError::uncertain(detail)
+            }
+        }
+        serenity::Error::Other(msg) if *msg == dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE => {
+            ModPortError::uncertain((*msg).to_string())
+        }
+        other => ModPortError::uncertain(short_error_text(&other.to_string())),
+    }
+}
+
+fn classify_dm_error(err: &DmError) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        DmError::OptedOut => ModPortError::refused("Nutzer hat Bot-DMs abbestellt"),
+        DmError::GateUnavailable(msg) => ModPortError::refused(short_error_text(msg)),
+        DmError::Discord(inner) => classify_discord_error(inner.as_ref()),
+    }
+}
+
+fn log_discord_error(action: &'static str, target_id: u64, err: &dl_moderation::ModPortError) {
+    tracing::warn!(%err, action, target_id, "Discord-Aktion fehlgeschlagen");
+}
+
 #[async_trait::async_trait]
 impl dl_moderation::ModPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -2529,13 +2585,30 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64) -> bool {
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        minutes: i64,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -2545,11 +2618,24 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.ban_user(
                     GuildId::new(guild_id),
@@ -2559,14 +2645,21 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn post_review(
         &self,
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let preview: String = case.content.chars().take(900).collect();
         let mut embed = json!({
             "title": format!("🛡️ Moderationsvorschlag — {}", case.category),
@@ -2589,19 +2682,44 @@ impl dl_moderation::ModPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
-        self.adapter
-            .send_raw_public(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+        match self
+            .adapter
+            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
-            .ok()
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::MOD_REVIEW_CHANNEL_ID,
+                    case_id,
+                    "Moderationsvorschlag konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
-    async fn post_log(&self, text: String) {
+    async fn post_log(&self, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
-            .await;
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    "Moderations-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
     async fn post_case_log(
@@ -2609,16 +2727,28 @@ impl dl_moderation::ModPort for ModGlue {
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
         action: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut embed = build_case_log_embed(case, case_id, action);
         apply_case_attachment_rendering(&mut embed, &case.attachments);
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        let log_message_id = self
+        let log_result = match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
-            .ok();
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    case_id,
+                    "Moderations-Fall-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        };
 
         let original = safe_message_text(&case.content, DISCORD_MESSAGE_SAFE_LIMIT);
         let mut content_message = format!(">>> {original}");
@@ -2628,27 +2758,47 @@ impl dl_moderation::ModPort for ModGlue {
         let mut original_body = serde_json::Map::new();
         original_body.insert("content".into(), json!(content_message));
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        let _ = self
+        if let Err(err) = self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &original_body)
-            .await;
-        log_message_id
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .await
+        {
+            let classified = classify_discord_error(err.as_ref());
+            tracing::warn!(
+                %classified,
+                channel_id = dl_moderation::LOG_CHANNEL_ID,
+                case_id,
+                "Originalnachricht im Moderations-Log konnte nicht gesendet werden"
+            );
+        }
+        log_result
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) {
+    async fn send_dm(&self, user_id: u64, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            tracing::debug!(%err, user_id, "Moderations-DM nicht zugestellt");
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Moderations-DM nicht zugestellt");
+                Err(classified)
+            }
         }
     }
 
-    async fn add_mod_tag(&self, user_id: u64, tag: &str, reason: &str) -> bool {
-        self.tags
+    async fn add_mod_tag(
+        &self,
+        user_id: u64,
+        tag: &str,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .tags
             .add_mod_tag(
                 user_id,
                 tag,
@@ -2657,7 +2807,14 @@ impl dl_moderation::ModPort for ModGlue {
                 None,
             )
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = dl_moderation::ModPortError::refused(short_error_text(&err));
+                log_discord_error("Moderationsmarke speichern", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn fetch_context_lines(
@@ -2668,19 +2825,23 @@ impl dl_moderation::ModPort for ModGlue {
         author_id: u64,
         message_created_at: i64,
         limit: usize,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, dl_moderation::ModPortError> {
         let fetch_limit = limit.saturating_add(1).min(100) as u8;
-        let Some(mut messages) = fetch_messages(
-            &self.adapter,
-            channel_id,
-            GetMessages::new()
-                .before(MessageId::new(before_message_id))
-                .limit(fetch_limit),
-            None,
-        )
-        .await
-        else {
-            return Vec::new();
+        let channel = ChannelId::new(channel_id);
+        let request = GetMessages::new()
+            .before(MessageId::new(before_message_id))
+            .limit(fetch_limit);
+        let mut messages = match self
+            .adapter
+            .rest(|http| channel.messages(http, request))
+            .await
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Verlauf lesen", channel_id, &classified);
+                return Err(classified);
+            }
         };
         messages.sort_by_key(|message| message.timestamp.unix_timestamp());
 
@@ -2713,9 +2874,9 @@ impl dl_moderation::ModPort for ModGlue {
             ));
         }
         if lines.len() > limit {
-            lines.split_off(lines.len() - limit)
+            Ok(lines.split_off(lines.len() - limit))
         } else {
-            lines
+            Ok(lines)
         }
     }
 
@@ -2725,10 +2886,25 @@ impl dl_moderation::ModPort for ModGlue {
         channel_id: u64,
         reply_channel_id: Option<u64>,
         reply_message_id: Option<u64>,
-    ) -> Option<dl_moderation::ReplyContext> {
-        let message_id = reply_message_id?;
+    ) -> Result<Option<dl_moderation::ReplyContext>, dl_moderation::ModPortError> {
+        let Some(message_id) = reply_message_id else {
+            return Ok(None);
+        };
         let channel_id = reply_channel_id.unwrap_or(channel_id);
-        let message = fetch_message(&self.adapter, channel_id, message_id, None).await?;
+        let channel = ChannelId::new(channel_id);
+        let message = match self
+            .adapter
+            .rest(|http| channel.message(http, MessageId::new(message_id)))
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) if is_message_not_found(&err) => return Ok(None),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht lesen", message_id, &classified);
+                return Err(classified);
+            }
+        };
         let mut content = strip_mentions(&message.content);
         if content.is_empty() {
             content = if message.attachments.is_empty() {
@@ -2737,17 +2913,23 @@ impl dl_moderation::ModPort for ModGlue {
                 "[Anhang]".to_string()
             };
         }
-        Some(dl_moderation::ReplyContext {
+        Ok(Some(dl_moderation::ReplyContext {
             author: truncate_chars(&self.display_name_for_message(guild_id, &message), 60),
             content: truncate_chars(&content, 300),
-        })
+        }))
     }
 }
 
 #[async_trait::async_trait]
 impl dl_moderation::moderation_system::ModerationPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -2756,10 +2938,26 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool {
+    async fn send_moderation_notice(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".into(),
@@ -2772,16 +2970,31 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 "users": [user_id.to_string()],
             }),
         );
-        self.adapter
+        match self
+            .adapter
             .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Moderationshinweis senden", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn mirror_evidence_images(
         &self,
         image_urls: &[String],
-    ) -> Vec<dl_moderation::moderation_system::ModerationEvidenceFile> {
+    ) -> Result<dl_moderation::moderation_system::MirroredEvidence, dl_moderation::ModPortError>
+    {
+        use dl_moderation::moderation_system::{MirroredEvidence, ModerationEvidenceFile};
+        use dl_moderation::ModPortError;
+
+        if image_urls.is_empty() {
+            return Ok(MirroredEvidence::default());
+        }
         let per_image_budget = env_duration_secs(
             "MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT_SECS",
             MODERATION_EVIDENCE_DOWNLOAD_DEFAULT_SECS,
@@ -2802,6 +3015,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         let deadline = tokio::time::Instant::now() + total_budget;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MODERATION_EVIDENCE_CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
+        let requested_count = image_urls.len().min(MODERATION_EVIDENCE_IMAGE_LIMIT);
         for (index, url) in image_urls
             .iter()
             .take(MODERATION_EVIDENCE_IMAGE_LIMIT)
@@ -2811,25 +3025,49 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             let client = client.clone();
             let semaphore = semaphore.clone();
             join_set.spawn(async move {
-                let Ok(_permit) =
-                    tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
-                else {
-                    return None;
-                };
-                let Ok(permit) = _permit else {
-                    return None;
+                let permit = match tokio::time::timeout_at(deadline, semaphore.acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(err)) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain(short_error_text(&err.to_string())),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                        ));
+                    }
                 };
                 let _guard = permit;
                 let now = tokio::time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
-                    return None;
+                    return Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    ));
                 }
                 let budget = remaining.min(per_image_budget);
                 let fetched = timeout(budget, async {
-                    let mut response = client.get(&url).send().await.ok()?;
+                    let mut response = client.get(&url).send().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })?;
                     if !response.status().is_success() {
-                        return None;
+                        let status = response.status().as_u16();
+                        let detail = format!("HTTP {status}");
+                        return Err(if status == 404 {
+                            ModPortError::not_found(detail)
+                        } else if status == 429 {
+                            ModPortError::rate_limited(detail)
+                        } else if (400..500).contains(&status) {
+                            ModPortError::refused(detail)
+                        } else {
+                            ModPortError::uncertain(detail)
+                        });
                     }
                     let content_type = response
                         .headers()
@@ -2841,42 +3079,85 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                         .content_length()
                         .is_some_and(|size| size > MODERATION_EVIDENCE_IMAGE_MAX_BYTES as u64)
                     {
-                        return None;
+                        return Err(ModPortError::refused(
+                            "Beweisbild überschreitet Maximalgröße",
+                        ));
                     }
                     let mut data = Vec::new();
-                    while let Some(chunk) = response.chunk().await.ok()? {
+                    while let Some(chunk) = response.chunk().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })? {
                         if data.len() + chunk.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
-                            return None;
+                            return Err(ModPortError::refused(
+                                "Beweisbild überschreitet Maximalgröße",
+                            ));
                         }
                         data.extend_from_slice(&chunk);
                     }
-                    Some((content_type, data))
+                    Ok((content_type, data))
                 })
-                .await
-                .ok()
-                .flatten()?;
-                Some((index, url, fetched.0, fetched.1))
+                .await;
+                match fetched {
+                    Ok(Ok((content_type, data))) => Ok((index, url, content_type, data)),
+                    Ok(Err(err)) => Err((url, err)),
+                    Err(_) => Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    )),
+                }
             });
         }
         let mut collected = Vec::new();
+        let mut failed_count = 0usize;
+        let mut last_error = None;
         while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            if let Ok(Some(item)) = joined {
-                collected.push(item);
+            match joined {
+                Ok(Ok(item)) => collected.push(item),
+                Ok(Err((url, err))) => {
+                    tracing::warn!(%err, %url, "Beweisbild konnte nicht geladen werden");
+                    failed_count += 1;
+                    last_error = Some(err);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Beweisbild-Download-Task abgebrochen");
+                    failed_count += 1;
+                    last_error = Some(ModPortError::uncertain(short_error_text(&err.to_string())));
+                }
             }
         }
+        let remaining_aborted = requested_count.saturating_sub(collected.len() + failed_count);
+        if remaining_aborted > 0 {
+            failed_count += remaining_aborted;
+            tracing::warn!(
+                remaining_aborted,
+                "Beweisbild-Download überschritt das Gesamtzeitlimit"
+            );
+            last_error.get_or_insert_with(|| {
+                ModPortError::uncertain("Gesamtzeitlimit für Beweisbild-Download erreicht")
+            });
+        }
         join_set.abort_all();
+        if collected.is_empty() && failed_count > 0 {
+            return Err(last_error.unwrap_or_else(|| {
+                ModPortError::uncertain("Beweisbilder konnten nicht geladen werden")
+            }));
+        }
         collected.sort_by_key(|(index, _, _, _)| *index);
-        collected
+        let files = collected
             .into_iter()
             .enumerate()
-            .map(|(file_idx, (_, url, content_type, data))| {
-                dl_moderation::moderation_system::ModerationEvidenceFile {
+            .map(
+                |(file_idx, (_, url, content_type, data))| ModerationEvidenceFile {
                     filename: moderation_evidence_filename(file_idx, &content_type, &url),
                     data,
                     source_url: url,
-                }
-            })
-            .collect()
+                },
+            )
+            .collect();
+        Ok(MirroredEvidence {
+            files,
+            failed_count,
+        })
     }
 
     async fn timeout_member(
@@ -2885,10 +3166,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         user_id: u64,
         minutes: i64,
         reason: &str,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -2898,11 +3180,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.ban_user(
                     GuildId::new(guild_id),
@@ -2912,10 +3207,21 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+    async fn send_takeover_dm(
+        &self,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         match self
@@ -2923,17 +3229,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(err) => {
-                tracing::warn!(%err, user_id, "Takeover-DM nicht zugestellt");
-                false
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Takeover-DM nicht zugestellt");
+                Err(classified)
             }
         }
     }
 
-    async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
+    async fn untimeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let body = json!({ "communication_disabled_until": null });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -2943,16 +3256,52 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Mitglied bei Timeout-Aufhebung nicht mehr auf dem Server"
+                    );
+                } else {
+                    log_discord_error("Timeout aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
-    async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn unban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Bann war bei Discord bereits nicht mehr vorhanden"
+                    );
+                } else {
+                    log_discord_error("Bann aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
     async fn post_moderation_case(
@@ -2961,7 +3310,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         embed: Value,
         components: Value,
         files: Vec<dl_moderation::moderation_system::ModerationEvidenceFile>,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
@@ -2981,10 +3330,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 .await
         };
         match result {
-            Ok(message) => Some(message.id.get()),
+            Ok(message) => Ok(message.id.get()),
             Err(err) => {
-                tracing::warn!(%err, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
-                None
+                let classified = classify_discord_error(&err);
+                tracing::warn!(%classified, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
+                Err(classified)
             }
         }
     }
@@ -2994,10 +3344,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         channel_id: u64,
         message_id: u64,
         components: Value,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("components".into(), components);
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -3007,7 +3358,14 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Fallkarte aktualisieren", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 }
 
@@ -3115,6 +3473,9 @@ impl ReviewHandler {
         use dl_moderation::ReviewOutcome;
         match outcome {
             ReviewOutcome::NotFound => BridgeReply::ephemeral_text("Fall nicht gefunden."),
+            ReviewOutcome::LoadFailed => BridgeReply::ephemeral_text(
+                "Der Fall konnte gerade nicht geladen werden. Bitte versuch es gleich noch einmal.",
+            ),
             ReviewOutcome::AlreadyHandled => {
                 BridgeReply::ephemeral_text("Dieser Fall wurde bereits bearbeitet.")
             }
@@ -11978,6 +12339,139 @@ mod tests {
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0].1["data"]["content"], "Unbekannte Aktion.");
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn modglue_classifies_discord_http_errors_and_404_delete() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_moderation::moderation_system::ModerationPort;
+        use dl_moderation::{ModPort, ModPortError};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1002") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2001") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2002") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2003") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2004") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::NO_CONTENT, Json(json!({})));
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/members/3001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                    );
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/messages/4001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5002") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").expect("lazy pool");
+        let glue = ModGlue {
+            adapter: adapter.clone(),
+            tags: dl_community::tags::TagService::new(pool),
+        };
+
+        assert_eq!(
+            ModerationPort::delete_message(&glue, 10, 1001, "already gone").await,
+            Ok(())
+        );
+        assert!(matches!(
+            ModerationPort::delete_message(&glue, 10, 1002, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2001, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2002, "429").await,
+            Err(ModPortError::RateLimited(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2003, "500").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2004, "timeout").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::timeout_member(&glue, 1, 3001, 60, "gone").await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert!(matches!(
+            ModerationPort::update_case_components(&glue, 10, 4001, json!([])).await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert_eq!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5001)).await,
+            Ok(None)
+        );
+        assert!(matches!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5002)).await,
+            Err(ModPortError::Uncertain(_))
+        ));
 
         server.abort();
     }
