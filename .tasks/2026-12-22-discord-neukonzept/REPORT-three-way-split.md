@@ -30,9 +30,9 @@ Packages 1 and 2 contain no `lane_panel`, `lane_clicks`, `open_panel`, `my_lane`
 
 | Branch | clippy `-D warnings` | Tests (passed / failed / ignored) | rustfmt, `git diff --check`, gitleaks |
 |---|---|---|---|
-| 1 | dl-voice, dl-bot, dl-central-db (all targets), dl-community (lib): ok | dl-voice, dl-bot, dl-community with `testing`: 1859 / 0 / 53 | ok |
+| 1 | dl-voice, dl-bot, dl-central-db (all targets), dl-community (lib): ok | dl-voice, dl-bot, dl-community with `testing`: 1859 / 0 / 54 | ok |
 | 2 | dl-voice, dl-bot, dl-central-db: ok | dl-voice, dl-bot: 1156 / 0 / 13 | ok |
-| 3 | dl-voice, dl-bot, dl-core, dl-central-db (all targets): ok | dl-voice, dl-bot, dl-core: 1273 / 0 / 15 | ok |
+| 3 | dl-voice, dl-bot, dl-core, dl-central-db (all targets): ok | dl-voice, dl-bot, dl-core: 1273 / 0 / 15 (two single-test reruns with 66 filtered out not counted) | ok |
 
 ## Files per package
 
@@ -46,13 +46,15 @@ Package 3: `config/bot.toml`; `dl-bot/src/{main,mcp,serversync}.rs`, `mcp/public
 
 - Package 1 also holds what its signature changes force elsewhere: the `Result` form of `rank_gate_active` and its callers in `tempvoice/engine.rs`, `reconcile.rs`, `interface.rs`.
 - Package 1 also holds `recheck_tag_filters` (used by the tag rehydrate block in `main.rs`) and `gone_is_done` with its use in `RankGlue`.
-- Package 2 keeps main's router panel as it is: `register()` and `RouterPanelHandler { router }` stay in main's form. This is the only code written for the split; package 3 replaces it with the final form.
+- Package 2 keeps main's router panel as it is: `register()` and `RouterPanelHandler { router }` stay in main's form; package 3 brings the final form.
+- Package 2 has `handle_publish_from_lane` in `lfg_panel.rs` as one function without the panel presence check; `c84969f67` splits it for the lane panel.
+- Transitional code, checked line by line: every line of the code, config and asset files changed in packages 1 and 2 also exists in the same file at the merge base or at `c84969f67`. No new line was written; only the arrangement in the two items above is specific to the split.
 - Tests that go through panel code paths sit in package 3 although they also cover rework behaviour: `rename_replies_do_not_claim_the_name_has_changed`, `off_topic_lane_gets_its_reason_at_entry_and_submit`, `lfg_lane_panel_draft_is_refused_after_leaving_the_lane`, and `lane_panel/engine_tests.rs`.
 - Pure panel copy changes (router panel intro, owner and button guides, global panel "Owner Claim" text) sit in package 3.
 
 ## Open points
 
-1. `origin/main` moved to `81ac44dbb` after the cut base. A test merge conflicts in one hunk of `dl-voice/src/stats.rs`: both sides added an opt-out read to the community points reply (main: `dl_community::privacy::read_opted_out`, branch: `self.tracker.is_opted_out`). The conflict is already in package 1. Not resolved here, because package 3 had to stay equal to `c84969f67`. The checks above ran on the old base.
+1. `origin/main` moved to `bff20df6d` after the cut base. A test merge of each branch conflicts in one hunk of `dl-voice/src/stats.rs`: both sides added an opt-out read to the community points reply (main: `dl_community::privacy::read_opted_out`, branch: `self.tracker.is_opted_out`). The conflict is already in package 1. Not resolved here, because package 3 had to stay equal to `c84969f67`. The checks above ran on the old base.
 2. The round-4 fixes (in `4a1ebda7a`) have not been seen by any gate reviewer.
 3. Packages 2 and 3 are above the 150 KB guide. Possible further cuts, neither compiled nor done:
    - Package 2: engine, store, logic, reconcile (about 111 KB) before interface, lfg_panel, router, glue (about 85 KB).
