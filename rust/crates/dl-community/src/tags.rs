@@ -21,6 +21,7 @@ pub const TONE_TAGS: [&str; 2] = ["banter_ok", "ragebaiter_free"];
 pub const MOD_TAGS: [&str; 1] = ["ragebaiter"];
 pub const RAGEBAITER_DEFAULT_DAYS: i64 = 14;
 pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
+const LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagEvent {
@@ -118,7 +119,7 @@ impl TagService {
 
     /// Cache aus der DB füllen (cog_load-Äquivalent) + abgelaufene räumen.
     #[allow(clippy::type_complexity)]
-    pub async fn rehydrate(&self) {
+    pub async fn rehydrate(&self) -> Result<(), sqlx::Error> {
         let user_rows = sqlx::query!(
             r#"
             SELECT user_id, tag_key, tag_value
@@ -126,8 +127,7 @@ impl TagService {
             "#
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mod_rows = sqlx::query!(
             r#"
             SELECT user_id, mod_tag, expires_at
@@ -135,8 +135,7 @@ impl TagService {
             "#
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
 
         let mut cache = self.cache.lock().await;
         cache.user_tags.clear();
@@ -164,6 +163,14 @@ impl TagService {
         }
         drop(cache);
         self.cleanup_expired().await;
+        Ok(())
+    }
+
+    pub async fn load_until_ready(&self) {
+        while let Err(err) = self.rehydrate().await {
+            tracing::warn!(%err, "Tags nicht lesbar, neuer Versuch folgt");
+            tokio::time::sleep(LOAD_RETRY_INTERVAL).await;
+        }
     }
 
     pub async fn get_user_tags(&self, user_id: u64) -> HashMap<String, String> {
@@ -588,7 +595,7 @@ mod tests {
             .expect("add");
         // Frischer Service über dieselbe DB
         let fresh = TagService::new(service.pool.clone());
-        fresh.rehydrate().await;
+        fresh.rehydrate().await.expect("load tags");
         assert!(fresh.has_user_tag(100, "tone", "banter_ok").await);
         assert!(fresh.has_active_mod_tag(100, "ragebaiter").await);
     }

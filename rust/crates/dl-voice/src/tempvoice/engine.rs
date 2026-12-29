@@ -638,7 +638,6 @@ impl TempVoiceEngine {
         }
     }
 
-    /// Lanes aus der DB rehydrieren (Bot-Neustart).
     async fn restore_stored_lane(&self, channel_id: u64) -> bool {
         let lanes = match self.store.all_lanes().await {
             Ok(lanes) => lanes,
@@ -687,6 +686,7 @@ impl TempVoiceEngine {
         should_persist_source.then_some((channel_id, persisted_category_id, source_staging_id))
     }
 
+    /// Lanes aus der DB rehydrieren (Bot-Neustart).
     pub async fn rehydrate(&self) {
         match self.store.all_lanes().await {
             Ok(lanes) => {
@@ -1847,10 +1847,14 @@ impl TempVoiceEngine {
                     .insert(user_id)
             };
             if fresh {
-                let _ = self
+                if let Err(err) = self
                     .port
                     .set_member_connect(channel_id, user_id, Some(false))
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%err, channel_id, user_id, "TempVoice: Sperre nicht gesetzt, nächster Durchlauf versucht es erneut");
+                    self.forget_tag_block(channel_id, user_id).await;
+                }
             }
             return;
         }
@@ -2710,6 +2714,7 @@ mod tests {
         member_batches: StdMutex<Vec<MemberBatch>>,
         member_connect: StdMutex<HashMap<(u64, u64), Option<bool>>>,
         fail_member_batch: AtomicBool,
+        fail_member_connect: AtomicBool,
         member_batch_attempts: AtomicU64,
         pause_member_batch: AtomicBool,
         member_batch_started: tokio::sync::Notify,
@@ -2856,6 +2861,9 @@ mod tests {
             user_id: u64,
             connect: Option<bool>,
         ) -> Result<(), String> {
+            if self.fail_member_connect.load(Ordering::SeqCst) {
+                return Err("discord unavailable".to_string());
+            }
             self.overwrites
                 .lock()
                 .expect("lock")
@@ -4017,6 +4025,24 @@ mod tests {
             Some(&None)
         );
         assert!(!engine.is_tag_blocked(5_001, 666).await);
+    }
+
+    #[tokio::test]
+    async fn failed_tag_deny_is_tried_again_by_the_next_run() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+
+        port.fail_member_connect.store(true, Ordering::SeqCst);
+        engine.set_tag_block(5_001, 666, true).await;
+        assert!(!engine.is_tag_blocked(5_001, 666).await);
+
+        port.fail_member_connect.store(false, Ordering::SeqCst);
+        engine.set_tag_block(5_001, 666, true).await;
+        assert!(engine.is_tag_blocked(5_001, 666).await);
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&Some(false))
+        );
     }
 
     #[tokio::test]

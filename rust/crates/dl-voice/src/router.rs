@@ -769,12 +769,15 @@ impl LaneRouter {
         Ok(row.map(|row| (row.mode, row.auto_join)))
     }
 
-    pub async fn set_user_pref(&self, user_id: u64, mode: &str, auto_join: bool) {
-        let mode = mode.to_string();
-        let result = async {
-            let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
-            sqlx::query!(
-                r#"
+    pub async fn set_user_pref(
+        &self,
+        user_id: u64,
+        mode: &str,
+        auto_join: bool,
+    ) -> crate::db::VoiceDbResult<()> {
+        let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
+        sqlx::query!(
+            r#"
                 INSERT INTO voice.router_user_prefs (user_id, mode, auto_join, updated_at)
                 VALUES ($1, $2, $3, NOW())
                 ON CONFLICT (user_id) DO UPDATE SET
@@ -782,18 +785,13 @@ impl LaneRouter {
                     auto_join = EXCLUDED.auto_join,
                     updated_at = NOW()
                 "#,
-                user_id,
-                mode,
-                auto_join,
-            )
-            .execute(&self.pool)
-            .await?;
-            Ok::<(), crate::db::VoiceDbError>(())
-        }
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, user_id, "Router: User-Pref konnte nicht gespeichert werden");
-        }
+            user_id,
+            mode,
+            auto_join,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn handle_event(self: &Arc<Self>, event: VoiceEvent) {
@@ -2046,6 +2044,11 @@ fn router_dm_reply(text: impl Into<String>) -> BridgeReply {
     }
 }
 
+fn pref_not_saved(err: crate::db::VoiceDbError, user_id: u64) -> BridgeReply {
+    tracing::warn!(%err, user_id, "Router: User-Pref konnte nicht gespeichert werden");
+    BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_SAVE_FAILED)
+}
+
 /// Hinweis als NEUE DM-Nachricht, ohne das Panel zu ersetzen — die Buttons
 /// (inkl. Fertig) bleiben stehen, damit der User es gleich nochmal versuchen kann.
 fn router_dm_hint(text: impl Into<String>) -> BridgeReply {
@@ -2244,9 +2247,13 @@ impl InteractionHandler for RouterPanelHandler {
                 }
             };
             let new_auto = !auto_join;
-            self.router
+            if let Err(err) = self
+                .router
                 .set_user_pref(interaction.user_id, &mode, new_auto)
-                .await;
+                .await
+            {
+                return pref_not_saved(err, interaction.user_id);
+            }
             return BridgeReply::ephemeral_text(if new_auto {
                 "Auto-Join **an** — du wirst beim Betreten des Routers automatisch einsortiert."
             } else {
@@ -2269,9 +2276,13 @@ impl InteractionHandler for RouterPanelHandler {
                 );
             }
         };
-        self.router
+        if let Err(err) = self
+            .router
             .set_user_pref(interaction.user_id, &mode, auto_join)
-            .await;
+            .await
+        {
+            return pref_not_saved(err, interaction.user_id);
+        }
         // Steht der User gerade im Router-VC → sofort routen
         if self
             .router
@@ -3240,12 +3251,18 @@ mod tests {
         );
 
         assert_eq!(router.user_pref(42).await.expect("pref"), None);
-        router.set_user_pref(42, "ranked", true).await;
+        router
+            .set_user_pref(42, "ranked", true)
+            .await
+            .expect("pref");
         assert_eq!(
             router.user_pref(42).await.expect("pref"),
             Some(("ranked".to_string(), true))
         );
-        router.set_user_pref(42, "casual", false).await;
+        router
+            .set_user_pref(42, "casual", false)
+            .await
+            .expect("pref");
         assert_eq!(
             router.user_pref(42).await.expect("pref"),
             Some(("casual".to_string(), false))
