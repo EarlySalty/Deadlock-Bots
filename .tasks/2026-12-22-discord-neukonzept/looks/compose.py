@@ -5,6 +5,7 @@ B = pathlib.Path(__file__).parent
 R = pathlib.Path("/home/nathanael/repos/Deadlock-Bots/.claude/worktrees/discord-neukonzept/assets")
 OUT = B / "out"; OUT.mkdir(exist_ok=True)
 P = {
+ "code": dict(font="Federo-Regular.ttf", small="Federo-Regular.ttf", top=(252,232,184), bot=(204,156,86), sh=(0,14,12), glow=None, logo=(228,204,152), ic=(250,226,172), disc=((20,74,62),(6,30,28)), ring=(200,158,90)),
  "ubahn": dict(font="Federo-Regular.ttf", small="Federo-Regular.ttf", top=(250,228,176), bot=(206,154,82), sh=(0,14,10), glow=None, logo=(228,204,152), ic=(250,226,172), disc=((24,74,56),(8,30,24)), ring=(190,146,80)),
  "laden": dict(font="Cinzel.ttf", small="Cinzel.ttf", top=(252,226,166), bot=(204,142,62), sh=(16,7,0), glow=None, logo=(228,204,152), ic=(150,232,178), disc=((74,46,24),(32,18,8)), ring=(200,152,82)),
  "abend": dict(font="Limelight-Regular.ttf", small="Federo-Regular.ttf", top=(255,222,170), bot=(232,122,52), sh=(2,12,16), glow=None, logo=(240,208,152), ic=(255,206,146), disc=((24,62,68),(8,26,32)), ring=(214,112,50)),
@@ -46,7 +47,7 @@ def logo(size, col, alpha=1.):
     l = Image.open(B.parent/"banner/art/logo-cut.png").convert("RGBA"); a = l.getchannel("A"); l = Image.new("RGBA", l.size, col+(0,)); l.putalpha(a.point(lambda v:int(v*alpha)))
     l = l.crop(a.getbbox()); l.thumbnail((size,size), Image.LANCZOS); return l
 def hero(k, small, big, name, h=380):
-    p = P[k]; im = cover(B/k/("banner2.png" if k=="rot" else "banner.png"), 1100, h)
+    p = P[k]; im = cover(B/k/("banner2.png" if k=="rot" else "banner-300.png" if k=="code" and h==300 else "banner.png"), 1100, h)
     f = fit(p["font"], big, 450 if k=="rot" else 490, 104, 3); fs = fit(p["small"], small, 560, 36 if k!="plakat" else 46, 7)
     m1,_ = mask_text(im.size,(62,h//2-34),small,fs,7); m2,_ = mask_text(im.size,(58,h//2+72),big,f,3)
     lay(im,m1,p); lay(im,m2,p)
