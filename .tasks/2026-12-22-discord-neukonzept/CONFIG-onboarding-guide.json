@@ -1,0 +1,721 @@
+{
+  "onboarding": {
+    "default_channel_ids": [
+      "1412800850580996256",
+      "1289721245281292289",
+      "1289721245281292290",
+      "1289721245281292291",
+      "1407787097217040547",
+      "1426220702054355077",
+      "1398021105339334666",
+      "1342057180421165131",
+      "1483136301271355532",
+      "1310153243795390475",
+      "1459628609705738539",
+      "1565496306573516971",
+      "1459526231686119600",
+      "1465839366634209361",
+      "1326973956825284628",
+      "1444646330319241337",
+      "1327664119649800284"
+    ],
+    "enabled": true,
+    "mode": 0,
+    "prompts": [
+      {
+        "id": "1575979159723712564",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [
+              "1376335502919335936"
+            ],
+            "description": "Führt zu mitspieler-suche",
+            "emoji": {
+              "animated": false,
+              "id": "1522801046509064263",
+              "name": "dl_lfg_sucht"
+            },
+            "id": "1575979159723712567",
+            "role_ids": [],
+            "title": "Mitspieler"
+          },
+          {
+            "channel_ids": [
+              "1464736918951432222"
+            ],
+            "description": "Führt zu deadlock-invite",
+            "emoji": {
+              "animated": false,
+              "id": "1522860295960137778",
+              "name": "dl_logo"
+            },
+            "id": "1575979159723712568",
+            "role_ids": [
+              "1522384960021856368"
+            ],
+            "title": "Einen Deadlock-Invite"
+          },
+          {
+            "channel_ids": [
+              "1470126503252721845"
+            ],
+            "description": "Führt zur Neue Spieler Lane, ein Pate hilft dir",
+            "emoji": {
+              "animated": false,
+              "id": "1522801035922636900",
+              "name": "dl_rang_einsteiger"
+            },
+            "id": "1575979159723712569",
+            "role_ids": [
+              "1522384961481609236"
+            ],
+            "title": "Hilfe beim Einstieg"
+          }
+        ],
+        "required": true,
+        "single_select": true,
+        "title": "Was brauchst du gerade?",
+        "type": 0
+      },
+      {
+        "id": "1420468904618102918",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480749845418037",
+              "name": "initiate"
+            },
+            "id": "1492610805898674321",
+            "role_ids": [
+              "1492960891619250408",
+              "1304216250649415771"
+            ],
+            "title": "Initiate / Novize"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480757155827752",
+              "name": "seeker"
+            },
+            "id": "1492610805898674322",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959966284218611"
+            ],
+            "title": "Seeker"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480764093202542",
+              "name": "acolyte"
+            },
+            "id": "1492610805898674323",
+            "role_ids": [
+              "1492960350755225730",
+              "1304216250649415771"
+            ],
+            "title": "Acolyte / Akolyth"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480771131514991",
+              "name": "sentinel"
+            },
+            "id": "1492613919842238528",
+            "role_ids": [
+              "1304216250649415771",
+              "1492960274096066831"
+            ],
+            "title": "Sentinel"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480778496581734",
+              "name": "mystic"
+            },
+            "id": "1492613919842238529",
+            "role_ids": [
+              "1492960262184239178",
+              "1304216250649415771"
+            ],
+            "title": "Mystic"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480786763415567",
+              "name": "ritualist"
+            },
+            "id": "1492613919842238530",
+            "role_ids": [
+              "1304216250649415771",
+              "1492960184920834110"
+            ],
+            "title": "Ritualist"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480793961107476",
+              "name": "emissary"
+            },
+            "id": "1492613919842238531",
+            "role_ids": [
+              "1492959936513052672",
+              "1304216250649415771"
+            ],
+            "title": "Emissary / Emissär"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480801032704000",
+              "name": "oracle"
+            },
+            "id": "1492613919842238532",
+            "role_ids": [
+              "1492959889767534602",
+              "1304216250649415771"
+            ],
+            "title": "Oracle / Orakel"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480809433763902",
+              "name": "phantom"
+            },
+            "id": "1492613919842238533",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959474468655134"
+            ],
+            "title": "Phantom"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480817046298675",
+              "name": "ascendant"
+            },
+            "id": "1492613919905288274",
+            "role_ids": [
+              "1304216250649415771",
+              "1491935935414276198"
+            ],
+            "title": "Ascendant / Aszendent"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": "1546480824222748674",
+              "name": "eternus"
+            },
+            "id": "1492613919905288275",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959003700101180"
+            ],
+            "title": "Eternus"
+          },
+          {
+            "channel_ids": [
+              "1398021105339334666",
+              "1470126503252721845"
+            ],
+            "description": "",
+            "emoji": {
+              "animated": false,
+              "id": null,
+              "name": "❓"
+            },
+            "id": "1492615412670529653",
+            "role_ids": [
+              "1304216250649415771"
+            ],
+            "title": "Neu im Game / Rang ist Unbekannt"
+          }
+        ],
+        "required": true,
+        "single_select": true,
+        "title": "Wähle hier deinen aktuellen Deadlock Rang aus.",
+        "type": 0
+      },
+      {
+        "id": "1575979159723712570",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn jemand Mitspieler sucht",
+            "id": "1575979159904059462",
+            "role_ids": [
+              "1411798947936342097"
+            ],
+            "title": "Spielersuche"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping bei neuen Patchnotes",
+            "id": "1575979159904059461",
+            "role_ids": [
+              "1330994309524357140"
+            ],
+            "title": "Patchnotes"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn jemand live geht",
+            "id": "1575979159904059463",
+            "role_ids": [
+              "1522384962207088773"
+            ],
+            "title": "Streams"
+          },
+          {
+            "channel_ids": [],
+            "description": "Schaltet den Scrim-Bereich frei",
+            "emoji": {
+              "animated": false,
+              "id": "1522518271306366996",
+              "name": "dl_ranked"
+            },
+            "id": "1575979159904059455",
+            "role_ids": [
+              "1520849762851618817"
+            ],
+            "title": "Scrims"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn eine Runde startet",
+            "emoji": {
+              "animated": false,
+              "id": "1522518262708174928",
+              "name": "dl_brawl"
+            },
+            "id": "1575979159904059456",
+            "role_ids": [
+              "1407086020331311144"
+            ],
+            "title": "Custom Games"
+          },
+          {
+            "channel_ids": [],
+            "description": "Gibt dir die Rolle „Turnier Teilnehmer“",
+            "emoji": {
+              "animated": false,
+              "id": "1522518265421631538",
+              "name": "dl_crown"
+            },
+            "id": "1575979159904059457",
+            "role_ids": [
+              "1566909672676663447"
+            ],
+            "title": "Turniere"
+          }
+        ],
+        "required": false,
+        "single_select": false,
+        "title": "Was interessiert dich noch?",
+        "type": 0
+      }
+    ]
+  },
+  "onboarding_put_payload": {
+    "default_channel_ids": [
+      "1412800850580996256",
+      "1289721245281292289",
+      "1289721245281292290",
+      "1289721245281292291",
+      "1407787097217040547",
+      "1426220702054355077",
+      "1398021105339334666",
+      "1342057180421165131",
+      "1483136301271355532",
+      "1310153243795390475",
+      "1459628609705738539",
+      "1565496306573516971",
+      "1459526231686119600",
+      "1465839366634209361",
+      "1326973956825284628",
+      "1444646330319241337",
+      "1327664119649800284"
+    ],
+    "enabled": true,
+    "mode": 0,
+    "prompts": [
+      {
+        "id": "1575979159723712564",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [
+              "1376335502919335936"
+            ],
+            "description": "Führt zu mitspieler-suche",
+            "emoji_animated": false,
+            "emoji_id": "1522801046509064263",
+            "emoji_name": "dl_lfg_sucht",
+            "id": "1575979159723712567",
+            "role_ids": [],
+            "title": "Mitspieler"
+          },
+          {
+            "channel_ids": [
+              "1464736918951432222"
+            ],
+            "description": "Führt zu deadlock-invite",
+            "emoji_animated": false,
+            "emoji_id": "1522860295960137778",
+            "emoji_name": "dl_logo",
+            "id": "1575979159723712568",
+            "role_ids": [
+              "1522384960021856368"
+            ],
+            "title": "Einen Deadlock-Invite"
+          },
+          {
+            "channel_ids": [
+              "1470126503252721845"
+            ],
+            "description": "Führt zur Neue Spieler Lane, ein Pate hilft dir",
+            "emoji_animated": false,
+            "emoji_id": "1522801035922636900",
+            "emoji_name": "dl_rang_einsteiger",
+            "id": "1575979159723712569",
+            "role_ids": [
+              "1522384961481609236"
+            ],
+            "title": "Hilfe beim Einstieg"
+          }
+        ],
+        "required": true,
+        "single_select": true,
+        "title": "Was brauchst du gerade?",
+        "type": 0
+      },
+      {
+        "id": "1420468904618102918",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480749845418037",
+            "emoji_name": "initiate",
+            "id": "1492610805898674321",
+            "role_ids": [
+              "1492960891619250408",
+              "1304216250649415771"
+            ],
+            "title": "Initiate / Novize"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480757155827752",
+            "emoji_name": "seeker",
+            "id": "1492610805898674322",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959966284218611"
+            ],
+            "title": "Seeker"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480764093202542",
+            "emoji_name": "acolyte",
+            "id": "1492610805898674323",
+            "role_ids": [
+              "1492960350755225730",
+              "1304216250649415771"
+            ],
+            "title": "Acolyte / Akolyth"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480771131514991",
+            "emoji_name": "sentinel",
+            "id": "1492613919842238528",
+            "role_ids": [
+              "1304216250649415771",
+              "1492960274096066831"
+            ],
+            "title": "Sentinel"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480778496581734",
+            "emoji_name": "mystic",
+            "id": "1492613919842238529",
+            "role_ids": [
+              "1492960262184239178",
+              "1304216250649415771"
+            ],
+            "title": "Mystic"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480786763415567",
+            "emoji_name": "ritualist",
+            "id": "1492613919842238530",
+            "role_ids": [
+              "1304216250649415771",
+              "1492960184920834110"
+            ],
+            "title": "Ritualist"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480793961107476",
+            "emoji_name": "emissary",
+            "id": "1492613919842238531",
+            "role_ids": [
+              "1492959936513052672",
+              "1304216250649415771"
+            ],
+            "title": "Emissary / Emissär"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480801032704000",
+            "emoji_name": "oracle",
+            "id": "1492613919842238532",
+            "role_ids": [
+              "1492959889767534602",
+              "1304216250649415771"
+            ],
+            "title": "Oracle / Orakel"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480809433763902",
+            "emoji_name": "phantom",
+            "id": "1492613919842238533",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959474468655134"
+            ],
+            "title": "Phantom"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480817046298675",
+            "emoji_name": "ascendant",
+            "id": "1492613919905288274",
+            "role_ids": [
+              "1304216250649415771",
+              "1491935935414276198"
+            ],
+            "title": "Ascendant / Aszendent"
+          },
+          {
+            "channel_ids": [],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_id": "1546480824222748674",
+            "emoji_name": "eternus",
+            "id": "1492613919905288275",
+            "role_ids": [
+              "1304216250649415771",
+              "1492959003700101180"
+            ],
+            "title": "Eternus"
+          },
+          {
+            "channel_ids": [
+              "1398021105339334666",
+              "1470126503252721845"
+            ],
+            "description": "",
+            "emoji_animated": false,
+            "emoji_name": "❓",
+            "id": "1492615412670529653",
+            "role_ids": [
+              "1304216250649415771"
+            ],
+            "title": "Neu im Game / Rang ist Unbekannt"
+          }
+        ],
+        "required": true,
+        "single_select": true,
+        "title": "Wähle hier deinen aktuellen Deadlock Rang aus.",
+        "type": 0
+      },
+      {
+        "id": "1575979159723712570",
+        "in_onboarding": true,
+        "options": [
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn jemand Mitspieler sucht",
+            "id": "1575979159904059462",
+            "role_ids": [
+              "1411798947936342097"
+            ],
+            "title": "Spielersuche"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping bei neuen Patchnotes",
+            "id": "1575979159904059461",
+            "role_ids": [
+              "1330994309524357140"
+            ],
+            "title": "Patchnotes"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn jemand live geht",
+            "id": "1575979159904059463",
+            "role_ids": [
+              "1522384962207088773"
+            ],
+            "title": "Streams"
+          },
+          {
+            "channel_ids": [],
+            "description": "Schaltet den Scrim-Bereich frei",
+            "emoji_animated": false,
+            "emoji_id": "1522518271306366996",
+            "emoji_name": "dl_ranked",
+            "id": "1575979159904059455",
+            "role_ids": [
+              "1520849762851618817"
+            ],
+            "title": "Scrims"
+          },
+          {
+            "channel_ids": [],
+            "description": "Ping, wenn eine Runde startet",
+            "emoji_animated": false,
+            "emoji_id": "1522518262708174928",
+            "emoji_name": "dl_brawl",
+            "id": "1575979159904059456",
+            "role_ids": [
+              "1407086020331311144"
+            ],
+            "title": "Custom Games"
+          },
+          {
+            "channel_ids": [],
+            "description": "Gibt dir die Rolle „Turnier Teilnehmer“",
+            "emoji_animated": false,
+            "emoji_id": "1522518265421631538",
+            "emoji_name": "dl_crown",
+            "id": "1575979159904059457",
+            "role_ids": [
+              "1566909672676663447"
+            ],
+            "title": "Turniere"
+          }
+        ],
+        "required": false,
+        "single_select": false,
+        "title": "Was interessiert dich noch?",
+        "type": 0
+      }
+    ]
+  },
+  "onboarding_warnings": [
+    "Frage `Wo stehst du gerade?` wird durch die freigegebene Fassung ersetzt",
+    "Frage `Worauf hast du Lust?` wird durch die freigegebene Fassung ersetzt",
+    "Frage `Wofür willst du Pings bekommen?` wird durch die freigegebene Fassung ersetzt",
+    "Frage `Deinen Account verknüpfen` entfällt: das ist Schritt 1 im Kompass"
+  ],
+  "server_guide": {
+    "enabled": true,
+    "new_member_actions": [
+      {
+        "action_type": 0,
+        "channel_id": "1398021105339334666",
+        "description": "",
+        "title": "Account verknüpfen (freiwillig)"
+      },
+      {
+        "action_type": 0,
+        "channel_id": "1376335502919335936",
+        "description": "",
+        "title": "Mitspieler finden"
+      },
+      {
+        "action_type": 0,
+        "channel_id": "1513468587195633674",
+        "description": "",
+        "title": "Losspielen"
+      }
+    ],
+    "resource_channels": [
+      {
+        "channel_id": "1522460852114948166",
+        "description": "",
+        "title": "willkommen"
+      },
+      {
+        "channel_id": "1315684135175716975",
+        "description": "",
+        "title": "regelwerk"
+      },
+      {
+        "channel_id": "1491953161747955853",
+        "description": "",
+        "title": "server-faq"
+      }
+    ],
+    "welcome_message": {
+      "author_ids": [
+        "662995601738170389"
+      ],
+      "message": "Hallöchen [@username] :)\n\nHerzlich willkommen in der Deutschen Deadlock Community. Hier findest du alles was dein Deadlock 💜 benötigt. Falls mal etwas sein sollte mach einfach ein Ticket auf oder sprich uns direkt an.\n\nAnsonsten massig Spaß und gute Laune🥰."
+    }
+  }
+}

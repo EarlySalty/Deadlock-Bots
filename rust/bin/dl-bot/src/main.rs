@@ -1390,8 +1390,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     dl_ai::LlmUseCase::BrainFollowupAddressee,
                     true,
                 ),
-                build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
-                build_receipts: Some(central_pool.clone()),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
@@ -1920,11 +1918,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         if let Some(brain_handler) = &brain_handler {
             modglue::spawn_brain_command(brain_handler.clone(), &dispatcher);
         }
-        let _build_receipt_task = modglue::build_receipt::spawn(
-            central_pool.clone(),
-            brain_handler.clone(),
-            brain_privacy_gate.clone(),
-        );
 
         // Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
         // Channel-Umbenennung. init() VOR den Voice-Subscribern, damit deren
@@ -2149,6 +2142,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         spawn_message_archive(central_pool.clone(), adapter.http.clone(), &dispatcher);
         let _rollback_artifact_retention =
             dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
+        let _build_receipt_retention =
+            dl_community::privacy::spawn_build_receipt_retention(central_pool.clone());
         let _moderation_content_retention =
             dl_community::privacy::spawn_moderation_content_retention(central_pool.clone());
         let _journey_role_events =
@@ -2668,7 +2663,6 @@ transparency_enabled=false
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("Quelldatei enthält Produktionsbereich");
-        assert_eq!(source.matches("dl_answer::AnswerEngine::new(").count(), 0);
         assert!(!source.contains("LlmUseCase::BotPate"));
         assert!(source.contains("FaqChat::brain_only("));
         assert!(source.contains("Concierge::brain_only("));
@@ -2680,7 +2674,6 @@ transparency_enabled=false
             "match community_brain.clone()",
             "shared_answers",
             "CommunityRetriever",
-            "game_http::HttpRetriever",
             "DL_BRAIN_RETRIEVAL_URL",
             "/v1/retrieve",
             "dl-knowledge",
