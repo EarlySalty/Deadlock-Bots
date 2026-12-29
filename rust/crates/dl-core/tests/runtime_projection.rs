@@ -100,7 +100,6 @@ fn every_path_setting_refuses_empty_values_and_files_refuse_folders() {
         "dashboard.repostats_out",
         "dashboard.repostats_bin",
         "community.recording_rclone_path",
-        "ai.brain_bin",
         "clip_studio.clamd_socket",
         "clip_studio.ytdlp_path",
         "clip_studio.ffprobe_path",

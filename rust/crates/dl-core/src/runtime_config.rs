@@ -386,9 +386,7 @@ section!(AiOptions {
     transparency_include_moderation: bool => "DL_AI_TRANSPARENCY_INCLUDE_MODERATION",
     transparency_error_repeat_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_REPEAT_SECONDS",
     transparency_error_followup_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_FOLLOWUP_SECONDS",
-    brain_bin: PathBuf => "BRAIN_BIN",
     brain_command_enabled: bool => "BRAIN_CMD_ENABLED",
-    brain_open_test_mode: bool => "BRAIN_OPEN_TEST_MODE",
     brain_channels: Vec<u64> => "BRAIN_CHANNEL_ALLOWLIST",
     brain_daily_user_limit: usize => "BRAIN_DAILY_USER_LIMIT",
     brain_daily_role_limits: Vec<String> => "BRAIN_DAILY_ROLE_LIMITS",
@@ -402,7 +400,6 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
-    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
@@ -467,7 +464,6 @@ macro_rules! path_settings {
             ($($borrow)+ $config.web.static_dir, PathKind::Directory),
             ($($borrow)+ $config.community.recording_state_dir, PathKind::Directory),
             ($($borrow)+ $config.community.recording_rclone_path, PathKind::File),
-            ($($borrow)+ $config.ai.brain_bin, PathKind::File),
             ($($borrow)+ $config.clip_studio.storage_root, PathKind::Directory),
             ($($borrow)+ $config.clip_studio.clamd_socket, PathKind::File),
             ($($borrow)+ $config.clip_studio.ytdlp_path, PathKind::File),
@@ -1218,21 +1214,12 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
-        assert_eq!(
-            super::AiOptions::default().brain_discord_build_publish_enabled,
-            None
-        );
-        assert_eq!(
-            config.runtime.ai.brain_discord_build_publish_enabled,
-            Some(true)
-        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
-            "runtime.ai.brain_discord_build_publish_enabled",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
         ] {
