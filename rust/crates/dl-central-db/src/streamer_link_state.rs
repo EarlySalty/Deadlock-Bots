@@ -22,6 +22,7 @@ pub struct LegacyLinkRow {
     bucket: &'static str,
     key: String,
     record: Value,
+    moderator_name_dropped: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub struct LinkStateTakeover {
     pub pending: u64,
     pub kept_existing: u64,
     pub opted_out_redacted: u64,
+    pub moderator_names_dropped: u64,
 }
 
 pub async fn lock_streamer_link_state(
@@ -164,13 +166,19 @@ fn legacy_row(
             return Err(invalid("eine Karten-ID ist keine Zahl"));
         }
     }
+    if record.get("by").is_some_and(|by| !by.is_string()) {
+        return Err(invalid("by ist kein Text"));
+    }
     let mut record = Value::Object(record);
+    let moderator_name_dropped = record.get("by").is_some() && moderator_id(&record).is_none();
+    if moderator_name_dropped {
+        if let Some(record) = record.as_object_mut() {
+            record.remove("by");
+        }
+    }
     if record.get("discord_user_id").is_some() {
         let id = subject_id(&record).ok_or_else(|| invalid("discord_user_id ist keine ID"))?;
         record["discord_user_id"] = Value::String(id.to_string());
-    }
-    if record.get("by").is_some() && moderator_id(&record).is_none() {
-        return Err(invalid("by ist keine Erwähnung der Form <@ID>"));
     }
     let key = if bucket == STREAMER_LINK_PENDING {
         key.to_string()
@@ -181,6 +189,7 @@ fn legacy_row(
         bucket,
         key,
         record,
+        moderator_name_dropped,
     })
 }
 
@@ -224,6 +233,7 @@ pub async fn take_over_link_state(
         return Ok(result);
     }
     for mut row in rows {
+        result.moderator_names_dropped += u64::from(row.moderator_name_dropped);
         let proposal_hidden = row.bucket == STREAMER_LINK_PENDING
             && streamer_link_subject_hidden(&row.record, &hidden);
         if strip_hidden_link_members(&mut row.record, &hidden) {
@@ -258,7 +268,8 @@ mod tests {
     const LEGACY: &str = r#"{
         "processed": {
             "Beispiel_A": {"status": "linked", "at": "x", "discord_user_id": "11", "score": 92, "by": "<@22>"},
-            "beispiel_b": {"status": "no_match", "at": "x", "reason": "kein Member"}
+            "beispiel_b": {"status": "no_match", "at": "x", "reason": "kein Member"},
+            "beispiel_d": {"status": "rejected", "at": "x", "by": "synthetischer_name"}
         },
         "manual_pending": {
             "beispiel_b": {"login": "beispiel_b", "channel_id": 1, "message_id": 2}
@@ -289,9 +300,10 @@ mod tests {
         assert_eq!(
             first,
             LinkStateTakeover {
-                processed: 2,
+                processed: 3,
                 manual_pending: 1,
                 opted_out_redacted: 2,
+                moderator_names_dropped: 1,
                 ..LinkStateTakeover::default()
             }
         );
@@ -304,6 +316,9 @@ mod tests {
         assert_eq!(linked["discord_user_id"], "11");
         assert!(linked.get("by").is_none());
         assert!(stored.iter().all(|row| row.0 != "pending"));
+        assert!(stored
+            .iter()
+            .any(|row| row.1 == "beispiel_d" && row.2.get("by").is_none()));
         let erased = &stored
             .iter()
             .find(|row| row.1 == "beispiel_c")
@@ -344,7 +359,7 @@ mod tests {
             r#"{"processed":{"a":"SYNTHETISCH"},"pending":{},"manual_pending":{}}"#,
             r#"{"processed":{"":{"status":"x"}},"pending":{},"manual_pending":{}}"#,
             r#"{"processed":{"a":{}},"pending":{},"manual_pending":{}}"#,
-            r#"{"processed":{"a":{"status":"x","by":"SYNTHETISCH"}},"pending":{},"manual_pending":{}}"#,
+            r#"{"processed":{"a":{"status":"x","by":["SYNTHETISCH"]}},"pending":{},"manual_pending":{}}"#,
             r#"{"processed":{"a":{"status":"x","discord_user_id":"SYNTHETISCH"}},"pending":{},"manual_pending":{}}"#,
             r#"{"processed":{},"pending":{"t":{}},"manual_pending":{}}"#,
             r#"{"processed":{},"pending":{},"manual_pending":{"a":{"login":"a","message_id":"SYNTHETISCH"}}}"#,

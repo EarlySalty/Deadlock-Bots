@@ -10,6 +10,11 @@ Vorher muss der normale Migrationslauf erfolgt sein. Vorhandene Einträge werden
 nicht überschrieben, ein zweiter Lauf schreibt nichts. Eine fehlende oder
 falsch aufgebaute Datei bricht den Lauf ab. Ausgegeben werden nur Zahlen.
 
+Ältere Stände führen bei manchen Entscheidungen statt einer Erwähnung `<@ID>`
+nur den Benutzernamen der entscheidenden Person. Ein Name ohne ID ließe sich
+auf Wunsch nicht löschen, deshalb wird er nicht übernommen und als
+`namen_verworfen` gezählt. Die Entscheidung selbst bleibt erhalten.
+
 # Begrenzte Steam-Migration
 
 `dl-central-migrate --steam-credentials-only --config <Bot-TOML>`

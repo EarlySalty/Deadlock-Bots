@@ -102,12 +102,13 @@ fn link_state_report(result: LinkStateTakeover) -> String {
         return "Der alte Stand war schon übernommen, es wurde nichts geschrieben.".to_string();
     }
     format!(
-        "Alter Stand übernommen: processed={} manual_pending={} pending={} schon_vorhanden={} opt_out_bereinigt={}",
+        "Alter Stand übernommen: processed={} manual_pending={} pending={} schon_vorhanden={} opt_out_bereinigt={} namen_verworfen={}",
         result.processed,
         result.manual_pending,
         result.pending,
         result.kept_existing,
-        result.opted_out_redacted
+        result.opted_out_redacted,
+        result.moderator_names_dropped
     )
 }
 
