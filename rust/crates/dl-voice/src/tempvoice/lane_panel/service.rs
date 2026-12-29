@@ -442,7 +442,13 @@ impl LanePanels {
             Some(limit) => limit,
             None => self.engine.default_limit_for_lane(lane_id).await,
         };
-        let off_topic = !category_takes_searches(category_id);
+        let current_category = self
+            .engine
+            .port
+            .channel_category(guild_id, lane_id)
+            .await
+            .unwrap_or(category_id);
+        let off_topic = !category_takes_searches(current_category);
         let mode = if off_topic {
             Some(LaneMode {
                 label: "Off Topic",

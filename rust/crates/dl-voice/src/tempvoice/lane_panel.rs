@@ -18,8 +18,6 @@ pub const ACTION_KICK: &str = "tv_kick";
 pub const ACTION_BAN: &str = "tv_ban";
 pub const ACTION_UNBAN: &str = "tv_unban";
 
-const LFG_EMOJI: (&str, &str) = ("dl_lfg_sucht", "1522801046509064263");
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneMode {
     pub label: &'static str,
@@ -172,7 +170,7 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
         kit::action_row(vec![buttons.button(
             "Gesuch posten",
             crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID,
-            LFG_EMOJI,
+            crate::lfg_panel::LFG_EMOJI_SEARCH,
             lane.can_publish,
         )]),
     ])

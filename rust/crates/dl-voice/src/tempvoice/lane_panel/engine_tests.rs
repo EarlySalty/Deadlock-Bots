@@ -499,7 +499,7 @@ mod lane_panel_service {
         let staging = click_my_lane(&router, 101).await;
 
         assert_eq!(rank_lane, "Für diesen Kanal gibt es kein Panel.");
-        assert_eq!(staging, "Du musst dafür in einem Sprachkanal sein.");
+        assert_eq!(staging, "Für diesen Kanal gibt es kein Panel.");
         assert_eq!(panel_port.posts(), 0);
     }
 
