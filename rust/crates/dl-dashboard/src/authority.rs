@@ -16,6 +16,14 @@ use crate::config::{AccessLevel, DashboardConfig};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+const REASON_OWNER: &str = "owner_override";
+const REASON_GUILD_ADMIN: &str = "guild_admin";
+const REASON_MODERATOR_ROLE: &str = "moderator_role";
+
+pub(crate) fn is_moderation_reason(reason: &str) -> bool {
+    [REASON_OWNER, REASON_GUILD_ADMIN, REASON_MODERATOR_ROLE].contains(&reason)
+}
+
 /// Rohe Zugriffs-Fakten eines Mitglieds (wie der Broker sie liefert).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemberAccessInfo {
@@ -64,13 +72,13 @@ pub fn decide_access(
     info: &MemberAccessInfo,
 ) -> AccessOutcome {
     if user_id == cfg.owner_user_id {
-        return AccessOutcome::granted(AccessLevel::Full, "owner_override");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_OWNER);
     }
     if info.is_administrator {
-        return AccessOutcome::granted(AccessLevel::Full, "guild_admin");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_GUILD_ADMIN);
     }
     if info.role_ids.contains(&cfg.moderator_role_id) {
-        return AccessOutcome::granted(AccessLevel::Full, "moderator_role");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_MODERATOR_ROLE);
     }
     if info
         .role_ids

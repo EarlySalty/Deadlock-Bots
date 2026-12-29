@@ -27,7 +27,7 @@ use sqlx::PgPool;
 
 use crate::agent_rules::AGENT_RULES;
 use crate::auth::{self, InternalReject};
-use crate::authority::{decide_access, BrokerMemberLookup, MemberLookup};
+use crate::authority::{decide_access, is_moderation_reason, BrokerMemberLookup, MemberLookup};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
 use crate::error_page::{ErrorPage, COMMUNITY_URL};
@@ -366,7 +366,7 @@ impl DashboardApp {
     }
 
     /// Liest die aktuelle Session aus dem Cookie und verlängert sie gleitend.
-    async fn session_from_headers(
+    pub(crate) async fn session_from_headers(
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<crate::session::Session>, Response> {
@@ -413,6 +413,10 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/", get(index))
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
+        .route("/admin/mod-audit", get(crate::mod_audit::add_slash))
+        .route("/admin/mod-audit/", get(crate::mod_audit::page))
+        .route("/admin/mod-audit/app.js", get(crate::mod_audit::script))
+        .route("/admin/mod-audit/report.js", get(crate::mod_audit::report))
         .route("/fonts/{name}", get(crate::fonts::serve))
         .route(
             "/assets/chart-4.4.6.umd.min.js",
@@ -742,7 +746,11 @@ async fn load_static_html(app: &DashboardApp, name: &str) -> Option<String> {
 
 enum Viewer {
     Agent(String),
-    Member { name: String, full: bool },
+    Member {
+        name: String,
+        full: bool,
+        mod_audit: bool,
+    },
     Anonymous,
 }
 
@@ -762,6 +770,15 @@ impl Viewer {
             Self::Anonymous => false,
         };
         PageRights { read: true, full }
+    }
+
+    fn mod_audit_display(&self) -> &'static str {
+        match self {
+            Self::Member {
+                mod_audit: true, ..
+            } => "inline-flex",
+            _ => "none",
+        }
     }
 
     fn link_display(&self) -> [&'static str; 3] {
@@ -813,6 +830,7 @@ fn render_spa(template: &str, viewer: &Viewer, page_data: &Value) -> Response {
             ("{{AUTH_LOGIN_DISPLAY}}", login),
             ("{{AUTH_LOGOUT_DISPLAY}}", logout),
             ("{{AUTH_AGENT_EXIT_DISPLAY}}", agent_exit),
+            ("{{MOD_AUDIT_DISPLAY}}", viewer.mod_audit_display()),
             ("{{PAGE_DATA}}", &data),
         ],
     );
@@ -844,6 +862,7 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
     let viewer = match session {
         Some(session) => Viewer::Member {
             full: session.has_full_access(),
+            mod_audit: app.cfg().mod_audit_dir.is_some() && is_moderation_reason(&session.reason),
             name: session.display_name,
         },
         None => Viewer::Anonymous,
@@ -2271,7 +2290,7 @@ fn auth_misconfigured_response() -> Response {
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
 }
 
-fn misconfigured_page(retry_href: &str) -> Response {
+pub(crate) fn misconfigured_page(retry_href: &str) -> Response {
     log_auth_misconfigured();
     ErrorPage {
         status: 503,
@@ -2283,7 +2302,7 @@ fn misconfigured_page(retry_href: &str) -> Response {
     .into_response()
 }
 
-fn session_check_failed_page(retry_href: &str) -> Response {
+pub(crate) fn session_check_failed_page(retry_href: &str) -> Response {
     ErrorPage {
         status: 500,
         heading: "Anmeldung nicht geprüft",
@@ -2294,7 +2313,7 @@ fn session_check_failed_page(retry_href: &str) -> Response {
     .into_response()
 }
 
-fn login_href(cfg: &DashboardConfig, next: &str) -> String {
+pub(crate) fn login_href(cfg: &DashboardConfig, next: &str) -> String {
     let next = next.trim();
     let path = if next.is_empty() {
         ADMIN_LOGIN_URL.to_string()
@@ -2613,7 +2632,7 @@ fn request_is_secure(headers: &HeaderMap, cfg: &DashboardConfig) -> bool {
         .unwrap_or(false)
 }
 
-fn redirect(location: &str, set_cookie: Option<String>) -> Response {
+pub(crate) fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, location);
@@ -3541,6 +3560,120 @@ mod tests {
         assert_eq!(way, "/auth/logout");
     }
 
+    async fn mod_audit_get(
+        app: &DashboardApp,
+        path: &str,
+        session_id: Option<&str>,
+    ) -> (StatusCode, header::HeaderMap, String) {
+        let mut request = loopback_get(path);
+        if let Some(session_id) = session_id {
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+            );
+        }
+        let response = router(app.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        (status, headers, body_string(response).await)
+    }
+
+    async fn mod_audit_session(app: &DashboardApp, reason: &str) -> String {
+        app.inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id: 42,
+                    username: "synthetic".to_string(),
+                    display_name: "Synthetic".to_string(),
+                    reason: reason.to_string(),
+                    access_level: AccessLevel::Full,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session")
+    }
+
+    #[tokio::test]
+    async fn mod_audit_is_served_to_moderators_only() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let files = [
+            ("/admin/mod-audit/", "index.html", "text/html"),
+            ("/admin/mod-audit/app.js", "app.js", "text/javascript"),
+            ("/admin/mod-audit/report.js", "report.js", "text/javascript"),
+        ];
+        for (_, file, _) in files {
+            std::fs::write(folder.path().join(file), format!("synthetic {file}")).expect("write");
+        }
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.mod_audit_dir = Some(folder.path().to_path_buf());
+        let (_dir, _db, app) = test_app(cfg).await;
+
+        for (path, _, _) in files {
+            let (status, headers, body) = mod_audit_get(&app, path, None).await;
+            assert_eq!(status, StatusCode::FOUND, "{path}");
+            let location = headers[header::LOCATION].to_str().expect("location");
+            assert!(
+                location.ends_with("/auth/discord/login?next=%2Fadmin%2Fmod-audit%2F"),
+                "{location}"
+            );
+            assert!(!body.contains("synthetic"), "{path}");
+        }
+
+        for (reason, allowed) in [
+            ("owner_override", true),
+            ("guild_admin", true),
+            ("moderator_role", true),
+            ("dashboard_access_role", false),
+            ("twitch_dashboard_import", false),
+            ("turnier_only", false),
+            ("moderator_role:1", false),
+            ("", false),
+        ] {
+            let session_id = mod_audit_session(&app, reason).await;
+            for (path, file, content_type) in files {
+                let (status, headers, body) = mod_audit_get(&app, path, Some(&session_id)).await;
+                assert_eq!(
+                    headers[header::CACHE_CONTROL],
+                    "no-store",
+                    "{reason} {path}"
+                );
+                if allowed {
+                    assert_eq!(status, StatusCode::OK, "{reason} {path}");
+                    assert_eq!(body, format!("synthetic {file}"));
+                    assert!(headers[header::CONTENT_TYPE]
+                        .to_str()
+                        .expect("content type")
+                        .starts_with(content_type));
+                } else {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{reason} {path}");
+                    assert!(!body.contains("synthetic"), "{reason} {path}");
+                }
+            }
+            let (_, _, dashboard) = mod_audit_get(&app, "/admin", Some(&session_id)).await;
+            let shown = if allowed { "inline-flex" } else { "none" };
+            assert!(
+                dashboard.contains(&format!(
+                    "href=\"/admin/mod-audit/\" style=\"display:{shown}\""
+                )),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mod_audit_without_a_folder_serves_nothing() {
+        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = mod_audit_session(&app, "moderator_role").await;
+        let (status, _, _) =
+            mod_audit_get(&app, "/admin/mod-audit/report.js", Some(&session_id)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn session_store_failure_on_the_dashboard_offers_a_retry() {
         let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
@@ -3670,6 +3803,7 @@ mod tests {
                 Viewer::Member {
                     name: hostile.to_string(),
                     full: true,
+                    mod_audit: true,
                 },
                 format!("Angemeldet: {}", html_escape_attr(hostile)),
                 ["none", "inline-flex", "none"],

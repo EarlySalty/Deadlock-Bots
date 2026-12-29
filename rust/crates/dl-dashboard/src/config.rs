@@ -75,6 +75,7 @@ pub struct DashboardConfig {
     /// Lokales Datenverzeichnis fuer Datei-Artefakte neben der frueheren
     /// SQLite-DB (`repo/data`).
     pub data_dir: PathBuf,
+    pub mod_audit_dir: Option<PathBuf>,
     /// Explizites Basisverzeichnis der zu scannenden Git-Repos (`REPOSTATS_BASE`).
     pub repostats_base: Option<PathBuf>,
     /// Expliziter Ausgabepfad für `repo_activity.json` (`REPOSTATS_OUT`).
@@ -177,6 +178,7 @@ impl DashboardConfig {
             broker_base: get("MASTER_BROKER_BASE_URL")
                 .unwrap_or_else(|| DEFAULT_BROKER_BASE.to_string()),
             data_dir,
+            mod_audit_dir: get("MOD_AUDIT_DIR").map(PathBuf::from),
             repostats_base: get("REPOSTATS_BASE").map(PathBuf::from),
             repostats_out: get("REPOSTATS_OUT").map(PathBuf::from),
             repostats_bin: get("REPOSTATS_BIN").map(PathBuf::from),
