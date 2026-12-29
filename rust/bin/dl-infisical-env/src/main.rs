@@ -103,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = dl_infisical_env::config_from_env()?;
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

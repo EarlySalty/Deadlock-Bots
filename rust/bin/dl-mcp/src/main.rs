@@ -67,6 +67,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| PathBuf::from("data/mcp_exports"));
 
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(60))
         .build()
         .context("reqwest client")?;

@@ -75,6 +75,7 @@ pub async fn ensure_discord_public_facts_secret(path: &Path) -> Result<()> {
         .trim();
     let client = uplink_infisical_transport::client_builder(&config.socket_path, 0)
         .map_err(|message| anyhow!(message))?
+        .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
         .build()?;
     let name = "DISCORD_PUBLIC_FACTS_TOKEN";
@@ -239,6 +240,7 @@ async fn fetch_values(config: Config) -> Result<BTreeMap<String, Zeroizing<Strin
 
     let client = uplink_infisical_transport::client_builder(&config.socket_path, 0)
         .map_err(|message| anyhow!(message))?
+        .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| anyhow!("Infisical Client konnte nicht gestartet werden."))?;

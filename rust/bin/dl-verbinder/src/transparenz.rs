@@ -29,6 +29,7 @@ pub struct RestTransparencyMessenger {
 impl RestTransparencyMessenger {
     pub fn new(token: String) -> Result<Self, String> {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|error| error.to_string())?;

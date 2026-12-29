@@ -60,6 +60,7 @@ pub async fn broker_token(config: &Config, path: &Path) -> Result<Zeroizing<Stri
         .context("Infisical-Credential ist ungültig.")?;
     let client = uplink_infisical_transport::client_builder(&config.infisical_socket, 0)
         .map_err(|_| anyhow::anyhow!("Geschützte Infisical-Gegenstelle ist nicht verfügbar."))?
+        .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| anyhow::anyhow!("Infisical-Verbindung konnte nicht vorbereitet werden."))?;
