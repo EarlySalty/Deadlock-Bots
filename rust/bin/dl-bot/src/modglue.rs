@@ -11715,6 +11715,7 @@ mod tests {
         handler
             .handle_message_event_with_replies(&first, 42, &replies)
             .await;
+        handler.answer_timeout = Duration::from_secs(60);
         handler.answerer = answerer.clone();
         let mut second = test_message_event(Some(1), "<@42> Und welche Items?");
         second.message_id = 3;
