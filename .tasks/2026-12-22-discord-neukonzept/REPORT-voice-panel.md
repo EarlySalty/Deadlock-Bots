@@ -396,6 +396,7 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 
 - `tracker.rs` `is_opted_out`: a failed privacy read counts as "not opted out". Same class, outside the brief's four state types; belongs in `OFFENE-URSACHEN.md`.
 - `feedback.rs` purge and `nudge.rs` DM reads swallow errors (unchanged from main).
+- `rank.rs` `subrank_from_db`: a failed read counts as subrank 3 in a rank channel anchor (unchanged from main).
 - `TagService` in `dl-community` returns plain values, so a swallowed read there can release a tag deny (outside the write scope).
 - Ignored write errors: `tv_rank_pref_sel` and `set_user_pref` report success; a failed tag-deny write is not retried.
 - After a failed startup rehydrate, panels say "not in a lane" until a join restores it; the lurker role stays if the leave cleanup cannot read.
@@ -403,7 +404,7 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 
 ### Every remaining pattern hit
 
-390 hits in 232 members: 13 members fixed, 211 exempt, 8 open. Line numbers as of `5302af075`, relative to `rust/crates/dl-voice/src`. Members that no longer match any pattern are only in the table above.
+390 hits in 232 members: 15 members fixed, 208 exempt, 9 open ("open" is a third status of this report beside the fixed or exempt of the brief). Line numbers as of `5302af075`, relative to `rust/crates/dl-voice/src`. Members that no longer match any pattern are only in the table above.
 
 | File | Member | Lines | Status | Reason |
 |---|---|---|---|---|
@@ -419,12 +420,12 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `community_points.rs` | `community_board_embed` | 145 | exempt | statistics, logs or decoration only |
 | `feedback.rs` | `had_request` | 187, 205 | exempt | feedback DM decision, not one of the four state types; unchanged from main |
 | `feedback.rs` | `distinct_voice_days` | 209, 222 | exempt | statistics |
-| `feedback.rs` | `send_request` | 288, 291 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `feedback.rs` | `send_request` | 288, 291 | exempt | ignored write, not a read |
 | `feedback.rs` | `visible_users` | 309, 315 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `feedback.rs` | `purge_feedback_requests` | 392 | open | privacy erasure: a failed id read deletes the rows and leaves the DM prompts; unchanged from main |
 | `feedback.rs` | `prompt_message_ids` | 418 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `feedback.rs` | `handle_dm_message` | 459, 468 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `feedback.rs` | `handle "None"` | 790, 791, 800, 843 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `feedback.rs` | `handle_dm_message` | 459, 468 | exempt | feedback only: a failed read drops the reply, nothing written |
+| `feedback.rs` | `handle "None"` | 790, 791, 800, 843 | exempt | feedback only: defaults for the request context |
 | `feedback.rs` | `spawn_dm_responses` | 909 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `glue.rs` | `raw_bot_messages_from_value` | 294, 301, 306, 311 | exempt | Discord cache or gateway value, not a query, store or KV read |
 | `glue.rs` | `send_dm_body` | 414 | exempt | Discord cache or gateway value, not a query, store or KV read |
@@ -475,14 +476,14 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `nudge.rs` | `has_active_nudge` | 194 | exempt | test-only function |
 | `nudge.rs` | `load_nudge_state` | 355, 368, 369, 371, 374, 375, 377, 378, 379 | open | failed read counts as "never nudged", unchanged from main |
 | `nudge.rs` | `load_all_nudge_states` | 393, 396, 401, 402, 404, 405, 406 | exempt | empty list only skips view restore |
-| `nudge.rs` | `handle "None"` | 528, 529 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `nudge.rs` | `handle "None"` | 528, 529 | exempt | ignored write, not a read |
 | `nudge.rs` | `nudgesend_reply` | 570, 571 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `nudge.rs` | `parse_mention` | 632 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `nudge.rs` | `spawn_command` | 662 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `rank.rs` | `parse_subrank_role` | 118 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand; rank display and renames |
 | `rank.rs` | `load_anchors` | 326, 330 | fixed | returns Result, nothing renamed or written without anchors |
 | `rank.rs` | `is_enabled` | 362 | fixed | returns Result, the default is only for a missing row |
-| `rank.rs` | `subrank_from_db` | 397, 414, 415, 416, 418 | exempt | subrank shown in a channel name, decoration |
+| `rank.rs` | `subrank_from_db` | 397, 414, 415, 416, 418 | open | a failed read counts as subrank 3, which goes into the rank anchor of a rank channel; unchanged from main |
 | `rank.rs` | `handle_event` | 578 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand; rank display and renames |
 | `rank.rs` | `reconcile_channel` | 667, 728, 735 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand; rank display and renames |
 | `rank.rs` | `rank_relevant_members` | 860, 872, 879, 886 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand; rank display and renames |
@@ -592,23 +593,23 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `tempvoice/engine.rs` | `switch_lane_mode` | 2246, 2258, 2267 | exempt | Discord cache or gateway value, not a query, store or KV read, ignored write or value in hand |
 | `tempvoice/engine.rs` | `desired_lane_name` | 2282, 2300 | exempt | rank label for the name, decoration |
 | `tempvoice/engine.rs` | `refresh_name` | 2325, 2333 | exempt | Discord cache or gateway value, not a query, store or KV read, ignored write or value in hand |
-| `tempvoice/engine.rs` | `apply_owner_settings` | 2427 | exempt | Discord cache or gateway value, not a query, store or KV read, ignored write or value in hand |
-| `tempvoice/engine.rs` | `apply_owner_default_preset` | 2470, 2490, 2493 | exempt | Discord cache or gateway value, not a query, store or KV read, ignored write or value in hand |
+| `tempvoice/engine.rs` | `apply_owner_settings` | 2427 | fixed | see table above, remaining hit is a Discord write |
+| `tempvoice/engine.rs` | `apply_owner_default_preset` | 2470, 2490, 2493 | fixed | see table above, remaining hits are in-memory state, Discord values and writes |
 | `tempvoice/engine.rs` | `spawn_tag_listener` | 2591 | fixed | an unreadable filter denies nobody new and releases nobody |
-| `tempvoice/interface/lane_clicks.rs` | `leaves_clicked_lane` | 22 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `tempvoice/interface/lane_clicks.rs` | `leaves_clicked_lane` | 22 | exempt | task-local value, no query, store or KV read |
 | `tempvoice/interface.rs` | `global_panel_body_for_cutover` | 350 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `parse` | 671, 672 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `tempvoice/interface.rs` | `moderation_context` | 802 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `tempvoice/interface.rs` | `moderation_context` | 802 | exempt | in-memory lane state, no read that can fail |
 | `tempvoice/interface.rs` | `rank_parts_from_label` | 873, 875 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `selected_user` | 977 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `prefs_reply` | 982 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `tempvoice/interface.rs` | `prefs_open_reply` | 1120 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `tempvoice/interface.rs` | `prefs_open_reply` | 1120 | exempt | in-memory lane state, no read that can fail |
 | `tempvoice/interface.rs` | `handle "tv_rank_gate_tolerance"` | 1283 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_prefs_name_limit_modal"` | 1397 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_prefs_rank_sub"` | 1484 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_limit_modal"` | 1677 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_rank_pref_sel"` | 2175 | open | ignored write error, the member is told it was saved |
-| `tempvoice/interface.rs` | `handle "tv_rename_modal"` | 2214 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `tempvoice/interface.rs` | `handle "tv_rename_modal"` | 2214 | exempt | in-memory lane state, no read that can fail |
 | `tempvoice/interface.rs` | `handle "tv_minrank"` | 2372 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_subrank_perm"` | 2400 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `tempvoice_announcement_target` | 2611 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
@@ -633,9 +634,22 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `tracker.rs` | `opted_out_among` | 310, 321, 324 | open | privacy: falls back to is_opted_out per user |
 | `tracker.rs` | `visible_co_players` | 382, 388 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `update_channel` | 486, 512, 547 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `tracker.rs` | `finalize` | 587, 597 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+| `tracker.rs` | `finalize` | 587, 597 | exempt | session statistics and feedback reads: a failed read skips the feedback prompt or leaves the co-player list empty |
 | `tracker.rs` | `expire_grace_periods` | 638 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `voice_pair_guard.rs` | `update_restore_connect` | 258 | exempt | the default stands for a missing entry, errors propagate with ? |
 | `voice_pair_guard.rs` | `apply_lock` | 387 | exempt | the default stands for a missing entry, errors propagate with ? |
 | `voice_pair_guard.rs` | `restore` | 428 | exempt | the default stands for a missing entry, errors propagate with ? |
 | `voice_surfaces.rs` | `of_channel` | 43 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
+
+### Functions that swallow an error without a pattern hit
+
+| File | Function | Status | Reason |
+|---|---|---|---|
+| `rank.rs` | `load_anchors_once`, `toggle` | fixed | a failed read changes nothing |
+| `router.rs` | `ensure_default_mode_if_missing`, `user_owns_tempvoice_lane` | fixed | no save; unknown ownership creates and moves nothing |
+| `tempvoice/engine.rs` | `restore_stored_lane` | fixed | a failed read blocks the backfill |
+| `rank.rs` | `rank_tuple` | open | passes on the subrank default of `subrank_from_db` |
+| `router.rs` | `reconcile_intro_marker` | exempt | unknown keeps the delivered DM |
+| `status.rs` | `party_rows_for_steam_ids`, `party_rows_for_party_ids` | exempt | status display only |
+| `tempvoice/interface.rs` | `save_default_and_show` | exempt | a failed write answers with a failure |
+| `tempvoice/lane_panel/service.rs` | `restore`, `publish_blocked`, post and edit arms | exempt | restore runs again later, a failed search read blocks publishing, an unreadable history posts nothing |
