@@ -79,12 +79,8 @@ client tests on `/v1/task`, the call both use.
 
 ## Open points
 
-1. **A hanging request can still end in a double write. User decision.** One request may use the whole
-   budget (120 s in `config/bot.toml`), so a hang gets no repeat and ends in the Timeout notice
-   (`rust/bin/dl-bot/src/modglue.rs:2272`, `rust/crates/dl-community/src/faq.rs:876`,
-   `rust/crates/dl-community/src/concierge.rs:5520`). That notice, like `Unavailable`, asks the member to
-   try again. A new message is a new origin for the Brain, so a build or announcement whose answer was
-   lost could be written twice. The removed text warned about this; the brief orders the general notices.
+1. **Closed on 2026-12-29: a new message after a lost answer no longer writes twice.** See "Gate round 1"
+   below. The general notices may therefore invite another try.
 2. **A Brain timeout is repeated too.** The Brain answers 504 when its own limit runs out: 63 s, the
    default at `3e5987466`, with no override in the live config. The bot cannot tell whether something was
    written, so it repeats with about 56 s left. A second run as slow as the first does not finish, and the
@@ -95,7 +91,7 @@ client tests on `/v1/task`, the call both use.
    receipt polling, and existing tests require exactly one write. Leaving it out was my choice; given the
    user's wish against fixed texts it needs a decision.
 4. The 1 second pause and the silence of failed implicit follow-ups are my own choices.
-5. Not checked against the live bot or Brain; there was no deploy.
+5. Bot and Brain were not run together before the deploy; the Brain part is live, the bot part is not.
 
 WIRKUNGSPRUEFUNG[WP-1]: 3 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 3/3 geprüft | Außenwirkung: 4 Sendestellen, 0 im Inventar, 0 fail-closed, 0/0 Jobs mit Launch-Anker
 
@@ -105,3 +101,33 @@ WIRKUNGSPRUEFUNG[WP-1]: 3 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pf
 - No message inventory covers them; the only `MESSAGES.md` in the repository belongs to a coaching task.
   The wording itself was already in use, and the brief orders it.
 - The switches and allowlists in front of these sites were not changed and not checked here.
+
+## Gate round 1 (2026-12-28) and what answers it
+
+Round 1 blocked with one cause in three places (direct routes, concierge, FAQ): the notice invites a new
+message although the first request may already have written, and a new message was a new origin.
+
+The guard belongs where the write happens, not in a notice text. The user decided on 2026-12-28 that such
+information comes from the Brain and not from fixed sentences. The Brain release `0f8fe6ab6`
+(Deadlock-Brain `origin/main`, live since 2026-12-29 03:52:51) recognises the wish itself:
+
+- `SAME_CHANGE` in `brain-core-v2/src/actions/change_ledger.rs` finds an equal announcement change of the same
+  person within 30 minutes, also with status `pending` or `unknown`. `same_build` in `ledger.rs` does the same
+  for builds, for every status except `failed` and `rejected`.
+- The claim is made under a lock per person before anything is written, so a first request that still runs
+  counts too. The second message gets `already_done` with the stored outcome and writes nothing.
+- The writes of the last 30 minutes are given to the model as facts, so it can also recognise a wish in other
+  words. An explicit second order is possible with `again: true`.
+- Tests there: `an_identical_build_of_a_second_message_tells_the_stored_outcome`,
+  `a_pending_first_build_is_told_as_open_and_not_ordered_again`,
+  `an_identical_announcement_of_a_second_message_is_not_saved_twice`,
+  `a_claim_left_open_is_unknown_and_never_written_again`.
+
+The Brain asks for a new message within minutes at most: the bot gives up after 120 s, the window is 30 minutes.
+Remaining limit: if the member words an announcement differently, only the model sees that both are the same
+wish; there is no exact comparison for that.
+
+All write actions are switched off in the live bot config. They are switched on only after this branch is live.
+
+Low findings, left as they are: a failed implicit follow-up stays silent (rule of the route), and a Brain 504 is
+repeated (open point 2).
