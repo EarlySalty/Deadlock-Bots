@@ -9,6 +9,13 @@ Branch `discord-neukonzept/account-link`. Brief: `BRIEF-account-link-main-and-fa
 - Banner PNGs, `generate.py`, plates, serverguide and onboarding builders: main's version. `rang-guide-schritt-1..4.png` and `rang-guide-hilfe.png` are deleted and nothing references them.
 - `FAQ_ANSWER` f15/f7 and `assets/faq_texts.toml`: moot, both answers were only used by the removed panel.
 
+## Second merge of origin/main (`25ac13b92`, main at `64299a8af`)
+
+Main gained six commits (workspace lint fixes, clip legal links) during the run. Two conflicts, both lint changes on code this branch had rebuilt:
+
+- `rang_guide_publish.rs`: main only reshaped a loop in a test that this branch removed. Branch version kept.
+- `tempvoice/interface.rs`: the LFG publish button keeps the branch rule that any lane member may use it. The new boxed reply type is applied to the branch's mode switch button.
+
 ## FAQ panel
 
 Removed: `serversync/faq_publish.rs`, `POST /serversync/faq-apply`, the `faq:show` handler, `assets/faq_texts.toml`, `faq-hero.png` and its generator entry, the FAQ source in the MCP facts.
@@ -33,17 +40,17 @@ Added a test instead: the rules signpost names the invite lounge (`wegweiser_nen
 
 ## Checks
 
-All through `cargo-slot` on the build machines, database tests through `test-db-run deadlock_test`.
+All through `cargo-slot` on the build machines, database tests through `test-db-run deadlock_test`, on the state after the second merge.
 
 | Check | Result |
 |---|---|
 | `test -p dl-bot` | 618 passed, 0 failed, 11 ignored |
 | `test -p dl-voice` | 517 passed, 0 failed, 2 ignored |
 | `test -p dl-community --features testing -- --include-ignored` | 770 passed (+1 in a second target), 0 failed |
-| `clippy -p dl-bot -p dl-community -p dl-voice --all-targets` | exit 0; 4 dead-code warnings in `dl-community` test code, all in lines already on main |
+| `clippy -p dl-bot -p dl-community -p dl-voice --all-targets -- -D warnings` | clean |
 | `cargo fmt --all -- --check`, `git diff --check` | clean |
 
-One `dl-bot` test from main, `every_route_gives_the_general_notice_when_no_answer_arrives`, failed once in the first run (route `brain_private`, 2 requests instead of 1 against the hanging server, 500 ms budget) and passed on the rerun and on the merge-only run before. This branch does not touch that path. It looks timing-sensitive under load and was not changed here.
+One `dl-bot` test from main, `every_route_gives_the_general_notice_when_no_answer_arrives`, failed once before the second merge (route `brain_private`, 2 requests instead of 1 against the hanging server, 500 ms budget) and passed in the runs before and after. This branch does not touch that path. It looks timing-sensitive under load and was not changed here.
 
 ## Open points
 
