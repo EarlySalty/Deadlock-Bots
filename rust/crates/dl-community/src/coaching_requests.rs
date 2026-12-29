@@ -1152,6 +1152,15 @@ impl LegacyFollowupMarker {
 
 const LEGACY_CLAIM_DM_FAILED: &str = " (DM an User fehlgeschlagen – bitte im Channel anpingen.)";
 
+const LEGACY_CLAIM_DM_UNCLEAR: &str =
+    " (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)";
+const LEGACY_CLAIM_DM_UNREAD: &str =
+    " (Ob die DM an den Spieler ankam, konnte nicht geprüft werden, bitte im Channel kurz nachhaken.)";
+const LEGACY_CANCEL_DM_UNCLEAR: &str =
+    " Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken.";
+const LEGACY_CANCEL_DM_UNREAD: &str =
+    " Ob die DM an den Spieler ankam, konnte nicht geprüft werden, bitte im Channel kurz nachhaken.";
+
 enum LegacyClaimCommit {
     Claimed {
         session_id: String,
@@ -3403,6 +3412,20 @@ impl CoachingRequests {
         }
     }
 
+    async fn legacy_dm_unclear(
+        &self,
+        session_id: &str,
+        column: &'static str,
+    ) -> Result<bool, String> {
+        sqlx::query_scalar::<_, bool>(&format!(
+            "SELECT {column} IS NOT NULL FROM coaching.sessions WHERE id = $1"
+        ))
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| err.to_string())
+    }
+
     async fn active_legacy_claim_session(
         &self,
         request_id: i32,
@@ -3618,7 +3641,7 @@ impl CoachingRequests {
                     Ok(DmOutcome::Uncertain) => {
                         self.record_legacy_dm_unclear(session_id, "claim_player_dm_unclear_at")
                             .await;
-                        " (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)"
+                        LEGACY_CLAIM_DM_UNCLEAR
                     }
                     Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => LEGACY_CLAIM_DM_FAILED,
                     Ok(DmOutcome::Closed) | Err(_) => {
@@ -3640,7 +3663,17 @@ impl CoachingRequests {
                     " (DM-Freigabe konnte nicht geprüft werden, bitte im Channel anpingen.)"
                 }
             },
-            Ok(false) => "",
+            Ok(false) => match self
+                .legacy_dm_unclear(session_id, "claim_player_dm_unclear_at")
+                .await
+            {
+                Ok(true) => LEGACY_CLAIM_DM_UNCLEAR,
+                Ok(false) => "",
+                Err(err) => {
+                    tracing::warn!(%err, session_id, "DM-Stand nach Claim nicht lesbar");
+                    LEGACY_CLAIM_DM_UNREAD
+                }
+            },
             Err(err) => {
                 tracing::warn!(%err, session_id, "DM-Marker nach Claim nicht speicherbar");
                 LEGACY_CLAIM_DM_FAILED
@@ -3866,8 +3899,7 @@ impl CoachingRequests {
                         Ok(DmOutcome::Uncertain) => {
                             self.record_legacy_dm_unclear(session_id, "cancel_player_dm_unclear_at")
                                 .await;
-                            unclear_note =
-                                " Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken.";
+                            unclear_note = LEGACY_CANCEL_DM_UNCLEAR;
                         }
                         Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
                             failed_notes.push("DM an den Spieler kam nicht an");
@@ -3893,7 +3925,17 @@ impl CoachingRequests {
                     }
                 }
             }
-            Ok(false) => {}
+            Ok(false) => match self
+                .legacy_dm_unclear(session_id, "cancel_player_dm_unclear_at")
+                .await
+            {
+                Ok(true) => unclear_note = LEGACY_CANCEL_DM_UNCLEAR,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, %session_id, "DM-Stand bei Abbruch nicht lesbar");
+                    unclear_note = LEGACY_CANCEL_DM_UNREAD;
+                }
+            },
             Err(err) => {
                 tracing::warn!(%err, %session_id, "DM-Marker bei Abbruch nicht speicherbar");
                 failed_notes.push("DM an den Spieler kam nicht an");
@@ -3963,7 +4005,7 @@ impl CoachingRequests {
                 failed_notes.join(", ")
             ));
         }
-        if did_catchup {
+        if did_catchup || !unclear_note.is_empty() {
             return BridgeReply::ephemeral_text(format!(
                 "✅ Coaching erfolgreich abgebrochen.{unclear_note}"
             ));
@@ -9985,7 +10027,8 @@ mod pg_tests {
             Some("✅ Session mit Player100 gestartet! (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)")
         );
         port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
-        handler.handle(click()).await;
+        let second = handler.handle(click()).await;
+        assert_eq!(second.content, first.content);
 
         assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
         let (marked, unclear): (bool, bool) = sqlx::query_as(
@@ -10051,7 +10094,8 @@ mod pg_tests {
         );
         assert!(!text.contains("kam nicht an"), "{text}");
         port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
-        handler.handle(click()).await;
+        let second = handler.handle(click()).await;
+        assert_eq!(second.content, first.content);
 
         assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
         let (marked, unclear): (bool, bool) = sqlx::query_as(
