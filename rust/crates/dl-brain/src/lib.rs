@@ -4,12 +4,12 @@ use thiserror::Error;
 
 pub mod api_ingest;
 pub mod brain_api;
+mod deadline;
 pub mod dialog;
 mod identity;
 pub mod images;
 pub mod links;
 mod receipt;
-mod request_sent;
 pub mod voice;
 
 const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
@@ -36,6 +36,7 @@ pub use brain_contracts::invite::{
     InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
     InviteTurnDecision, NoticeTarget,
 };
+pub use deadline::answered_by;
 pub use dialog::UserDialog;
 pub use identity::{MessagePlace, TextOrigin};
 pub use images::{
@@ -43,7 +44,6 @@ pub use images::{
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
 pub use receipt::{split_graphics, with_receipt};
-pub use request_sent::{answered_by, mark_identified_request_sent};
 pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
@@ -167,7 +167,6 @@ pub const BRAIN_UNAVAILABLE_TEXT: &str =
     "Ich komme gerade nicht an die Antwort. Frag bitte gleich noch einmal.";
 pub const BRAIN_TIMEOUT_TEXT: &str =
     "Das hat zu lange gedauert, deshalb habe ich abgebrochen. Frag bitte gleich noch einmal.";
-pub const BRAIN_OUTCOME_UNKNOWN_TEXT: &str = "Ich habe gerade keine Antwort bekommen. Frag bitte gleich noch einmal. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
 pub const BRAIN_DAILY_LIMIT_TEXT: &str =
     "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
 pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern.";
@@ -183,7 +182,6 @@ pub enum BrainOutcome {
     OutOfDomain,
     NoAnswer,
     BackendError,
-    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,7 +391,6 @@ pub async fn answer_discord_query_with_history(
     {
         Ok(outcome) => outcome,
         Err(BrainError::Withheld) => BrainOutcome::OptedOut,
-        Err(BrainError::OutcomeUnknown) => BrainOutcome::OutcomeUnknown,
         Err(_) => {
             tracing::warn!("Discord-Brain-Anfrage fehlgeschlagen");
             BrainOutcome::BackendError

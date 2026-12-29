@@ -1334,7 +1334,6 @@ fn unprompted_candidate(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
 fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
     match outcome {
         dl_brain::BrainOutcome::BackendError => dl_brain::BrainNotice::Unavailable,
-        dl_brain::BrainOutcome::OutcomeUnknown => dl_brain::BrainNotice::OutcomeUnknown,
         _ => dl_brain::BrainNotice::NoAnswer,
     }
 }
@@ -1491,7 +1490,6 @@ impl BrainHandler {
                 self.answerer.as_ref(),
                 context,
             ),
-            dl_brain::BrainOutcome::OutcomeUnknown,
         )
         .await
     }
@@ -1547,8 +1545,7 @@ impl BrainHandler {
             }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
-            | dl_brain::BrainOutcome::BackendError
-            | dl_brain::BrainOutcome::OutcomeUnknown => Vec::new(),
+            | dl_brain::BrainOutcome::BackendError => Vec::new(),
         }
     }
 
@@ -1645,12 +1642,6 @@ impl BrainHandler {
         match &outcome {
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler")
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
-                tracing::warn!(
-                    channel_id = event.channel_id,
-                    "brain_public_ausgang_unbekannt"
-                )
             }
             None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
             Some(_) => {}
@@ -2225,7 +2216,6 @@ impl BrainHandler {
                     &context,
                     &dialog,
                 ),
-                dl_brain::BrainOutcome::OutcomeUnknown,
             )
             .await
         };
@@ -2236,12 +2226,7 @@ impl BrainHandler {
             self.send_privacy_notice(event, replies, english).await;
             return;
         }
-        let mut failed = matches!(
-            outcome,
-            None | Some(
-                dl_brain::BrainOutcome::BackendError | dl_brain::BrainOutcome::OutcomeUnknown
-            )
-        );
+        let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
         let extend_conversation = !publication
             && !matches!(
                 outcome,
@@ -2259,17 +2244,6 @@ impl BrainHandler {
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) if publication => {
-                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
-                tracing::warn!(
-                    message_id = event.message_id,
-                    channel_id = event.channel_id,
-                    "brain_direct_ausgang_unbekannt"
-                );
-                notice(dl_brain::BrainNotice::OutcomeUnknown)
             }
             _ if !ask.addressed() => {
                 tracing::info!(
@@ -2468,7 +2442,7 @@ impl BrainHandler {
                 if track_receipt {
                     pending_publication(english)
                 } else {
-                    (Some(Outcome::OutcomeUnknown), None)
+                    (Some(Outcome::BackendError), None)
                 }
             }
         }
@@ -7574,7 +7548,7 @@ mod tests {
                     handler
                         .publish_discord_build(&event, command, handler.answer_deadline())
                         .await,
-                    (Some(dl_brain::BrainOutcome::OutcomeUnknown), None)
+                    (Some(dl_brain::BrainOutcome::BackendError), None)
                 );
                 let replies = RecordingBrainReplies::default();
                 handler
@@ -11824,82 +11798,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn every_route_reports_a_lost_answer_as_unknown() {
+    const DIRECT_ROUTES: [&str; 7] = [
+        "mention",
+        "reply",
+        "implicit",
+        "dm",
+        "brain_public",
+        "brain_private",
+        "slash",
+    ];
+
+    async fn texts_on_route(
+        route: &str,
+        answerer: Arc<dyn dl_brain::AiAnswerer>,
+        budget: Duration,
+    ) -> Vec<String> {
         const QUESTION: &str = "Kannst du mein Build veröffentlichen?";
-        let closed = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("Testport");
-            format!("http://{}", listener.local_addr().expect("Testadresse"))
-        };
-        let (hang, _) = silent_brain_server(SilentBrain::Hang).await;
-        let (drop, _) = silent_brain_server(SilentBrain::Drop).await;
-        let unknown = dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT;
-        let unsent = dl_brain::BRAIN_UNAVAILABLE_TEXT;
-        for (endpoint, budget, expected) in [
-            (&hang, PUBLISH_SHORT_BUDGET, unknown),
-            (&drop, PUBLISH_HOLD_BUDGET, unknown),
-            (&closed, PUBLISH_HOLD_BUDGET, unsent),
-        ] {
-            for route in [
-                "mention",
-                "reply",
-                "implicit",
-                "dm",
-                "brain_public",
-                "brain_private",
-            ] {
-                let (mut handler, _) = direct_test_handler();
-                handler.channel_allowlist = Some(HashSet::from([1]));
-                handler.answer_timeout = budget;
-                handler.answerer = real_brain(endpoint);
-                let replies = RecordingBrainReplies {
-                    private: route == "brain_private",
-                    ..Default::default()
-                };
-                let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
-                match route {
-                    "mention" => event.content = format!("<@42> {QUESTION}"),
-                    "brain_public" | "brain_private" => {
-                        event.content = format!("!brain {QUESTION}")
-                    }
-                    "reply" | "implicit" => {
-                        handler.conversations.lock().await.record(
-                            &event,
-                            999,
-                            ("Frage", OWN),
-                            "Antwort",
-                            Instant::now(),
-                        );
-                    }
-                    _ => {}
-                }
-                if route == "reply" {
-                    event.is_reply = true;
-                    event.reply_message_id = Some(999);
-                    event.reply_channel_id = Some(event.channel_id);
-                }
-                handler
-                    .handle_message_event_with_replies(&event, 42, &replies)
-                    .await;
-                let texts: Vec<String> = replies
-                    .sent
-                    .lock()
-                    .await
-                    .iter()
-                    .map(|(_, _, body)| brain_v2_text(body))
-                    .collect();
-                if route == "implicit" && expected == unsent {
-                    assert!(texts.is_empty(), "{route}");
-                } else {
-                    assert_eq!(texts, vec![expected], "{route}");
-                }
-            }
-            let (mut handler, _) = direct_test_handler();
-            handler.channel_allowlist = Some(HashSet::from([1]));
-            handler.answer_timeout = budget;
-            handler.answerer = real_brain(endpoint);
+        let (mut handler, _) = direct_test_handler();
+        handler.channel_allowlist = Some(HashSet::from([1]));
+        handler.answer_timeout = budget;
+        handler.answerer = answerer;
+        if route == "slash" {
             let reply = handler
                 .handle(BridgeInteraction {
                     command: "brain".into(),
@@ -11911,8 +11830,158 @@ mod tests {
                     ..BridgeInteraction::default()
                 })
                 .await;
-            assert_eq!(reply_v2_blocks(&reply), vec![expected.to_owned()]);
+            return vec![reply_v2_blocks(&reply).join("\n\n")];
         }
+        let replies = RecordingBrainReplies {
+            private: route == "brain_private",
+            ..Default::default()
+        };
+        let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
+        match route {
+            "mention" => event.content = format!("<@42> {QUESTION}"),
+            "brain_public" | "brain_private" => event.content = format!("!brain {QUESTION}"),
+            "reply" | "implicit" => {
+                handler.conversations.lock().await.record(
+                    &event,
+                    999,
+                    ("Frage", OWN),
+                    "Antwort",
+                    Instant::now(),
+                );
+            }
+            _ => {}
+        }
+        if route == "reply" {
+            event.is_reply = true;
+            event.reply_message_id = Some(999);
+            event.reply_channel_id = Some(event.channel_id);
+        }
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        let sent = replies.sent.lock().await;
+        sent.iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect()
+    }
+
+    async fn brain_losing_the_first_answer() -> (String, Arc<Mutex<Vec<Value>>>) {
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let app = Router::new().route(
+            "/v1/answer",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let mut captured = captured.lock().await;
+                    captured.push(body.clone());
+                    if captured.len() == 1 {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({})));
+                    }
+                    let query = body.get("query").unwrap_or(&body);
+                    let response = json!({
+                        "contract_version": "brain.public.v1",
+                        "request_id": query["request_id"],
+                        "knowledge_release": "test-release",
+                        "status": "answered",
+                        "text": "Dein Build ist gespeichert.",
+                        "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+                    });
+                    (StatusCode::OK, Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Lokaler Testserver");
+        });
+        (endpoint, received)
+    }
+
+    #[tokio::test]
+    async fn every_route_gives_the_general_notice_when_no_answer_arrives() {
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("Testport");
+            format!("http://{}", listener.local_addr().expect("Testadresse"))
+        };
+        for route in DIRECT_ROUTES {
+            let (hang, hang_requests) = silent_brain_server(SilentBrain::Hang).await;
+            let (drop, drop_requests) = silent_brain_server(SilentBrain::Drop).await;
+            for (endpoint, budget, expected) in [
+                (&hang, PUBLISH_SHORT_BUDGET, dl_brain::BRAIN_TIMEOUT_TEXT),
+                (&drop, PUBLISH_HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
+                (
+                    &closed,
+                    PUBLISH_HOLD_BUDGET,
+                    dl_brain::BRAIN_UNAVAILABLE_TEXT,
+                ),
+            ] {
+                let texts = texts_on_route(route, real_brain(endpoint), budget).await;
+                if route == "implicit" {
+                    assert!(texts.is_empty(), "{route}");
+                } else {
+                    assert_eq!(texts, vec![expected], "{route}");
+                }
+            }
+            assert_eq!(hang_requests.load(Ordering::SeqCst), 1, "{route}");
+            assert_eq!(drop_requests.load(Ordering::SeqCst), 2, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_posts_exactly_one_reply_when_the_repeat_is_answered() {
+        for route in DIRECT_ROUTES {
+            let (endpoint, received) = brain_losing_the_first_answer().await;
+            let texts = texts_on_route(route, real_brain(&endpoint), PUBLISH_HOLD_BUDGET).await;
+            assert_eq!(texts.len(), 1, "{route}");
+            assert!(
+                texts[0].contains("Dein Build ist gespeichert."),
+                "{route}: {texts:?}"
+            );
+            let received = received.lock().await;
+            assert_eq!(received.len(), 2, "{route}");
+            assert_eq!(received[0], received[1], "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_counts_as_one_daily_question() {
+        let (endpoint, received) = brain_losing_the_first_answer().await;
+        let (mut handler, _) = direct_test_handler();
+        handler.answer_timeout = PUBLISH_HOLD_BUDGET;
+        handler.answerer = real_brain(&endpoint);
+        handler.daily_limit = memory_daily_limit(2);
+        let replies = RecordingBrainReplies::default();
+        for message_id in 101..=103 {
+            let mut event = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+            event.message_id = message_id;
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+        }
+        let sent = replies.sent.lock().await;
+        let texts: Vec<String> = sent
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Dein Build ist gespeichert.",
+                "Dein Build ist gespeichert.",
+                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
+            ]
+        );
+        assert_eq!(received.lock().await.len(), 3);
     }
 
     #[tokio::test]

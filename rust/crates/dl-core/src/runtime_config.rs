@@ -249,7 +249,6 @@ section!(BridgeOptions {
     matcher_fuzzy_floor: f64 => "STREAMER_LINK_FUZZY_FLOOR",
     matcher_max_ai_per_scan: u64 => "STREAMER_LINK_MAX_AI_PER_SCAN",
     matcher_scan_interval_hours: u64 => "STREAMER_LINK_SCAN_INTERVAL_HOURS",
-    matcher_state_path: PathBuf => "STREAMER_LINK_STATE_PATH",
     matcher_ai_provider: String => "STREAMER_LINK_AI_PROVIDER",
 });
 
@@ -438,6 +437,44 @@ section!(ClipStudioOptions {
     post_max_age_seconds: u64 => "CLIP_STUDIO_POST_MAX_AGE_SECONDS",
 });
 
+#[derive(Clone, Copy)]
+pub(crate) enum PathKind {
+    File,
+    Directory,
+}
+
+impl PathKind {
+    pub(crate) fn accepts(self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        !text.trim().is_empty()
+            && !text.chars().any(char::is_control)
+            && !(matches!(self, Self::File) && text.ends_with('/'))
+    }
+}
+
+macro_rules! path_settings {
+    ($config:ident, $($borrow:tt)+) => {
+        [
+            ($($borrow)+ $config.start.pid_file, PathKind::File),
+            ($($borrow)+ $config.start.mcp_export_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.data_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_base, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_out, PathKind::File),
+            ($($borrow)+ $config.dashboard.repostats_bin, PathKind::File),
+            ($($borrow)+ $config.dashboard.insights_archive_dir, PathKind::Directory),
+            ($($borrow)+ $config.web.static_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_state_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_rclone_path, PathKind::File),
+            ($($borrow)+ $config.ai.brain_bin, PathKind::File),
+            ($($borrow)+ $config.clip_studio.storage_root, PathKind::Directory),
+            ($($borrow)+ $config.clip_studio.clamd_socket, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ytdlp_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffprobe_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffmpeg_path, PathKind::File),
+        ]
+    };
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -465,30 +502,12 @@ impl RuntimeConfig {
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
-        for path in [
-            &mut self.start.pid_file,
-            &mut self.start.mcp_export_dir,
-            &mut self.bridges.matcher_state_path,
-            &mut self.dashboard.data_dir,
-            &mut self.dashboard.repostats_base,
-            &mut self.dashboard.repostats_out,
-            &mut self.dashboard.repostats_bin,
-            &mut self.dashboard.insights_archive_dir,
-            &mut self.web.static_dir,
-            &mut self.community.recording_state_dir,
-            &mut self.community.recording_rclone_path,
-            &mut self.ai.brain_bin,
-            &mut self.clip_studio.storage_root,
-            &mut self.clip_studio.clamd_socket,
-            &mut self.clip_studio.ytdlp_path,
-            &mut self.clip_studio.ffprobe_path,
-            &mut self.clip_studio.ffmpeg_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.is_relative() {
-                *path = base.join(&*path);
+        let config = self;
+        for (path, _) in path_settings!(config, &mut) {
+            if let Some(path) = path {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
             }
         }
     }
@@ -872,22 +891,12 @@ impl RuntimeConfig {
                 return Err(invalid());
             }
         }
-        for path in [
-            &self.start.pid_file,
-            &self.start.mcp_export_dir,
-            &self.bridges.matcher_state_path,
-            &self.dashboard.data_dir,
-            &self.dashboard.insights_archive_dir,
-            &self.web.static_dir,
-            &self.community.recording_state_dir,
-            &self.community.recording_rclone_path,
-            &self.ai.brain_bin,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.as_os_str().is_empty() || path.to_string_lossy().chars().any(char::is_control) {
-                return Err(invalid());
+        let config = self;
+        for (path, kind) in path_settings!(config, &) {
+            if path.as_deref().is_some_and(|path| !kind.accepts(path)) {
+                return Err(BotConfigError::Validation(
+                    "Pfad in runtime ist leer, enthält Steuerzeichen oder zeigt auf einen Ordner statt auf eine Datei",
+                ));
             }
         }
         for (address, local) in [

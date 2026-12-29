@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
-use dl_central_db::{connect_pool_profile, PoolProfile};
+use dl_central_db::{
+    connect_pool_profile, parse_legacy_link_state, LinkStateTakeover, PoolProfile,
+};
 mod peer_config;
 
 const STEAM_CREDENTIAL_VERSIONS: [i64; 2] = [20260930220100, 20260930220400];
@@ -75,12 +77,69 @@ async fn reconcile_transient_scrim_1602_checksum(pool: &sqlx::PgPool) -> Result<
     Ok(result.rows_affected() == 1)
 }
 
+async fn take_over_link_state(
+    source: peer_config::LinkStateSource,
+    args: &[std::ffi::OsString],
+) -> anyhow::Result<LinkStateTakeover> {
+    anyhow::ensure!(
+        !peer_config::steam_only_from_args(args)?,
+        "Steam-Modus und Übernahme des alten Stands schließen sich aus."
+    );
+    let rows = match source {
+        peer_config::LinkStateSource::File(path) => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|_| anyhow::anyhow!("Alte Stand-Datei ist nicht lesbar."))?;
+            parse_legacy_link_state(&raw)?
+        }
+        peer_config::LinkStateSource::Empty => Vec::new(),
+    };
+    let dsn = peer_config::central_dsn_from_process()?;
+    let pool = connect_pool_profile(dsn, &PoolProfile::CENTRAL_MIGRATE)
+        .await
+        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    Ok(dl_central_db::take_over_link_state(&pool, rows).await?)
+}
+
+fn link_state_report(result: LinkStateTakeover) -> String {
+    if result.already_taken_over {
+        return "Der alte Stand war schon übernommen, es wurde nichts geschrieben.".to_string();
+    }
+    format!(
+        "Alter Stand übernommen: processed={} manual_pending={} pending={} schon_vorhanden={} opt_out_bereinigt={} namen_verworfen={}",
+        result.processed,
+        result.manual_pending,
+        result.pending,
+        result.kept_existing,
+        result.opted_out_redacted,
+        result.moderator_names_dropped
+    )
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match peer_config::split_link_state_args(&args) {
+        Ok((None, _)) => {}
+        Ok((Some(source), rest)) => {
+            return match take_over_link_state(source, &rest).await {
+                Ok(result) => {
+                    eprintln!("dl-central-migrate: {}", link_state_report(result));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("dl-central-migrate: Übernahme fehlgeschlagen: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(err) => {
+            eprintln!("dl-central-migrate: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
     eprintln!("dl-central-migrate: wende zentrale DB-Migrationen an …");
 
     let result = async {
-        let args: Vec<_> = std::env::args_os().skip(1).collect();
         let steam_only = peer_config::steam_only_from_args(&args)?;
         let dsn = peer_config::central_dsn_from_process()?;
         let profile = if steam_only {

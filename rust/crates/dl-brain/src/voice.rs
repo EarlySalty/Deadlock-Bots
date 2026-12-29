@@ -41,7 +41,6 @@ pub enum BrainNotice {
     Unavailable,
     Timeout,
     DailyLimit,
-    OutcomeUnknown,
 }
 
 impl BrainNotice {
@@ -55,7 +54,6 @@ impl BrainNotice {
             (Self::Timeout, true) => BRAIN_TIMEOUT_VOICED_TEXT,
             (Self::DailyLimit, false) => crate::BRAIN_DAILY_LIMIT_TEXT,
             (Self::DailyLimit, true) => BRAIN_DAILY_LIMIT_VOICED_TEXT,
-            (Self::OutcomeUnknown, _) => crate::BRAIN_OUTCOME_UNKNOWN_TEXT,
         }
     }
 }
