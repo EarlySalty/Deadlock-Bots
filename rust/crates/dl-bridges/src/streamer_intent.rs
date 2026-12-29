@@ -411,8 +411,9 @@ impl InteractionHandler for StreamerHandler {
 fn streamer_reply(recorded: Option<IntentRecord>) -> String {
     let follow_up = match recorded {
         Some(IntentRecord::Recorded) => {
-            "Sobald du dich in der nächsten **Stunde** dort verbindest, verknüpfen wir \
-             deinen Discord- und Twitch-Account **automatisch**, du musst nichts weiter tun."
+            "Verbinde dich in der nächsten **Stunde** dort, dann versuchen wir, deinen \
+             Discord- und Twitch-Account **automatisch** zu verknüpfen. Ist er danach noch \
+             nicht verknüpft, melde dich beim Team."
         }
         Some(IntentRecord::OptedOut) => {
             "Bei dir ist der Datenschutz-Opt-out aktiv, deshalb verknüpfen wir deinen \
@@ -1607,6 +1608,14 @@ mod tests {
         run_step(&store, &client, "beispiel", now).await;
         assert_eq!(sent(&posted), vec!["42".to_string()]);
         Ok(())
+    }
+
+    #[test]
+    fn a_recorded_intent_names_the_way_out_when_the_link_does_not_happen() {
+        let reply = streamer_reply(Some(IntentRecord::Recorded));
+        assert!(reply.contains("versuchen wir"), "{reply}");
+        assert!(reply.contains("melde dich beim Team"), "{reply}");
+        assert!(!reply.contains("nichts weiter tun"), "{reply}");
     }
 
     fn intent(id: u64, name: &str) -> StreamerIntent {
