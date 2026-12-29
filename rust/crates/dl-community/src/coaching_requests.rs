@@ -827,8 +827,6 @@ pub fn request_body_v2(request: &RequestData, view: &RequestView) -> Map<String,
             "components": container,
         }]),
     );
-    // Multipart-Upload: Banner (files[0]) + Logo (files[1]); filename muss
-    // exakt zur attachment://-Referenz in den Komponenten passen.
     body.insert("attachments".into(), request_attachment_refs());
     body
 }
@@ -970,9 +968,14 @@ fn panel_container() -> Value {
 fn panel_body() -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("flags".into(), json!(components_v2::COMPONENTS_V2_FLAG));
+    body.insert("components".into(), json!([panel_container()]));
+    body
+}
+
+fn panel_edit_body() -> Map<String, Value> {
+    let mut body = panel_body();
     body.insert("content".into(), Value::Null);
     body.insert("embeds".into(), json!([]));
-    body.insert("components".into(), json!([panel_container()]));
     body
 }
 
@@ -1149,11 +1152,10 @@ impl CoachingRequests {
     /// Idempotent über denselben KV-Vertrag wie Python:
     /// `kv_store(ns='coaching', k='panel_message_id')`.
     pub async fn ensure_panel(&self) {
-        let body = panel_body();
         if let Some(message_id) = self.panel_message_id().await {
             match self
                 .port
-                .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body.clone())
+                .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, panel_edit_body())
                 .await
             {
                 Ok(true) => return,
@@ -1171,7 +1173,11 @@ impl CoachingRequests {
             }
         }
 
-        match self.port.post_panel(COACHING_PANEL_CHANNEL_ID, body).await {
+        match self
+            .port
+            .post_panel(COACHING_PANEL_CHANNEL_ID, panel_body())
+            .await
+        {
             Ok(message_id) => {
                 if let Err(err) = kv::set(
                     &self.pool,
@@ -3633,8 +3639,12 @@ mod tests {
     fn panel_is_one_v2_card_that_replaces_the_old_embed() {
         let body = panel_body();
         assert_eq!(body["flags"], components_v2::COMPONENTS_V2_FLAG);
-        assert_eq!(body["content"], Value::Null);
-        assert_eq!(body["embeds"], json!([]));
+        assert!(!body.contains_key("content") && !body.contains_key("embeds"));
+        let edit = panel_edit_body();
+        assert_eq!(edit.get("content"), Some(&Value::Null));
+        assert_eq!(edit["embeds"], json!([]));
+        assert_eq!(edit["flags"], body["flags"]);
+        assert_eq!(edit["components"], body["components"]);
         let components = body["components"].as_array().expect("components").clone();
         assert_eq!(components.len(), 1);
         assert!(components_v2::validate_limits(&components).is_ok());
