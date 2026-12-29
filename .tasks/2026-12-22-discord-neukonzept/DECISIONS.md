@@ -76,3 +76,8 @@
 - Owner on the website: „Die styles sind geil das gold will ich eigentlich auch los bekommen aber dann hatten wir immer sie gleichen Websiten Bilder und styles“. Gold goes, images and styles differ per page.
 - First drafts rejected: „Alles hat diesen vibe code look“, „Auch wenn die Grafiken schick sind“. Second layouts rejected: „genauso grausam auch wenn die Grafik bei Abrams der box ring und der U Bahn Tunnel interessant ist“.
 - Third round, hero page only, built from the game's own hero art and lettering (`website/`): 1 hero select, 2 poster wall, 3 line-up by role. Recommendation: 1 on top, 2 below. Not decided, nothing live.
+
+### Website round 4 (2026-12-29)
+
+- Owner on the three round 3 variants: „Interessant aber überladen“.
+- Round 4 (agent's proposal, not approved yet): one dark ground, one big hero at the top with the official name lettering, one font for all names, no tilts, tears or grain, an even grid of all 44 heroes. Filters by role and difficulty stay. Files: `website/d.py`, `website/show4-1.html` to `show4-3.html`.
