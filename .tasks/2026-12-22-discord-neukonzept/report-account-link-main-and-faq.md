@@ -59,3 +59,13 @@ One `dl-bot` test from main, `every_route_gives_the_general_notice_when_no_answe
 - The 15 written answers no longer exist as bot-readable text. Whether the concierge answers all of them from its other knowledge was not checked.
 - Nothing was run against Discord: no deploy, no apply call, no Discord write.
 - `docs/onboarding-redesign/2026-07-05-server-faq-v2-texte.md` and `WORKFLOW.md` still describe the old panel as history and were left as they are.
+
+## Merge of voice-panel-split (77391161a)
+
+- The reviewed voice panel replaces the older copy from `umbau`. In `dl-voice` only the linking texts, the teammates link and the removed unreachable ranked check differ from it. `f64b56c94` came in with this merge, so the first open point above is settled.
+- The merge `88ac95757` had dropped the guide link to `1376335502919335936`; it is restored in both guide variants. The words "im Info-Post dort" went with it, because that post exists only in the archived forum.
+- The coaching panel is created without `content` and `embeds`; only the edit empties them.
+- `docs/scrims.html` describes the voluntary link.
+- Checks on `e6656b218`: dl-voice 550 passed, 2 ignored; dl-bot 619 passed, 11 ignored; dl-community 732 passed, 40 ignored; 0 failed. Clippy for the five crates with `-D warnings` is clean.
+- Open: `docs/steam-integration.md`, `haeufige-probleme.md`, `rules-und-channels.md`, `onboarding-und-invites.md` and `voice-features.md` still describe the old linking with friendship and rank role.
+- Open: searches are still posted to the forum set in `DL_LFG_FORUM_CHANNEL_ID`, and the voice publisher still targets forum `1522769149208821881`, while the guide now names the teammates channel.
