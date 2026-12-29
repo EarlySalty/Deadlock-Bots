@@ -464,29 +464,6 @@ async fn send_dm_body(
     Ok((channel_id, message_id))
 }
 
-fn router_panel_files(
-    attachments: &[crate::router::RouterPanelAttachment],
-) -> Result<Vec<RouterPanelFile>, String> {
-    let repo_root = crate::router::router_repo_root();
-    attachments
-        .iter()
-        .map(|attachment| {
-            let path = repo_root.join(&attachment.relative_path);
-            let bytes = std::fs::read(&path).map_err(|err| {
-                format!(
-                    "Router-Banner `{}` konnte nicht gelesen werden: {err}",
-                    path.display()
-                )
-            })?;
-            Ok(RouterPanelFile {
-                id: attachment.id,
-                filename: attachment.filename.clone(),
-                bytes,
-            })
-        })
-        .collect()
-}
-
 fn lfg_panel_files(
     attachments: &[crate::lfg_panel::LfgPanelAttachment],
 ) -> Result<Vec<RouterPanelFile>, String> {
@@ -1671,6 +1648,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
                     has_embeds: message.has_embeds,
                     has_components: message.has_components,
                     embed_titles: message.embed_titles,
+                    custom_ids: message.custom_ids,
                 },
             )
             .collect())
@@ -2550,15 +2528,10 @@ impl crate::router::RouterPort for RouterGlue {
 
 #[async_trait::async_trait]
 impl crate::router::RouterInterfacePort for RouterGlue {
-    async fn post_rich(
-        &self,
-        channel_id: u64,
-        body: Map<String, Value>,
-        attachments: &[crate::router::RouterPanelAttachment],
-    ) -> Result<u64, String> {
-        let files = router_panel_files(attachments)?;
+    async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String> {
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages");
-        let response = send_router_message_payload(&self.adapter, "POST", url, body, files).await?;
+        let response =
+            send_router_message_payload(&self.adapter, "POST", url, body, Vec::new()).await?;
         let message: DiscordMessageWriteResponse = router_discord_json_response(response, "POST")?;
         parse_router_message_id(&message.id)
     }
@@ -2568,30 +2541,11 @@ impl crate::router::RouterInterfacePort for RouterGlue {
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-        attachments: &[crate::router::RouterPanelAttachment],
     ) -> Result<(), String> {
-        let files = router_panel_files(attachments)?;
         let url = format!("{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}");
         let response =
-            send_router_message_payload(&self.adapter, "PATCH", url, body, files).await?;
+            send_router_message_payload(&self.adapter, "PATCH", url, body, Vec::new()).await?;
         router_discord_success(response, "PATCH")
-    }
-
-    async fn delete_message(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        reason: &str,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                serenity::all::MessageId::new(message_id),
-                Some(reason),
-            )
-            .await
-            .map_err(|err| err.to_string())
     }
 
     async fn recent_bot_messages(

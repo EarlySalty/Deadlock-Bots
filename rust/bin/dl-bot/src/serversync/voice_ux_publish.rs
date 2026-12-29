@@ -191,8 +191,10 @@ pub fn voice_ux_payload_hash_key(channel_id: u64) -> String {
     format!("{VOICE_UX_PAYLOAD_HASH_KEY_BASE}{channel_id}")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_voice_ux_publish_output(
     repo_root: &Path,
+    channel_ids: &[u64],
     stored_message_ids: &BTreeMap<u64, Vec<u64>>,
     stored_payload_formats: &BTreeMap<u64, Option<String>>,
     stored_payload_hashes: &BTreeMap<u64, Option<String>>,
@@ -207,10 +209,10 @@ pub fn build_voice_ux_publish_output(
     let payload_hash = voice_ux_payload_hash(&base_messages)?;
     let mut targets = Vec::new();
     let message_count = base_messages.len();
-    let last_target = VOICE_UX_TARGET_CHANNEL_IDS.len().saturating_sub(1);
+    let last_target = channel_ids.len().saturating_sub(1);
     let mut base_messages = Some(base_messages);
 
-    for (target_index, channel_id) in VOICE_UX_TARGET_CHANNEL_IDS.into_iter().enumerate() {
+    for (target_index, channel_id) in channel_ids.iter().copied().enumerate() {
         let stored_ids = stored_message_ids
             .get(&channel_id)
             .cloned()
@@ -1037,6 +1039,7 @@ mod tests {
         write_all_voice_ux_banners(temp.path(), b"banner");
         let output = build_voice_ux_publish_output(
             temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -1148,6 +1151,7 @@ mod tests {
         ]);
         let first = build_voice_ux_publish_output(
             temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &BTreeMap::new(),
             &BTreeMap::new(),
@@ -1173,6 +1177,7 @@ mod tests {
         ]);
         let same = build_voice_ux_publish_output(
             temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &hashes,
@@ -1198,6 +1203,7 @@ mod tests {
         )]);
         let first = build_voice_ux_publish_output(
             temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &BTreeMap::new(),
@@ -1208,16 +1214,32 @@ mod tests {
         .expect("first");
         let first_hash = first.targets[0].payload_hash.clone();
         let hashes = BTreeMap::from([(VOICE_UX_CHANNEL_ID, Some(first_hash.clone()))]);
-        let same =
-            build_voice_ux_publish_output(temp.path(), &ids, &formats, &hashes, None, None, true)
-                .expect("same");
+        let same = build_voice_ux_publish_output(
+            temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
+            &ids,
+            &formats,
+            &hashes,
+            None,
+            None,
+            true,
+        )
+        .expect("same");
         assert_eq!(same.targets[0].messages[0].action, "planned_no_op");
         assert!(voice_ux_target_payload_is_unchanged(&same.targets[0]));
 
         write_voice_ux_banner(temp.path(), VOICE_UX_LFG_BANNER_FILENAME, b"banner-two");
-        let changed =
-            build_voice_ux_publish_output(temp.path(), &ids, &formats, &hashes, None, None, true)
-                .expect("changed");
+        let changed = build_voice_ux_publish_output(
+            temp.path(),
+            &VOICE_UX_TARGET_CHANNEL_IDS,
+            &ids,
+            &formats,
+            &hashes,
+            None,
+            None,
+            true,
+        )
+        .expect("changed");
         assert_eq!(changed.targets[0].messages[0].action, "planned_edit");
         assert_ne!(changed.targets[0].payload_hash, first_hash);
     }
@@ -1266,6 +1288,7 @@ mod tests {
         let build = |thread_id| {
             build_voice_ux_publish_output(
                 temp.path(),
+                &VOICE_UX_TARGET_CHANNEL_IDS,
                 &ids,
                 &BTreeMap::new(),
                 &BTreeMap::new(),

@@ -983,6 +983,16 @@ fn static_sources(guild: u64) -> Vec<StaticSource> {
     sources
 }
 
+fn drop_retired_panels(references: &mut BTreeSet<(String, String)>, lane_panel_enabled: bool) {
+    use dl_voice::voice_surfaces::{SurfaceMaintainer, VoiceSurface};
+    let manage = VoiceSurface::ManageChannel;
+    if manage.maintainer(lane_panel_enabled) == SurfaceMaintainer::Serversync {
+        return;
+    }
+    let retired = manage.fixed_channel_id().map(|id| id.to_string());
+    references.retain(|(channel_id, _)| Some(channel_id) != retired.as_ref());
+}
+
 fn component_text(components: &Value, out: &mut Vec<String>) {
     if let Some(items) = components.as_array() {
         for item in items {
@@ -1160,6 +1170,7 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
             }
         }
     }
+    drop_retired_panels(&mut references, st.voice_lane_panel_enabled);
     if references.len() > 64 {
         bail!("Zu viele zugelassene Bot-Infotexte für den begrenzten Live-Aufruf");
     }
@@ -1459,6 +1470,24 @@ mod tests {
         assert!(own_info(&message, "2").is_none());
         assert!(!info_key("welcome:team"));
         assert!(!info_key("ticket"));
+    }
+
+    #[test]
+    fn retired_manage_panels_are_not_fetched_while_the_bot_owns_the_channel() {
+        let manage = dl_voice::router::ROUTER_TEXT_CHANNEL_ID.to_string();
+        let chat = dl_voice::router::ROUTER_VC_ID.to_string();
+        let stored = BTreeSet::from([
+            (manage.clone(), "11".to_string()),
+            (chat.clone(), "12".to_string()),
+        ]);
+
+        let mut switched_off = stored.clone();
+        drop_retired_panels(&mut switched_off, false);
+        assert_eq!(switched_off, stored);
+
+        let mut switched_on = stored;
+        drop_retired_panels(&mut switched_on, true);
+        assert_eq!(switched_on, BTreeSet::from([(chat, "12".to_string())]));
     }
 
     #[test]
