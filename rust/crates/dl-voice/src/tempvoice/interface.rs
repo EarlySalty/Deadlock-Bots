@@ -65,6 +65,8 @@ const TV_RANK_PREF_DISABLED: &str =
     "Einen Mindest-Rang gibt es zurzeit nicht, in deinen Sprachkanal kommen alle Ränge.";
 pub(crate) const TV_SAVE_FAILED: &str =
     "Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
+pub(crate) const TV_RENAME_NOT_SAVED: &str =
+    "Der Name wird geändert, konnte aber nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
 const TV_GUIDE_INTRO: &str = "## 📖 So funktionieren die Sprachkanäle\n\
@@ -648,10 +650,7 @@ fn find_existing_tempvoice_global_panel(messages: &[TempVoicePanelMessage]) -> O
 }
 
 pub(crate) fn looks_missing_message(err: &str) -> bool {
-    err.contains("10008")
-        || err.contains("Unknown Message")
-        || err.contains("NotFound")
-        || err.contains("404")
+    err.contains("Unknown Message") || err.contains("HTTP 404:")
 }
 
 /// Bindet mehrstufige Moderationsaktionen an den ursprünglichen Call und Owner.
@@ -883,20 +882,21 @@ impl PanelHandler {
         &self,
         interaction: &BridgeInteraction,
         lane: u64,
-    ) -> PendingRankGate {
+    ) -> Result<PendingRankGate, BridgeReply> {
         let owner_id = self.lane_owner_id(lane, interaction.user_id).await;
         let (rank, subrank) = self
             .engine
             .owner_rank_anchor(interaction.guild_id, owner_id)
             .await
+            .map_err(|err| failed_reply(err, interaction, TV_RANK_GATE_FAILED))?
             .as_deref()
             .and_then(Self::rank_parts_from_label)
             .unwrap_or_else(|| ("initiate".to_string(), 1));
-        PendingRankGate {
+        Ok(PendingRankGate {
             rank,
             subrank,
             tolerance: crate::rank::RANKED_SUBRANK_TOLERANCE,
-        }
+        })
     }
 
     async fn ranked_owned_lane_of(
@@ -1236,7 +1236,10 @@ impl InteractionHandler for PanelHandler {
                         Err(err) => failed_reply(err, &interaction, TV_RANK_GATE_FAILED),
                     };
                 }
-                let pending = self.rank_gate_default(&interaction, lane).await;
+                let pending = match self.rank_gate_default(&interaction, lane).await {
+                    Ok(pending) => pending,
+                    Err(reply) => return reply,
+                };
                 self.pending_rank_gate
                     .lock()
                     .await
@@ -1633,10 +1636,15 @@ impl InteractionHandler for PanelHandler {
                     .await
                 {
                     Ok(()) => {
-                        engine
+                        match engine
                             .claim_owner(interaction.guild_id, lane, interaction.user_id)
-                            .await;
-                        BridgeReply::ephemeral_text("Du bist jetzt Owner dieser Lane.")
+                            .await
+                        {
+                            Ok(()) => {
+                                BridgeReply::ephemeral_text("Du bist jetzt Owner dieser Lane.")
+                            }
+                            Err(err) => failed_reply(err, &interaction, TV_SAVE_FAILED),
+                        }
                     }
                     Err(message) => BridgeReply::ephemeral_text(message),
                 }
@@ -2220,10 +2228,10 @@ impl InteractionHandler for PanelHandler {
                         .rename_channel(lane, &name, "TempVoice: Owner-Rename")
                         .await
                     {
-                        Ok(()) => {
-                            engine.set_base_name(lane, &name).await;
-                            BridgeReply::ephemeral_text(rename_queued_text(&name))
-                        }
+                        Ok(()) => match engine.set_base_name(lane, &name).await {
+                            Ok(()) => BridgeReply::ephemeral_text(rename_queued_text(&name)),
+                            Err(err) => failed_reply(err, &interaction, TV_RENAME_NOT_SAVED),
+                        },
                         Err(err) => {
                             failed_reply(
                                 err,

@@ -101,8 +101,7 @@ impl RouterInterface {
         self.port
             .edit_rich(ROUTER_TEXT_CHANNEL_ID, message_id, body)
             .await?;
-        self.store_panel_metadata(message_id).await;
-        Ok(())
+        self.store_panel_metadata(message_id).await
     }
 
     pub(super) async fn apply_open_panel(
@@ -120,6 +119,10 @@ impl RouterInterface {
             .map(|messages| matching_ids(messages, is_panel_marker))
             .unwrap_or_default();
         let planned = kv_message_id.or_else(|| adoptable.first().copied());
+        let history_warning = history
+            .as_ref()
+            .err()
+            .map(|err| format!("Offenes Panel: Kanalverlauf nicht lesbar: {err}"));
         let mut output = RouterApplyOutput {
             guild_id: self.guild_id(),
             channel_id: ROUTER_TEXT_CHANNEL_ID,
@@ -134,7 +137,7 @@ impl RouterInterface {
             }
             .to_string(),
             message_id: planned,
-            warnings: Vec::new(),
+            warnings: history_warning.into_iter().collect(),
             payload: Value::Object(body.clone()),
         };
         if confirm {
@@ -186,7 +189,9 @@ impl RouterInterface {
             .post_rich(ROUTER_TEXT_CHANNEL_ID, body)
             .await
             .map_err(|err| format!("Offenes Panel konnte nicht gepostet werden: {err}"))?;
-        self.store_panel_metadata(message_id).await;
+        self.store_panel_metadata(message_id)
+            .await
+            .map_err(|err| format!("Offenes Panel gepostet, aber {err}"))?;
         output.action = "posted".to_string();
         output.message_id = Some(message_id);
         Ok(())

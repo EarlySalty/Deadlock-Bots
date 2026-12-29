@@ -67,7 +67,7 @@ fn validate_user_tag(key: &str, value: &str) -> Result<(&'static str, String), S
     Ok((key, value))
 }
 
-fn validate_mod_tag(tag: &str) -> Result<&'static str, String> {
+pub(crate) fn validate_mod_tag(tag: &str) -> Result<&'static str, String> {
     let normalized = tag.trim().to_lowercase();
     MOD_TAGS
         .iter()
@@ -93,6 +93,7 @@ pub struct ModTagInfo {
 
 #[derive(Default)]
 struct TagCache {
+    loaded: bool,
     user_tags: HashMap<u64, HashMap<String, String>>,
     mod_tags: HashMap<u64, HashMap<String, ModTagState>>,
 }
@@ -138,6 +139,7 @@ impl TagService {
         .await?;
 
         let mut cache = self.cache.lock().await;
+        cache.loaded = true;
         cache.user_tags.clear();
         cache.mod_tags.clear();
         for row in user_rows {
@@ -171,6 +173,10 @@ impl TagService {
             tracing::warn!(%err, "Tags nicht lesbar, neuer Versuch folgt");
             tokio::time::sleep(LOAD_RETRY_INTERVAL).await;
         }
+    }
+
+    pub async fn is_loaded(&self) -> bool {
+        self.cache.lock().await.loaded
     }
 
     pub async fn get_user_tags(&self, user_id: u64) -> HashMap<String, String> {
@@ -371,10 +377,8 @@ impl TagService {
     /// Aktive Mod-Tags eines Users mit Details, frisch aus der DB gelesen
     /// (Python `_fetch_active_mod_tag_rows`): nach `mod_tag` sortiert, bereits
     /// abgelaufene (`expires_at <= now`) werden gefiltert.
-    pub async fn active_mod_tags(&self, user_id: u64) -> Vec<ModTagInfo> {
-        let Ok(user_id_i64) = u64_to_i64(user_id, "user_id") else {
-            return Vec::new();
-        };
+    pub async fn active_mod_tags(&self, user_id: u64) -> Result<Vec<ModTagInfo>, String> {
+        let user_id_i64 = u64_to_i64(user_id, "user_id").map_err(|e| e.to_string())?;
         let rows = sqlx::query!(
             r#"
             SELECT mod_tag, set_by, reason, expires_at
@@ -386,9 +390,10 @@ impl TagService {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| e.to_string())?;
         let now = Utc::now();
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .filter_map(|row| {
                 let set_by = i64_to_u64(row.set_by, "set_by")?;
                 let expires_at = row.expires_at;
@@ -402,7 +407,7 @@ impl TagService {
                     expires_at,
                 })
             })
-            .collect()
+            .collect())
     }
 
     pub async fn has_active_mod_tag(&self, user_id: u64, tag: &str) -> bool {
@@ -431,7 +436,10 @@ impl TagService {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, "Tag-Cleanup: abgelaufene Tags nicht lesbar, nächster Lauf versucht es erneut");
+            Vec::new()
+        });
         let removed: Vec<(u64, String)> = rows
             .into_iter()
             .filter_map(|row| i64_to_u64(row.user_id, "user_id").map(|id| (id, row.mod_tag)))
@@ -506,6 +514,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_mod_tags_are_an_error_not_an_empty_list() {
+        let (db, service) = service().await;
+        sqlx::query("ALTER TABLE core.user_mod_tags RENAME TO mod_tags_unreadable")
+            .execute(db.pool())
+            .await
+            .expect("rename table");
+
+        assert!(service.active_mod_tags(100).await.is_err());
+    }
+
+    #[tokio::test]
     async fn user_tags_mit_events() {
         let (_dir, service) = service().await;
         let mut events = service.subscribe();
@@ -572,14 +591,14 @@ mod tests {
             .await
             .expect("add");
 
-        let active = service.active_mod_tags(100).await;
+        let active = service.active_mod_tags(100).await.expect("read");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].tag, "ragebaiter");
         assert_eq!(active[0].set_by, 777);
         assert_eq!(active[0].reason.as_deref(), Some("Spam"));
         assert!(active[0].expires_at.is_some()); // Default-Laufzeit gesetzt
 
-        assert!(service.active_mod_tags(200).await.is_empty());
+        assert!(service.active_mod_tags(200).await.expect("read").is_empty());
     }
 
     #[tokio::test]

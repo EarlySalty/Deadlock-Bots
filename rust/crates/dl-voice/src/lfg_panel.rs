@@ -841,14 +841,14 @@ impl LfgPanelInterface {
                 .await
             {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
+                    self.store_panel_metadata(message_id).await?;
                     output.dry_run = false;
                     output.action = "edited".to_string();
                     output.message_id = Some(message_id);
                     return Ok(output);
                 }
                 Err(err) if is_not_found_error(&err) => {
-                    self.delete_panel_message_id().await;
+                    self.delete_panel_message_id().await?;
                     ignored_history_message_id = Some(message_id);
                     output.warnings.push(format!(
                         "LFG-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
@@ -876,7 +876,7 @@ impl LfgPanelInterface {
                         "LfgPanelInterface: adoptiertes Panel {message_id} konnte nicht editiert werden: {err}"
                     )
                 })?;
-            self.store_panel_metadata(message_id).await;
+            self.store_panel_metadata(message_id).await?;
             output.dry_run = false;
             output.action = "adopted_edit".to_string();
             output.message_id = Some(message_id);
@@ -884,7 +884,9 @@ impl LfgPanelInterface {
         }
 
         let message_id = self.port.post_rich(channel_id, body, &attachments).await?;
-        self.store_panel_metadata(message_id).await;
+        self.store_panel_metadata(message_id)
+            .await
+            .map_err(|err| format!("LFG-Panel: gepostet, aber {err}"))?;
         output.dry_run = false;
         output.action = "posted".to_string();
         output.message_id = Some(message_id);
@@ -926,17 +928,15 @@ impl LfgPanelInterface {
             .flatten()
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
-        if let Err(err) = kv::set(
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
             LFG_PANEL_MESSAGE_KEY,
             &message_id.to_string(),
         )
         .await
-        {
-            tracing::warn!(%err, "LfgPanelInterface: Message-ID konnte nicht gespeichert werden");
-        }
+        .map_err(|err| format!("Message-ID {message_id} nicht gespeichert: {err}"))?;
         if let Err(err) = kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
@@ -947,12 +947,14 @@ impl LfgPanelInterface {
         {
             tracing::warn!(%err, "LfgPanelInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn delete_panel_message_id(&self) {
-        if let Err(err) = kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY).await {
-            tracing::warn!(%err, "LfgPanelInterface: stale Message-ID konnte nicht geloescht werden");
-        }
+    async fn delete_panel_message_id(&self) -> Result<(), String> {
+        kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("LFG-Panel: stale Message-ID nicht geloescht: {err}"))
     }
 }
 
@@ -1078,7 +1080,7 @@ fn find_existing_lfg_v2_panel(messages: &[LfgPanelMessage]) -> Option<u64> {
 }
 
 fn is_not_found_error(err: &str) -> bool {
-    err.contains("HTTP 404") || err.contains("404")
+    err.contains("HTTP 404:") || err.contains("Unknown Channel")
 }
 
 fn lfg_mode_selection_components() -> Value {
@@ -2909,7 +2911,9 @@ impl LfgPanelInterface {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_SCHON_DRIN);
         };
         let Some(occupancy) = self.port.lane_occupancy(post.guild_id, lane_id).await else {
-            let _ = self.close_post(post.id, "closed").await;
+            if let Err(err) = self.close_post(post.id, "closed").await {
+                tracing::warn!(%err, post_id = post.id, "LFG-Post zu toter Lane nicht geschlossen");
+            }
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
         };
         let capacity = rendered_capacity(post.mode, post.requested_slots, Some(occupancy));

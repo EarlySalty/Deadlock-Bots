@@ -4909,12 +4909,13 @@ impl ServerSyncOps for ServerSyncService {
                 "fixed_lfg_panel".to_string(),
             ),
         ];
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::router::ROUTER_PANEL_KV_NS,
             dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("tempvoice_router.components_v2_message_id", &raw)
@@ -4926,12 +4927,13 @@ impl ServerSyncOps for ServerSyncService {
                 ));
             }
         }
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::lfg_panel::LFG_PANEL_KV_NS,
             dl_voice::lfg_panel::LFG_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("lfg_panel.components_v2_message_id", &raw)

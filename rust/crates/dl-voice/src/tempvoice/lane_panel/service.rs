@@ -236,8 +236,12 @@ impl LanePanels {
         if panels.unconfirmed.contains(&lane_id) {
             match self.find_posted_panel(lane_id).await {
                 Ok(Some(message_id)) => {
-                    self.remember(panels, guild_id, lane_id, message_id, None)
-                        .await;
+                    if !self
+                        .remember(panels, guild_id, lane_id, message_id, None)
+                        .await
+                    {
+                        return PostOutcome::Failed;
+                    }
                     return PostOutcome::Existing(message_id);
                 }
                 Ok(None) => {}
@@ -259,8 +263,12 @@ impl LanePanels {
                 return PostOutcome::Failed;
             }
         };
-        self.remember(panels, guild_id, lane_id, message_id, Some(components))
-            .await;
+        if !self
+            .remember(panels, guild_id, lane_id, message_id, Some(components))
+            .await
+        {
+            return PostOutcome::Failed;
+        }
         PostOutcome::Posted(message_id)
     }
 
@@ -286,7 +294,7 @@ impl LanePanels {
         lane_id: u64,
         message_id: u64,
         shown: Option<Vec<Value>>,
-    ) {
+    ) -> bool {
         let record = InterfaceRecord {
             guild_id,
             channel_id: lane_id,
@@ -296,6 +304,8 @@ impl LanePanels {
         };
         if let Err(err) = self.engine.store.record_interface_message(record).await {
             tracing::warn!(%err, lane_id, message_id, "Lane-Panel konnte nicht gespeichert werden");
+            panels.unconfirmed.insert(lane_id);
+            return false;
         }
         panels.unconfirmed.remove(&lane_id);
         panels.tracked.insert(
@@ -307,6 +317,7 @@ impl LanePanels {
                 retry_at: None,
             },
         );
+        true
     }
 
     async fn refresh(&self, panels: &mut Panels, lane_id: u64) {

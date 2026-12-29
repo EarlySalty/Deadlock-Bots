@@ -99,10 +99,12 @@ impl PanelHandler {
             .rename_channel(lane, name, "TempVoice: Owner-Rename")
             .await
         {
-            Ok(()) => {
-                self.engine.set_base_name(lane, name).await;
-                BridgeReply::ephemeral_text(super::rename_queued_text(&escape_markdown(name)))
-            }
+            Ok(()) => match self.engine.set_base_name(lane, name).await {
+                Ok(()) => {
+                    BridgeReply::ephemeral_text(super::rename_queued_text(&escape_markdown(name)))
+                }
+                Err(err) => failed_reply(err, interaction, super::TV_RENAME_NOT_SAVED),
+            },
             Err(err) => failed_reply(err, interaction, RENAME_FAILED),
         }
     }

@@ -638,9 +638,9 @@ impl RouterInterface {
             .flatten()
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
         self.store_panel_message_id(ROUTER_PANEL_MESSAGE_KEY, message_id)
-            .await;
+            .await?;
         if let Err(err) = kv::set(
             &self.pool,
             ROUTER_PANEL_KV_NS,
@@ -651,14 +651,13 @@ impl RouterInterface {
         {
             tracing::warn!(%err, "RouterInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn store_panel_message_id(&self, key: &str, message_id: u64) {
-        if let Err(err) =
-            kv::set(&self.pool, ROUTER_PANEL_KV_NS, key, &message_id.to_string()).await
-        {
-            tracing::warn!(%err, key, "RouterInterface: Message-ID konnte nicht gespeichert werden");
-        }
+    async fn store_panel_message_id(&self, key: &str, message_id: u64) -> Result<(), String> {
+        kv::set(&self.pool, ROUTER_PANEL_KV_NS, key, &message_id.to_string())
+            .await
+            .map_err(|err| format!("Message-ID {message_id} nicht gespeichert ({key}): {err}"))
     }
 
     fn guild_id(&self) -> u64 {
@@ -849,10 +848,13 @@ impl LaneRouter {
         user_id: u64,
         origin_channel_id: Option<u64>,
     ) {
-        let default = self.default_preset(user_id).await.unwrap_or_else(|err| {
-            tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, Lane mit Standardwerten");
-            Some(default_preset_for_mode(user_id, ROUTER_FALLBACK_MODE))
-        });
+        let default = match self.default_preset(user_id).await {
+            Ok(default) => default,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, keine Lane angelegt");
+                return;
+            }
+        };
         let target_mode = default
             .as_ref()
             .map(|preset| preset.mode.as_str())
@@ -1399,15 +1401,16 @@ impl LaneRouter {
                 .await
                 .active_lane(user_id, Instant::now())
                 .is_some();
-        let target_mode = self
-            .default_preset(user_id)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, Standardmodus");
-                None
-            })
-            .map(|preset| preset.mode)
-            .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string());
+        let target_mode = match self.default_preset(user_id).await {
+            Ok(preset) => preset
+                .map(|preset| preset.mode)
+                .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string()),
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, keine Aktion");
+                log_auto_move_decision(guild_id, user_id, None, "skipped", "preset_unreadable");
+                return;
+            }
+        };
 
         let choice = if !self.auto_move.lobby_fill_enabled || breakout_active {
             LobbyFillChoice::CreateNew
@@ -2704,6 +2707,44 @@ mod tests {
         assert!(port.edits.lock().expect("edits").is_empty());
         assert_eq!(port.posts.lock().expect("posts").len(), 1);
         assert!(output.warnings[0].contains("11"));
+    }
+
+    #[tokio::test]
+    async fn open_panel_is_not_posted_without_a_readable_history() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.fail_recent.lock().expect("fail recent") = true;
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let result = interface.apply_open_panel(true).await;
+
+        assert!(result.is_err());
+        assert!(port.posts.lock().expect("posts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_panel_keeps_the_stored_message_when_the_edit_fails() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.fail_edits.lock().expect("fail") = true;
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let result = interface.apply_open_panel(true).await;
+
+        assert!(result.is_err());
+        assert!(port.posts.lock().expect("posts").is_empty());
     }
 
     #[test]

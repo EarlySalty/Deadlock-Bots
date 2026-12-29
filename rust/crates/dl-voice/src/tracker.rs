@@ -224,7 +224,10 @@ impl VoiceTracker {
         let cfg = match stored {
             Some(raw) => TrackerConfig::from_json(&raw, &defaults),
             None => {
-                let _ = self.store_config_value(guild_id, defaults.to_json()).await;
+                if let Err(err) = self.store_config_value(guild_id, defaults.to_json()).await {
+                    tracing::warn!(%err, guild_id, "VoiceTracker: Standardkonfiguration nicht gespeichert, nächster Zugriff versucht es erneut");
+                    return defaults;
+                }
                 defaults
             }
         };
@@ -285,11 +288,11 @@ impl VoiceTracker {
         self.config(guild_id).await.special_role_id
     }
 
-    async fn is_opted_out(&self, user_id: u64) -> bool {
+    async fn is_opted_out(&self, user_id: u64) -> Result<bool, sqlx::Error> {
         let Ok(user_id) = u64_to_i64("user_privacy.user_id", user_id) else {
-            return false;
+            return Ok(false);
         };
-        sqlx::query_scalar!(
+        let opted_out = sqlx::query_scalar!(
             r#"
             SELECT opted_out
               FROM core.user_privacy
@@ -298,10 +301,8 @@ impl VoiceTracker {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+        .await?;
+        Ok(opted_out.unwrap_or(false))
     }
 
     async fn opted_out_among(&self, user_ids: &[u64]) -> HashSet<u64> {
@@ -326,7 +327,10 @@ impl VoiceTracker {
         }
         let mut opted_out = HashSet::new();
         for &user_id in user_ids {
-            if self.is_opted_out(user_id).await {
+            if self.is_opted_out(user_id).await.unwrap_or_else(|err| {
+                tracing::warn!(%err, user_id, "VoiceTracker: Opt-out nicht lesbar, in diesem Lauf nicht erfasst");
+                true
+            }) {
                 opted_out.insert(user_id);
             }
         }
@@ -364,9 +368,15 @@ impl VoiceTracker {
                 to_channel_id,
             } => (guild_id, user_id, vec![from_channel_id, to_channel_id]),
         };
-        if self.is_opted_out(user_id).await {
-            self.drop_runtime_state(user_id).await;
-            return;
+        match self.is_opted_out(user_id).await {
+            Ok(true) => {
+                self.drop_runtime_state(user_id).await;
+                return;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, user_id, "VoiceTracker: Opt-out nicht lesbar");
+            }
         }
         for channel in channels {
             self.update_channel(guild_id, channel).await;
@@ -584,7 +594,7 @@ impl VoiceTracker {
         }
         // Erste Session? (VOR dem Insert prüfen, wie das Original)
         let check_user = session.user_id;
-        let was_first_session = self.was_first_session(check_user).await.unwrap_or(false);
+        let was_first_session = self.was_first_session(check_user).await;
         let points = calculate_points(seconds, session.peak_users.max(1));
         // Feedback-Daten VOR dem Move in den Write-Closure sichern
         let feedback_data = (
@@ -592,9 +602,7 @@ impl VoiceTracker {
             session.user_id,
             session.channel_id,
             session.channel_name.clone(),
-            self.visible_co_players(&session.co_player_ids)
-                .await
-                .unwrap_or_default(),
+            self.visible_co_players(&session.co_player_ids).await,
         );
 
         let result = self
@@ -602,9 +610,24 @@ impl VoiceTracker {
             .await;
         if let Err(err) = result {
             tracing::error!(%err, user_id = check_user, "Voice-Session-Persistierung fehlgeschlagen");
+            return;
         }
+        let was_first_session = match was_first_session {
+            Ok(was_first_session) => was_first_session,
+            Err(err) => {
+                tracing::warn!(%err, user_id = check_user, "Voice-Session: Vorgeschichte nicht lesbar, kein Feedback");
+                return;
+            }
+        };
+        let (guild_id, user_id, channel_id, channel_name, co_player_ids) = feedback_data;
+        let co_player_ids = match co_player_ids {
+            Ok(co_player_ids) => co_player_ids,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Voice-Session: Mitspieler nicht lesbar, kein Feedback");
+                return;
+            }
+        };
         if let Some(feedback) = self.feedback.read().await.clone() {
-            let (guild_id, user_id, channel_id, channel_name, co_player_ids) = feedback_data;
             feedback
                 .on_session_end(
                     guild_id,
@@ -1709,7 +1732,7 @@ mod tests {
         for user_id in user_ids {
             assert_eq!(
                 batched.contains(&user_id),
-                tracker.is_opted_out(user_id).await,
+                tracker.is_opted_out(user_id).await.expect("opt out"),
                 "user {user_id}"
             );
         }

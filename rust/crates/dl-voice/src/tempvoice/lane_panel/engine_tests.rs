@@ -399,7 +399,7 @@ mod lane_panel_service {
         assert!(free.contains("Dieser Kanal ist frei"));
         assert!(!free.contains("Kanal verwalten\\n"));
 
-        engine.claim_owner(1, LANE, 101).await;
+        engine.claim_owner(1, LANE, 101).await.expect("claim");
         panels.sync().await;
         let owned = panel_port.edits().pop().expect("owned edit");
         assert!(owned.contains("Kanal verwalten"));

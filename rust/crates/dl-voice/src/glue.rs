@@ -1859,11 +1859,15 @@ impl crate::status::StatusPort for StatusGlue {
         let Some(engine) = &self.tempvoice else {
             return None;
         };
-        engine
-            .status_base_name(guild_id, channel_id)
-            .await
-            .filter(|base| !base.trim().is_empty())
-            .or_else(|| Some(fallback_base.to_string()))
+        match engine.status_base_name(guild_id, channel_id).await {
+            Ok(base) => base
+                .filter(|base| !base.trim().is_empty())
+                .or_else(|| Some(fallback_base.to_string())),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "Voice-Status: Rang nicht lesbar, Name bleibt unverändert");
+                None
+            }
+        }
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {

@@ -237,20 +237,23 @@ pub struct RankStore {
 }
 
 impl RankStore {
-    pub async fn upsert_anchor(&self, channel_id: u64, guild_id: u64, anchor: Anchor) {
-        let result = async {
-            let channel_id = u64_to_i64("voice_channel_anchors.channel_id", channel_id)?;
-            let guild_id = u64_to_i64("voice_channel_anchors.guild_id", guild_id)?;
-            let user_id = u64_to_i64("voice_channel_anchors.user_id", anchor.user_id)?;
-            let rank_value = i64_to_i32("voice_channel_anchors.rank_value", anchor.rank_value)?;
-            let allowed_min = i64_to_i32("voice_channel_anchors.allowed_min", anchor.allowed_min)?;
-            let allowed_max = i64_to_i32("voice_channel_anchors.allowed_max", anchor.allowed_max)?;
-            let anchor_subrank =
-                i64_to_i32("voice_channel_anchors.anchor_subrank", anchor.subrank)?;
-            let score_min = i64_to_i32("voice_channel_anchors.score_min", anchor.score_min)?;
-            let score_max = i64_to_i32("voice_channel_anchors.score_max", anchor.score_max)?;
-            sqlx::query!(
-                r#"
+    pub async fn upsert_anchor(
+        &self,
+        channel_id: u64,
+        guild_id: u64,
+        anchor: Anchor,
+    ) -> crate::db::VoiceDbResult<()> {
+        let channel_id = u64_to_i64("voice_channel_anchors.channel_id", channel_id)?;
+        let guild_id = u64_to_i64("voice_channel_anchors.guild_id", guild_id)?;
+        let user_id = u64_to_i64("voice_channel_anchors.user_id", anchor.user_id)?;
+        let rank_value = i64_to_i32("voice_channel_anchors.rank_value", anchor.rank_value)?;
+        let allowed_min = i64_to_i32("voice_channel_anchors.allowed_min", anchor.allowed_min)?;
+        let allowed_max = i64_to_i32("voice_channel_anchors.allowed_max", anchor.allowed_max)?;
+        let anchor_subrank = i64_to_i32("voice_channel_anchors.anchor_subrank", anchor.subrank)?;
+        let score_min = i64_to_i32("voice_channel_anchors.score_min", anchor.score_min)?;
+        let score_max = i64_to_i32("voice_channel_anchors.score_max", anchor.score_max)?;
+        sqlx::query!(
+            r#"
                 INSERT INTO voice.voice_channel_anchors (
                     channel_id, guild_id, user_id, rank_name, rank_value,
                     allowed_min, allowed_max, anchor_subrank, score_min, score_max, updated_at
@@ -267,45 +270,34 @@ impl RankStore {
                     score_max = EXCLUDED.score_max,
                     updated_at = NOW()
                 "#,
-                channel_id,
-                guild_id,
-                user_id,
-                anchor.rank_name,
-                rank_value,
-                allowed_min,
-                allowed_max,
-                anchor_subrank,
-                score_min,
-                score_max,
-            )
-            .execute(&self.pool)
-            .await?;
-            Ok::<(), crate::db::VoiceDbError>(())
-        }
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, channel_id, "RankVoice: Anchor-Persist fehlgeschlagen");
-        }
+            channel_id,
+            guild_id,
+            user_id,
+            anchor.rank_name,
+            rank_value,
+            allowed_min,
+            allowed_max,
+            anchor_subrank,
+            score_min,
+            score_max,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
-    pub async fn delete_anchor(&self, channel_id: u64) {
-        let result = async {
-            let channel_id = u64_to_i64("voice_channel_anchors.channel_id", channel_id)?;
-            sqlx::query!(
-                r#"
+    pub async fn delete_anchor(&self, channel_id: u64) -> crate::db::VoiceDbResult<()> {
+        let channel_id = u64_to_i64("voice_channel_anchors.channel_id", channel_id)?;
+        sqlx::query!(
+            r#"
                 DELETE FROM voice.voice_channel_anchors
                  WHERE channel_id = $1
                 "#,
-                channel_id,
-            )
-            .execute(&self.pool)
-            .await?;
-            Ok::<(), crate::db::VoiceDbError>(())
-        }
-        .await;
-        if let Err(err) = result {
-            tracing::debug!(%err, channel_id, "RankVoice: Anchor-Delete fehlgeschlagen");
-        }
+            channel_id,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn load_anchors(&self) -> crate::db::VoiceDbResult<HashMap<u64, Anchor>> {
@@ -364,12 +356,16 @@ impl RankStore {
 
     /// Persistiert den Ein/Aus-Zustand des Rang-Systems je VC
     /// (`voice_channel_settings`, Port von `_db_upsert_setting`).
-    pub async fn set_enabled(&self, channel_id: u64, guild_id: u64, enabled: bool) {
-        let result = async {
-            let channel_id = u64_to_i64("voice_channel_settings.channel_id", channel_id)?;
-            let guild_id = u64_to_i64("voice_channel_settings.guild_id", guild_id)?;
-            sqlx::query!(
-                r#"
+    pub async fn set_enabled(
+        &self,
+        channel_id: u64,
+        guild_id: u64,
+        enabled: bool,
+    ) -> crate::db::VoiceDbResult<()> {
+        let channel_id = u64_to_i64("voice_channel_settings.channel_id", channel_id)?;
+        let guild_id = u64_to_i64("voice_channel_settings.guild_id", guild_id)?;
+        sqlx::query!(
+            r#"
                 INSERT INTO voice.voice_channel_settings (
                     channel_id, guild_id, enabled, updated_at
                 )
@@ -378,26 +374,19 @@ impl RankStore {
                     enabled = EXCLUDED.enabled,
                     updated_at = NOW()
                 "#,
-                channel_id,
-                guild_id,
-                enabled,
-            )
-            .execute(&self.pool)
-            .await?;
-            Ok::<(), crate::db::VoiceDbError>(())
-        }
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, channel_id, "RankVoice: Setting-Persist fehlgeschlagen");
-        }
+            channel_id,
+            guild_id,
+            enabled,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Sub-Rang des primären Steam-Accounts (Fallback 3 = Mitte).
-    pub async fn subrank_from_db(&self, user_id: u64) -> i64 {
-        let Ok(user_id) = u64_to_i64("core.steam_links.discord_id", user_id) else {
-            return 3;
-        };
-        sqlx::query_scalar!(
+    pub async fn subrank_from_db(&self, user_id: u64) -> crate::db::VoiceDbResult<i64> {
+        let user_id = u64_to_i64("core.steam_links.discord_id", user_id)?;
+        let subrank = sqlx::query_scalar!(
             r#"
             SELECT deadlock_subrank
               FROM core.steam_links
@@ -410,15 +399,17 @@ impl RankStore {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .map(|subrank| i64::from(subrank).clamp(1, 6))
-        .unwrap_or(3)
+        .await?;
+        Ok(subrank
+            .flatten()
+            .map(|subrank| i64::from(subrank).clamp(1, 6))
+            .unwrap_or(3))
     }
 
-    pub async fn steam_ids_for(&self, user_ids: Vec<u64>) -> HashMap<u64, Vec<String>> {
+    pub async fn steam_ids_for(
+        &self,
+        user_ids: Vec<u64>,
+    ) -> crate::db::VoiceDbResult<HashMap<u64, Vec<String>>> {
         crate::status::StatusStore {
             pool: self.pool.clone(),
         }
@@ -426,7 +417,10 @@ impl RankStore {
         .await
     }
 
-    pub async fn presence_rows(&self, steam_ids: Vec<String>) -> HashMap<String, PresenceRow> {
+    pub async fn presence_rows(
+        &self,
+        steam_ids: Vec<String>,
+    ) -> crate::db::VoiceDbResult<HashMap<String, PresenceRow>> {
         crate::status::StatusStore {
             pool: self.pool.clone(),
         }
@@ -512,28 +506,24 @@ impl RankVoiceManager {
     }
 
     pub async fn rehydrate(&self) {
-        self.load_anchors_once().await;
+        if let Err(err) = self.load_anchors_once().await {
+            tracing::warn!(%err, "RankVoice: Anker nicht lesbar, Rechte bleiben unverändert");
+        }
     }
 
-    async fn load_anchors_once(&self) -> bool {
+    async fn load_anchors_once(&self) -> crate::db::VoiceDbResult<()> {
         use std::sync::atomic::Ordering;
         if self.anchors_loaded.load(Ordering::Acquire) {
-            return true;
+            return Ok(());
         }
-        let stored = match self.store.load_anchors().await {
-            Ok(stored) => stored,
-            Err(err) => {
-                tracing::warn!(%err, "RankVoice: Anker nicht lesbar, Rechte bleiben unverändert");
-                return false;
-            }
-        };
+        let stored = self.store.load_anchors().await?;
         tracing::info!(anchors = stored.len(), "RankVoice: Anker rehydriert");
         let mut anchors = self.anchors.lock().await;
         for (channel_id, anchor) in stored {
             anchors.entry(channel_id).or_insert(anchor);
         }
         self.anchors_loaded.store(true, Ordering::Release);
-        true
+        Ok(())
     }
 
     pub async fn startup_reconcile(self: &Arc<Self>, guild_id: u64) {
@@ -543,8 +533,14 @@ impl RankVoiceManager {
             .await;
         for (channel_id, _) in channels {
             if self.is_monitored(guild_id, channel_id).await {
-                self.reconcile_channel(guild_id, channel_id).await;
+                self.reconcile_or_warn(guild_id, channel_id).await;
             }
+        }
+    }
+
+    async fn reconcile_or_warn(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
+        if let Err(err) = self.reconcile_channel(guild_id, channel_id).await {
+            tracing::warn!(%err, channel_id, "RankVoice: Abgleich abgebrochen, nächstes Voice-Ereignis versucht erneut");
         }
     }
 
@@ -577,31 +573,25 @@ impl RankVoiceManager {
         };
         for channel_id in [joined, left].into_iter().flatten() {
             if self.is_monitored(guild_id, channel_id).await {
-                self.reconcile_channel(guild_id, channel_id).await;
+                self.reconcile_or_warn(guild_id, channel_id).await;
             }
         }
     }
 
     /// Kern: Anker prüfen/setzen, Rechte + Name nachziehen.
-    pub async fn reconcile_channel(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
-        match self.store.is_enabled(channel_id).await {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(err) => {
-                tracing::warn!(%err, channel_id, "RankVoice: Kanal-Einstellung nicht lesbar, Rechte bleiben unverändert");
-                return;
-            }
+    pub async fn reconcile_channel(
+        self: &Arc<Self>,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> crate::db::VoiceDbResult<()> {
+        if !self.store.is_enabled(channel_id).await? {
+            return Ok(());
         }
-        if !self.load_anchors_once().await {
-            return;
-        }
+        self.load_anchors_once().await?;
         let members = self
             .port
             .channel_members_with_roles(guild_id, channel_id)
             .await;
-
-        // Rang-relevante Member: größte zusammen spielende Gruppe (Presence-Kohorte)
-        let relevant = self.rank_relevant_members(&members).await;
 
         // Anker bestimmen: Erstbesitzer (gildenweit) > bestehender Anker
         // (wenn anwesend) > erstes rangiertes Mitglied.
@@ -621,7 +611,7 @@ impl RankVoiceManager {
         let existing = self.anchors.lock().await.get(&channel_id).cloned();
 
         let chosen = if let Some((user_id, roles)) = anchor_member {
-            let (name, value, sub) = self.rank_tuple(user_id, &roles).await;
+            let (name, value, sub) = self.rank_tuple(user_id, &roles).await?;
             if value > 0 {
                 Some((user_id, name, value, sub))
             } else {
@@ -645,10 +635,10 @@ impl RankVoiceManager {
                             existing.subrank,
                         ))
                     } else {
-                        self.first_ranked(&relevant, &members).await
+                        self.first_ranked(&members).await?
                     }
                 } else {
-                    self.first_ranked(&relevant, &members).await
+                    self.first_ranked(&members).await?
                 }
             }
         };
@@ -656,8 +646,8 @@ impl RankVoiceManager {
         let Some((user_id, rank_name, rank_value, subrank)) = chosen else {
             // Kanal leer → Anker weg, Rechte zurücksetzen
             if existing.is_some() {
+                self.store.delete_anchor(channel_id).await?;
                 self.anchors.lock().await.remove(&channel_id);
-                self.store.delete_anchor(channel_id).await;
                 let removes: HashSet<u64> = self
                     .port
                     .current_role_overwrites(guild_id, channel_id)
@@ -669,7 +659,7 @@ impl RankVoiceManager {
                     .apply_overwrites(guild_id, channel_id, &HashSet::new(), &removes)
                     .await;
             }
-            return;
+            return Ok(());
         };
 
         let (score_min, score_max, allowed_min, allowed_max) = anchor_range(rank_value, subrank);
@@ -685,8 +675,10 @@ impl RankVoiceManager {
         };
         let changed = existing.as_ref() != Some(&anchor);
         if changed {
-            self.anchors.lock().await.insert(channel_id, anchor.clone());
-            self.store.upsert_anchor(channel_id, guild_id, anchor).await;
+            self.store
+                .upsert_anchor(channel_id, guild_id, anchor.clone())
+                .await?;
+            self.anchors.lock().await.insert(channel_id, anchor);
         }
 
         // Rechte: erlaubte Sub-Rang-Rollen im Fenster, alle anderen Rang-Rollen raus
@@ -734,6 +726,7 @@ impl RankVoiceManager {
         if should_rename {
             let _ = self.port.rename(channel_id, &name).await;
         }
+        Ok(())
     }
 
     // ── Admin-Operationen (`!rrang`) ────────────────────────────────────────
@@ -755,32 +748,47 @@ impl RankVoiceManager {
 
     /// `!rrang toggle ein`: Rang-System für den VC aktivieren (persistiert)
     /// und sofort reconcilen (Port von `toggle_channel_system` ein-Zweig).
-    pub async fn enable_channel(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
-        self.store.set_enabled(channel_id, guild_id, true).await;
+    pub async fn enable_channel(
+        self: &Arc<Self>,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> crate::db::VoiceDbResult<crate::db::VoiceDbResult<()>> {
+        self.store.set_enabled(channel_id, guild_id, true).await?;
         // Erneutes Initialisieren erzwingen: lokalen Rename-Cooldown lösen,
         // damit reconcile Rechte + Namen frisch setzt.
         self.last_rename.lock().await.remove(&channel_id);
-        self.reconcile_channel(guild_id, channel_id).await;
+        Ok(self.reconcile_channel(guild_id, channel_id).await)
     }
 
     /// `!rrang toggle aus`: Rang-System deaktivieren (persistiert), Anker
     /// entfernen und Rang-Rollen-Overwrites räumen (Port von
     /// `toggle_channel_system` aus-Zweig: `remove_channel_anchor` +
     /// `clear_role_permissions`).
-    pub async fn disable_channel(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
-        self.store.set_enabled(channel_id, guild_id, false).await;
-        self.anchors.lock().await.remove(&channel_id);
-        self.store.delete_anchor(channel_id).await;
+    pub async fn disable_channel(
+        self: &Arc<Self>,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> crate::db::VoiceDbResult<crate::db::VoiceDbResult<()>> {
+        self.store.set_enabled(channel_id, guild_id, false).await?;
+        let removed = self.store.delete_anchor(channel_id).await;
+        if removed.is_ok() {
+            self.anchors.lock().await.remove(&channel_id);
+        }
         self.clear_rank_overwrites(guild_id, channel_id).await;
+        Ok(removed)
     }
 
     /// `!rrang aktualisieren`: alten Anker verwerfen und frisch reconcilen
     /// (Port von `force_update`: `remove_channel_anchor` + erneuter Aufbau).
-    pub async fn force_reconcile(self: &Arc<Self>, guild_id: u64, channel_id: u64) {
+    pub async fn force_reconcile(
+        self: &Arc<Self>,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> crate::db::VoiceDbResult<()> {
+        self.store.delete_anchor(channel_id).await?;
         self.anchors.lock().await.remove(&channel_id);
-        self.store.delete_anchor(channel_id).await;
         self.last_rename.lock().await.remove(&channel_id);
-        self.reconcile_channel(guild_id, channel_id).await;
+        self.reconcile_channel(guild_id, channel_id).await
     }
 
     /// Entfernt alle Rang-Rollen-Overwrites (Haupt- + Sub-Rang) vom Kanal.
@@ -814,47 +822,56 @@ impl RankVoiceManager {
         }
     }
 
-    async fn rank_tuple(&self, user_id: u64, roles: &[(u64, String)]) -> (String, i64, i64) {
+    async fn rank_tuple(
+        &self,
+        user_id: u64,
+        roles: &[(u64, String)],
+    ) -> crate::db::VoiceDbResult<(String, i64, i64)> {
         let (name, value, sub) = user_rank_from_roles(roles);
         let sub = match sub {
             Some(sub) => sub,
-            None => self.store.subrank_from_db(user_id).await,
+            None => self.store.subrank_from_db(user_id).await?,
         };
-        (name, value, sub)
+        Ok((name, value, sub))
     }
 
     async fn first_ranked(
         &self,
-        relevant: &[u64],
         members: &[(u64, Vec<(u64, String)>)],
-    ) -> Option<(u64, String, i64, i64)> {
+    ) -> crate::db::VoiceDbResult<Option<(u64, String, i64, i64)>> {
+        let relevant = self.rank_relevant_members(members).await?;
         // Bevorzugt Mitglieder der Spiel-Kohorte, sonst alle
         let order: Vec<u64> = if relevant.is_empty() {
             members.iter().map(|(id, _)| *id).collect()
         } else {
-            relevant.to_vec()
+            relevant
         };
         for user_id in &order {
             if let Some((_, roles)) = members.iter().find(|(id, _)| id == user_id) {
-                let (name, value, sub) = self.rank_tuple(*user_id, roles).await;
+                let (name, value, sub) = self.rank_tuple(*user_id, roles).await?;
                 if value > 0 {
-                    return Some((*user_id, name, value, sub));
+                    return Ok(Some((*user_id, name, value, sub)));
                 }
             }
         }
         // Fallback: erster überhaupt (wie Python next(iter(...)))
-        let (user_id, roles) = members.first()?;
-        let (name, value, sub) = self.rank_tuple(*user_id, roles).await;
-        Some((*user_id, name, value, sub))
+        let Some((user_id, roles)) = members.first() else {
+            return Ok(None);
+        };
+        let (name, value, sub) = self.rank_tuple(*user_id, roles).await?;
+        Ok(Some((*user_id, name, value, sub)))
     }
 
     /// Presence-Kohorte (wer spielt zusammen) — wie get_rank_relevant_members.
-    async fn rank_relevant_members(&self, members: &[(u64, Vec<(u64, String)>)]) -> Vec<u64> {
+    async fn rank_relevant_members(
+        &self,
+        members: &[(u64, Vec<(u64, String)>)],
+    ) -> crate::db::VoiceDbResult<Vec<u64>> {
         let user_ids: Vec<u64> = members.iter().map(|(id, _)| *id).collect();
         if user_ids.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let steam_map = self.store.steam_ids_for(user_ids.clone()).await;
+        let steam_map = self.store.steam_ids_for(user_ids.clone()).await?;
         let all_steam: Vec<String> = steam_map
             .values()
             .flatten()
@@ -863,9 +880,9 @@ impl RankVoiceManager {
             .into_iter()
             .collect();
         if all_steam.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let presence = self.store.presence_rows(all_steam).await;
+        let presence = self.store.presence_rows(all_steam).await?;
         let now = chrono::Utc::now().timestamp();
         let mut entries = Vec::new();
         for user_id in &user_ids {
@@ -881,9 +898,9 @@ impl RankVoiceManager {
                 });
             }
         }
-        select_channel_cohort(&entries, 1)
+        Ok(select_channel_cohort(&entries, 1)
             .map(|c| c.member_ids)
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 }
 
@@ -913,6 +930,9 @@ pub fn spawn(
 // `cogs/rank_voice_manager.py`. Folgt dem Muster eines eigenständigen
 // Spawn-/Listener-Tasks: eigener `MessageEvent`-Subscriber, admin-gated,
 // Antwort über den `ChannelSender`. Discord-Farben analog zum Original.
+
+const RANK_SAVE_FAILED_REPLY: &str =
+    "❌ Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 
 /// Antwort eines `!rrang`-Subcommands (Text und/oder Embed).
 pub struct RankReply {
@@ -1037,15 +1057,33 @@ impl RankCommands {
                 if current {
                     return RankReply::text(format!("ℹ️ Bereits aktiviert für **{name}**."));
                 }
-                self.manager.enable_channel(guild_id, channel_id).await;
-                RankReply::text(format!("✅ Aktiviert: **{name}**"))
+                match self.manager.enable_channel(guild_id, channel_id).await {
+                    Ok(Ok(())) => RankReply::text(format!("✅ Aktiviert: **{name}**")),
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, channel_id, "RankVoice: Abgleich nach dem Aktivieren abgebrochen");
+                        RankReply::text(format!("⚠️ Aktiviert: **{name}**. Rechte und Name konnten noch nicht aktualisiert werden, der nächste Voice-Wechsel holt das nach."))
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, channel_id, "RankVoice: Aktivieren nicht gespeichert");
+                        RankReply::text(RANK_SAVE_FAILED_REPLY)
+                    }
+                }
             }
             "aus" | "off" | "deaktivieren" | "disable" => {
                 if !current {
                     return RankReply::text(format!("ℹ️ Bereits deaktiviert für **{name}**."));
                 }
-                self.manager.disable_channel(guild_id, channel_id).await;
-                RankReply::text(format!("❌ Deaktiviert: **{name}**"))
+                match self.manager.disable_channel(guild_id, channel_id).await {
+                    Ok(Ok(())) => RankReply::text(format!("❌ Deaktiviert: **{name}**")),
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, channel_id, "RankVoice: Anker nach dem Deaktivieren nicht gelöscht");
+                        RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Der alte Anker konnte noch nicht entfernt werden, bitte später `!rrang aktualisieren` ausführen."))
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, channel_id, "RankVoice: Deaktivieren nicht gespeichert");
+                        RankReply::text(RANK_SAVE_FAILED_REPLY)
+                    }
+                }
             }
             _ => RankReply::text("❌ Verwende: `ein`/`on` oder `aus`/`off`"),
         }
@@ -1053,6 +1091,12 @@ impl RankCommands {
 
     /// `anker` — Übersicht aktiver Kanal-Anker (DB-persistiert).
     async fn anchors_overview(&self, guild_id: u64) -> RankReply {
+        if let Err(err) = self.manager.load_anchors_once().await {
+            tracing::warn!(%err, "RankVoice: Anker-Übersicht nicht lesbar");
+            return RankReply::text(
+                "⚠️ Die Kanal-Anker sind gerade nicht lesbar. Versuch es bitte gleich nochmal.",
+            );
+        }
         let anchors = self.manager.anchor_snapshot().await;
         if anchors.is_empty() {
             return RankReply::embed(json!({
@@ -1162,8 +1206,15 @@ impl RankCommands {
                 "value": system,
                 "inline": true,
             }));
+            let anchors_readable = self
+                .manager
+                .load_anchors_once()
+                .await
+                .map_err(|err| tracing::warn!(%err, channel_id, "RankVoice: Anker nicht lesbar"))
+                .is_ok();
             let anchor = self.manager.anchor_for(channel_id).await;
-            let anchor_value = match (anchor, system_enabled) {
+            let system_readable = system_enabled.filter(|enabled| !enabled || anchors_readable);
+            let anchor_value = match (anchor, system_readable) {
                 (Some(anchor), Some(true)) => {
                     let user = self
                         .manager
@@ -1274,7 +1325,10 @@ impl RankCommands {
         if !self.manager.is_monitored(guild_id, channel_id).await {
             return RankReply::text("❌ Dieser Kanal wird nicht überwacht.");
         }
-        self.manager.force_reconcile(guild_id, channel_id).await;
+        if let Err(err) = self.manager.force_reconcile(guild_id, channel_id).await {
+            tracing::warn!(%err, channel_id, "RankVoice: Aktualisieren abgebrochen");
+            return RankReply::text(format!("❌ Kanal **{name}** konnte gerade nicht aktualisiert werden. Versuch es bitte gleich nochmal."));
+        }
         RankReply::text(format!("✅ Kanal **{name}** aktualisiert."))
     }
 
@@ -1364,7 +1418,13 @@ impl RankCommands {
 
     /// `status` — Systemstatus (Anker-/Settings-Zähler + eigener Rang).
     async fn system_status(&self, guild_id: u64, caller_id: u64) -> RankReply {
-        let anchors = self.manager.anchor_snapshot().await;
+        let anchor_count = match self.manager.load_anchors_once().await {
+            Ok(()) => self.manager.anchor_snapshot().await.len().to_string(),
+            Err(err) => {
+                tracing::warn!(%err, "RankVoice: Anker-Zähler nicht lesbar");
+                "gerade nicht lesbar".to_string()
+            }
+        };
         let roles = self.manager.port.member_roles(guild_id, caller_id).await;
         let (rn, rv, rs) = user_rank_from_roles(&roles);
         let sub_txt = rs.map(|s| format!(" {s}")).unwrap_or_default();
@@ -1379,7 +1439,7 @@ impl RankCommands {
                     "value": format!("Kategorie: {MONITORED_CATEGORY_ID}\nAusgeschlossen: {}\nRollen: {}", EXCLUDED_CHANNEL_IDS.len(), major_rank_roles().len()),
                     "inline": true,
                 },
-                { "name": "💾 State", "value": format!("Anker: {}", anchors.len()), "inline": true },
+                { "name": "💾 State", "value": format!("Anker: {anchor_count}"), "inline": true },
                 { "name": "🎯 Dein Rang", "value": format!("{rn}{sub_txt} ({rv})"), "inline": true },
             ],
         }))
@@ -1805,6 +1865,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_subrank_leaves_anchor_rights_and_name() {
+        let mut port = monitored_port();
+        port.guild_member_roles
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+        let (db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
+        sqlx::query(
+            "ALTER TABLE core.steam_links RENAME COLUMN deadlock_subrank TO subrank_unreadable",
+        )
+        .execute(db.pool())
+        .await
+        .expect("rename column");
+
+        assert!(manager.reconcile_channel(1, 500).await.is_err());
+
+        assert!(port.apply_calls.lock().expect("lock").is_empty());
+        assert!(port.rename_calls.lock().expect("lock").is_empty());
+        assert!(manager.anchors.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsaved_toggle_is_answered_honestly_and_changes_nothing() {
+        let (db, cmds, manager, port) = rank_setup(monitored_port()).await;
+        sqlx::query(
+            "ALTER TABLE voice.voice_channel_settings ADD CONSTRAINT no_writes CHECK (false) NOT VALID",
+        )
+        .execute(db.pool())
+        .await
+        .expect("block writes");
+
+        let reply = cmds.reply_for("!rrang toggle aus", 1, 9).await.unwrap();
+
+        assert_eq!(reply.content.as_deref(), Some(RANK_SAVE_FAILED_REPLY));
+        assert!(manager.store.is_enabled(500).await.expect("enabled"));
+        assert!(port.apply_calls.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
     async fn toggle_aus_persistiert_und_raeumt() {
         let (_dir, cmds, manager, port) = rank_setup(monitored_port()).await;
         // Default ist enabled → aus schaltet ab + räumt Overwrites.
@@ -1821,7 +1918,11 @@ mod tests {
     async fn toggle_ein_persistiert() {
         let (_dir, cmds, manager, _p) = rank_setup(monitored_port()).await;
         // Erst aus, dann wieder ein.
-        manager.store.set_enabled(500, 1, false).await;
+        manager
+            .store
+            .set_enabled(500, 1, false)
+            .await
+            .expect("disable");
         let reply = cmds.reply_for("!rrang toggle ein", 1, 9).await.unwrap();
         assert!(reply.content.unwrap().contains("Aktiviert"));
         assert!(manager.store.is_enabled(500).await.expect("enabled"));
@@ -1874,7 +1975,7 @@ mod tests {
             .insert(42, Some(vec![role(1331457949654319114, "Archon")]));
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
-        manager.reconcile_channel(1, 500).await;
+        manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 42);
@@ -1897,7 +1998,7 @@ mod tests {
             .insert(42, Some(vec![role(1331458087349129296, "Eternus")]));
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
-        manager.reconcile_channel(1, 500).await;
+        manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 42);
@@ -1915,7 +2016,7 @@ mod tests {
         ];
         let (_dir, _cmds, manager, _port) = rank_setup(port).await;
 
-        manager.reconcile_channel(1, 500).await;
+        manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 9);
@@ -1929,7 +2030,7 @@ mod tests {
         port.guild_member_roles.insert(42, None);
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
-        manager.reconcile_channel(1, 500).await;
+        manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 7);
@@ -1945,7 +2046,7 @@ mod tests {
             .insert(43, Some(vec![role(999, "Moderator")]));
         let (_dir, _cmds, manager, _port) = rank_setup_with_owner(port, owner_for(500, 43)).await;
 
-        manager.reconcile_channel(1, 500).await;
+        manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 8);
