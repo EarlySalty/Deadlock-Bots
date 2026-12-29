@@ -105,6 +105,8 @@ pub const LFG_POST_STATUS_OFFEN: &str =
 pub const LFG_POST_STATUS_VOLL: &str =
     "Aktuell voll — schau später nochmal rein oder mach ein eigenes Gesuch auf.";
 pub const LFG_BTN_BEITRETEN: &str = "➡️ Beitreten";
+pub const LFG_ERR_GESUCH_NICHT_LESBAR: &str =
+    "Das Gesuch ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 pub const LFG_ERR_JOIN_LANE_TOT: &str =
     "Die Lane gibt's nicht mehr — das Gesuch wird gerade geschlossen.";
 pub const LFG_ERR_JOIN_LANE_VOLL: &str = "Die Lane ist gerade voll.";
@@ -726,7 +728,7 @@ impl LfgPanelInterface {
     pub async fn apply_panel(&self, confirm: bool) -> Result<LfgPanelApplyOutput, String> {
         let attachments = lfg_panel_attachments();
         let body = lfg_panel_body_for_attachments(&attachments);
-        let stored_message_id = self.panel_message_id().await;
+        let stored_message_id = self.panel_message_id().await?;
         let stored_payload_format = self.panel_payload_format().await;
         if !self.cutover_active {
             let mut output = LfgPanelApplyOutput {
@@ -837,14 +839,14 @@ impl LfgPanelInterface {
                 .await
             {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
+                    self.store_panel_metadata(message_id).await?;
                     output.dry_run = false;
                     output.action = "edited".to_string();
                     output.message_id = Some(message_id);
                     return Ok(output);
                 }
                 Err(err) if is_not_found_error(&err) => {
-                    self.delete_panel_message_id().await;
+                    self.delete_panel_message_id().await?;
                     ignored_history_message_id = Some(message_id);
                     output.warnings.push(format!(
                         "LFG-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
@@ -872,7 +874,7 @@ impl LfgPanelInterface {
                         "LfgPanelInterface: adoptiertes Panel {message_id} konnte nicht editiert werden: {err}"
                     )
                 })?;
-            self.store_panel_metadata(message_id).await;
+            self.store_panel_metadata(message_id).await?;
             output.dry_run = false;
             output.action = "adopted_edit".to_string();
             output.message_id = Some(message_id);
@@ -880,7 +882,9 @@ impl LfgPanelInterface {
         }
 
         let message_id = self.port.post_rich(channel_id, body, &attachments).await?;
-        self.store_panel_metadata(message_id).await;
+        self.store_panel_metadata(message_id)
+            .await
+            .map_err(|err| format!("LFG-Panel: gepostet, aber {err}"))?;
         output.dry_run = false;
         output.action = "posted".to_string();
         output.message_id = Some(message_id);
@@ -908,12 +912,11 @@ impl LfgPanelInterface {
         ))
     }
 
-    async fn panel_message_id(&self) -> Option<u64> {
-        kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+    async fn panel_message_id(&self) -> Result<Option<u64>, String> {
+        let stored = kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
             .await
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map_err(|err| format!("LFG-Panel: gespeicherte Nachricht nicht lesbar: {err}"))?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
     async fn panel_payload_format(&self) -> Option<String> {
@@ -923,17 +926,15 @@ impl LfgPanelInterface {
             .flatten()
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
-        if let Err(err) = kv::set(
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
             LFG_PANEL_MESSAGE_KEY,
             &message_id.to_string(),
         )
         .await
-        {
-            tracing::warn!(%err, "LfgPanelInterface: Message-ID konnte nicht gespeichert werden");
-        }
+        .map_err(|err| format!("Message-ID {message_id} nicht gespeichert: {err}"))?;
         if let Err(err) = kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
@@ -944,12 +945,14 @@ impl LfgPanelInterface {
         {
             tracing::warn!(%err, "LfgPanelInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn delete_panel_message_id(&self) {
-        if let Err(err) = kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY).await {
-            tracing::warn!(%err, "LfgPanelInterface: stale Message-ID konnte nicht geloescht werden");
-        }
+    async fn delete_panel_message_id(&self) -> Result<(), String> {
+        kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("LFG-Panel: stale Message-ID nicht geloescht: {err}"))
     }
 }
 
@@ -1075,7 +1078,7 @@ fn find_existing_lfg_v2_panel(messages: &[LfgPanelMessage]) -> Option<u64> {
 }
 
 fn is_not_found_error(err: &str) -> bool {
-    err.contains("HTTP 404") || err.contains("404")
+    err.contains("HTTP 404:") || err.contains("Unknown Channel")
 }
 
 fn lfg_mode_selection_components() -> Value {
@@ -2022,24 +2025,24 @@ impl LfgPanelInterface {
         }
     }
 
-    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> LfgDraft {
+    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> Option<LfgDraft> {
         let key = user_id.to_string();
         let raw = match kv::get(&self.pool, LFG_USER_PREF_KV_NS, &key).await {
             Ok(Some(raw)) => raw,
-            Ok(None) => return LfgDraft::new(mode, None),
+            Ok(None) => return Some(LfgDraft::new(mode, None)),
             Err(err) => {
                 tracing::warn!(%err, user_id, "LFG-Preset konnte nicht geladen werden");
-                return LfgDraft::new(mode, None);
+                return None;
             }
         };
         match serde_json::from_str::<LfgUserPreset>(&raw)
             .ok()
             .and_then(|preset| preset.into_draft(mode))
         {
-            Some(draft) => draft,
+            Some(draft) => Some(draft),
             None => {
                 tracing::warn!(user_id, "LFG-Preset konnte nicht geparst werden");
-                LfgDraft::new(mode, None)
+                Some(LfgDraft::new(mode, None))
             }
         }
     }
@@ -2066,7 +2069,14 @@ impl LfgPanelInterface {
     }
 
     async fn handle_mode(&self, interaction: BridgeInteraction, mode: LfgMode) -> BridgeReply {
-        let draft = self.load_user_preset_draft(interaction.user_id, mode).await;
+        let guild_id = if interaction.guild_id == 0 {
+            LFG_GUILD_ID
+        } else {
+            interaction.guild_id
+        };
+        let Some(draft) = self.load_user_preset_draft(interaction.user_id, mode).await else {
+            return BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
+        };
         self.pending_drafts
             .lock()
             .await
@@ -2753,8 +2763,13 @@ impl LfgPanelInterface {
     }
 
     async fn handle_open_lane(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" || post.owner_id != interaction.user_id {
             return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
@@ -2836,8 +2851,13 @@ impl LfgPanelInterface {
     }
 
     async fn handle_join(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
@@ -2859,7 +2879,9 @@ impl LfgPanelInterface {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_SCHON_DRIN);
         };
         let Some(occupancy) = self.port.lane_occupancy(post.guild_id, lane_id).await else {
-            let _ = self.close_post(post.id, "closed").await;
+            if let Err(err) = self.close_post(post.id, "closed").await {
+                tracing::warn!(%err, post_id = post.id, "LFG-Post zu toter Lane nicht geschlossen");
+            }
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
         };
         let capacity = rendered_capacity(post.mode, post.requested_slots, Some(occupancy));
@@ -2953,12 +2975,26 @@ impl LfgPanelInterface {
                 message_id
             }
         };
-        self.port
-            .edit_forum_starter_message(thread_id, starter_message_id, body)
-            .await?;
-        self.port
-            .edit_forum_post_tags(thread_id, post.forum_tag_ids(post.lane_id.is_some()))
-            .await?;
+        let tags = post.forum_tag_ids(post.lane_id.is_some());
+        if post.last_render_hash.is_some() {
+            self.set_render_hash(post.id, None)
+                .await
+                .map_err(LfgEditError::Other)?;
+        }
+        if let Err(err) = self
+            .edit_lfg_starter_and_tags(thread_id, starter_message_id, body, tags)
+            .await
+        {
+            if matches!(err, LfgEditError::NotFound(_)) {
+                if let Err(err) = self
+                    .set_render_hash(post.id, post.last_render_hash.as_deref())
+                    .await
+                {
+                    tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht wiederhergestellt");
+                }
+            }
+            return Err(err);
+        }
         sqlx::query(
             "UPDATE voice.lfg_posts
                 SET last_render_hash = $2,
@@ -2972,6 +3008,29 @@ impl LfgPanelInterface {
         .await
         .map_err(|err| LfgEditError::Other(err.to_string()))?;
         Ok(true)
+    }
+
+    async fn edit_lfg_starter_and_tags(
+        &self,
+        thread_id: u64,
+        starter_message_id: u64,
+        body: String,
+        tags: Vec<u64>,
+    ) -> Result<(), LfgEditError> {
+        self.port
+            .edit_forum_starter_message(thread_id, starter_message_id, body)
+            .await?;
+        self.port.edit_forum_post_tags(thread_id, tags).await
+    }
+
+    async fn set_render_hash(&self, post_id: i64, hash: Option<&str>) -> Result<(), String> {
+        sqlx::query("UPDATE voice.lfg_posts SET last_render_hash = $2 WHERE id = $1")
+            .bind(post_id)
+            .bind(hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     pub async fn render_update_once(&self, post_id: i64) -> Result<bool, String> {
@@ -5218,6 +5277,58 @@ mod tests {
             .await
             .expect("second render"));
         assert_eq!(port.starter_edits.lock().expect("starter edits").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lfg_render_edits_again_after_the_hash_write_failed() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockLfgPanelPort::default());
+        let show_members = |member_count| {
+            port.occupancy.lock().expect("occupancy").insert(
+                6667,
+                LfgLaneOccupancy {
+                    member_count,
+                    user_limit: 4,
+                },
+            );
+        };
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+        let post_id = insert_open_lfg_post(
+            &pool,
+            42,
+            Some(6667),
+            9918,
+            Some(9919),
+            "now() + INTERVAL '24 hours'",
+        )
+        .await;
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION voice.refuse_hash() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+             CREATE TRIGGER refuse_hash BEFORE UPDATE ON voice.lfg_posts FOR EACH ROW
+             WHEN (NEW.last_render_hash IS NOT NULL) EXECUTE FUNCTION voice.refuse_hash();",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        show_members(3);
+        assert!(interface.render_update_once(post_id).await.is_err());
+        sqlx::query("DROP TRIGGER refuse_hash ON voice.lfg_posts")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+        let edits = port.starter_edits.lock().expect("starter edits");
+        assert_eq!(edits.len(), 3);
+        assert_eq!(edits[2].2, edits[0].2);
+        assert_ne!(edits[1].2, edits[0].2);
     }
 
     #[tokio::test]

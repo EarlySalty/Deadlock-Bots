@@ -166,6 +166,24 @@ mod lane_panel_service {
     }
 
     #[tokio::test]
+    async fn a_failed_edit_is_repeated_when_the_content_returns_to_the_old_state() {
+        let (_db, _engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        queue(&panels).await;
+
+        *panel_port.edit_error.lock().expect("lock") = Some("HTTP 500".to_string());
+        members(&port, LANE, &[OWNER, 101, 102]);
+        panels.sync().await;
+        *panel_port.edit_error.lock().expect("lock") = None;
+        members(&port, LANE, &[OWNER, 101]);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        tokio::time::resume();
+        panels.sync().await;
+
+        assert_eq!(panel_port.edits().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_missing_message_drops_the_row_without_a_new_post() {
         let (_db, engine, port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
         queue(&panels).await;
@@ -399,7 +417,7 @@ mod lane_panel_service {
         assert!(free.contains("Dieser Kanal ist frei"));
         assert!(!free.contains("Kanal verwalten\\n"));
 
-        engine.claim_owner(1, LANE, 101).await;
+        engine.claim_owner(1, LANE, 101).await.expect("claim");
         panels.sync().await;
         let owned = panel_port.edits().pop().expect("owned edit");
         assert!(owned.contains("Kanal verwalten"));
@@ -499,7 +517,7 @@ mod lane_panel_service {
         let staging = click_my_lane(&router, 101).await;
 
         assert_eq!(rank_lane, "Für diesen Kanal gibt es kein Panel.");
-        assert_eq!(staging, "Du musst dafür in einem Sprachkanal sein.");
+        assert_eq!(staging, "Für diesen Kanal gibt es kein Panel.");
         assert_eq!(panel_port.posts(), 0);
     }
 

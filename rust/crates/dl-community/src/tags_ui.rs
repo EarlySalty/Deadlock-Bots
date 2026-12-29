@@ -18,9 +18,13 @@ use dl_discord::{
 };
 use serde_json::{json, Value};
 
-use crate::tags::TagService;
+use crate::tags::{validate_mod_tag, TagService};
 
 const UNSET: &str = "__unset__";
+const TAG_SAVE_FAILED: &str =
+    "Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
+const TAGS_UNREADABLE: &str =
+    "Deine Tags sind gerade nicht lesbar. Versuch es bitte gleich nochmal.";
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -163,6 +167,9 @@ fn render(tags: &HashMap<String, String>, status: Option<&str>, update: bool) ->
 impl InteractionHandler for TagsHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         let uid = interaction.user_id;
+        if !self.service.is_loaded().await {
+            return BridgeReply::ephemeral_text(TAGS_UNREADABLE);
+        }
         match self.action {
             Action::Open => {
                 let tags = self.service.get_user_tags(uid).await;
@@ -179,19 +186,33 @@ impl InteractionHandler for TagsHandler {
                     .first()
                     .map(String::as_str)
                     .unwrap_or(UNSET);
-                if selected == UNSET {
-                    let _ = self.service.clear_user_tag(uid, key).await;
+                let saved = if selected == UNSET {
+                    self.service.clear_user_tag(uid, key).await
                 } else {
-                    let _ = self.service.set_user_tag(uid, key, selected).await;
-                }
+                    self.service.set_user_tag(uid, key, selected).await
+                };
+                let note = match saved {
+                    Ok(()) => "Auswahl gespeichert.",
+                    Err(err) => {
+                        tracing::warn!(%err, user_id = uid, "Tags: Auswahl nicht gespeichert");
+                        TAG_SAVE_FAILED
+                    }
+                };
                 let tags = self.service.get_user_tags(uid).await;
-                render(&tags, Some("Auswahl gespeichert."), true)
+                render(&tags, Some(note), true)
             }
             Action::Reset => {
-                let _ = self.service.clear_user_tag(uid, "age").await;
-                let _ = self.service.clear_user_tag(uid, "tone").await;
+                let age = self.service.clear_user_tag(uid, "age").await;
+                let tone = self.service.clear_user_tag(uid, "tone").await;
+                let note = match age.and(tone) {
+                    Ok(()) => "Deine Tags wurden zurückgesetzt.",
+                    Err(err) => {
+                        tracing::warn!(%err, user_id = uid, "Tags: Zurücksetzen nicht gespeichert");
+                        TAG_SAVE_FAILED
+                    }
+                };
                 let tags = self.service.get_user_tags(uid).await;
-                render(&tags, Some("Deine Tags wurden zurückgesetzt."), true)
+                render(&tags, Some(note), true)
             }
         }
     }
@@ -217,6 +238,13 @@ fn command_spec() -> CommandSpec {
 
 /// MANAGE_MESSAGES (0x2000) als Discord-Permission-Bitstring.
 const MANAGE_MESSAGES: &str = "8192";
+
+fn mod_tags_unreadable(err: &str, target: u64) -> BridgeReply {
+    tracing::warn!(%err, user_id = target, "Mod-Tags nicht lesbar");
+    BridgeReply::ephemeral_text(format!(
+        "Die Mod-Tags von <@{target}> sind gerade nicht lesbar. Versuch es bitte gleich nochmal."
+    ))
+}
 
 #[derive(Clone, Copy)]
 enum ModAction {
@@ -285,7 +313,13 @@ impl InteractionHandler for ModTagHandler {
                     Ok(()) => BridgeReply::ephemeral_text(format!(
                         "Mod-Tag `{tag}` wurde für <@{target}> gesetzt."
                     )),
-                    Err(_) => BridgeReply::ephemeral_text(format!("Unbekanntes Mod-Tag `{tag}`.")),
+                    Err(_) if validate_mod_tag(tag).is_err() => {
+                        BridgeReply::ephemeral_text(format!("Unbekanntes Mod-Tag `{tag}`."))
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, user_id = target, "Mod-Tag nicht gespeichert");
+                        BridgeReply::ephemeral_text(TAG_SAVE_FAILED)
+                    }
                 }
             }
             ModAction::Remove => {
@@ -294,21 +328,36 @@ impl InteractionHandler for ModTagHandler {
                     .get("tag")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if !self.service.has_active_mod_tag(target, tag).await {
+                let rows = match self.service.active_mod_tags(target).await {
+                    Ok(rows) => rows,
+                    Err(err) => return mod_tags_unreadable(&err, target),
+                };
+                let active = validate_mod_tag(tag)
+                    .is_ok_and(|known| rows.iter().any(|row| row.tag == known));
+                if !active {
                     return BridgeReply::ephemeral_text(format!(
                         "<@{target}> hat kein aktives Mod-Tag `{tag}`."
                     ));
                 }
-                let _ = self
+                match self
                     .service
                     .remove_mod_tag(target, tag, interaction.user_id)
-                    .await;
-                BridgeReply::ephemeral_text(format!(
-                    "Mod-Tag `{tag}` wurde von <@{target}> entfernt."
-                ))
+                    .await
+                {
+                    Ok(()) => BridgeReply::ephemeral_text(format!(
+                        "Mod-Tag `{tag}` wurde von <@{target}> entfernt."
+                    )),
+                    Err(err) => {
+                        tracing::warn!(%err, user_id = target, "Mod-Tag nicht entfernt");
+                        BridgeReply::ephemeral_text(TAG_SAVE_FAILED)
+                    }
+                }
             }
             ModAction::List => {
-                let rows = self.service.active_mod_tags(target).await;
+                let rows = match self.service.active_mod_tags(target).await {
+                    Ok(rows) => rows,
+                    Err(err) => return mod_tags_unreadable(&err, target),
+                };
                 let title = format!("Mod-Tags für {target}");
                 if rows.is_empty() {
                     let embed = json!({

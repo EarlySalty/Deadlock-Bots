@@ -1273,13 +1273,14 @@ impl ServerSyncService {
         let Some(open_panel) = open_panel else {
             return Ok(());
         };
-        let leftovers = stored_message_ids
-            .get(&manage)
-            .into_iter()
-            .flatten()
-            .filter(|message_id| **message_id != open_panel)
-            .map(u64::to_string)
-            .collect::<Vec<_>>();
+        let mut leftovers = Vec::new();
+        for message_id in stored_message_ids.get(&manage).into_iter().flatten() {
+            if *message_id != open_panel
+                && !self.voice_ux_message_is_gone(manage, *message_id).await
+            {
+                leftovers.push(message_id.to_string());
+            }
+        }
         if !leftovers.is_empty() {
             warnings.push(format!(
                 "Voice-UX: in <#{manage}> sind noch frühere Voice-UX-Nachrichten gespeichert ({}), die niemand mehr pflegt. Der Bot löscht sie nicht, bitte von Hand entfernen.",
@@ -1287,6 +1288,16 @@ impl ServerSyncService {
             ));
         }
         Ok(())
+    }
+
+    async fn voice_ux_message_is_gone(&self, channel_id: u64, message_id: u64) -> bool {
+        match self.voice_ux_message_exists(channel_id, message_id).await {
+            Ok(exists) => !exists,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, "Voice-UX: frühere Nachricht nicht prüfbar");
+                false
+            }
+        }
     }
 
     pub async fn set_lfg_panel_interface(
@@ -1647,10 +1658,14 @@ impl ServerSyncService {
         discord_regelwerk_json_response(response, "GET")
     }
 
-    async fn voice_ux_forum_post_exists(&self, thread_id: u64) -> ServerSyncResult<bool> {
+    async fn voice_ux_message_exists(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+    ) -> ServerSyncResult<bool> {
         let response = self
             .discord_get_response(
-                self.discord_api_url(&format!("/channels/{thread_id}/messages/{thread_id}")),
+                self.discord_api_url(&format!("/channels/{channel_id}/messages/{message_id}")),
             )
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -4463,12 +4478,13 @@ impl ServerSyncOps for ServerSyncService {
                 "fixed_lfg_panel".to_string(),
             ),
         ];
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::router::ROUTER_PANEL_KV_NS,
             dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("tempvoice_router.components_v2_message_id", &raw)
@@ -4480,12 +4496,13 @@ impl ServerSyncOps for ServerSyncService {
                 ));
             }
         }
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::lfg_panel::LFG_PANEL_KV_NS,
             dl_voice::lfg_panel::LFG_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("lfg_panel.components_v2_message_id", &raw)
@@ -4822,7 +4839,7 @@ impl ServerSyncOps for ServerSyncService {
         output.warnings.extend(legacy_warnings);
 
         let thread_exists = match output.forum_post.stored_thread_id {
-            Some(thread_id) => self.voice_ux_forum_post_exists(thread_id).await?,
+            Some(thread_id) => self.voice_ux_message_exists(thread_id, thread_id).await?,
             None => false,
         };
         let forum_noop_proven = thread_exists
@@ -12438,21 +12455,36 @@ thanks = "Danke fürs Mittragen"
                 .await
                 .expect("set kv");
         }
+        let prefix =
+            voice_ux_publish::voice_ux_message_id_prefix(voice_ux_publish::VOICE_UX_CHANNEL_ID);
+        for (index, message_id) in [(0, "9301"), (1, "9302")] {
+            dl_central_db::kv::set(
+                db.pool(),
+                "serversync",
+                &format!("{prefix}{index}"),
+                message_id,
+            )
+            .await
+            .expect("set kv");
+        }
         let fake = spawn_fake_discord(
             42,
-            vec![fake_discord_message(
-                open_panel_id,
-                42,
-                0,
-                vec![json!({
-                    "type": 1,
-                    "components": [{
-                        "type": 2,
-                        "custom_id": "router_spawn_casual",
-                    }],
-                })],
-                Vec::new(),
-            )],
+            vec![
+                fake_discord_message(
+                    open_panel_id,
+                    42,
+                    0,
+                    vec![json!({
+                        "type": 1,
+                        "components": [{
+                            "type": 2,
+                            "custom_id": "router_spawn_casual",
+                        }],
+                    })],
+                    Vec::new(),
+                ),
+                fake_discord_message(9301, 42, 0, Vec::new(), Vec::new()),
+            ],
             (9201_u64..=9209).map(FakePostResponse::Ok).collect(),
         )
         .await;
@@ -12494,6 +12526,14 @@ thanks = "Danke fürs Mittragen"
             .warnings
             .iter()
             .any(|warning| warning.contains(&manage_mention)));
+        assert!(output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("9301")));
+        assert!(!output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("9302")));
         assert!(!fake
             .state
             .post_calls

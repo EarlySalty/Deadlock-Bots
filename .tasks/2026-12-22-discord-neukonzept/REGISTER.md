@@ -75,3 +75,18 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 - Merged origin/main (docs sync, migration `20261229120000`, already applied live).
 - Checks on the merged state: `test-db-run` for dl-voice, dl-bot, dl-central-db 1230 passed, 0 failed, 47 ignored; clippy with the four older exceptions exit 0; `git diff --check` and rustfmt on the changed files clean.
 - Steam rank fix (`account-link/rank-endpoint`): gate ALLOW in round 2, live as Steam release `7b4cc94` since 04:31, branch removed.
+
+## Split after gate round 4 (2026-12-29)
+
+Round 4 (manager round 1 of 1): BLOCK, 8 distinct findings, all medium (critic-miss 2, instance 6). The Gate-Manager ordered a split:
+
+| Package | Branch | Content | Merge |
+|---|---|---|---|
+| A | `discord-neukonzept/onboarding-split` | onboarding, server guide, FAQ F15 | after ALLOW, held until the owner has answered the preview, because the FAQ click answer ships with the binary |
+| B | `discord-neukonzept/voice-panel-split` | voice panel behind the switch, failed reads fixed as a class | after ALLOW, switch stays off |
+
+`discord-neukonzept/umbau` stays only as the source until both are proven complete.
+
+Lint call used for all packages (in `rust/`, with `PATH=$HOME/.cargo/bin:$PATH SQLX_OFFLINE=true CARGO_REMOTE_JOBSERVER=0`):
+`cargo-slot clippy --keep-going -p dl-voice -p dl-bot -p dl-central-db --all-targets --no-deps -- -D warnings -A clippy::double_must_use -A clippy::items_after_test_module -A clippy::result_large_err -A clippy::needless_range_loop`
+Test runner: `/home/nathanael/Documents/claude-config/tools/test-db/test-db-run`.

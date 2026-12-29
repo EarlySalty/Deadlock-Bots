@@ -44,6 +44,7 @@ pub struct McpState {
     public_token: Option<String>,
     public_policy: StartOptions,
     public_tempvoice: Option<Arc<dl_voice::tempvoice::TempVoiceEngine>>,
+    voice_lane_panel_enabled: bool,
     default_guild: Option<String>,
     export_dir: PathBuf,
     public_source: Option<(Arc<dl_discord::DiscordAdapter>, sqlx::PgPool, u64)>,
@@ -72,6 +73,7 @@ impl McpState {
             public_token: None,
             public_policy: config.clone(),
             public_tempvoice: None,
+            voice_lane_panel_enabled: false,
             default_guild: config.mcp_guild_id.map(|id| id.to_string()),
             export_dir: config
                 .mcp_export_dir
@@ -100,6 +102,7 @@ impl McpState {
         mut self,
         token: Option<String>,
         engine: Arc<dl_voice::tempvoice::TempVoiceEngine>,
+        voice_lane_panel_enabled: bool,
     ) -> Result<Self> {
         if let Some(token) = token {
             if token.trim().is_empty() || constant_time_eq(&token, &self.auth_token) {
@@ -108,6 +111,7 @@ impl McpState {
             self.public_token = Some(token);
         }
         self.public_tempvoice = Some(engine);
+        self.voice_lane_panel_enabled = voice_lane_panel_enabled;
         Ok(self)
     }
 }
