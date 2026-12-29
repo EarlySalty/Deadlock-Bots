@@ -386,7 +386,6 @@ section!(AiOptions {
     transparency_error_repeat_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_REPEAT_SECONDS",
     transparency_error_followup_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_FOLLOWUP_SECONDS",
     brain_bin: PathBuf => "BRAIN_BIN",
-    brain_retrieval_url: String => "DL_BRAIN_RETRIEVAL_URL",
     brain_command_enabled: bool => "BRAIN_CMD_ENABLED",
     brain_open_test_mode: bool => "BRAIN_OPEN_TEST_MODE",
     brain_channels: Vec<u64> => "BRAIN_CHANNEL_ALLOWLIST",
@@ -1208,7 +1207,7 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
         assert_eq!(
             super::AiOptions::default().brain_discord_build_publish_enabled,
@@ -1223,7 +1222,6 @@ mod discord_brain_secret_tests {
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
             "runtime.ai.brain_discord_build_publish_enabled",
-            "runtime.ai.brain_retrieval_url",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
         ] {
