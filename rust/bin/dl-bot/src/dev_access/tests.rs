@@ -1194,7 +1194,8 @@ async fn an_unknown_dm_outcome_is_not_reported_as_unsent() {
     assert!(reply.contains("ist unklar"));
     assert!(!reply.contains("ging nicht raus"));
     assert!(!reply.contains(SECRET_URL));
-    assert_eq!(h.store.status(id), "partial");
+    assert_eq!(h.store.status(id), "done");
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
 }
 
 #[tokio::test]
