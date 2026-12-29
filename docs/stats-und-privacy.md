@@ -52,4 +52,4 @@ Außerdem speichert der Bot deine Nachrichten auf dem Server dauerhaft: Text, Be
 - Voice- und Steam-Systeme respektieren das Privacy-Opt-out beim Schreiben (`dl-voice/src/tracker.rs`, Steam-Leave-Cleanup)
 - Nachrichtenarchiv: `dl-activity/src/message_archive` (Opt-out-Prüfung `store.rs:179`, `:331`, `:479`). Aktiv nur mit Schlüssel `MESSAGE_ARCHIVE_KEY_V<n>` (`rust/bin/dl-bot/src/main.rs:58-83`), Default nicht gesetzt, Live-Stand 2026-12-11 aktiv (`.tasks/2026-12-10-discord-message-history/PROOF.md:8`)
 - Export als ZIP in Teilen: `dl-community/src/privacy_ui.rs:151-227`, Archiv in Export und Löschung: `privacy.rs:4371` und `:353`
-- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1582-1606`
+- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1441-1464`

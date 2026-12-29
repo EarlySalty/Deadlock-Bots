@@ -24,6 +24,7 @@ pub const SUPPORTER_DEFAULT_MAX_REVOKES: u64 = 10;
 pub const SUPPORTER_DEFAULT_SYNC_INTERVAL_SECONDS: u64 = 300;
 pub const SUPPORTER_DEFAULT_FUNDING_GOAL_CENTS: i64 = 25_000;
 pub const SUPPORTER_DEFAULT_TIERS_EUR: &[u64] = &[5, 10, 20, 50];
+pub const STEAM_INVITE_TASK_WAIT_SECS: u64 = 90;
 pub const STEAM_BOT_STRIPE_TIMEOUT_MS: u64 = 10_000;
 pub const SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TIMEOUT_MS);
@@ -129,6 +130,8 @@ pub mod supporter_wire {
     pub const TIER_FIELD: &str = "tier";
     pub const URL_FIELD: &str = "url";
     pub const ERROR_FIELD: &str = "error";
+    pub const STATUS_FIELD: &str = "status";
+    pub const STATUS_INCOMPLETE: &str = "incomplete";
     pub const FUNDING_CENTS_FIELD: &str = "monthly_cents_active";
     pub const NO_SUBSCRIPTION: &str = "no_subscription";
     pub const ALREADY_SUBSCRIBED: &str = "already_subscribed";
@@ -249,7 +252,6 @@ section!(BridgeOptions {
     matcher_fuzzy_floor: f64 => "STREAMER_LINK_FUZZY_FLOOR",
     matcher_max_ai_per_scan: u64 => "STREAMER_LINK_MAX_AI_PER_SCAN",
     matcher_scan_interval_hours: u64 => "STREAMER_LINK_SCAN_INTERVAL_HOURS",
-    matcher_state_path: PathBuf => "STREAMER_LINK_STATE_PATH",
     matcher_ai_provider: String => "STREAMER_LINK_AI_PROVIDER",
 });
 
@@ -384,10 +386,7 @@ section!(AiOptions {
     transparency_include_moderation: bool => "DL_AI_TRANSPARENCY_INCLUDE_MODERATION",
     transparency_error_repeat_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_REPEAT_SECONDS",
     transparency_error_followup_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_FOLLOWUP_SECONDS",
-    brain_bin: PathBuf => "BRAIN_BIN",
-    brain_retrieval_url: String => "DL_BRAIN_RETRIEVAL_URL",
     brain_command_enabled: bool => "BRAIN_CMD_ENABLED",
-    brain_open_test_mode: bool => "BRAIN_OPEN_TEST_MODE",
     brain_channels: Vec<u64> => "BRAIN_CHANNEL_ALLOWLIST",
     brain_daily_user_limit: usize => "BRAIN_DAILY_USER_LIMIT",
     brain_daily_role_limits: Vec<String> => "BRAIN_DAILY_ROLE_LIMITS",
@@ -401,7 +400,6 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
-    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
@@ -438,6 +436,43 @@ section!(ClipStudioOptions {
     post_max_age_seconds: u64 => "CLIP_STUDIO_POST_MAX_AGE_SECONDS",
 });
 
+#[derive(Clone, Copy)]
+pub(crate) enum PathKind {
+    File,
+    Directory,
+}
+
+impl PathKind {
+    pub(crate) fn accepts(self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        !text.trim().is_empty()
+            && !text.chars().any(char::is_control)
+            && !(matches!(self, Self::File) && text.ends_with('/'))
+    }
+}
+
+macro_rules! path_settings {
+    ($config:ident, $($borrow:tt)+) => {
+        [
+            ($($borrow)+ $config.start.pid_file, PathKind::File),
+            ($($borrow)+ $config.start.mcp_export_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.data_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_base, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_out, PathKind::File),
+            ($($borrow)+ $config.dashboard.repostats_bin, PathKind::File),
+            ($($borrow)+ $config.dashboard.insights_archive_dir, PathKind::Directory),
+            ($($borrow)+ $config.web.static_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_state_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_rclone_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.storage_root, PathKind::Directory),
+            ($($borrow)+ $config.clip_studio.clamd_socket, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ytdlp_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffprobe_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffmpeg_path, PathKind::File),
+        ]
+    };
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -465,30 +500,12 @@ impl RuntimeConfig {
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
-        for path in [
-            &mut self.start.pid_file,
-            &mut self.start.mcp_export_dir,
-            &mut self.bridges.matcher_state_path,
-            &mut self.dashboard.data_dir,
-            &mut self.dashboard.repostats_base,
-            &mut self.dashboard.repostats_out,
-            &mut self.dashboard.repostats_bin,
-            &mut self.dashboard.insights_archive_dir,
-            &mut self.web.static_dir,
-            &mut self.community.recording_state_dir,
-            &mut self.community.recording_rclone_path,
-            &mut self.ai.brain_bin,
-            &mut self.clip_studio.storage_root,
-            &mut self.clip_studio.clamd_socket,
-            &mut self.clip_studio.ytdlp_path,
-            &mut self.clip_studio.ffprobe_path,
-            &mut self.clip_studio.ffmpeg_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.is_relative() {
-                *path = base.join(&*path);
+        let config = self;
+        for (path, _) in path_settings!(config, &mut) {
+            if let Some(path) = path {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
             }
         }
     }
@@ -872,22 +889,12 @@ impl RuntimeConfig {
                 return Err(invalid());
             }
         }
-        for path in [
-            &self.start.pid_file,
-            &self.start.mcp_export_dir,
-            &self.bridges.matcher_state_path,
-            &self.dashboard.data_dir,
-            &self.dashboard.insights_archive_dir,
-            &self.web.static_dir,
-            &self.community.recording_state_dir,
-            &self.community.recording_rclone_path,
-            &self.ai.brain_bin,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.as_os_str().is_empty() || path.to_string_lossy().chars().any(char::is_control) {
-                return Err(invalid());
+        let config = self;
+        for (path, kind) in path_settings!(config, &) {
+            if path.as_deref().is_some_and(|path| !kind.accepts(path)) {
+                return Err(BotConfigError::Validation(
+                    "Pfad in runtime ist leer, enthält Steuerzeichen oder zeigt auf einen Ordner statt auf eine Datei",
+                ));
             }
         }
         for (address, local) in [
@@ -1207,22 +1214,12 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
-        assert_eq!(
-            super::AiOptions::default().brain_discord_build_publish_enabled,
-            None
-        );
-        assert_eq!(
-            config.runtime.ai.brain_discord_build_publish_enabled,
-            Some(true)
-        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
-            "runtime.ai.brain_discord_build_publish_enabled",
-            "runtime.ai.brain_retrieval_url",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
         ] {

@@ -213,6 +213,17 @@ fn header(access: &Access, active: Nav, here: &str) -> Markup {
     }
 }
 
+fn legal_footer() -> Markup {
+    html! {
+        footer class="ccs-foot" {
+            nav class="ccs-foot-inner" aria-label="Rechtliches" {
+                a href=(route_probe::IMPRINT) { "Impressum" }
+                a href=(route_probe::PRIVACY) { "Datenschutz" }
+            }
+        }
+    }
+}
+
 pub fn layout(
     studio: &Studio,
     access: &Access,
@@ -242,6 +253,7 @@ pub fn layout(
                 a class="ccs-skip" href="#inhalt" { "Zum Inhalt springen" }
                 (header(access, active, here))
                 main id="inhalt" class=(if wide { "ccs-main ccs-main-studio" } else { "ccs-main" }) tabindex="-1" { (body) }
+                (legal_footer())
                 div id="ccs-toast" class="ccs-toast" role="status" aria-live="polite" {}
             }
         }

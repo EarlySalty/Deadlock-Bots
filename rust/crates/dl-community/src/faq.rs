@@ -856,12 +856,7 @@ impl FaqChat {
                 )
             }),
         };
-        let reply = dl_brain::answered_by(
-            deadline,
-            self.brain.converse(&request),
-            Err(dl_brain::BrainError::OutcomeUnknown),
-        )
-        .await;
+        let reply = dl_brain::answered_by(deadline, self.brain.converse(&request)).await;
         let notice = |kind| self.brain.notice(kind, channel_id).to_owned();
         let (text, decision) = match reply {
             Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
@@ -877,10 +872,6 @@ impl FaqChat {
             Some(Err(dl_brain::BrainError::Withheld)) => {
                 (dl_brain::BRAIN_OPTED_OUT_TEXT.to_owned(), "opted_out")
             }
-            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
-                notice(dl_brain::BrainNotice::OutcomeUnknown),
-                "outcome_unknown",
-            ),
             Some(Err(_)) => (notice(dl_brain::BrainNotice::Unavailable), "unavailable"),
             None => (notice(dl_brain::BrainNotice::Timeout), "timeout"),
         };
@@ -2402,6 +2393,7 @@ mod tests {
         faq
     }
 
+    #[cfg(feature = "testing")]
     async fn evidence_server(
         status: u16,
         body: &'static str,
@@ -4076,14 +4068,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_faq_answer_never_invites_a_blind_repeat() {
+    async fn a_lost_faq_answer_gives_the_general_notice() {
         for (message_id, scripted, expected) in [
-            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (Some(77), None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (
                 Some(77),
                 Some(dl_brain::BrainError::OutcomeUnknown),
-                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
             ),
         ] {
             let hanging = scripted.is_none();

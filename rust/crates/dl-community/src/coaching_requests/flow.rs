@@ -473,6 +473,14 @@ impl CoachingRequests {
             let outcome = self.send_coach_duty_dm(recipient.discord_id, body).await;
             let cleanup = match outcome {
                 Ok(DmOutcome::Sent) => Ok(()),
+                Ok(DmOutcome::Uncertain) => {
+                    tracing::warn!(
+                        request_id,
+                        coach_id = recipient.discord_id,
+                        "Coaching-Vorschlag: Zustellung unklar, wird nicht wiederholt"
+                    );
+                    Ok(())
+                }
                 Ok(DmOutcome::Closed) => {
                     suggestion_log::mark_mention(
                         &self.pool,

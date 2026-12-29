@@ -35,27 +35,70 @@ impl DmIntent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmStage {
+    OpenChannel,
+    SendMessage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmFailureKind {
+    NotSent,
+    Unclear,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DmError {
     #[error("Nutzer hat Bot-DMs abbestellt")]
     OptedOut,
     #[error("DM-Opt-out-Pruefung nicht verfuegbar: {0}")]
     GateUnavailable(String),
-    #[error(transparent)]
-    Discord(Box<serenity::Error>),
-}
-
-impl From<serenity::Error> for DmError {
-    fn from(err: serenity::Error) -> Self {
-        DmError::Discord(Box::new(err))
-    }
+    #[error("{source}")]
+    Discord {
+        stage: DmStage,
+        #[source]
+        source: Box<serenity::Error>,
+    },
 }
 
 impl DmError {
+    pub fn open_channel(err: serenity::Error) -> Self {
+        Self::Discord {
+            stage: DmStage::OpenChannel,
+            source: Box::new(err),
+        }
+    }
+
+    pub fn send_message(err: serenity::Error) -> Self {
+        Self::Discord {
+            stage: DmStage::SendMessage,
+            source: Box::new(err),
+        }
+    }
+
     pub fn discord(&self) -> Option<&serenity::Error> {
         match self {
-            DmError::Discord(err) => Some(err.as_ref()),
+            DmError::Discord { source, .. } => Some(source.as_ref()),
             _ => None,
+        }
+    }
+
+    pub fn stage(&self) -> Option<DmStage> {
+        match self {
+            DmError::Discord { stage, .. } => Some(*stage),
+            _ => None,
+        }
+    }
+
+    pub fn failure_kind(&self) -> DmFailureKind {
+        match self.stage() {
+            Some(DmStage::SendMessage) => match self.discord() {
+                Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
+                    resp,
+                ))) if (400..500).contains(&resp.status_code.as_u16()) => DmFailureKind::NotSent,
+                _ => DmFailureKind::Unclear,
+            },
+            Some(DmStage::OpenChannel) | None => DmFailureKind::NotSent,
         }
     }
 }
@@ -174,7 +217,8 @@ pub(crate) async fn open_proactive_dm_under_lock(
     }
     Ok(serenity::all::UserId::new(user_id)
         .create_dm_channel(http)
-        .await?
+        .await
+        .map_err(DmError::open_channel)?
         .id)
 }
 
@@ -207,7 +251,10 @@ impl DiscordAdapter {
     ) -> Result<ChannelId, DmError> {
         check_dm_allowed(self.dm_gate.get(), user_id, intent).await?;
         let body = json!({ "recipient_id": user_id.to_string() });
-        let channel = self.rest(|http| http.create_private_channel(&body)).await?;
+        let channel = self
+            .rest(|http| http.create_private_channel(&body))
+            .await
+            .map_err(DmError::open_channel)?;
         Ok(channel.id)
     }
 
@@ -243,7 +290,7 @@ impl DiscordAdapter {
             .rest(|http| http.send_message(channel_id, Vec::new(), body))
             .await;
         release_claim(claim).await;
-        let message = sent?;
+        let message = sent.map_err(DmError::send_message)?;
         Ok(DmDelivery {
             channel_id: channel_id.get(),
             message_id: message.id.get(),
@@ -266,7 +313,7 @@ impl DiscordAdapter {
         if let Some(claim) = claim {
             release_claim(claim).await;
         }
-        let message = sent?;
+        let message = sent.map_err(DmError::send_message)?;
         Ok(DmDelivery {
             channel_id: channel_id.get(),
             message_id: message.id.get(),

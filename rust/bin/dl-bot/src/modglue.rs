@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use dl_community::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
-use dl_discord::dm_gate::{attach_optout_button, DmError, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmError, DmFailureKind, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
 use serde_json::{json, Map, Value};
 use serenity::all::{
@@ -20,8 +20,6 @@ use tokio::time::timeout;
 
 #[path = "brain_followup.rs"]
 mod brain_followup;
-
-pub(crate) mod build_receipt;
 
 const INVITE_CACHE_TTL_SECONDS: i64 = 3600;
 const INVITE_CACHE_MAX_ENTRIES: usize = 256;
@@ -44,29 +42,10 @@ fn env_duration_secs(var: &str, default_secs: u64) -> Duration {
 }
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
-const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
+const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Du kannst dir auch einen Build bauen und im Spiel veröffentlichen lassen.";
+#[cfg(test)]
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
-const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.";
-const BRAIN_PUBLISH_NOT_SENT: &str = "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.";
-const BRAIN_PUBLISH_NOT_SENT_EN: &str =
-    "No build was published because I could not send the request right now. Please try again later.";
-const BRAIN_PUBLISH_UNCONFIRMED_EN: &str = "The status of this build publication is unclear. Please do not start a new publication for the same build.";
-const BRAIN_PUBLISH_REJECTED: &str =
-    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.";
-const BRAIN_PUBLISH_REJECTED_EN: &str = "Brain rejected this build publication request.";
-const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN: &str =
-    "I cannot start a build publication in this channel.";
-const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN: &str =
-    "No build was published. To publish I need the item names as text, without an attachment.";
-const BRAIN_TOO_LONG_EN: &str =
-    "That is half a novel 😅. Please keep your request under {max} characters.";
-const BRAIN_DAILY_LIMIT_EN: &str =
-    "Your Brain questions for today are used up. You can continue tomorrow.";
-const BRAIN_OPTED_OUT_EN: &str = "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.";
-const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
-    "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
-const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str = "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -76,47 +55,6 @@ const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
 const BRAIN_EPHEMERAL_FLAG: u64 = 1 << 6;
 const BRAIN_V2_TEXT_LIMIT: usize = 4000;
-
-fn pending_publication(english: bool) -> (Option<dl_brain::BrainOutcome>, Option<bool>) {
-    let text = build_receipt::pending_text(english).to_owned();
-    (Some(dl_brain::BrainOutcome::Answer(text)), Some(english))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PublishEnd {
-    Attachment,
-    TooLong,
-    Channel,
-    Rejected,
-    NotSent,
-    Unconfirmed,
-    DailyLimit,
-    OptedOut,
-}
-
-fn publish_end_text(end: PublishEnd, english: bool) -> &'static str {
-    let (german, translated) = match end {
-        PublishEnd::Attachment => (
-            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED,
-            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN,
-        ),
-        PublishEnd::TooLong => (BRAIN_TOO_LONG, BRAIN_TOO_LONG_EN),
-        PublishEnd::Channel => (
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE,
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN,
-        ),
-        PublishEnd::Rejected => (BRAIN_PUBLISH_REJECTED, BRAIN_PUBLISH_REJECTED_EN),
-        PublishEnd::NotSent => (BRAIN_PUBLISH_NOT_SENT, BRAIN_PUBLISH_NOT_SENT_EN),
-        PublishEnd::Unconfirmed => (BRAIN_PUBLISH_UNCONFIRMED, BRAIN_PUBLISH_UNCONFIRMED_EN),
-        PublishEnd::DailyLimit => (BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT_EN),
-        PublishEnd::OptedOut => (BRAIN_OPTED_OUT, BRAIN_OPTED_OUT_EN),
-    };
-    if english {
-        translated
-    } else {
-        german
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct BrainEmojiIndex {
@@ -153,30 +91,6 @@ impl BrainEmojiIndex {
         }
         result
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildItem {
-    name: String,
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildSituation {
-    label: String,
-    items: Vec<BrainReviewBuildItem>,
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildReceipt {
-    task_id: i64,
-    hero_build_id: Option<i64>,
-    version: Option<i64>,
-    hero_name: String,
-    core: Vec<BrainReviewBuildItem>,
-    situations: Vec<BrainReviewBuildSituation>,
 }
 
 pub struct LfgFreetextGlue {
@@ -270,49 +184,6 @@ pub struct ModGlue {
     pub tags: Arc<dl_community::tags::TagService>,
 }
 
-#[cfg(test)]
-fn format_review_build_receipt(
-    receipt: &BrainReviewBuildReceipt,
-    emoji_index: &BrainEmojiIndex,
-) -> String {
-    let published = receipt
-        .hero_build_id
-        .map(|id| format!("✅ Im Spiel veröffentlicht · Build-ID `{id}`"))
-        .unwrap_or_else(|| format!("⏳ Veröffentlichung läuft · Task `{}`", receipt.task_id));
-    let core = receipt
-        .core
-        .iter()
-        .take(12)
-        .map(|item| emoji_index.decorate_name(&item.name))
-        .collect::<Vec<_>>()
-        .join(" → ");
-    let situations = receipt
-        .situations
-        .iter()
-        .take(4)
-        .map(|block| {
-            let items = block
-                .items
-                .iter()
-                .take(5)
-                .map(|item| emoji_index.decorate_name(&item.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("**{}:** {}", block.label, items)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let version = receipt
-        .version
-        .map(|version| format!(" · v{version}"))
-        .unwrap_or_default();
-    format!(
-        "🧪 **{} Review-Build**{version}\n{published}\n\n**Kern:** {core}\n{}",
-        emoji_index.decorate_name(&receipt.hero_name),
-        situations
-    )
-}
-
 const MAX_FOLLOWUP_DECISIONS: usize = 4096;
 
 pub struct BrainHandler {
@@ -326,8 +197,6 @@ pub struct BrainHandler {
     pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
     pub followup_classifier: Option<Arc<dyn dl_ai::TextGenerator>>,
-    pub build_publish_enabled: bool,
-    pub build_receipts: Option<sqlx::PgPool>,
     pub channel_allowlist: Option<HashSet<u64>>,
     pub all_guild_channels: bool,
     pub emoji_index: Arc<BrainEmojiIndex>,
@@ -661,14 +530,13 @@ fn brain_followup_acknowledgment(text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrainAsk {
     Addressed,
-    AddressedPublication,
     Implicit,
     Proactive,
 }
 
 impl BrainAsk {
     fn addressed(self) -> bool {
-        matches!(self, Self::Addressed | Self::AddressedPublication)
+        self == Self::Addressed
     }
 
     fn proactive(self) -> bool {
@@ -690,7 +558,7 @@ impl BrainAsk {
                 }
                 .asked_by(replies.author_is_admin(event), origin),
             ),
-            Self::AddressedPublication | Self::Proactive => None,
+            Self::Proactive => None,
         }
     }
 }
@@ -894,11 +762,24 @@ impl BrainDirectReplyPort for DiscordAdapter {
         {
             return None;
         }
-        let message = fetch_message(self, event.channel_id, message_id, Some(deadline)).await?;
+        let message = match fetch_message(self, event.channel_id, message_id, Some(deadline)).await
+        {
+            Ok(Some(message)) => message,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                return None;
+            }
+        };
         if message.author.id.get() == bot_id {
             return None;
         }
-        let later = fetch_messages(
+        let later = match fetch_messages(
             self,
             event.channel_id,
             GetMessages::new()
@@ -907,7 +788,18 @@ impl BrainDirectReplyPort for DiscordAdapter {
             Some(deadline),
         )
         .await
-        .unwrap_or_default();
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Folgeverlauf für referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                Vec::new()
+            }
+        };
         Some(referenced_run(&message, &later, event.message_id))
     }
 
@@ -985,15 +877,20 @@ impl BrainDirectReplyPort for DiscordAdapter {
                 .map_err(|err| err.to_string())
         } else {
             let emoji = ReactionType::Unicode(emoji.to_owned());
-            self.rest(|http| {
-                http.delete_reaction_me(
-                    ChannelId::new(event.channel_id),
-                    MessageId::new(event.message_id),
-                    &emoji,
-                )
-            })
-            .await
-            .map_err(|err| err.to_string())
+            match self
+                .rest(|http| {
+                    http.delete_reaction_me(
+                        ChannelId::new(event.channel_id),
+                        MessageId::new(event.message_id),
+                        &emoji,
+                    )
+                })
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_message_not_found(&err) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
         }
     }
 
@@ -1126,19 +1023,6 @@ fn direct_brain_question(event: &dl_discord::MessageEvent, bot_id: u64) -> Optio
     Some(question.trim().to_owned())
 }
 
-fn own_addressed_build_command(original: &str, bot_id: u64, question: &str) -> bool {
-    [format!("<@{bot_id}>"), format!("<@!{bot_id}>")]
-        .iter()
-        .any(|mention| {
-            original
-                .trim_start()
-                .strip_prefix(mention.as_str())
-                .map(str::trim)
-                == Some(question)
-        })
-        && dl_brain::is_explicit_build_publish_command(question)
-}
-
 fn event_images(event: &dl_discord::MessageEvent) -> dl_brain::AttachedImages {
     dl_brain::AttachedImages::new(event.channel_id, event.image_attachment_urls.clone())
 }
@@ -1244,23 +1128,34 @@ fn reply_question(own: &str, referenced: &str, max_len: usize) -> String {
     format!("{prefix}{}{suffix}", truncate_chars(referenced, budget))
 }
 
+fn is_user_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10013
+    )
+}
+
 async fn fetch_message(
     adapter: &DiscordAdapter,
     channel_id: u64,
     message_id: u64,
     deadline: Option<tokio::time::Instant>,
-) -> Option<Message> {
+) -> Result<Option<Message>, String> {
     let channel = ChannelId::new(channel_id);
     let message = MessageId::new(message_id);
-    match deadline {
-        Some(limit) => adapter
-            .rest_until(limit, |http| channel.message(http, message))
-            .await
-            .ok(),
-        None => adapter
-            .rest(|http| channel.message(http, message))
-            .await
-            .ok(),
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.message(http, message))
+                .await
+        }
+        None => adapter.rest(|http| channel.message(http, message)).await,
+    };
+    match result {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) if is_message_not_found(&err) => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1269,17 +1164,19 @@ async fn fetch_messages(
     channel_id: u64,
     request: GetMessages,
     deadline: Option<tokio::time::Instant>,
-) -> Option<Vec<Message>> {
+) -> Result<Vec<Message>, String> {
     let channel = ChannelId::new(channel_id);
-    match deadline {
-        Some(limit) => adapter
-            .rest_until(limit, |http| channel.messages(http, request))
-            .await
-            .ok(),
-        None => adapter
-            .rest(|http| channel.messages(http, request))
-            .await
-            .ok(),
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.messages(http, request))
+                .await
+        }
+        None => adapter.rest(|http| channel.messages(http, request)).await,
+    };
+    match result {
+        Ok(messages) => Ok(messages),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1334,7 +1231,6 @@ fn unprompted_candidate(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
 fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
     match outcome {
         dl_brain::BrainOutcome::BackendError => dl_brain::BrainNotice::Unavailable,
-        dl_brain::BrainOutcome::OutcomeUnknown => dl_brain::BrainNotice::OutcomeUnknown,
         _ => dl_brain::BrainNotice::NoAnswer,
     }
 }
@@ -1491,7 +1387,6 @@ impl BrainHandler {
                 self.answerer.as_ref(),
                 context,
             ),
-            dl_brain::BrainOutcome::OutcomeUnknown,
         )
         .await
     }
@@ -1547,8 +1442,7 @@ impl BrainHandler {
             }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
-            | dl_brain::BrainOutcome::BackendError
-            | dl_brain::BrainOutcome::OutcomeUnknown => Vec::new(),
+            | dl_brain::BrainOutcome::BackendError => Vec::new(),
         }
     }
 
@@ -1590,14 +1484,13 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         replies: &dyn BrainDirectReplyPort,
-        english: bool,
     ) {
         let user_id = event.author_id;
         if !self.privacy_notices.claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
         }
-        let body = brain_public_message_body(publish_end_text(PublishEnd::OptedOut, english));
+        let body = brain_public_message_body(BRAIN_OPTED_OUT);
         let delivery = timeout(
             self.privacy_notices.dm_timeout(),
             replies.privacy_notice_dm(user_id, &body),
@@ -1622,7 +1515,7 @@ impl BrainHandler {
     ) {
         if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
             if refused == dl_brain::BrainOutcome::OptedOut {
-                self.send_privacy_notice(event, replies, false).await;
+                self.send_privacy_notice(event, replies).await;
                 return;
             }
             let bodies = self.public_bodies_for_outcome(context.voiced, question, refused);
@@ -1639,18 +1532,12 @@ impl BrainHandler {
             .bounded_outcome_for_question(question, &context, deadline)
             .await;
         if outcome == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies, false).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         match &outcome {
             Some(dl_brain::BrainOutcome::BackendError) => {
                 tracing::warn!(channel_id = event.channel_id, "brain_public_backend_fehler")
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
-                tracing::warn!(
-                    channel_id = event.channel_id,
-                    "brain_public_ausgang_unbekannt"
-                )
             }
             None => tracing::warn!(channel_id = event.channel_id, "brain_public_zeitlimit"),
             Some(_) => {}
@@ -1799,28 +1686,10 @@ impl BrainHandler {
         };
         let (question, ask) = match question {
             ConversationQuestion::Directed(question) => {
-                if self.build_publish_enabled
-                    && own_addressed_build_command(&event.content, bot_id, &question)
-                {
-                    if !event.guild_id.is_some_and(|id| id != 0)
-                        || !replies.is_public(event)
-                        || !replies.is_human(event).await
-                    {
-                        return true;
-                    }
-                    (
-                        BrainQuestion {
-                            images: Default::default(),
-                            ..BrainQuestion::own(event, &question)
-                        },
-                        BrainAsk::AddressedPublication,
-                    )
-                } else {
-                    let question = self
-                        .with_referenced_message(event, bot_id, replies, question, deadline)
-                        .await;
-                    (question, BrainAsk::Addressed)
-                }
+                let question = self
+                    .with_referenced_message(event, bot_id, replies, question, deadline)
+                    .await;
+                (question, BrainAsk::Addressed)
             }
             ConversationQuestion::Unaddressed {
                 text,
@@ -1980,14 +1849,22 @@ impl BrainHandler {
         {
             return false;
         }
-        let Some(mut recent_chat) = tokio::time::timeout_at(
+        let mut recent_chat = match tokio::time::timeout_at(
             deadline,
             replies.followup_context(event, brain_reply_ids, deadline),
         )
         .await
-        .ok()
-        .flatten() else {
-            return false;
+        {
+            Ok(Some(chat)) => chat,
+            Ok(None) => return false,
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für Folgeverlauf abgelaufen"
+                );
+                return false;
+            }
         };
         let mut checked_authors = HashMap::new();
         let member_privacy_deadline =
@@ -2048,14 +1925,22 @@ impl BrainHandler {
         {
             return BrainQuestion::own(event, &question);
         }
-        let Some(referenced) = tokio::time::timeout_at(
+        let referenced = match tokio::time::timeout_at(
             deadline,
             replies.referenced_message(event, bot_id, deadline),
         )
         .await
-        .ok()
-        .flatten() else {
-            return BrainQuestion::own(event, &question);
+        {
+            Ok(Some(referenced)) => referenced,
+            Ok(None) => return BrainQuestion::own(event, &question),
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für referenzierte Nachricht abgelaufen"
+                );
+                return BrainQuestion::own(event, &question);
+            }
         };
         let images = if referenced.image_urls.is_empty() {
             event_images(event)
@@ -2095,8 +1980,6 @@ impl BrainHandler {
         } = question;
         let question = question.as_str();
         let proactive = ask.proactive();
-        let publication = ask == BrainAsk::AddressedPublication;
-        let english = publication && dl_brain::build_publish_is_english(question);
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
         {
@@ -2122,20 +2005,6 @@ impl BrainHandler {
                 return;
             }
         }
-        if publication && !is_public {
-            return;
-        }
-        let unsupported_attachment =
-            publication && (event.attachment_count != 0 || !event.image_attachment_urls.is_empty());
-        if unsupported_attachment {
-            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
-            if !reads.contains(&event.channel_id)
-                || !replies.can_reply(event).await
-                || !replies.is_public(event)
-            {
-                return;
-            }
-        }
         let feedback = !proactive && !is_public;
         let allow_discord_reads = is_public || replies.is_direct_message_from_member(event);
         let mut context = dl_brain::DiscordQueryContext {
@@ -2145,9 +2014,7 @@ impl BrainHandler {
             images,
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
-            voiced: !proactive
-                && !publication
-                && self.direct_voice(replies, event.guild_id, event.channel_id),
+            voiced: !proactive && self.direct_voice(replies, event.guild_id, event.channel_id),
             message: None,
         };
         let refused = self.refused_outcome(context.user_id, deadline).await;
@@ -2164,11 +2031,22 @@ impl BrainHandler {
         }
         let shared_channel = event.guild_id.is_some();
         if shared_channel && refused == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies, english).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         if feedback {
-            let reacted = replies.reaction(event, "👀", true).await.is_ok();
+            let reacted = match replies.reaction(event, "👀", true).await {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Startreaktion konnte nicht gesetzt werden"
+                    );
+                    false
+                }
+            };
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -2176,29 +2054,9 @@ impl BrainHandler {
                 "brain_direct_reaction_started"
             );
         }
-        let mut pending_build = None;
         let mut sent_origin = origin;
         let outcome = if refused.is_some() {
             refused
-        } else if unsupported_attachment {
-            Some(dl_brain::BrainOutcome::Answer(
-                publish_end_text(PublishEnd::Attachment, english).into(),
-            ))
-        } else if publication {
-            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
-            if !reads.contains(&event.channel_id)
-                || !replies.is_public(event)
-                || !replies.can_reply(event).await
-            {
-                Some(dl_brain::BrainOutcome::Answer(
-                    publish_end_text(PublishEnd::Channel, english).into(),
-                ))
-            } else {
-                let (outcome, pending) =
-                    self.publish_discord_build(event, question, deadline).await;
-                pending_build = pending;
-                outcome
-            }
         } else {
             if allow_discord_reads {
                 context.readable_channel_ids =
@@ -2225,51 +2083,35 @@ impl BrainHandler {
                     &context,
                     &dialog,
                 ),
-                dl_brain::BrainOutcome::OutcomeUnknown,
             )
             .await
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
-                let _ = replies.reaction(event, "👀", false).await;
+                if let Err(err) = replies.reaction(event, "👀", false).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Reaktion konnte nicht entfernt werden"
+                    );
+                }
             }
-            self.send_privacy_notice(event, replies, english).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
-        let mut failed = matches!(
+        let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
+        let extend_conversation = !matches!(
             outcome,
-            None | Some(
-                dl_brain::BrainOutcome::BackendError | dl_brain::BrainOutcome::OutcomeUnknown
-            )
+            Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
         );
-        let extend_conversation = !publication
-            && !matches!(
-                outcome,
-                Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
-            );
         let voiced = context.voiced;
         let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
         let text = match outcome {
-            Some(dl_brain::BrainOutcome::DailyLimit) if !publication => {
-                notice(dl_brain::BrainNotice::DailyLimit)
-            }
-            Some(dl_brain::BrainOutcome::DailyLimit) => {
-                publish_end_text(PublishEnd::DailyLimit, english).to_owned()
-            }
+            Some(dl_brain::BrainOutcome::DailyLimit) => notice(dl_brain::BrainNotice::DailyLimit),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
             Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
                 dl_brain::with_receipt(&answer, &receipt)
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) if publication => {
-                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
-            }
-            Some(dl_brain::BrainOutcome::OutcomeUnknown) => {
-                tracing::warn!(
-                    message_id = event.message_id,
-                    channel_id = event.channel_id,
-                    "brain_direct_ausgang_unbekannt"
-                );
-                notice(dl_brain::BrainNotice::OutcomeUnknown)
             }
             _ if !ask.addressed() => {
                 tracing::info!(
@@ -2279,24 +2121,32 @@ impl BrainHandler {
                     "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
+                    if let Err(err) = replies.reaction(event, "👀", false).await {
+                        tracing::warn!(
+                            %err,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            "Brain-Reaktion konnte nicht entfernt werden"
+                        );
+                    }
                     if failed {
-                        let _ = replies.reaction(event, "❌", true).await;
+                        if let Err(err) = replies.reaction(event, "❌", true).await {
+                            tracing::warn!(
+                                %err,
+                                channel_id = event.channel_id,
+                                message_id = event.message_id,
+                                "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                            );
+                        }
                     }
                 }
                 self.clear_guide_pending(event, proactive).await;
                 return;
             }
-            Some(dl_brain::BrainOutcome::OptedOut) => {
-                publish_end_text(PublishEnd::OptedOut, english).to_owned()
-            }
+            Some(dl_brain::BrainOutcome::OptedOut) => BRAIN_OPTED_OUT.to_owned(),
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
-                publish_end_text(PublishEnd::TooLong, english)
-                    .replace("{max}", &self.config.max_question_len.to_string())
-            }
-            None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
-                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
+                BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
             }
             None => {
                 tracing::warn!(
@@ -2327,7 +2177,7 @@ impl BrainHandler {
                 notice(dl_brain::BrainNotice::NoAnswer)
             }
         };
-        if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
+        if replies.can_reply(event).await {
             if proactive {
                 let mut pending = self.guide_pending.lock().await;
                 if *pending != Some((event.author_id, event.message_id)) {
@@ -2335,25 +2185,8 @@ impl BrainHandler {
                 }
                 *pending = None;
             }
-            let body = if pending_build.is_some() {
-                build_receipt::acknowledgement(event, &text)
-            } else {
-                direct_brain_reply_body(event, &text)
-            };
+            let body = direct_brain_reply_body(event, &text);
             match replies.reply(event, &body).await {
-                Ok(message_id) if pending_build.is_some() => {
-                    if let Some((pool, english)) = self.build_receipts.as_ref().zip(pending_build) {
-                        if let Err(error) =
-                            build_receipt::enqueue(pool, event, message_id, english).await
-                        {
-                            tracing::warn!(
-                                %error,
-                                message_id = event.message_id,
-                                "could not retain pending Brain build acknowledgement"
-                            );
-                        }
-                    }
-                }
                 Ok(message_id) if extend_conversation && !proactive && !guide_channel(event) => {
                     let question =
                         dl_brain::question_or_image_default(question, !context.images.is_empty())
@@ -2378,9 +2211,23 @@ impl BrainHandler {
             failed = true;
         }
         if feedback {
-            let _ = replies.reaction(event, "👀", false).await;
+            if let Err(err) = replies.reaction(event, "👀", false).await {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain-Reaktion konnte nicht entfernt werden"
+                );
+            }
             if failed {
-                let _ = replies.reaction(event, "❌", true).await;
+                if let Err(err) = replies.reaction(event, "❌", true).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                    );
+                }
             }
             tracing::info!(
                 message_id = event.message_id,
@@ -2390,88 +2237,6 @@ impl BrainHandler {
             );
         }
         self.clear_guide_pending(event, proactive).await;
-    }
-
-    async fn publish_discord_build(
-        &self,
-        event: &dl_discord::MessageEvent,
-        question: &str,
-        deadline: tokio::time::Instant,
-    ) -> (Option<dl_brain::BrainOutcome>, Option<bool>) {
-        use dl_brain::{
-            BrainOutcome as Outcome, BuildPublicationUpdate as Update, ConversationReply as Reply,
-        };
-        let len = question.chars().count();
-        if len > self.config.max_question_len {
-            return (Some(Outcome::TooLong { len }), None);
-        }
-        let track_receipt = self.build_receipts.is_some();
-        let request = dl_brain::DiscordConversationRequest {
-            guild_id: event.guild_id,
-            channel_id: event.channel_id,
-            user_id: event.author_id,
-            task: dl_brain::DiscordConversation::PublishBuild {
-                question: question.to_owned(),
-                origin: dl_brain::DiscordBuildPublishOrigin {
-                    message_id: event.message_id,
-                    channel_id: event.channel_id,
-                    user_id: event.author_id,
-                    mode: if track_receipt {
-                        dl_brain::DiscordBuildPublishMode::TrackReceipt
-                    } else {
-                        dl_brain::DiscordBuildPublishMode::Legacy
-                    },
-                },
-                deadline,
-            },
-            images: Default::default(),
-            message: None,
-        };
-        let english = dl_brain::build_publish_is_english(question);
-        let answered = |end| {
-            (
-                Some(Outcome::Answer(publish_end_text(end, english).to_owned())),
-                None,
-            )
-        };
-        match self.answerer.converse(&request).await {
-            Ok(Reply::BuildPublication {
-                update: Update::Pending,
-                ..
-            }) if track_receipt => pending_publication(english),
-            Ok(Reply::BuildPublication { text, .. }) => (Some(Outcome::Answer(text)), None),
-            Ok(Reply::Answered { text, actions }) if actions.is_empty() => {
-                (Some(Outcome::Answer(text)), None)
-            }
-            Ok(Reply::Rejected) => answered(PublishEnd::Rejected),
-            Err(dl_brain::BrainError::Withheld) => (Some(Outcome::OptedOut), None),
-            Err(dl_brain::BrainError::Backend(error)) => {
-                tracing::warn!(
-                    %error,
-                    message_id = event.message_id,
-                    "brain_build_publish_not_sent"
-                );
-                answered(PublishEnd::NotSent)
-            }
-            Ok(
-                Reply::Answered { .. }
-                | Reply::Silent
-                | Reply::Delivered { .. }
-                | Reply::Decided { .. }
-                | Reply::Judged { .. },
-            )
-            | Err(dl_brain::BrainError::OutcomeUnknown) => {
-                tracing::warn!(
-                    message_id = event.message_id,
-                    "brain_build_publish_outcome_unknown"
-                );
-                if track_receipt {
-                    pending_publication(english)
-                } else {
-                    (Some(Outcome::OutcomeUnknown), None)
-                }
-            }
-        }
     }
 
     async fn clear_guide_pending(&self, event: &dl_discord::MessageEvent, proactive: bool) {
@@ -2750,7 +2515,7 @@ pub fn brain_command_spec(max_question_len: usize) -> CommandSpec {
     CommandSpec {
         definition: json!({
             "name": "brain",
-            "description": "Deadlock Brain fragen und Review-Builds fürs Spiel erzeugen",
+            "description": "Frag Deadlock Brain oder lass dir einen Build im Spiel veröffentlichen",
             "dm_permission": false,
             "options": [{
                 "type": 3,
@@ -2856,10 +2621,73 @@ fn spawn_brain_command_with_replies(
     })
 }
 
+fn short_error_text(raw: &str) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "unbekannter Fehler".to_string();
+    }
+    if cleaned.chars().count() <= 220 {
+        return cleaned;
+    }
+    format!("{}…", cleaned.chars().take(219).collect::<String>())
+}
+
+fn classify_discord_error(err: &serenity::Error) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+            let status = resp.status_code.as_u16();
+            let detail = short_error_text(&format!(
+                "HTTP {status} (Code {}): {}",
+                resp.error.code, resp.error.message
+            ));
+            if status == 404 {
+                ModPortError::not_found(detail)
+            } else if status == 429 {
+                ModPortError::rate_limited(detail)
+            } else if (400..500).contains(&status) {
+                ModPortError::refused(detail)
+            } else {
+                ModPortError::uncertain(detail)
+            }
+        }
+        serenity::Error::Other(msg) if *msg == dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE => {
+            ModPortError::uncertain((*msg).to_string())
+        }
+        other => ModPortError::uncertain(short_error_text(&other.to_string())),
+    }
+}
+
+fn classify_dm_error(err: &DmError) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        DmError::OptedOut => ModPortError::refused("Nutzer hat Bot-DMs abbestellt"),
+        DmError::GateUnavailable(msg) => ModPortError::refused(short_error_text(msg)),
+        DmError::Discord { source, .. } => {
+            match (err.failure_kind(), classify_discord_error(source)) {
+                (DmFailureKind::NotSent, ModPortError::Uncertain(detail)) => {
+                    ModPortError::refused(detail)
+                }
+                (_, classified) => classified,
+            }
+        }
+    }
+}
+
+fn log_discord_error(action: &'static str, target_id: u64, err: &dl_moderation::ModPortError) {
+    tracing::warn!(%err, action, target_id, "Discord-Aktion fehlgeschlagen");
+}
+
 #[async_trait::async_trait]
 impl dl_moderation::ModPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -2868,13 +2696,30 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64) -> bool {
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        minutes: i64,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -2884,11 +2729,24 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.ban_user(
                     GuildId::new(guild_id),
@@ -2898,14 +2756,21 @@ impl dl_moderation::ModPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn post_review(
         &self,
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let preview: String = case.content.chars().take(900).collect();
         let mut embed = json!({
             "title": format!("🛡️ Moderationsvorschlag — {}", case.category),
@@ -2928,19 +2793,44 @@ impl dl_moderation::ModPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
-        self.adapter
-            .send_raw_public(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+        match self
+            .adapter
+            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
-            .ok()
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::MOD_REVIEW_CHANNEL_ID,
+                    case_id,
+                    "Moderationsvorschlag konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
-    async fn post_log(&self, text: String) {
+    async fn post_log(&self, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
-            .await;
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    "Moderations-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
     async fn post_case_log(
@@ -2948,16 +2838,28 @@ impl dl_moderation::ModPort for ModGlue {
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
         action: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut embed = build_case_log_embed(case, case_id, action);
         apply_case_attachment_rendering(&mut embed, &case.attachments);
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        let log_message_id = self
+        let log_result = match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
-            .ok();
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    case_id,
+                    "Moderations-Fall-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        };
 
         let original = safe_message_text(&case.content, DISCORD_MESSAGE_SAFE_LIMIT);
         let mut content_message = format!(">>> {original}");
@@ -2967,27 +2869,47 @@ impl dl_moderation::ModPort for ModGlue {
         let mut original_body = serde_json::Map::new();
         original_body.insert("content".into(), json!(content_message));
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        let _ = self
+        if let Err(err) = self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &original_body)
-            .await;
-        log_message_id
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .await
+        {
+            let classified = classify_discord_error(err.as_ref());
+            tracing::warn!(
+                %classified,
+                channel_id = dl_moderation::LOG_CHANNEL_ID,
+                case_id,
+                "Originalnachricht im Moderations-Log konnte nicht gesendet werden"
+            );
+        }
+        log_result
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) {
+    async fn send_dm(&self, user_id: u64, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            tracing::debug!(%err, user_id, "Moderations-DM nicht zugestellt");
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Moderations-DM nicht zugestellt");
+                Err(classified)
+            }
         }
     }
 
-    async fn add_mod_tag(&self, user_id: u64, tag: &str, reason: &str) -> bool {
-        self.tags
+    async fn add_mod_tag(
+        &self,
+        user_id: u64,
+        tag: &str,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .tags
             .add_mod_tag(
                 user_id,
                 tag,
@@ -2996,7 +2918,14 @@ impl dl_moderation::ModPort for ModGlue {
                 None,
             )
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = dl_moderation::ModPortError::refused(short_error_text(&err));
+                log_discord_error("Moderationsmarke speichern", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn fetch_context_lines(
@@ -3007,19 +2936,23 @@ impl dl_moderation::ModPort for ModGlue {
         author_id: u64,
         message_created_at: i64,
         limit: usize,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, dl_moderation::ModPortError> {
         let fetch_limit = limit.saturating_add(1).min(100) as u8;
-        let Some(mut messages) = fetch_messages(
-            &self.adapter,
-            channel_id,
-            GetMessages::new()
-                .before(MessageId::new(before_message_id))
-                .limit(fetch_limit),
-            None,
-        )
-        .await
-        else {
-            return Vec::new();
+        let channel = ChannelId::new(channel_id);
+        let request = GetMessages::new()
+            .before(MessageId::new(before_message_id))
+            .limit(fetch_limit);
+        let mut messages = match self
+            .adapter
+            .rest(|http| channel.messages(http, request))
+            .await
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Verlauf lesen", channel_id, &classified);
+                return Err(classified);
+            }
         };
         messages.sort_by_key(|message| message.timestamp.unix_timestamp());
 
@@ -3052,9 +2985,9 @@ impl dl_moderation::ModPort for ModGlue {
             ));
         }
         if lines.len() > limit {
-            lines.split_off(lines.len() - limit)
+            Ok(lines.split_off(lines.len() - limit))
         } else {
-            lines
+            Ok(lines)
         }
     }
 
@@ -3064,10 +2997,25 @@ impl dl_moderation::ModPort for ModGlue {
         channel_id: u64,
         reply_channel_id: Option<u64>,
         reply_message_id: Option<u64>,
-    ) -> Option<dl_moderation::ReplyContext> {
-        let message_id = reply_message_id?;
+    ) -> Result<Option<dl_moderation::ReplyContext>, dl_moderation::ModPortError> {
+        let Some(message_id) = reply_message_id else {
+            return Ok(None);
+        };
         let channel_id = reply_channel_id.unwrap_or(channel_id);
-        let message = fetch_message(&self.adapter, channel_id, message_id, None).await?;
+        let channel = ChannelId::new(channel_id);
+        let message = match self
+            .adapter
+            .rest(|http| channel.message(http, MessageId::new(message_id)))
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) if is_message_not_found(&err) => return Ok(None),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht lesen", message_id, &classified);
+                return Err(classified);
+            }
+        };
         let mut content = strip_mentions(&message.content);
         if content.is_empty() {
             content = if message.attachments.is_empty() {
@@ -3076,17 +3024,23 @@ impl dl_moderation::ModPort for ModGlue {
                 "[Anhang]".to_string()
             };
         }
-        Some(dl_moderation::ReplyContext {
+        Ok(Some(dl_moderation::ReplyContext {
             author: truncate_chars(&self.display_name_for_message(guild_id, &message), 60),
             content: truncate_chars(&content, 300),
-        })
+        }))
     }
 }
 
 #[async_trait::async_trait]
 impl dl_moderation::moderation_system::ModerationPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -3095,10 +3049,26 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool {
+    async fn send_moderation_notice(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".into(),
@@ -3111,16 +3081,31 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 "users": [user_id.to_string()],
             }),
         );
-        self.adapter
+        match self
+            .adapter
             .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Moderationshinweis senden", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn mirror_evidence_images(
         &self,
         image_urls: &[String],
-    ) -> Vec<dl_moderation::moderation_system::ModerationEvidenceFile> {
+    ) -> Result<dl_moderation::moderation_system::MirroredEvidence, dl_moderation::ModPortError>
+    {
+        use dl_moderation::moderation_system::{MirroredEvidence, ModerationEvidenceFile};
+        use dl_moderation::ModPortError;
+
+        if image_urls.is_empty() {
+            return Ok(MirroredEvidence::default());
+        }
         let per_image_budget = env_duration_secs(
             "MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT_SECS",
             MODERATION_EVIDENCE_DOWNLOAD_DEFAULT_SECS,
@@ -3141,6 +3126,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         let deadline = tokio::time::Instant::now() + total_budget;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MODERATION_EVIDENCE_CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
+        let requested_count = image_urls.len().min(MODERATION_EVIDENCE_IMAGE_LIMIT);
         for (index, url) in image_urls
             .iter()
             .take(MODERATION_EVIDENCE_IMAGE_LIMIT)
@@ -3150,25 +3136,49 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             let client = client.clone();
             let semaphore = semaphore.clone();
             join_set.spawn(async move {
-                let Ok(_permit) =
-                    tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
-                else {
-                    return None;
-                };
-                let Ok(permit) = _permit else {
-                    return None;
+                let permit = match tokio::time::timeout_at(deadline, semaphore.acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(err)) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain(short_error_text(&err.to_string())),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                        ));
+                    }
                 };
                 let _guard = permit;
                 let now = tokio::time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
-                    return None;
+                    return Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    ));
                 }
                 let budget = remaining.min(per_image_budget);
                 let fetched = timeout(budget, async {
-                    let mut response = client.get(&url).send().await.ok()?;
+                    let mut response = client.get(&url).send().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })?;
                     if !response.status().is_success() {
-                        return None;
+                        let status = response.status().as_u16();
+                        let detail = format!("HTTP {status}");
+                        return Err(if status == 404 {
+                            ModPortError::not_found(detail)
+                        } else if status == 429 {
+                            ModPortError::rate_limited(detail)
+                        } else if (400..500).contains(&status) {
+                            ModPortError::refused(detail)
+                        } else {
+                            ModPortError::uncertain(detail)
+                        });
                     }
                     let content_type = response
                         .headers()
@@ -3180,42 +3190,85 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                         .content_length()
                         .is_some_and(|size| size > MODERATION_EVIDENCE_IMAGE_MAX_BYTES as u64)
                     {
-                        return None;
+                        return Err(ModPortError::refused(
+                            "Beweisbild überschreitet Maximalgröße",
+                        ));
                     }
                     let mut data = Vec::new();
-                    while let Some(chunk) = response.chunk().await.ok()? {
+                    while let Some(chunk) = response.chunk().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })? {
                         if data.len() + chunk.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
-                            return None;
+                            return Err(ModPortError::refused(
+                                "Beweisbild überschreitet Maximalgröße",
+                            ));
                         }
                         data.extend_from_slice(&chunk);
                     }
-                    Some((content_type, data))
+                    Ok((content_type, data))
                 })
-                .await
-                .ok()
-                .flatten()?;
-                Some((index, url, fetched.0, fetched.1))
+                .await;
+                match fetched {
+                    Ok(Ok((content_type, data))) => Ok((index, url, content_type, data)),
+                    Ok(Err(err)) => Err((url, err)),
+                    Err(_) => Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    )),
+                }
             });
         }
         let mut collected = Vec::new();
+        let mut failed_count = 0usize;
+        let mut last_error = None;
         while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            if let Ok(Some(item)) = joined {
-                collected.push(item);
+            match joined {
+                Ok(Ok(item)) => collected.push(item),
+                Ok(Err((url, err))) => {
+                    tracing::warn!(%err, %url, "Beweisbild konnte nicht geladen werden");
+                    failed_count += 1;
+                    last_error = Some(err);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Beweisbild-Download-Task abgebrochen");
+                    failed_count += 1;
+                    last_error = Some(ModPortError::uncertain(short_error_text(&err.to_string())));
+                }
             }
         }
+        let remaining_aborted = requested_count.saturating_sub(collected.len() + failed_count);
+        if remaining_aborted > 0 {
+            failed_count += remaining_aborted;
+            tracing::warn!(
+                remaining_aborted,
+                "Beweisbild-Download überschritt das Gesamtzeitlimit"
+            );
+            last_error.get_or_insert_with(|| {
+                ModPortError::uncertain("Gesamtzeitlimit für Beweisbild-Download erreicht")
+            });
+        }
         join_set.abort_all();
+        if collected.is_empty() && failed_count > 0 {
+            return Err(last_error.unwrap_or_else(|| {
+                ModPortError::uncertain("Beweisbilder konnten nicht geladen werden")
+            }));
+        }
         collected.sort_by_key(|(index, _, _, _)| *index);
-        collected
+        let files = collected
             .into_iter()
             .enumerate()
-            .map(|(file_idx, (_, url, content_type, data))| {
-                dl_moderation::moderation_system::ModerationEvidenceFile {
+            .map(
+                |(file_idx, (_, url, content_type, data))| ModerationEvidenceFile {
                     filename: moderation_evidence_filename(file_idx, &content_type, &url),
                     data,
                     source_url: url,
-                }
-            })
-            .collect()
+                },
+            )
+            .collect();
+        Ok(MirroredEvidence {
+            files,
+            failed_count,
+        })
     }
 
     async fn timeout_member(
@@ -3224,10 +3277,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         user_id: u64,
         minutes: i64,
         reason: &str,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
         let body = json!({ "communication_disabled_until": until.to_rfc3339() });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -3237,11 +3291,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.ban_user(
                     GuildId::new(guild_id),
@@ -3251,10 +3318,21 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+    async fn send_takeover_dm(
+        &self,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         match self
@@ -3262,17 +3340,24 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(err) => {
-                tracing::warn!(%err, user_id, "Takeover-DM nicht zugestellt");
-                false
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Takeover-DM nicht zugestellt");
+                Err(classified)
             }
         }
     }
 
-    async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
+    async fn untimeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let body = json!({ "communication_disabled_until": null });
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_member(
                     GuildId::new(guild_id),
@@ -3282,16 +3367,52 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Mitglied bei Timeout-Aufhebung nicht mehr auf dem Server"
+                    );
+                } else {
+                    log_discord_error("Timeout aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
-    async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
+    async fn unban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
             .rest(|http| {
                 http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
             })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Bann war bei Discord bereits nicht mehr vorhanden"
+                    );
+                } else {
+                    log_discord_error("Bann aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
     async fn post_moderation_case(
@@ -3300,7 +3421,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         embed: Value,
         components: Value,
         files: Vec<dl_moderation::moderation_system::ModerationEvidenceFile>,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
@@ -3320,10 +3441,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 .await
         };
         match result {
-            Ok(message) => Some(message.id.get()),
+            Ok(message) => Ok(message.id.get()),
             Err(err) => {
-                tracing::warn!(%err, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
-                None
+                let classified = classify_discord_error(&err);
+                tracing::warn!(%classified, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
+                Err(classified)
             }
         }
     }
@@ -3333,10 +3455,11 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         channel_id: u64,
         message_id: u64,
         components: Value,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("components".into(), components);
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.edit_message(
                     ChannelId::new(channel_id),
@@ -3346,7 +3469,14 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 )
             })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Fallkarte aktualisieren", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 }
 
@@ -3454,6 +3584,9 @@ impl ReviewHandler {
         use dl_moderation::ReviewOutcome;
         match outcome {
             ReviewOutcome::NotFound => BridgeReply::ephemeral_text("Fall nicht gefunden."),
+            ReviewOutcome::LoadFailed => BridgeReply::ephemeral_text(
+                "Der Fall konnte gerade nicht geladen werden. Bitte versuch es gleich noch einmal.",
+            ),
             ReviewOutcome::AlreadyHandled => {
                 BridgeReply::ephemeral_text("Dieser Fall wurde bereits bearbeitet.")
             }
@@ -4030,13 +4163,18 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
         coaches
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        text: String,
+    ) -> Result<dl_community::coaching::CoachingDmOutcome, String> {
+        use dl_community::coaching::CoachingDmOutcome;
         if !self.recipients.dm_allowed(user_id) {
             tracing::warn!(
                 user_id,
                 "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
             );
-            return Ok(false);
+            return Ok(CoachingDmOutcome::Blocked);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
@@ -4045,10 +4183,15 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
             .deliver_dm(user_id, DmIntent::Proactive("coaching_notification"), &body)
             .await
         {
-            Ok(_) => Ok(true),
-            Err(DmError::OptedOut) => Ok(false),
-            Err(err) if err.to_string().contains("50007") => Ok(false),
-            Err(err) => Err(err.to_string()),
+            Ok(_) => Ok(CoachingDmOutcome::Sent),
+            Err(DmError::OptedOut) => Ok(CoachingDmOutcome::Blocked),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => {
+                Ok(CoachingDmOutcome::Blocked)
+            }
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => Ok(CoachingDmOutcome::Uncertain(err.to_string())),
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 }
@@ -4060,6 +4203,23 @@ fn is_message_not_found(err: &serenity::Error) -> bool {
         err,
         serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
             if response.status_code.as_u16() == 404 || response.error.code == 10008
+    )
+}
+
+fn is_channel_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10003
+    )
+}
+
+fn is_member_or_role_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404
+                || matches!(response.error.code, 10007 | 10011)
     )
 }
 
@@ -4130,10 +4290,10 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 return SurveyDmDelivery::Blocked;
             }
-            Err(DmError::Discord(err)) => return failed_survey_dm(user_id, *err),
+            Err(DmError::Discord { source, .. }) => return failed_survey_dm(user_id, *source),
             Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
             Err(err) => return SurveyDmDelivery::Failed(err.to_string()),
         };
@@ -4405,17 +4565,19 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
-        let sent =
+    ) -> Result<dl_voice::nudge::NudgeDmOutcome, String> {
+        let outcome =
             dl_voice::nudge::NudgePort::send_dm(&self.inner, user_id, embeds, components).await?;
-        record_concierge_system_dm(
-            &self.concierge_store,
-            self.concierge_guild_id,
-            user_id,
-            dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
-        )
-        .await;
-        Ok(sent)
+        if matches!(outcome, dl_voice::nudge::NudgeDmOutcome::Sent { .. }) {
+            record_concierge_system_dm(
+                &self.concierge_store,
+                self.concierge_guild_id,
+                user_id,
+                dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
+            )
+            .await;
+        }
+        Ok(outcome)
     }
 
     async fn send_log(&self, text: String) {
@@ -4547,7 +4709,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 return ConciergeDmDelivery::CannotSend50007;
             }
             Err(DmError::OptedOut) => return ConciergeDmDelivery::OptedOut,
@@ -4597,7 +4759,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 message_id: delivery.message_id,
             },
             Err(DmError::OptedOut) => ConciergeDmDelivery::OptedOut,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 ConciergeDmDelivery::CannotSend50007
             }
             Err(err) => ConciergeDmDelivery::Failed(err.to_string()),
@@ -4756,7 +4918,8 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_channel(
                     ChannelId::new(channel_id),
@@ -4764,12 +4927,16 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -4778,7 +4945,11 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 )
             })
             .await
-            .map_err(|err| err.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn add_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
@@ -4800,7 +4971,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
 
     async fn remove_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
         let reaction = ReactionType::Unicode(emoji.to_string());
-        if let Err(err) = self
+        match self
             .adapter
             .rest(|http| {
                 http.delete_reaction_me(
@@ -4811,7 +4982,11 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             })
             .await
         {
-            tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            Ok(()) => {}
+            Err(err) if is_message_not_found(&err) => {}
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            }
         }
     }
 
@@ -5000,8 +5175,14 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(err) if err.to_string().contains("50007") => Ok(()),
-            Err(err) => Err(err.to_string()),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => Ok(()),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(%err, user_id, "Feedback-DM-Zustellung unklar");
+                    Ok(())
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 
@@ -5048,19 +5229,26 @@ fn reaction_role_port_err(err: serenity::Error) -> dl_community::reaction_roles:
     dl_community::reaction_roles::PortErr::Discord(err.to_string())
 }
 
-fn reaction_role_dm_err(err: serenity::Error) -> dl_community::reaction_roles::DmErr {
-    let permanent = matches!(
-        &err,
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
-            if resp.status_code.as_u16() == 403
-                || resp.status_code.as_u16() == 404
-                || matches!(resp.error.code, 50007 | 10013)
-    );
+fn reaction_role_dm_err(err: DmError) -> dl_community::reaction_roles::DmErr {
+    let kind = err.failure_kind();
     let text = err.to_string();
-    if permanent {
-        dl_community::reaction_roles::DmErr::Permanent(text)
-    } else {
-        dl_community::reaction_roles::DmErr::Transient(text)
+    match (kind, err) {
+        (DmFailureKind::Unclear, _) => dl_community::reaction_roles::DmErr::Uncertain(text),
+        (DmFailureKind::NotSent, DmError::Discord { source, .. }) => {
+            let permanent = matches!(
+                source.as_ref(),
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
+                    if resp.status_code.as_u16() == 403
+                        || resp.status_code.as_u16() == 404
+                        || matches!(resp.error.code, 50007 | 10013)
+            );
+            if permanent {
+                dl_community::reaction_roles::DmErr::Permanent(text)
+            } else {
+                dl_community::reaction_roles::DmErr::Transient(text)
+            }
+        }
+        (DmFailureKind::NotSent, _) => dl_community::reaction_roles::DmErr::Permanent(text),
     }
 }
 
@@ -5111,7 +5299,8 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         user_id: u64,
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.remove_member_role(
                     GuildId::new(guild_id),
@@ -5121,7 +5310,11 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
                 )
             })
             .await
-            .map_err(reaction_role_port_err)
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_member_or_role_not_found(&err) => Ok(()),
+            Err(err) => Err(reaction_role_port_err(err)),
+        }
     }
 
     async fn send_dm(
@@ -5137,10 +5330,7 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(DmError::Discord(err)) => Err(reaction_role_dm_err(*err)),
-            Err(err) => Err(dl_community::reaction_roles::DmErr::Permanent(
-                err.to_string(),
-            )),
+            Err(err) => Err(reaction_role_dm_err(err)),
         }
     }
 
@@ -5545,17 +5735,23 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
             .unwrap_or(false)
     }
 
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 
-    async fn post_text(&self, channel_id: u64, content: &str) {
+    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -5869,23 +6065,25 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .map(|_| ())
     }
 
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
         if !self.recipients.dm_allowed(user_id) {
-            return false;
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        match self
-            .adapter
-            .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
-            .await
-        {
-            Ok(_) => true,
-            Err(err) => {
-                tracing::warn!(%err, user_id, "Coaching-DM nicht zugestellt");
-                false
-            }
+        let outcome = crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
+                .await,
+        );
+        if let Err(err) = &outcome {
+            tracing::warn!(%err, user_id, "Coaching: DM konnte nicht zugestellt werden");
         }
+        outcome
     }
 
     async fn add_role(
@@ -6217,6 +6415,41 @@ impl dl_activity::analyzer::MemberBackfillPort for ActivityBackfillGlue {
 
 // ── Retention-Miss-You-Anbindung ───────────────────────────────────────────
 
+fn classify_miss_you_dm_error(err: DmError) -> dl_community::retention::MissYouDelivery {
+    use dl_community::retention::MissYouDelivery;
+    let kind = err.failure_kind();
+    match err {
+        DmError::OptedOut => MissYouDelivery::Blocked,
+        DmError::GateUnavailable(msg) => MissYouDelivery::Refused(msg),
+        DmError::Discord { source, .. } => {
+            let detail = match source.as_ref() {
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+                    if resp.error.code == 50007
+                        && !resp
+                            .error
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("no mutual guild")
+                    {
+                        return MissYouDelivery::Blocked;
+                    }
+                    format!(
+                        "HTTP {} (Code {}): {}",
+                        resp.status_code.as_u16(),
+                        resp.error.code,
+                        resp.error.message
+                    )
+                }
+                other => other.to_string(),
+            };
+            match kind {
+                DmFailureKind::NotSent => MissYouDelivery::Refused(detail),
+                DmFailureKind::Unclear => MissYouDelivery::Uncertain(detail),
+            }
+        }
+    }
+}
+
 pub struct RetentionGlue {
     pub adapter: Arc<DiscordAdapter>,
 }
@@ -6250,19 +6483,25 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         })
     }
 
-    async fn fetch_user_name(&self, user_id: u64) -> Option<String> {
-        let user = self
+    async fn fetch_user_name(&self, user_id: u64) -> Result<Option<String>, String> {
+        let user = match self
             .adapter
             .rest(|http| http.get_user(UserId::new(user_id)))
             .await
-            .ok()?;
-        // Discord-Präzedenz: global_name vor Username (wie resolve_user).
-        Some(
+        {
+            Ok(user) => user,
+            Err(err) if is_user_not_found(&err) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Retention: Nutzername konnte nicht gelesen werden");
+                return Err(err.to_string());
+            }
+        };
+        Ok(Some(
             user.global_name
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| user.name.to_string()),
-        )
+        ))
     }
 
     async fn guild_label(&self, guild_id: u64) -> (String, Option<String>) {
@@ -6287,29 +6526,26 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("retention_miss_you"), &body)
             .await
-            .map_err(|err| match err {
-                DmError::OptedOut => None,
-                other => Some(other.to_string()),
-            }) {
+        {
             Ok(_) => MissYouDelivery::Sent,
-            Err(None) => MissYouDelivery::Blocked,
-            Err(Some(err))
-                if err.contains("50007")
-                    && !err.to_ascii_lowercase().contains("no mutual guild") =>
-            {
-                MissYouDelivery::Blocked
-            }
-            Err(Some(err)) => MissYouDelivery::Failed(err),
+            Err(err) => classify_miss_you_dm_error(err),
         }
     }
 
     async fn send_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_community::retention::LOG_CHANNEL_ID,
+                "Retention-Log konnte nicht gesendet werden"
+            );
+        }
     }
 }
 
@@ -6633,8 +6869,6 @@ mod tests {
                 retrieval_calls: retriever_calls,
             }),
             followup_classifier: None,
-            build_publish_enabled: false,
-            build_receipts: None,
             channel_allowlist,
             all_guild_channels: false,
             emoji_index: Arc::new(BrainEmojiIndex::default()),
@@ -7010,8 +7244,7 @@ mod tests {
 
     #[tokio::test]
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
-        let (mut handler, answerer) = direct_test_handler();
-        handler.build_publish_enabled = true;
+        let (handler, answerer) = direct_test_handler();
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
         assert!(handler.reply_owners.install(owners).is_ok());
         let replies = RecordingBrainReplies::default();
@@ -7140,94 +7373,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discord_build_publish_uses_only_the_current_addressed_event_and_never_falls_back() {
-        use axum::{
-            extract::Json,
-            http::{HeaderMap, StatusCode},
-            routing::post,
-            Router,
-        };
+    async fn frueherer_veroeffentlichungsbefehl_geht_als_normale_frage_mit_nachricht_ans_brain() {
+        use axum::{extract::Json, http::HeaderMap, routing::post, Router};
 
-        const COMMAND: &str =
-            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let tasks = received.clone();
-        let reads = received.clone();
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let captured = answers.clone();
+        let tasks = Arc::new(AtomicUsize::new(0));
+        let counted = tasks.clone();
         let app = Router::new()
-            .route("/v1/task", post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                let tasks = tasks.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-brain-bearer");
-                    tasks.lock().await.push(("task", body.clone()));
-                    let ok = body["task"]["publish_origin"]["message_id"] == 2;
-                    let reply_id = if ok { body["request_id"].as_str().expect("test setup") } else { "wrong-id" };
-                    (StatusCode::OK, Json(json!({
-                        "contract_version": "brain.bot_tasks.v1",
-                        "request_id": reply_id,
-                        "result": {
-                            "kind": "conversation",
-                            "capability": "discord_concierge",
-                            "reply": {"kind": "answered", "text": "Testbestätigung: Build-ID 12345"}
-                        }
-                    })))
-                }
-            }))
-            .route("/v1/answer", post(move |Json(body): Json<Value>| {
-                let reads = reads.clone();
-                async move {
-                    let query = body.get("query").unwrap_or(&body);
-                    let response = json!({
-                        "contract_version": "brain.public.v1",
-                        "request_id": query["request_id"],
-                        "knowledge_release": "test-release",
-                        "status": "answered",
-                        "text": "Normale Testantwort",
-                        "citations": [{"citation_id": "test", "label": "Serverwissen"}]
-                    });
-                    reads.lock().await.push(("answer", body));
-                    Json(response)
-                }
-            }));
+            .route(
+                "/v1/answer",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        let query = body.get("query").unwrap_or(&body);
+                        let question = query["text"].as_str().expect("Fragetext");
+                        let response = json!({
+                            "contract_version": "brain.public.v1",
+                            "request_id": query["request_id"],
+                            "knowledge_release": "test-release",
+                            "status": "answered",
+                            "text": format!("Brain zu: {question}"),
+                            "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+                        });
+                        captured.lock().await.push((headers, body));
+                        Json(response)
+                    }
+                }),
+            )
+            .route(
+                "/v1/task",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("test setup");
-        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
-        let server =
-            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Lokaler Testserver");
+        });
         let (mut handler, _) = direct_test_handler();
-        handler.answerer = Arc::new(
-            dl_brain::brain_api::BrainApiAnswerer::new(
-                &endpoint,
-                "fixture-brain-bearer",
-                Duration::from_secs(3),
-                "discord-build-test".into(),
-                std::collections::BTreeSet::from(["bot.public".into()]),
-            )
-            .expect("test setup"),
-        );
+        handler.all_guild_channels = true;
+        handler.answerer = real_brain(&endpoint);
 
-        let own = format!("<@42> {COMMAND}");
-        let mut off = test_message_event(Some(1), &own);
-        off.message_id = 3;
-        off.attachment_count = 1;
-        let ordinary = RecordingBrainReplies::default();
-        handler
-            .handle_message_event_with_replies(&off, 42, &ordinary)
-            .await;
-        assert_eq!(received.lock().await[0].0, "answer");
-
-        handler.build_publish_enabled = true;
-        for (index, content, guild, private) in [
-            (4, format!("> {own}"), Some(1), false),
-            (5, COMMAND.to_owned(), Some(1), false),
-            (6, own.clone(), None, false),
-            (7, own.clone(), Some(1), true),
-            (8, format!("What about {own}?"), Some(1), false),
-            (9, format!("{own} <@42>"), Some(1), false),
-            (10, "<@42> Was ist ein gutes Build?".into(), Some(1), false),
-        ] {
-            let mut event = test_message_event(guild, &content);
-            event.message_id = index;
+        const POLITE: &str =
+            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        const GERMAN: &str =
+            "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        const ENGLISH: &str = "Publish a build for Warden in-game: Extra Health, Sprint Boots";
+        for (index, (mention, command, attachments, private)) in [
+            ("<@42>", POLITE, 0, false),
+            ("<@42>", GERMAN, 0, false),
+            ("<@!42>", GERMAN, 0, false),
+            ("<@42>", ENGLISH, 0, false),
+            ("<@42>", ENGLISH, 1, false),
+            ("<@42>", GERMAN, 0, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut event = test_message_event(Some(1), &format!("{mention} {command}"));
+            event.message_id = 100 + index as u64;
+            event.author_id = 200 + index as u64;
+            event.attachment_count = attachments;
             let replies = RecordingBrainReplies {
                 private,
                 ..Default::default()
@@ -7235,357 +7451,60 @@ mod tests {
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
                 .await;
-        }
-        let no_scope = RecordingBrainReplies {
-            askers_set: Some(std::collections::BTreeSet::from([999])),
-            ..Default::default()
-        };
-        handler
-            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &no_scope)
-            .await;
-        assert_eq!(
-            brain_v2_text(&no_scope.sent.lock().await[0].2),
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE
-        );
-        let revoked = RecordingBrainReplies {
-            revoke_after_first: true,
-            ..Default::default()
-        };
-        handler
-            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &revoked)
-            .await;
-        assert!(revoked.sent.lock().await.is_empty());
-        assert!(received.lock().await.iter().all(|(path, body)| {
-            *path == "answer" && body["task"].get("publish_origin").is_none()
-        }));
-        let previous_count = received.lock().await.len();
 
-        for (guild, blocked) in [
-            (None, RecordingBrainReplies::default()),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    private: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    deny: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    askers_set: Some(std::collections::BTreeSet::from([999])),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let mut event = test_message_event(guild, &own);
-            event.attachment_count = 1;
-            handler
-                .handle_message_event_with_replies(&event, 42, &blocked)
-                .await;
-            assert_eq!(blocked.reply_attempts.load(Ordering::Relaxed), 0);
-            assert!(blocked.reactions.lock().await.is_empty());
-        }
-        assert_eq!(received.lock().await.len(), previous_count);
-
-        handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
-        let handler = Arc::new(handler);
-        let replies = Arc::new(RecordingBrainReplies {
-            askers_set: Some(std::collections::BTreeSet::from([1, 999])),
-            ..Default::default()
-        });
-        assert!(handler
-            .reply_owners
-            .install(vec![MentionOwner::with_replies(&handler, replies.clone()),])
-            .is_ok());
-        let dispatcher = dl_discord::Dispatcher::new();
-        let stream = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
-
-        for (message_id, screenshot) in [(12, true), (13, false)] {
-            let mut attached = test_message_event(Some(1), &own);
-            attached.message_id = message_id;
-            attached.attachment_count = 1;
-            if screenshot {
-                attached.image_attachment_count = 1;
-                attached.image_attachment_urls = vec!["https://example.invalid/build.png".into()];
-            }
-            dispatcher.publish_message(attached);
-            tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-                .await
-                .expect("test setup");
-        }
-        let sent = std::mem::take(&mut *replies.sent.lock().await);
-        assert_eq!(sent.len(), 2);
-        for ((_, message_id, body), expected) in sent.iter().zip([12, 13]) {
-            assert_eq!(*message_id, expected);
-            assert_eq!(brain_v2_text(body), BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED);
-        }
-        assert_eq!(
-            received.lock().await.len(),
-            previous_count,
-            "unsupported attachments trigger neither publication nor ordinary chat"
-        );
-        dispatcher.publish_message(test_message_event(Some(1), &own));
-        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-            .await
-            .expect("test setup");
-
-        let mut unknown = test_message_event(Some(1), &format!("<@!42> {COMMAND}"));
-        unknown.message_id = 11;
-        dispatcher.publish_message(unknown);
-        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-            .await
-            .expect("test setup");
-        let wire = received.lock().await;
-        assert_eq!(
-            wire.len(),
-            previous_count + 2,
-            "one request per event, no fallback"
-        );
-        for (record, message_id) in wire[previous_count..].iter().zip([2, 11]) {
-            assert_eq!(record.0, "task");
-            let body = &record.1;
-            assert_eq!(body["contract_version"], "brain.bot_tasks.v1");
+            let requests = answers.lock().await;
+            assert_eq!(requests.len(), index + 1, "{mention} {command}");
+            let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
+            let query = body.get("query").unwrap_or(body);
+            assert_eq!(query["text"], command);
             assert_eq!(
-                body["identity"],
-                json!({
-                    "kind": "discord", "guild_id": 1, "channel_id": 1, "user_id": 3
-                })
+                headers["x-discord-user-id"],
+                event.author_id.to_string().as_str()
             );
-            assert_eq!(
-                body["task"],
-                json!({
-                    "kind": "conversation", "capability": "discord_concierge",
-                    "question": COMMAND, "history": [], "readable_channel_ids": [1],
-                    "member_facts": [], "publish_origin": {
-                        "message_id": message_id, "channel_id": 1, "user_id": 3
-                    }
-                })
-            );
+            let message: Value = serde_json::from_slice(headers["x-discord-message"].as_bytes())
+                .expect("Nachrichtenidentität");
+            assert_eq!(message["guild_id"], 1);
+            assert_eq!(message["channel_id"], event.channel_id);
+            assert_eq!(message["message_id"], event.message_id);
+            assert_eq!(message["author_is_admin"], false);
+
+            let sent = replies.sent.lock().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].0, sent[0].1), (event.channel_id, event.message_id));
+            assert_eq!(brain_v2_text(&sent[0].2), format!("Brain zu: {command}"));
         }
-        assert_ne!(
-            wire[previous_count].1["request_id"],
-            wire[previous_count + 1].1["request_id"]
-        );
-        let sent = replies.sent.lock().await;
-        assert_eq!(brain_v2_text(&sent[0].2), "Testbestätigung: Build-ID 12345");
-        assert_eq!(brain_v2_text(&sent[1].2), BRAIN_PUBLISH_UNCONFIRMED);
-        stream.abort();
+
+        let direct = answers.lock().await.len();
+        let reply = handler
+            .handle(BridgeInteraction {
+                command: "brain".into(),
+                interaction_id: 600,
+                options: HashMap::from([("frage".into(), json!(GERMAN))]),
+                guild_id: 1,
+                channel_id: 1,
+                user_id: 300,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let requests = answers.lock().await;
+        assert_eq!(requests.len(), direct + 1);
+        let (headers, body) = requests.last().expect("Slash-Anfrage");
+        assert_eq!(body.get("query").unwrap_or(body)["text"], GERMAN);
+        assert_eq!(headers["x-discord-user-id"], "300");
+        let message: Value = serde_json::from_slice(headers["x-discord-message"].as_bytes())
+            .expect("Nachrichtenidentität");
+        assert_eq!(message["guild_id"], 1);
+        assert_eq!(message["channel_id"], 1);
+        assert_eq!(message["message_id"], 600);
+        let mut slash = Map::new();
+        slash.insert("components".into(), reply.components.unwrap_or_default());
+        assert!(brain_v2_text(&slash).contains(&format!("Brain zu: {GERMAN}")));
+        assert_eq!(tasks.load(Ordering::SeqCst), 0);
         server.abort();
     }
 
-    #[tokio::test]
-    async fn unsent_build_publication_is_not_reported_as_unclear() {
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.answerer = Arc::new(crate::UnavailableCommunityBrain {
-            voice: dl_brain::VoiceSwitch::default(),
-        });
-        for (command, expected) in [
-            (
-                "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
-                BRAIN_PUBLISH_NOT_SENT,
-            ),
-            (
-                "Publish a build for Warden in-game: Extra Health, Sprint Boots",
-                BRAIN_PUBLISH_NOT_SENT_EN,
-            ),
-        ] {
-            let replies = RecordingBrainReplies::default();
-            let event = test_message_event(Some(1), &format!("<@42> {command}"));
-            handler
-                .handle_message_event_with_replies(&event, 42, &replies)
-                .await;
-            let sent = replies.sent.lock().await;
-            assert_eq!(sent.len(), 1);
-            assert_eq!(brain_v2_text(&sent[0].2), expected);
-        }
-    }
-
-    const PUBLISH_DE: &str =
-        "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-    const PUBLISH_EN: &str = "Publish a build for Warden in-game: Extra Health, Sprint Boots";
-    const PUBLISH_HOLD_BUDGET: Duration = Duration::from_secs(30);
-    const PUBLISH_SHORT_BUDGET: Duration = Duration::from_millis(500);
-    const PUBLISH_FIXTURE_WAIT: Duration = Duration::from_secs(10);
-
-    struct PublishEndBrain(Result<dl_brain::ConversationReply, dl_brain::BrainError>);
-
-    #[async_trait::async_trait]
-    impl dl_brain::AiAnswerer for PublishEndBrain {
-        async fn converse(
-            &self,
-            _request: &dl_brain::DiscordConversationRequest,
-        ) -> Result<dl_brain::ConversationReply, dl_brain::BrainError> {
-            self.0.clone()
-        }
-
-        async fn answer(
-            &self,
-            _question: &str,
-        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
-            Err(dl_brain::BrainError::Backend("nicht im Test".into()))
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum FlowEnd {
-        Attachment,
-        TooLong,
-        Channel,
-        Rejected,
-        NotSent,
-        Pending,
-        Unconfirmed,
-        DailyLimit,
-        OptedOut,
-    }
-
-    async fn publish_flow_text(end: FlowEnd, command: &str) -> String {
-        use dl_brain::{BrainError, BuildPublicationUpdate, ConversationReply};
-
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        let mut replies = RecordingBrainReplies::default();
-        let mut event = test_message_event(Some(1), &format!("<@42> {command}"));
-        let reply = match end {
-            FlowEnd::Rejected => Ok(ConversationReply::Rejected),
-            FlowEnd::Pending => {
-                handler.build_receipts = Some(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .acquire_timeout(PUBLISH_SHORT_BUDGET)
-                        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new().port(1)),
-                );
-                Ok(ConversationReply::BuildPublication {
-                    text: "offen".into(),
-                    update: BuildPublicationUpdate::Pending,
-                })
-            }
-            FlowEnd::Unconfirmed => Err(BrainError::OutcomeUnknown),
-            FlowEnd::OptedOut => Err(BrainError::Withheld),
-            _ => Err(BrainError::Backend("Testfehler".into())),
-        };
-        handler.answerer = Arc::new(PublishEndBrain(reply));
-        match end {
-            FlowEnd::Attachment => event.attachment_count = 1,
-            FlowEnd::TooLong => {
-                handler.config = Arc::new(dl_brain::BrainConfig {
-                    max_question_len: 10,
-                })
-            }
-            FlowEnd::Channel => {
-                replies.askers_set = Some(std::collections::BTreeSet::from([999]));
-            }
-            FlowEnd::DailyLimit => handler.daily_limit = memory_daily_limit(0),
-            _ => {}
-        }
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        if matches!(end, FlowEnd::OptedOut) {
-            let notices = replies.notice_dms.lock().await;
-            assert_eq!(notices.len(), 1);
-            return brain_v2_text(&notices[0].1);
-        }
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 1, "{end:?}");
-        sent[0]
-            .2
-            .get("content")
-            .and_then(Value::as_str)
-            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned)
-    }
-
-    #[tokio::test]
-    async fn every_build_publish_end_follows_the_command_language() {
-        for (end, german, english) in [
-            (
-                FlowEnd::Attachment,
-                "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.",
-                "No build was published. To publish I need the item names as text, without an attachment.",
-            ),
-            (
-                FlowEnd::TooLong,
-                "Das ist ja ein halber Roman 😅. Pack deine Frage in unter 10 Zeichen.",
-                "That is half a novel 😅. Please keep your request under 10 characters.",
-            ),
-            (
-                FlowEnd::Channel,
-                "In diesem Kanal kann ich keine Build-Veröffentlichung starten.",
-                "I cannot start a build publication in this channel.",
-            ),
-            (
-                FlowEnd::Rejected,
-                "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.",
-                "Brain rejected this build publication request.",
-            ),
-            (
-                FlowEnd::NotSent,
-                "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.",
-                "No build was published because I could not send the request right now. Please try again later.",
-            ),
-            (
-                FlowEnd::Pending,
-                "Steam hat noch keine Build-ID bestätigt. Bitte starte keine zweite Veröffentlichung.",
-                "No build ID from Steam yet. Do not start a new publication.",
-            ),
-            (
-                FlowEnd::Unconfirmed,
-                "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.",
-                "The status of this build publication is unclear. Please do not start a new publication for the same build.",
-            ),
-            (
-                FlowEnd::DailyLimit,
-                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
-                "Your Brain questions for today are used up. You can continue tomorrow.",
-            ),
-            (
-                FlowEnd::OptedOut,
-                dl_brain::BRAIN_OPTED_OUT_TEXT,
-                "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.",
-            ),
-        ] {
-            assert_eq!(publish_flow_text(end, PUBLISH_DE).await, german, "{end:?}");
-            assert_eq!(publish_flow_text(end, PUBLISH_EN).await, english, "{end:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_lost_publish_without_a_receipt_store_is_unknown_and_never_invites_a_repeat() {
-        for reply in [
-            Err(dl_brain::BrainError::OutcomeUnknown),
-            Ok(dl_brain::ConversationReply::Silent),
-        ] {
-            for (command, expected) in [
-                (PUBLISH_DE, BRAIN_PUBLISH_UNCONFIRMED),
-                (PUBLISH_EN, BRAIN_PUBLISH_UNCONFIRMED_EN),
-            ] {
-                let (mut handler, _) = direct_test_handler();
-                handler.build_publish_enabled = true;
-                handler.answerer = Arc::new(PublishEndBrain(reply.clone()));
-                let event = test_message_event(Some(1), &format!("<@42> {command}"));
-                assert_eq!(
-                    handler
-                        .publish_discord_build(&event, command, handler.answer_deadline())
-                        .await,
-                    (Some(dl_brain::BrainOutcome::OutcomeUnknown), None)
-                );
-                let replies = RecordingBrainReplies::default();
-                handler
-                    .handle_message_event_with_replies(&event, 42, &replies)
-                    .await;
-                let sent = replies.sent.lock().await;
-                assert_eq!(sent.len(), 1);
-                assert_eq!(brain_v2_text(&sent[0].2), expected);
-            }
-        }
-    }
+    const HOLD_BUDGET: Duration = Duration::from_secs(30);
+    const SHORT_BUDGET: Duration = Duration::from_millis(500);
 
     #[derive(Clone, Copy)]
     enum SilentBrain {
@@ -7624,286 +7543,12 @@ mod tests {
             dl_brain::brain_api::BrainApiAnswerer::new(
                 endpoint,
                 "fixture-brain-bearer",
-                PUBLISH_HOLD_BUDGET,
-                "discord-publish-test".into(),
+                HOLD_BUDGET,
+                "discord-brain-test".into(),
                 std::collections::BTreeSet::from(["bot.public".into()]),
             )
             .expect("test setup"),
         )
-    }
-
-    async fn published_reply_and_rows(
-        pool: &sqlx::PgPool,
-        endpoint_brain: Arc<dl_brain::brain_api::BrainApiAnswerer>,
-        budget: Duration,
-        message_id: u64,
-    ) -> (String, i64) {
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.build_receipts = Some(pool.clone());
-        handler.answer_timeout = budget;
-        handler.answerer = endpoint_brain;
-        let replies = RecordingBrainReplies::default();
-        let mut event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
-        event.message_id = message_id;
-        event.message_created_at = chrono::Utc::now();
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 1);
-        let text = sent[0]
-            .2
-            .get("content")
-            .and_then(Value::as_str)
-            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned);
-        let rows = sqlx::query_scalar(
-            "SELECT count(*) FROM bot.brain_build_receipt_followup WHERE original_message_id=$1",
-        )
-        .bind(i64::try_from(message_id).expect("test setup"))
-        .fetch_one(pool)
-        .await
-        .expect("test setup");
-        (text, rows)
-    }
-
-    #[tokio::test]
-    #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
-    async fn build_publish_is_pending_only_when_the_request_left_the_bot() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test setup");
-        let pool = db.pool();
-        let pending = build_receipt::pending_text(false).to_owned();
-        let not_sent = BRAIN_PUBLISH_NOT_SENT.to_owned();
-
-        let closed = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("test setup");
-            format!("http://{}", listener.local_addr().expect("test setup"))
-        };
-        assert_eq!(
-            published_reply_and_rows(pool, real_brain(&closed), PUBLISH_HOLD_BUDGET, 101).await,
-            (not_sent.clone(), 0),
-            "connection refused"
-        );
-
-        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
-        let brain = real_brain(&endpoint);
-        let holders: Vec<_> = (0..4)
-            .map(|message_id| {
-                let brain = brain.clone();
-                tokio::spawn(async move {
-                    use dl_brain::AiAnswerer;
-                    let _held = brain
-                        .converse(&build_receipt::status_request(1, 1, 3, 200 + message_id))
-                        .await;
-                })
-            })
-            .collect();
-        tokio::time::timeout(PUBLISH_FIXTURE_WAIT, async {
-            while requests.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("four permits in use");
-        assert_eq!(
-            published_reply_and_rows(pool, brain, PUBLISH_SHORT_BUDGET, 102).await,
-            (not_sent.clone(), 0),
-            "all permits held"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 4);
-        holders.iter().for_each(tokio::task::JoinHandle::abort);
-
-        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.build_receipts = Some(pool.clone());
-        handler.answerer = real_brain(&endpoint);
-        let event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, PUBLISH_DE, tokio::time::Instant::now())
-                .await,
-            (Some(dl_brain::BrainOutcome::Answer(not_sent.clone())), None),
-            "deadline already over"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-
-        for (mode, budget, message_id) in [
-            (SilentBrain::Drop, PUBLISH_HOLD_BUDGET, 103),
-            (SilentBrain::Hang, PUBLISH_SHORT_BUDGET, 104),
-        ] {
-            let (endpoint, requests) = silent_brain_server(mode).await;
-            assert_eq!(
-                published_reply_and_rows(pool, real_brain(&endpoint), budget, message_id).await,
-                (pending.clone(), 1),
-                "request submitted and answer lost"
-            );
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn ambiguous_steam_publication_only_reconciles_the_original_origin() {
-        use axum::{extract::Json, http::StatusCode, routing::post, Router};
-        use dl_brain::{BrainOutcome, BuildPublicationUpdate, ConversationReply};
-
-        const COMMAND: &str =
-            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-        let wire = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let captured = wire.clone();
-        let app = Router::new().route(
-            "/v1/task",
-            post(move |Json(body): Json<Value>| {
-                let captured = captured.clone();
-                async move {
-                    let mut captured = captured.lock().await;
-                    captured.push(body.clone());
-                    let (status, request_id, update) = match captured.len() {
-                        1 => (
-                            StatusCode::OK,
-                            json!("invalid-initial-reply"),
-                            json!({"state": "pending"}),
-                        ),
-                        2 => (
-                            StatusCode::OK,
-                            body["request_id"].clone(),
-                            json!({"state": "pending"}),
-                        ),
-                        3 => (
-                            StatusCode::OK,
-                            body["request_id"].clone(),
-                            json!({"state": "published", "build_id": 73}),
-                        ),
-                        4 => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
-                        5 => return (StatusCode::FORBIDDEN, Json(json!({}))),
-                        _ => panic!("unexpected write or status retry"),
-                    };
-                    (
-                        status,
-                        Json(json!({
-                            "contract_version": "brain.bot_tasks.v1",
-                            "request_id": request_id,
-                            "result": {
-                                "kind": "conversation",
-                                "capability": "discord_concierge",
-                                "reply": {
-                                    "kind": "answered",
-                                    "text": "Test confirmation",
-                                    "signals": [{"kind": "build_publication", "update": update}]
-                                }
-                            }
-                        })),
-                    )
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test setup");
-        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
-        let server =
-            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
-        let (mut handler, _) = direct_test_handler();
-        handler.answerer = Arc::new(
-            dl_brain::brain_api::BrainApiAnswerer::new(
-                &endpoint,
-                "fixture-brain-bearer",
-                Duration::from_secs(3),
-                "discord-receipt-test".into(),
-                std::collections::BTreeSet::from(["bot.public".into()]),
-            )
-            .expect("test setup"),
-        );
-        handler.build_receipts = Some(
-            sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy_with(sqlx::postgres::PgConnectOptions::new()),
-        );
-
-        let mut event = test_message_event(Some(1), &format!("<@42> {COMMAND}"));
-        let pending = (
-            Some(BrainOutcome::Answer(
-                build_receipt::pending_text(false).into(),
-            )),
-            Some(false),
-        );
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            pending
-        );
-        let lookup = build_receipt::status_request(
-            event.guild_id.expect("test setup"),
-            event.channel_id,
-            event.author_id,
-            event.message_id,
-        );
-        for wanted in [
-            BuildPublicationUpdate::Pending,
-            BuildPublicationUpdate::Published {
-                build_id: std::num::NonZeroU64::new(73).expect("test setup"),
-            },
-        ] {
-            assert!(matches!(
-                handler.answerer.converse(&lookup).await.expect("test setup"),
-                ConversationReply::BuildPublication { update, .. } if update == wanted
-            ));
-        }
-
-        event.message_id = 11;
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            pending
-        );
-        event.message_id = 12;
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            (
-                Some(BrainOutcome::Answer(
-                    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.".into(),
-                )),
-                None,
-            )
-        );
-        let wire = wire.lock().await;
-        assert_eq!(wire.len(), 5);
-        for (request, (id, mode)) in wire.iter().zip([
-            (2, "track_receipt"),
-            (2, "status_only"),
-            (2, "status_only"),
-            (11, "track_receipt"),
-            (12, "track_receipt"),
-        ]) {
-            assert_eq!(
-                request["identity"],
-                json!({
-                    "kind": "discord", "guild_id": 1, "channel_id": 1, "user_id": 3
-                })
-            );
-            assert_eq!(
-                request["task"]["publish_origin"],
-                json!({
-                    "message_id": id, "mode": mode, "channel_id": 1, "user_id": 3
-                })
-            );
-            assert_eq!(
-                request["task"]["question"],
-                if mode == "track_receipt" {
-                    COMMAND
-                } else {
-                    "Build publication status"
-                }
-            );
-        }
-        server.abort();
     }
 
     #[tokio::test]
@@ -11603,32 +11248,6 @@ mod tests {
     }
 
     #[test]
-    fn review_build_receipt_bleibt_knapp_und_zeigt_build_id() {
-        let receipt = BrainReviewBuildReceipt {
-            task_id: 42,
-            hero_build_id: Some(818625),
-            version: Some(1),
-            hero_name: "Warden".into(),
-            core: vec![BrainReviewBuildItem {
-                name: "Extended Magazine".into(),
-            }],
-            situations: vec![BrainReviewBuildSituation {
-                label: "Optional".into(),
-                items: vec![BrainReviewBuildItem {
-                    name: "Healing Tempo".into(),
-                }],
-            }],
-        };
-        let index = BrainEmojiIndex {
-            entries: vec![("Warden".into(), "<:dlh_warden:7>".into())],
-        };
-        let text = format_review_build_receipt(&receipt, &index);
-        assert!(text.contains("Build-ID `818625`"));
-        assert!(text.contains("**Kern:** Extended Magazine"));
-        assert!(text.contains("**Optional:** Healing Tempo"));
-    }
-
-    #[test]
     fn brain_answer_body_ist_goldener_v2_container_ohne_mentions() {
         let body = brain_answer_embed_body(
             "Wie spiel ich Seven?",
@@ -11824,82 +11443,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn every_route_reports_a_lost_answer_as_unknown() {
+    const DIRECT_ROUTES: [&str; 7] = [
+        "mention",
+        "reply",
+        "implicit",
+        "dm",
+        "brain_public",
+        "brain_private",
+        "slash",
+    ];
+
+    async fn texts_on_route(
+        route: &str,
+        answerer: Arc<dyn dl_brain::AiAnswerer>,
+        budget: Duration,
+    ) -> Vec<String> {
         const QUESTION: &str = "Kannst du mein Build veröffentlichen?";
-        let closed = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("Testport");
-            format!("http://{}", listener.local_addr().expect("Testadresse"))
-        };
-        let (hang, _) = silent_brain_server(SilentBrain::Hang).await;
-        let (drop, _) = silent_brain_server(SilentBrain::Drop).await;
-        let unknown = dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT;
-        let unsent = dl_brain::BRAIN_UNAVAILABLE_TEXT;
-        for (endpoint, budget, expected) in [
-            (&hang, PUBLISH_SHORT_BUDGET, unknown),
-            (&drop, PUBLISH_HOLD_BUDGET, unknown),
-            (&closed, PUBLISH_HOLD_BUDGET, unsent),
-        ] {
-            for route in [
-                "mention",
-                "reply",
-                "implicit",
-                "dm",
-                "brain_public",
-                "brain_private",
-            ] {
-                let (mut handler, _) = direct_test_handler();
-                handler.channel_allowlist = Some(HashSet::from([1]));
-                handler.answer_timeout = budget;
-                handler.answerer = real_brain(endpoint);
-                let replies = RecordingBrainReplies {
-                    private: route == "brain_private",
-                    ..Default::default()
-                };
-                let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
-                match route {
-                    "mention" => event.content = format!("<@42> {QUESTION}"),
-                    "brain_public" | "brain_private" => {
-                        event.content = format!("!brain {QUESTION}")
-                    }
-                    "reply" | "implicit" => {
-                        handler.conversations.lock().await.record(
-                            &event,
-                            999,
-                            ("Frage", OWN),
-                            "Antwort",
-                            Instant::now(),
-                        );
-                    }
-                    _ => {}
-                }
-                if route == "reply" {
-                    event.is_reply = true;
-                    event.reply_message_id = Some(999);
-                    event.reply_channel_id = Some(event.channel_id);
-                }
-                handler
-                    .handle_message_event_with_replies(&event, 42, &replies)
-                    .await;
-                let texts: Vec<String> = replies
-                    .sent
-                    .lock()
-                    .await
-                    .iter()
-                    .map(|(_, _, body)| brain_v2_text(body))
-                    .collect();
-                if route == "implicit" && expected == unsent {
-                    assert!(texts.is_empty(), "{route}");
-                } else {
-                    assert_eq!(texts, vec![expected], "{route}");
-                }
-            }
-            let (mut handler, _) = direct_test_handler();
-            handler.channel_allowlist = Some(HashSet::from([1]));
-            handler.answer_timeout = budget;
-            handler.answerer = real_brain(endpoint);
+        let (mut handler, _) = direct_test_handler();
+        handler.channel_allowlist = Some(HashSet::from([1]));
+        handler.answer_timeout = budget;
+        handler.answerer = answerer;
+        if route == "slash" {
             let reply = handler
                 .handle(BridgeInteraction {
                     command: "brain".into(),
@@ -11911,8 +11475,154 @@ mod tests {
                     ..BridgeInteraction::default()
                 })
                 .await;
-            assert_eq!(reply_v2_blocks(&reply), vec![expected.to_owned()]);
+            return vec![reply_v2_blocks(&reply).join("\n\n")];
         }
+        let replies = RecordingBrainReplies {
+            private: route == "brain_private",
+            ..Default::default()
+        };
+        let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
+        match route {
+            "mention" => event.content = format!("<@42> {QUESTION}"),
+            "brain_public" | "brain_private" => event.content = format!("!brain {QUESTION}"),
+            "reply" | "implicit" => {
+                handler.conversations.lock().await.record(
+                    &event,
+                    999,
+                    ("Frage", OWN),
+                    "Antwort",
+                    Instant::now(),
+                );
+            }
+            _ => {}
+        }
+        if route == "reply" {
+            event.is_reply = true;
+            event.reply_message_id = Some(999);
+            event.reply_channel_id = Some(event.channel_id);
+        }
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        let sent = replies.sent.lock().await;
+        sent.iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect()
+    }
+
+    async fn brain_losing_the_first_answer() -> (String, Arc<Mutex<Vec<Value>>>) {
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let app = Router::new().route(
+            "/v1/answer",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let mut captured = captured.lock().await;
+                    captured.push(body.clone());
+                    if captured.len() == 1 {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({})));
+                    }
+                    let query = body.get("query").unwrap_or(&body);
+                    let response = json!({
+                        "contract_version": "brain.public.v1",
+                        "request_id": query["request_id"],
+                        "knowledge_release": "test-release",
+                        "status": "answered",
+                        "text": "Dein Build ist gespeichert.",
+                        "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+                    });
+                    (StatusCode::OK, Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Lokaler Testserver");
+        });
+        (endpoint, received)
+    }
+
+    #[tokio::test]
+    async fn every_route_gives_the_general_notice_when_no_answer_arrives() {
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("Testport");
+            format!("http://{}", listener.local_addr().expect("Testadresse"))
+        };
+        for route in DIRECT_ROUTES {
+            let (hang, hang_requests) = silent_brain_server(SilentBrain::Hang).await;
+            let (drop, drop_requests) = silent_brain_server(SilentBrain::Drop).await;
+            for (endpoint, budget, expected) in [
+                (&hang, SHORT_BUDGET, dl_brain::BRAIN_TIMEOUT_TEXT),
+                (&drop, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
+                (&closed, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
+            ] {
+                let texts = texts_on_route(route, real_brain(endpoint), budget).await;
+                if route == "implicit" {
+                    assert!(texts.is_empty(), "{route}");
+                } else {
+                    assert_eq!(texts, vec![expected], "{route}");
+                }
+            }
+            assert_eq!(hang_requests.load(Ordering::SeqCst), 1, "{route}");
+            assert_eq!(drop_requests.load(Ordering::SeqCst), 2, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_posts_exactly_one_reply_when_the_repeat_is_answered() {
+        for route in DIRECT_ROUTES {
+            let (endpoint, received) = brain_losing_the_first_answer().await;
+            let texts = texts_on_route(route, real_brain(&endpoint), HOLD_BUDGET).await;
+            assert_eq!(texts.len(), 1, "{route}");
+            assert!(
+                texts[0].contains("Dein Build ist gespeichert."),
+                "{route}: {texts:?}"
+            );
+            let received = received.lock().await;
+            assert_eq!(received.len(), 2, "{route}");
+            assert_eq!(received[0], received[1], "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_counts_as_one_daily_question() {
+        let (endpoint, received) = brain_losing_the_first_answer().await;
+        let (mut handler, _) = direct_test_handler();
+        handler.answer_timeout = HOLD_BUDGET;
+        handler.answerer = real_brain(&endpoint);
+        handler.daily_limit = memory_daily_limit(2);
+        let replies = RecordingBrainReplies::default();
+        for message_id in 101..=103 {
+            let mut event = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+            event.message_id = message_id;
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+        }
+        let sent = replies.sent.lock().await;
+        let texts: Vec<String> = sent
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Dein Build ist gespeichert.",
+                "Dein Build ist gespeichert.",
+                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
+            ]
+        );
+        assert_eq!(received.lock().await.len(), 3);
     }
 
     #[tokio::test]
@@ -12845,5 +12555,1016 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn modglue_classifies_discord_http_errors_and_404_delete() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_moderation::moderation_system::ModerationPort;
+        use dl_moderation::{ModPort, ModPortError};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1002") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2001") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2002") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2003") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2004") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::NO_CONTENT, Json(json!({})));
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/members/3001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                    );
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/messages/4001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5002") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").expect("lazy pool");
+        let glue = ModGlue {
+            adapter: adapter.clone(),
+            tags: dl_community::tags::TagService::new(pool),
+        };
+
+        assert_eq!(
+            ModerationPort::delete_message(&glue, 10, 1001, "already gone").await,
+            Ok(())
+        );
+        assert!(matches!(
+            ModerationPort::delete_message(&glue, 10, 1002, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2001, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2002, "429").await,
+            Err(ModPortError::RateLimited(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2003, "500").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2004, "timeout").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::timeout_member(&glue, 1, 3001, 60, "gone").await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert!(matches!(
+            ModerationPort::update_case_components(&glue, 10, 4001, json!([])).await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert_eq!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5001)).await,
+            Ok(None)
+        );
+        assert!(matches!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5002)).await,
+            Err(ModPortError::Uncertain(_))
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foundation_glues_classify_discord_dm_and_user_errors() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::GET && path.ends_with("/users/6001") {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "6001",
+                            "username": "anna_raw",
+                            "global_name": "GlobalAnna",
+                            "discriminator": "0000"
+                        })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6002") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10013, "message": "Unknown User" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6003") {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9101/messages") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50007, "message": "Cannot send messages to this user" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9102/messages") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9103/messages") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9104/messages") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::OK, Json(json!({ "id": "99999" })));
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        assert_eq!(
+            retention.fetch_user_name(6001).await,
+            Ok(Some("GlobalAnna".to_string()))
+        );
+        assert_eq!(retention.fetch_user_name(6002).await, Ok(None));
+        assert!(retention.fetch_user_name(6003).await.is_err());
+
+        assert!(matches!(
+            retention.send_miss_you_dm(9001, json!({}), json!([])).await,
+            MissYouDelivery::Refused(_)
+        ));
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::OptedOut),
+            MissYouDelivery::Blocked
+        ));
+        let empty_body = serde_json::Map::new();
+        let err_50007 = adapter
+            .send_raw_public_typed(9101, &empty_body)
+            .await
+            .expect_err("50007");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_50007)),
+            MissYouDelivery::Blocked
+        ));
+        let err_429 = adapter
+            .send_raw_public_typed(9102, &empty_body)
+            .await
+            .expect_err("429");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_429)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_500_open = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500 open");
+        assert!(matches!(
+            classify_dm_error(&DmError::open_channel(*err_500_open)),
+            dl_moderation::ModPortError::Refused(_)
+        ));
+        let err_500 = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500");
+        assert!(matches!(
+            classify_dm_error(&DmError::send_message(*err_500)),
+            dl_moderation::ModPortError::Uncertain(_)
+        ));
+        let err_timeout_open = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout open");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::open_channel(*err_timeout_open)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_timeout = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_timeout)),
+            MissYouDelivery::Uncertain(_)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_dm_distinguishes_open_channel_503_from_send_message_503() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::POST && path.ends_with("/users/@me/channels") {
+                    let body_text = String::from_utf8_lossy(&body);
+                    if body_text.contains("\"9201\"") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                        );
+                    }
+                    if body_text.contains("\"9202\"") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "92020",
+                                "type": 1,
+                                "recipients": [{
+                                    "id": "9202",
+                                    "username": "user9202",
+                                    "discriminator": "0000"
+                                }]
+                            })),
+                        );
+                    }
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92020/messages")
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        let open_503 = retention.send_miss_you_dm(9201, json!({}), json!([])).await;
+        assert!(
+            matches!(open_503, MissYouDelivery::Refused(_)),
+            "channel open 503 must be Refused, not Uncertain"
+        );
+
+        let send_503 = retention.send_miss_you_dm(9202, json!({}), json!([])).await;
+        assert!(
+            matches!(send_503, MissYouDelivery::Uncertain(_)),
+            "send message 503 must be Uncertain"
+        );
+
+        server.abort();
+    }
+
+    struct StagedDmSimulator {
+        addr: std::net::SocketAddr,
+        open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl StagedDmSimulator {
+        async fn start(open_fail_first_for: &[u64], send_fail_first_for: &[u64]) -> Self {
+            use axum::{http::StatusCode, routing::any, Json, Router};
+
+            let open_fail: Arc<HashSet<u64>> =
+                Arc::new(open_fail_first_for.iter().copied().collect());
+            let send_fail: Arc<HashSet<u64>> =
+                Arc::new(send_fail_first_for.iter().copied().collect());
+            let open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+            let open_calls_srv = open_calls.clone();
+            let send_calls_srv = send_calls.clone();
+            let open_fail_srv = open_fail.clone();
+            let send_fail_srv = send_fail.clone();
+
+            let app = Router::new().fallback(any(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      body: axum::body::Bytes| {
+                    let open_calls = open_calls_srv.clone();
+                    let send_calls = send_calls_srv.clone();
+                    let open_fail = open_fail_srv.clone();
+                    let send_fail = send_fail_srv.clone();
+                    async move {
+                        let path = uri.path().trim_start_matches("/api/v10").to_string();
+                        if method == axum::http::Method::POST && path == "/users/@me/channels" {
+                            let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let user_id = parsed
+                                .as_object()
+                                .and_then(|map| map.values().next())
+                                .and_then(Value::as_str)
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let attempt = {
+                                let mut counts = open_calls.lock().expect("open_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if open_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            let channel_id = user_id * 10;
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": channel_id.to_string(),
+                                    "type": 1,
+                                    "recipients": [{
+                                        "id": user_id.to_string(),
+                                        "username": format!("user{user_id}"),
+                                        "discriminator": "0000"
+                                    }]
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::POST && path.ends_with("/messages") {
+                            let channel_id = path
+                                .strip_prefix("/channels/")
+                                .and_then(|rest| rest.strip_suffix("/messages"))
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let user_id = channel_id / 10;
+                            let attempt = {
+                                let mut counts = send_calls.lock().expect("send_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if send_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": format!("{}", channel_id + attempt as u64),
+                                    "channel_id": channel_id.to_string(),
+                                    "content": "",
+                                    "author": {
+                                        "id": "1",
+                                        "username": "bot",
+                                        "discriminator": "0000"
+                                    },
+                                    "timestamp": "2026-12-29T12:00:00Z",
+                                    "edited_timestamp": null,
+                                    "tts": false,
+                                    "mention_everyone": false,
+                                    "mentions": [],
+                                    "mention_roles": [],
+                                    "attachments": [],
+                                    "embeds": [],
+                                    "pinned": false,
+                                    "type": 0
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::PUT && path.contains("/roles/") {
+                            return (StatusCode::NO_CONTENT, Json(json!({})));
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8001") {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                            );
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8002") {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                            );
+                        }
+                        if method == axum::http::Method::GET && path.contains("/members/") {
+                            let id = path.rsplit('/').next().unwrap_or("0");
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "user": {
+                                        "id": id,
+                                        "username": format!("user{id}"),
+                                        "discriminator": "0000"
+                                    },
+                                    "nick": format!("Coach{id}"),
+                                    "roles": [],
+                                    "joined_at": "2026-12-01T12:00:00Z",
+                                    "deaf": false,
+                                    "mute": false,
+                                    "flags": 0
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "code": 0, "message": format!("unexpected {method} {path}") })),
+                        )
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                addr,
+                open_calls,
+                send_calls,
+                server,
+            }
+        }
+
+        fn open_count(&self, user_id: u64) -> usize {
+            self.open_calls
+                .lock()
+                .expect("open_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn send_count(&self, user_id: u64) -> usize {
+            self.send_calls
+                .lock()
+                .expect("send_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn abort(self) {
+            self.server.abort();
+        }
+    }
+
+    async fn setup_dm_gate_db() -> dl_central_db::testing::TestDb {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+        db
+    }
+
+    #[tokio::test]
+    async fn reaction_role_unclear_send_keeps_reservation_and_unopened_retries() {
+        use dl_community::reaction_roles::{ReactionRolePort as _, ReactionRoleService};
+
+        const USER_UNCLEAR: u64 = 9301;
+        const USER_UNOPENED: u64 = 9302;
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let glue = ReactionRoleGlue {
+            adapter: adapter.clone(),
+        };
+        assert!(glue.remove_role(1, 42, 8001).await.is_ok());
+        assert!(glue.remove_role(1, 42, 8002).await.is_err());
+
+        let mapping_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO bot.reaction_role_mappings(
+                guild_id, source_channel_id, message_id, emoji, role_id,
+                dm_enabled, dm_text, remove_on_unreact, backfill_pending,
+                active, created_at, updated_at
+            )
+            VALUES (42, 43, 7001, '✅', 5001, TRUE, 'Willkommen!', TRUE, FALSE, TRUE, now(), now())
+            RETURNING id
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("insert mapping");
+
+        let emoji = ReactionType::Unicode("✅".to_string());
+        let service_first = ReactionRoleService::new(
+            db.pool().clone(),
+            Arc::new(ReactionRoleGlue {
+                adapter: adapter.clone(),
+            }),
+        );
+
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("first unclear add");
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("first unopened add");
+
+        let unclear_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNCLEAR as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear dm_log");
+        let unopened_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log");
+        assert_eq!(
+            unclear_logged, 1,
+            "unclear send must keep dm_log reservation"
+        );
+        assert_eq!(
+            unopened_logged, 0,
+            "unopened channel must release dm_log reservation"
+        );
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+
+        let service_restarted =
+            ReactionRoleService::new(db.pool().clone(), Arc::new(ReactionRoleGlue { adapter }));
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("second unclear add");
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("second unopened add");
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear reaction-role DM must not repeat"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened reaction-role DM must retry and deliver once"
+        );
+        let unopened_logged_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log after retry");
+        assert_eq!(unopened_logged_after, 1);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_notification_unclear_send_acks_and_unopened_retries() {
+        use dl_community::coaching::{CoachingPlatformClient, CoachingSync};
+
+        const USER_UNCLEAR: u64 = 9401;
+        const USER_UNOPENED: u64 = 9402;
+
+        struct QueuePlatformClient {
+            pending: tokio::sync::Mutex<Vec<Value>>,
+            acked: tokio::sync::Mutex<Vec<Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CoachingPlatformClient for QueuePlatformClient {
+            async fn sync_coaches(&self, _coaches: &[Value]) -> bool {
+                true
+            }
+            async fn due_notifications(&self) -> Vec<Value> {
+                self.pending.lock().await.clone()
+            }
+            async fn ack_notifications(&self, items: &[Value]) -> bool {
+                let mut pending = self.pending.lock().await;
+                let mut acked = self.acked.lock().await;
+                for item in items {
+                    pending.retain(|candidate| candidate != item);
+                    acked.push(item.clone());
+                }
+                true
+            }
+            async fn ack_request_created_notifications(&self, _request_ids: &[String]) -> bool {
+                true
+            }
+        }
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let client = Arc::new(QueuePlatformClient {
+            pending: tokio::sync::Mutex::new(vec![
+                json!({
+                    "id": 1,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNCLEAR,
+                    "coach_display": "CoachA",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+                json!({
+                    "id": 2,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNOPENED,
+                    "coach_display": "CoachB",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+            ]),
+            acked: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let recipients =
+            crate::coaching_seam::RecipientPolicy::new(Some(vec![USER_UNCLEAR, USER_UNOPENED]));
+
+        let sync_first = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter: adapter.clone(),
+                guild_id: 1,
+                recipients: recipients.clone(),
+            }),
+            request_sink: None,
+        };
+        sync_first.process_notifications().await;
+
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+        assert_eq!(
+            client.acked.lock().await.len(),
+            1,
+            "unclear coaching notification must be acknowledged"
+        );
+        assert_eq!(
+            client.pending.lock().await.len(),
+            1,
+            "unopened coaching notification must remain pending"
+        );
+
+        let sync_restarted = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter,
+                guild_id: 1,
+                recipients,
+            }),
+            request_sink: None,
+        };
+        sync_restarted.process_notifications().await;
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear coaching notification must not repeat on second pass"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened coaching notification must retry and deliver once"
+        );
+        assert!(client.pending.lock().await.is_empty());
+        assert_eq!(client.acked.lock().await.len(), 2);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_survey_embed_unclear_send_stops_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const PLAYER_UNCLEAR: u64 = 9501;
+        const PLAYER_UNOPENED: u64 = 9502;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+        sqlx::query(
+            "UPDATE coaching.launch_steps SET started_at = now() - INTERVAL '2 hours', done_at = now() - INTERVAL '2 hours'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("backdate launch anchor");
+
+        for (req_id, session_id, user_id) in [
+            (9501_i32, "sess-survey-unclear", PLAYER_UNCLEAR as i64),
+            (9502_i32, "sess-survey-unopened", PLAYER_UNOPENED as i64),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.requests(
+                    request_uid, bot_request_id, discord_user_id, discord_username,
+                    rank, subrank, hero, status, created_at
+                )
+                VALUES (
+                    $1, $2, $3, 'player',
+                    'Oracle 3', '3', 'Haze', 'completed',
+                    now() - INTERVAL '1 hour'
+                )
+                "#,
+            )
+            .bind(format!("uid-{req_id}"))
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed request");
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.sessions(
+                    id, bot_request_id, discord_user_id, status, end_reason, created_at,
+                    completed_at, reward_role_granted_at, reward_role_expires_at
+                )
+                VALUES (
+                    $1, $2, $3, 'completed', 'completed',
+                    now() - INTERVAL '1 hour',
+                    now() - INTERVAL '10 minutes',
+                    now() - INTERVAL '10 minutes',
+                    now() + INTERVAL '7 days'
+                )
+                "#,
+            )
+            .bind(session_id)
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed session");
+        }
+
+        let sim = StagedDmSimulator::start(&[PLAYER_UNOPENED], &[PLAYER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.run_deadline_tick().await;
+
+        assert_eq!(sim.send_count(PLAYER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(PLAYER_UNOPENED), 0);
+        let unclear_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear gave_up");
+        let unopened_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened gave_up");
+        assert!(
+            unclear_gave_up,
+            "unclear survey send must persist gave_up_at"
+        );
+        assert!(
+            !unopened_gave_up,
+            "unopened survey send must stay retryable"
+        );
+
+        sqlx::query(
+            "UPDATE coaching.effect_attempts SET next_attempt_at = now() - INTERVAL '1 minute' WHERE effect = 'survey_dm'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("make retry due");
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.run_deadline_tick().await;
+
+        assert_eq!(
+            sim.send_count(PLAYER_UNCLEAR),
+            1,
+            "unclear survey DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(PLAYER_UNOPENED),
+            1,
+            "unopened survey DM must retry and succeed"
+        );
+        let unopened_sent: bool = sqlx::query_scalar(
+            "SELECT survey_sent_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened survey_sent_at");
+        assert!(unopened_sent);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_welcome_dm_unclear_send_keeps_marker_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const COACH_UNCLEAR: u64 = 9601;
+        const COACH_UNOPENED: u64 = 9602;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+
+        let sim = StagedDmSimulator::start(&[COACH_UNOPENED], &[COACH_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_first.on_coach_role_gained(COACH_UNOPENED).await;
+
+        assert_eq!(sim.send_count(COACH_UNCLEAR), 1);
+        assert_eq!(sim.send_count(COACH_UNOPENED), 0);
+        let unclear_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNCLEAR.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear onboarding row");
+        assert_eq!(unclear_row, (true, Some("sending".to_string())));
+
+        let unopened_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row");
+        assert_eq!(unopened_row, (false, None));
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_restarted
+            .on_coach_role_gained(COACH_UNOPENED)
+            .await;
+
+        assert_eq!(
+            sim.send_count(COACH_UNCLEAR),
+            1,
+            "unclear welcome DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(COACH_UNOPENED),
+            1,
+            "unopened welcome DM must retry and succeed"
+        );
+        assert!(sim.open_count(COACH_UNOPENED) >= 2);
+        let unopened_after: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row after retry");
+        assert_eq!(unopened_after, (true, Some("dm".to_string())));
+
+        sim.abort();
     }
 }

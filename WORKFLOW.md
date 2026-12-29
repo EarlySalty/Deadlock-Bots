@@ -635,7 +635,7 @@ Scope: uncommitted Diff im Worktree `Deadlock-Bots-w34-router`. Keine Source-Aen
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-server-as-code welle34b_lfg -- --nocapture`
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot lfg_panel_apply_http_ist_dry_run_default_und_liefert_shell_payload -- --nocapture`
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-voice lfg_panel -- --nocapture`
-- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture`
+- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture` (Test inzwischen entfallen, der Server-Guide wurde im Onboarding-Umbau neu gebaut)
 - Gruen: `SQLX_OFFLINE=true cargo build --workspace`
 - Gruen: `git diff --check`
 - Rot: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored --nocapture` wegen fehlender neuer Spalte im Testvertrag.
@@ -657,7 +657,7 @@ Scope: uncommitted Diff im Worktree `Deadlock-Bots-w34-router`. Keine Source-Aen
 
 ## Rework-Verifikation
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored --nocapture`
-- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture`
+- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture` (Test inzwischen entfallen, der Server-Guide wurde im Onboarding-Umbau neu gebaut)
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-server-as-code welle34b_lfg -- --nocapture`
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-voice lfg_panel -- --nocapture`
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot lfg_panel_apply_http_ist_dry_run_default_und_liefert_shell_payload -- --nocapture`

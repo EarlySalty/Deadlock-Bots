@@ -626,6 +626,7 @@ pub enum DmOutcome {
     Closed,
     OptedOut,
     Suppressed,
+    Uncertain,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1022,7 +1023,7 @@ pub trait CoachingPort: Send + Sync {
         files: Vec<RequestAttachment>,
     ) -> Result<(), String>;
     async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<(), String>;
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool;
+    async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String>;
     async fn add_role(
         &self,
         guild_id: u64,
@@ -1148,6 +1149,8 @@ impl LegacyFollowupMarker {
         }
     }
 }
+
+const LEGACY_CLAIM_DM_FAILED: &str = " (DM an User fehlgeschlagen – bitte im Channel anpingen.)";
 
 enum LegacyClaimCommit {
     Claimed {
@@ -3230,8 +3233,19 @@ impl CoachingRequests {
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
             .await?;
-        if outcome != DmOutcome::Sent {
-            return Ok(effect_attempts::Attempt::Permanent);
+        match outcome {
+            DmOutcome::Sent => {}
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id,
+                    user_id,
+                    "Coaching-Survey-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
+            DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed => {
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
         }
         sqlx::query(
             "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
@@ -3362,6 +3376,29 @@ impl CoachingRequests {
                 session_id,
                 marker = col,
                 "Follow-up-Marker konnte nach Fehler nicht freigegeben werden"
+            );
+        }
+    }
+
+    async fn record_legacy_dm_unclear(&self, session_id: &str, column: &'static str) {
+        tracing::warn!(
+            session_id,
+            marker = column,
+            "Coaching-DM an den Spieler: Zustellung unklar, wird nicht wiederholt"
+        );
+        if let Err(err) = sqlx::query(&format!(
+            "UPDATE coaching.sessions SET {column} = $1 WHERE id = $2"
+        ))
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(
+                %err,
+                session_id,
+                marker = column,
+                "Unklare DM-Zustellung nicht speicherbar"
             );
         }
     }
@@ -3567,27 +3604,32 @@ impl CoachingRequests {
             .await
         {
             Ok(true) => match self.request_delivery_allowed(request.id).await {
-                Ok(true) => {
-                    if self
-                        .port
-                        .send_dm(
-                            request.user_id,
-                            &format!(
-                                "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
-                            ),
-                        )
-                        .await
-                    {
-                        ""
-                    } else {
+                Ok(true) => match self
+                    .port
+                    .send_dm(
+                        request.user_id,
+                        &format!(
+                            "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
+                        ),
+                    )
+                    .await
+                {
+                    Ok(DmOutcome::Sent) => "",
+                    Ok(DmOutcome::Uncertain) => {
+                        self.record_legacy_dm_unclear(session_id, "claim_player_dm_unclear_at")
+                            .await;
+                        " (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)"
+                    }
+                    Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => LEGACY_CLAIM_DM_FAILED,
+                    Ok(DmOutcome::Closed) | Err(_) => {
                         self.release_legacy_followup(
                             session_id,
                             LegacyFollowupMarker::ClaimPlayerDm,
                         )
                         .await;
-                        " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
+                        LEGACY_CLAIM_DM_FAILED
                     }
-                }
+                },
                 Ok(false) => {
                     " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
                 }
@@ -3601,7 +3643,7 @@ impl CoachingRequests {
             Ok(false) => "",
             Err(err) => {
                 tracing::warn!(%err, session_id, "DM-Marker nach Claim nicht speicherbar");
-                " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
+                LEGACY_CLAIM_DM_FAILED
             }
         };
         match self
@@ -3791,6 +3833,7 @@ impl CoachingRequests {
     ) -> BridgeReply {
         let mut failed_notes: Vec<&'static str> = Vec::new();
         let mut did_catchup = committed_now;
+        let mut unclear_note = "";
         if !self
             .remove_role_logged(
                 guild_id,
@@ -3810,16 +3853,26 @@ impl CoachingRequests {
             Ok(true) => {
                 did_catchup = true;
                 match self.session_delivery_allowed(session_id).await {
-                    Ok(true) => {
-                        if !self
-                            .port
-                            .send_dm(
-                                author_id,
-                                "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                                 Du kannst jederzeit eine neue Anfrage stellen.",
-                            )
-                            .await
-                        {
+                    Ok(true) => match self
+                        .port
+                        .send_dm(
+                            author_id,
+                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                             Du kannst jederzeit eine neue Anfrage stellen.",
+                        )
+                        .await
+                    {
+                        Ok(DmOutcome::Sent) => {}
+                        Ok(DmOutcome::Uncertain) => {
+                            self.record_legacy_dm_unclear(session_id, "cancel_player_dm_unclear_at")
+                                .await;
+                            unclear_note =
+                                " Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken.";
+                        }
+                        Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
+                            failed_notes.push("DM an den Spieler kam nicht an");
+                        }
+                        Ok(DmOutcome::Closed) | Err(_) => {
                             self.release_legacy_followup(
                                 session_id,
                                 LegacyFollowupMarker::CancelPlayerDm,
@@ -3827,7 +3880,7 @@ impl CoachingRequests {
                             .await;
                             failed_notes.push("DM an den Spieler kam nicht an");
                         }
-                    }
+                    },
                     Ok(false) => {}
                     Err(err) => {
                         self.release_legacy_followup(
@@ -3906,12 +3959,14 @@ impl CoachingRequests {
         }
         if !failed_notes.is_empty() {
             return BridgeReply::ephemeral_text(format!(
-                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.",
+                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.{unclear_note}",
                 failed_notes.join(", ")
             ));
         }
         if did_catchup {
-            return BridgeReply::ephemeral_text("✅ Coaching erfolgreich abgebrochen.");
+            return BridgeReply::ephemeral_text(format!(
+                "✅ Coaching erfolgreich abgebrochen.{unclear_note}"
+            ));
         }
         BridgeReply::ephemeral_text(crate::coaching_rework::texts::session_not_active())
     }
@@ -5764,15 +5819,30 @@ mod pg_tests {
             Ok(())
         }
 
-        async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+        async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String> {
             if self.dm_text_fails.load(std::sync::atomic::Ordering::SeqCst) {
-                return false;
+                return Err("dm failed".to_string());
             }
+            if self
+                .dm_errors
+                .lock()
+                .expect("dm_errors lock")
+                .contains(&user_id)
+            {
+                return Err("dm failed".to_string());
+            }
+            let outcome = self
+                .dm_outcomes
+                .lock()
+                .expect("dm_outcomes lock")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(DmOutcome::Sent);
             self.dm_texts
                 .lock()
                 .expect("dm_texts lock")
                 .push((user_id, content.to_string()));
-            true
+            Ok(outcome)
         }
 
         async fn add_role(

@@ -175,7 +175,7 @@ pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
     "Dein globales Stopp konnte gerade nicht zuverlässig gespeichert werden, und wir wissen nicht sicher, ob davon schon etwas angekommen ist. Versuch es bitte gleich nochmal. Klappt es weiterhin nicht, meld dich in <#1459628609705738539>, dann kümmert sich ein Mensch darum.";
 pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt, also bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief und interne Patenposts, bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Ich speichere nichts Neues zu dir, und das Brain beantwortet dir keine Fragen mehr, bis du `/datenschutz-optin` nutzt.";
 pub const FORGET_PERSIST_ERROR_TEXT: &str = "Wir konnten die Löschung gerade nicht bestätigen. Ob deine Daten noch da sind oder schon weg, lässt sich im Moment nicht sicher sagen. Probier es bitte nochmal, und wenn es dabei bleibt, öffne ein Ticket in <#1459628609705738539>.";
-pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
+pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf.";
 pub const PATE_CLAIM_FALLBACK_LINE: &str = "Wer Zeit und Lust hat, drückt auf Übernehmen.";
 pub const PATE_CLAIM_BUTTON_LABEL: &str = "Ich übernehme";
 pub const PATE_ROLE_RESERVED_TEXT: &str = "Der Knopf ist für unsere Paten reserviert. Wenn du selbst Pate werden willst, meld dich bei den Mods, wir freuen uns über jeden.";
@@ -5516,11 +5516,7 @@ impl Concierge {
             images: binding.images.clone(),
             message: self.member_message(&binding),
         };
-        let request = dl_brain::answered_by(
-            binding.deadline,
-            self.brain.converse(&conversation),
-            Err(dl_brain::BrainError::OutcomeUnknown),
-        );
+        let request = dl_brain::answered_by(binding.deadline, self.brain.converse(&conversation));
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -5554,12 +5550,6 @@ impl Concierge {
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::PrivacyStateless,
-            ),
-            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
-                notice(dl_brain::BrainNotice::OutcomeUnknown),
-                Vec::new(),
-                false,
-                ConciergeAnswerOutcome::Error,
             ),
             Some(Err(_)) => (
                 notice(dl_brain::BrainNotice::Unavailable),
@@ -8408,6 +8398,7 @@ mod tests {
 
     use super::*;
     use crate::answer_support::test_brain::{evidence_reply, ScriptedBrain};
+    #[cfg(feature = "testing")]
     use std::sync::atomic::AtomicUsize;
 
     async fn knowledge_server(
@@ -8422,6 +8413,7 @@ mod tests {
         (brain, requests, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_knowledge_server(
         json: &'static str,
     ) -> (
@@ -8435,6 +8427,7 @@ mod tests {
         (brain, started, release, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_two_response_knowledge_server(
         first_json: &'static str,
         second_json: &'static str,
@@ -8647,14 +8640,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_concierge_answer_never_invites_a_blind_repeat() {
+    async fn a_lost_concierge_answer_gives_the_general_notice() {
         for (message_id, scripted, expected) in [
-            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (Some(77), None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (
                 Some(77),
                 Some(dl_brain::BrainError::OutcomeUnknown),
-                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
             ),
         ] {
             let hanging = scripted.is_none();
@@ -9440,6 +9433,7 @@ mod tests {
         Arc::new(MockConciergePort::default())
     }
 
+    #[cfg(feature = "testing")]
     fn block_next_port_call(
         port: &MockConciergePort,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -11668,14 +11662,6 @@ mod tests {
     }
 
     #[test]
-    fn texts_after_an_uncertain_answer_ask_to_look_first() {
-        let look_first = "Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
-        for text in [ANSWER_UNCERTAIN_TEXT, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT] {
-            assert!(text.ends_with(look_first), "{text}");
-        }
-    }
-
-    #[test]
     fn optout_reply_text_bestaetigt_nur_bei_persistenz() {
         // Fail-closed: die Erfolgsbestätigung liegt ausschließlich im Ok-Zweig, der Fehlerfall
         // liefert die ehrliche Fehlermeldung.
@@ -12471,7 +12457,7 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(
             sent_v2_content(&sent[1]),
-            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat."
+            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf."
         );
     }
 

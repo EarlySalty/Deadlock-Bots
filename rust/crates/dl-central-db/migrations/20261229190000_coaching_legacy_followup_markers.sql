@@ -2,6 +2,8 @@ ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS claim_player_dm_at TIMEST
 ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS claim_channel_notice_at TIMESTAMPTZ;
 ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS cancel_player_dm_at TIMESTAMPTZ;
 ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS cancel_channel_notice_at TIMESTAMPTZ;
+ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS claim_player_dm_unclear_at TIMESTAMPTZ;
+ALTER TABLE coaching.sessions ADD COLUMN IF NOT EXISTS cancel_player_dm_unclear_at TIMESTAMPTZ;
 
 UPDATE coaching.sessions
    SET claim_player_dm_at = COALESCE(claim_player_dm_at, created_at, now()),

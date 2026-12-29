@@ -52,6 +52,7 @@ pub const REPLY_TIER_GONE: &str =
     "Diesen Betrag gibt es so nicht mehr. Wähl bitte im Panel neu aus, wie viel du geben möchtest.";
 pub const REPLY_ALREADY_SUBSCRIBED: &str =
     "Du hast schon ein laufendes Abo. Ändern oder kündigen kannst du es über das Panel.";
+pub const REPLY_FIRST_PAYMENT_OPEN: &str = "Deine erste Zahlung ist noch offen, deshalb kann gerade kein zweites Abo starten. Die offene Rechnung findest du über die Abo-Verwaltung im Panel. Bleibt sie unbezahlt, verfällt der Versuch 23 Stunden nach dem Start und du kannst neu abschließen.";
 pub const REPLY_TIP: &str = "Hier wählst du deinen Betrag selbst, den Mindestbetrag zeigt dir die Zahlungsseite. Der Link gehört zu deinem Discord-Account, gib ihn bitte nicht weiter.";
 pub const REPLY_MANAGE: &str = "Hier kannst du dein Abo ändern oder kündigen.";
 pub const REPLY_NO_SUBSCRIPTION: &str =
@@ -112,6 +113,7 @@ pub enum LinkOutcome {
     Url(String),
     NoSubscription,
     AlreadySubscribed,
+    FirstPaymentOpen,
     Unavailable,
     UnknownTier,
 }
@@ -333,13 +335,18 @@ fn error_code(body: &Value) -> &str {
         .unwrap_or("")
 }
 
+fn held_outcome(body: &Value) -> LinkOutcome {
+    match body.get(wire::STATUS_FIELD).and_then(Value::as_str) {
+        Some(wire::STATUS_INCOMPLETE) => LinkOutcome::FirstPaymentOpen,
+        _ => LinkOutcome::AlreadySubscribed,
+    }
+}
+
 fn link_outcome(service: LinkService, path: &str, status: StatusCode, body: &Value) -> LinkResult {
     let code = error_code(body);
     match (status, code) {
         (StatusCode::NOT_FOUND, wire::NO_SUBSCRIPTION) => return Ok(LinkOutcome::NoSubscription),
-        (StatusCode::CONFLICT, wire::ALREADY_SUBSCRIBED) => {
-            return Ok(LinkOutcome::AlreadySubscribed)
-        }
+        (StatusCode::CONFLICT, wire::ALREADY_SUBSCRIBED) => return Ok(held_outcome(body)),
         (StatusCode::BAD_REQUEST, wire::UNKNOWN_TIER) => {
             let service = service.name;
             tracing::error!(
@@ -554,6 +561,7 @@ fn single_reply(
         LinkOutcome::Url(url) => return Ok(button_reply(text, vec![link_button(label, &url)])),
         LinkOutcome::NoSubscription => REPLY_NO_SUBSCRIPTION,
         LinkOutcome::AlreadySubscribed => REPLY_ALREADY_SUBSCRIBED,
+        LinkOutcome::FirstPaymentOpen => REPLY_FIRST_PAYMENT_OPEN,
         LinkOutcome::Unavailable | LinkOutcome::UnknownTier => REPLY_UNAVAILABLE,
     };
     Ok(dl_discord::BridgeReply::ephemeral_text(reply))
@@ -851,7 +859,7 @@ mod tests {
         fn answer(status: StatusCode, body: Value) -> LinkResult {
             link_outcome(STEAM_BOT, CHECKOUT_PATH, status, &body)
         }
-        let cases: [(Checkout, &str); 9] = [
+        let cases: [(Checkout, &str); 10] = [
             (
                 |_| answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "x" })),
                 REPLY_FAILED,
@@ -868,6 +876,15 @@ mod tests {
                     )
                 },
                 REPLY_ALREADY_SUBSCRIBED,
+            ),
+            (
+                |_| {
+                    answer(
+                        StatusCode::CONFLICT,
+                        json!({ "error": "already_subscribed", "status": "incomplete" }),
+                    )
+                },
+                REPLY_FIRST_PAYMENT_OPEN,
             ),
             (
                 |_| answer(StatusCode::BAD_REQUEST, json!({ "error": "unknown_tier" })),
@@ -1304,6 +1321,7 @@ mod tests {
             REPLY_TIER,
             REPLY_TIER_GONE,
             REPLY_ALREADY_SUBSCRIBED,
+            REPLY_FIRST_PAYMENT_OPEN,
             REPLY_TIP,
             REPLY_MANAGE,
             REPLY_NO_SUBSCRIPTION,

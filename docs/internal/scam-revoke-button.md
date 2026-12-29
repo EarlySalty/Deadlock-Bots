@@ -58,7 +58,7 @@ Nach einem Bot-Neustart sind Buttons auf alten Nachrichten inert. Akzeptiert, we
 dauerhaften Rücknahme-Pfade `!unban` (Twitch-Chat) und das Dashboard (Phase D) sind.
 
 Für den Rust-Bot gilt dieser Vorbehalt nicht: Er registriert den Handler beim Start über das
-Präfix `scam-revoke:` (`rust/bin/dl-bot/src/main.rs:914-919`,
+Präfix `scam-revoke:` (`rust/bin/dl-bot/src/main.rs:917-922`,
 `rust/crates/dl-bridges/src/scam_revoke.rs:389-406`), deshalb erreichen auch Klicks auf alte
 Nachrichten nach einem Neustart den Handler.
 

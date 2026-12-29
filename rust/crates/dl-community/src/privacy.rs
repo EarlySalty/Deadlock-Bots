@@ -1515,6 +1515,7 @@ const REDACTED_TEXT_USER_COLUMNS: &[RedactionSpec] = &[
 const USER_CO_PLAYERS_REL: &str = "activity.user_co_players";
 const KV_REL: &str = "bot.kv_store";
 const BRAIN_DAILY_USAGE_REL: &str = "bot.brain_daily_usage";
+const STREAMER_LINK_STATE_REL: &str = "bot.streamer_link_state";
 const KV_NATIVE_ONBOARDING_COMPLETED_NS: &str = "native_onboarding:completed";
 const KV_CONCIERGE_T0_NS: &str = "concierge:t0";
 const KV_CONCIERGE_FALLBACK_NS: &str = "concierge:fallback_channel";
@@ -1888,6 +1889,54 @@ pub(crate) async fn delete_concierge_claims(
     Ok(deleted)
 }
 
+async fn redact_streamer_link_state(
+    tx: &mut Transaction<'_, Postgres>,
+    user_key: &str,
+) -> Result<i64, sqlx::Error> {
+    dl_central_db::lock_streamer_link_state(tx).await?;
+    let moderated = sqlx::query(
+        "UPDATE bot.streamer_link_state
+            SET record = record - 'by', updated_at = now()
+          WHERE record ->> 'by' = '<@' || $1 || '>'",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "INSERT INTO bot.streamer_link_state (bucket, key, record)
+         SELECT 'processed', lower(record ->> 'login'),
+                jsonb_build_object('status', 'erased', 'at', now())
+           FROM bot.streamer_link_state
+          WHERE bucket = 'pending'
+            AND record ->> 'discord_user_id' = $1
+            AND COALESCE(record ->> 'login', '') <> ''
+         ON CONFLICT (bucket, key) DO NOTHING",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?;
+    let proposals = sqlx::query(
+        "DELETE FROM bot.streamer_link_state
+          WHERE bucket = 'pending' AND record ->> 'discord_user_id' = $1",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    let handled = sqlx::query(
+        "UPDATE bot.streamer_link_state
+            SET record = record - 'discord_user_id' - 'discord_display_name' - 'reason' - 'score',
+                updated_at = now()
+          WHERE record ->> 'discord_user_id' = $1",
+    )
+    .bind(user_key)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(rows_to_i64(moderated + proposals + handled))
+}
+
 async fn delete_launch_step_markers(
     tx: &mut Transaction<'_, Postgres>,
     user_key: &str,
@@ -1968,6 +2017,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_CO_PLAYERS_REL,
             KV_REL,
             BRAIN_DAILY_USAGE_REL,
+            STREAMER_LINK_STATE_REL,
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
@@ -3795,6 +3845,19 @@ pub async fn anonymize_expired_moderation_content(
     Ok(cases + ragebait_hits + security_incidents)
 }
 
+pub async fn purge_expired_build_receipts(
+    pool: &PgPool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(
+        sqlx::query("DELETE FROM bot.brain_build_receipt_followup WHERE expires_at <= $1")
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
 /// Raeumt beide Sorten Rollback-Artefakt im selben Takt: die Server-Sync-Exporte
 /// und die Kopien, die der Rueckweg von 2026081301 hinterlaesst. Der Name nennt
 /// beide, weil `..._server_sync_rollback_export_...` ueber die Haelfte der Arbeit
@@ -3843,6 +3906,21 @@ pub fn spawn_rollback_artifact_retention(pool: PgPool) -> tokio::task::JoinHandl
     })
 }
 
+pub fn spawn_build_receipt_retention(pool: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match purge_expired_build_receipts(&pool, chrono::Utc::now()).await {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(deleted, "Abgelaufene Build-Belege gelöscht"),
+                Err(err) => {
+                    tracing::warn!(%err, "Löschen abgelaufener Build-Belege fehlgeschlagen")
+                }
+            }
+            tokio::time::sleep(PRIVACY_RETENTION_JOB_INTERVAL).await;
+        }
+    })
+}
+
 pub fn spawn_moderation_content_retention(pool: PgPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -3861,8 +3939,8 @@ pub fn spawn_moderation_content_retention(pool: PgPool) -> tokio::task::JoinHand
     })
 }
 
-pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
-    match sqlx::query!(
+pub async fn read_opted_out(pool: &PgPool, user_id: i64) -> CommunityDbResult<bool> {
+    let row = sqlx::query!(
         r#"
         SELECT opted_out
           FROM core.user_privacy
@@ -3871,13 +3949,15 @@ pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
         user_id,
     )
     .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => {
-            let opted_out = row.is_some_and(|row| row.opted_out);
-            tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
-            opted_out
-        }
+    .await?;
+    let opted_out = row.is_some_and(|row| row.opted_out);
+    tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
+    Ok(opted_out)
+}
+
+pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
+    match read_opted_out(pool, user_id).await {
+        Ok(opted_out) => opted_out,
         Err(err) => {
             tracing::error!(user_id, %err, opted_out = true, "Datenschutz-Opt-out-Status nicht lesbar; fail-closed");
             true
@@ -4175,6 +4255,11 @@ pub async fn delete_user_data(
         );
     }
 
+    if relations.contains(STREAMER_LINK_STATE_REL) {
+        let redacted = redact_streamer_link_state(&mut tx, &user_key).await?;
+        counts.insert("streamer_link_state.record".to_string(), redacted);
+    }
+
     if relations.contains("bot.action_outbox") {
         let (deleted, redacted) = scrub_action_outbox_requester(&mut tx, &user_key).await?;
         counts.insert(
@@ -4439,6 +4524,34 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         .fetch_one(pool)
         .await?;
         tbl.insert("brain_daily_usage.subject_id".into(), rows);
+    }
+
+    if relations.contains(STREAMER_LINK_STATE_REL) {
+        let rows: Value = sqlx::query_scalar(
+            "SELECT COALESCE(jsonb_agg(
+                        CASE WHEN state.record ->> 'discord_user_id' = $1 THEN
+                            jsonb_build_object(
+                                'bucket', state.bucket,
+                                'key', state.key,
+                                'record', CASE WHEN state.record ->> 'by' = '<@' || $1 || '>'
+                                               THEN state.record ELSE state.record - 'by' END,
+                                'updated_at', state.updated_at)
+                        ELSE
+                            jsonb_build_object(
+                                'bucket', state.bucket,
+                                'status', state.record -> 'status',
+                                'at', state.record -> 'at',
+                                'by', state.record -> 'by')
+                        END
+                        ORDER BY state.bucket, state.key), '[]'::jsonb)
+               FROM bot.streamer_link_state AS state
+              WHERE state.record ->> 'discord_user_id' = $1
+                 OR state.record ->> 'by' = '<@' || $1 || '>'",
+        )
+        .bind(&user_key)
+        .fetch_one(pool)
+        .await?;
+        tbl.insert("streamer_link_state.record".into(), rows);
     }
 
     if relations.contains("bot.action_outbox") {
@@ -5399,6 +5512,92 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn streamer_link_state_exports_each_side_only_and_erasure_removes_the_member() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            r#"INSERT INTO bot.streamer_link_state (bucket, key, record) VALUES
+                ('processed', 'eigener', '{"status":"linked","at":"a","discord_user_id":"42","score":90,"reason":"Eigengrund","by":"<@99>"}'),
+                ('processed', 'fremder', '{"status":"rejected","at":"b","discord_user_id":"99","reason":"Fremdgrund","by":"<@42>"}'),
+                ('pending', 'tok', '{"login":"vorschlag","discord_user_id":"42","discord_display_name":"Anzeigename","message_id":1}')"#,
+        )
+        .execute(pool)
+        .await
+        .expect("state");
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        let rows = exported["tables"]["streamer_link_state.record"]
+            .as_array()
+            .expect("state export");
+        assert_eq!(rows.len(), 3);
+        let moderated = rows
+            .iter()
+            .find(|row| row["status"] == "rejected")
+            .expect("moderated");
+        assert_eq!(
+            moderated,
+            &serde_json::json!({"bucket": "processed", "status": "rejected", "at": "b", "by": "<@42>"})
+        );
+        let own = rows
+            .iter()
+            .find(|row| row["key"] == "eigener")
+            .expect("own row");
+        assert_eq!(own["record"]["score"], 90);
+        assert!(own["record"].get("by").is_none());
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+        let remaining: String = sqlx::query_scalar(
+            "SELECT COALESCE(string_agg(bucket || ' ' || key || ' ' || record::text, ';'), '')
+               FROM bot.streamer_link_state",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("remaining");
+        for personal in ["<@42>", "\"42\"", "Anzeigename", "Eigengrund"] {
+            assert!(!remaining.contains(personal), "{personal}");
+        }
+        assert!(remaining.contains("processed vorschlag"));
+        assert!(remaining.contains("Fremdgrund"));
+    }
+
+    #[tokio::test]
+    async fn erasing_a_pending_streamer_intent_leaves_only_an_anonymous_marker() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO bot.streamer_link_intents
+                (discord_id, discord_name, created_at, expires_at)
+             VALUES (42, 'Anzeigename', to_timestamp(1700000000), to_timestamp(1700003600))",
+        )
+        .execute(pool)
+        .await
+        .expect("intent");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bot.streamer_link_intents")
+            .fetch_one(pool)
+            .await
+            .expect("count");
+        assert_eq!(intents, 0);
+        let markers: Vec<(String, String)> =
+            sqlx::query_as("SELECT k, v FROM bot.kv_store WHERE ns = 'streamer_intent'")
+                .fetch_all(pool)
+                .await
+                .expect("marker");
+        assert_eq!(
+            markers,
+            vec![("unattributable_until".to_string(), "1700003600".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -9856,6 +10055,45 @@ mod tests {
                 .expect("hash");
         assert_eq!(remaining, 1);
         assert_eq!(newest_hash, "new");
+    }
+
+    async fn build_receipt_authors(pool: &PgPool) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT author_id FROM bot.brain_build_receipt_followup ORDER BY author_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("Build-Belege lesen")
+    }
+
+    #[tokio::test]
+    async fn build_belege_verschwinden_nach_ablauf_und_bei_der_nutzerloeschung() {
+        let db = mk_db().await;
+        let now = Utc::now();
+        for (author, seconds) in [(41_i64, -1), (42, 600), (43, 600)] {
+            sqlx::query(
+                "INSERT INTO bot.brain_build_receipt_followup \
+                     (guild_id, channel_id, original_message_id, author_id, reply_message_id, \
+                      origin_sha256, english, expires_at) \
+                 VALUES (1, 2, $1, $1, $1 + 100, decode(repeat('00', 32), 'hex'), false, $2)",
+            )
+            .bind(author)
+            .bind(now + chrono::Duration::seconds(seconds))
+            .execute(db.pool())
+            .await
+            .expect("Build-Beleg anlegen");
+        }
+
+        let deleted = purge_expired_build_receipts(db.pool(), now)
+            .await
+            .expect("Ablauf");
+        assert_eq!(deleted, 1);
+        assert_eq!(build_receipt_authors(db.pool()).await, [42, 43]);
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("Nutzerlöschung");
+        assert_eq!(build_receipt_authors(db.pool()).await, [43]);
     }
 
     /// Legt die Kopien so an, wie der Rueckweg von Migration 2026081301 sie
