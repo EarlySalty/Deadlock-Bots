@@ -1298,8 +1298,8 @@ pub trait LfgPort: Send + Sync {
     /// (rank_name, rank_value, rank_sub) aus den Rollen des Users.
     async fn member_rank(&self, guild_id: u64, user_id: u64) -> (String, i64, Option<i64>);
     async fn member_in_voice(&self, guild_id: u64, user_id: u64) -> bool;
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value);
-    async fn post_text(&self, channel_id: u64, content: &str);
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String>;
+    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String>;
 }
 
 pub struct LfgResponder {
@@ -1322,7 +1322,7 @@ impl LfgResponder {
         let Ok(user_id) = crate::db::discord_id_to_i64(user_id, "user_id") else {
             return Vec::new();
         };
-        let rows = sqlx::query!(
+        let rows = match sqlx::query!(
             r#"
             SELECT co_player_id
             FROM activity.user_co_players
@@ -1333,7 +1333,13 @@ impl LfgResponder {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "LFG-Mitspieler konnten nicht geladen werden");
+                Vec::new()
+            }
+        };
 
         rows.into_iter()
             .filter_map(|row| crate::db::i64_to_u64(row.co_player_id, "co_player_id"))
@@ -1367,7 +1373,13 @@ impl LfgResponder {
                 lines.join("\n")
             )
         };
-        self.port.post_text(channel_id, &content).await;
+        if let Err(err) = self.port.post_text(channel_id, &content).await {
+            tracing::warn!(
+                %err,
+                channel_id,
+                "LFG-Test-Antwort konnte nicht gepostet werden"
+            );
+        }
     }
 
     async fn handle_lfgroute(&self, guild_id: u64, channel_id: u64, author_id: u64, content: &str) {
@@ -1384,7 +1396,8 @@ impl LfgResponder {
         } else {
             "Unbekannt".to_string()
         };
-        self.port
+        if let Err(err) = self
+            .port
             .post_embed(
                 channel_id,
                 json!({
@@ -1399,7 +1412,15 @@ impl LfgResponder {
                     ],
                 }),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id,
+                target,
+                "LFG-Route-Antwort konnte nicht gepostet werden"
+            );
+        }
     }
 
     fn route_target_display(route: &RouteResult) -> String {
@@ -1581,20 +1602,42 @@ impl LfgResponder {
             &suggestions,
             preferred_label,
         );
-        self.port.post_embed(OUTPUT_CHANNEL_ID, embed).await;
-        self.port
+        let reply_posted = match self.port.post_embed(OUTPUT_CHANNEL_ID, embed).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = OUTPUT_CHANNEL_ID,
+                    author_id,
+                    "LFG-Antwort konnte nicht gepostet werden"
+                );
+                false
+            }
+        };
+        if let Err(err) = self
+            .port
             .post_embed(
                 LFG_LOG_CHANNEL_ID,
                 Self::build_decision_log_embed(author_id, &rank_display, &route, suggestions.len()),
             )
-            .await;
-        tracing::info!(
-            author_id,
-            rank = %rank_display,
-            mode = ?route.mode,
-            suggestions = suggestions.len(),
-            "LFG-Antwort gepostet"
-        );
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = LFG_LOG_CHANNEL_ID,
+                author_id,
+                "LFG-Entscheidungslog konnte nicht gepostet werden"
+            );
+        }
+        if reply_posted {
+            tracing::info!(
+                author_id,
+                rank = %rank_display,
+                mode = ?route.mode,
+                suggestions = suggestions.len(),
+                "LFG-Antwort gepostet"
+            );
+        }
     }
 }
 
@@ -2073,6 +2116,8 @@ mod tests {
         lanes: Vec<LaneInfo>,
         embeds: std::sync::Mutex<Vec<(u64, serde_json::Value)>>,
         texts: std::sync::Mutex<Vec<(u64, String)>>,
+        fail_embed_channels: std::sync::Mutex<std::collections::HashSet<u64>>,
+        fail_text_channels: std::sync::Mutex<std::collections::HashSet<u64>>,
     }
 
     #[cfg(feature = "testing")]
@@ -2082,6 +2127,8 @@ mod tests {
                 lanes,
                 embeds: std::sync::Mutex::new(Vec::new()),
                 texts: std::sync::Mutex::new(Vec::new()),
+                fail_embed_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
+                fail_text_channels: std::sync::Mutex::new(std::collections::HashSet::new()),
             }
         }
     }
@@ -2101,18 +2148,157 @@ mod tests {
             false
         }
 
-        async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
+        async fn post_embed(
+            &self,
+            channel_id: u64,
+            embed: serde_json::Value,
+        ) -> Result<(), String> {
+            if self
+                .fail_embed_channels
+                .lock()
+                .expect("fail_embed_channels")
+                .contains(&channel_id)
+            {
+                return Err(format!("discord embed rejected for {channel_id}"));
+            }
             self.embeds
                 .lock()
                 .expect("embeds")
                 .push((channel_id, embed));
+            Ok(())
         }
 
-        async fn post_text(&self, channel_id: u64, content: &str) {
+        async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
+            if self
+                .fail_text_channels
+                .lock()
+                .expect("fail_text_channels")
+                .contains(&channel_id)
+            {
+                return Err(format!("discord text rejected for {channel_id}"));
+            }
             self.texts
                 .lock()
                 .expect("texts")
                 .push((channel_id, content.to_string()));
+            Ok(())
         }
+    }
+
+    #[cfg(feature = "testing")]
+    struct CapturedTracing {
+        events: std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>,
+    }
+
+    #[cfg(feature = "testing")]
+    struct MessageVisitor(String);
+
+    #[cfg(feature = "testing")]
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={:?}", field.name(), value));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={}", field.name(), value));
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    impl tracing::Subscriber for CapturedTracing {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("events")
+                .push((*event.metadata().level(), visitor.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "testing")]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn lfg_post_failures_warn_and_do_not_log_success(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = dl_central_db::testing::test_pool().await?;
+        let port = std::sync::Arc::new(MockLfgPort::new(vec![lane(
+            1,
+            LaneLabel::Casual,
+            1,
+            8,
+            4.0,
+            0,
+        )]));
+        port.fail_embed_channels
+            .lock()
+            .expect("fail_embed_channels")
+            .insert(OUTPUT_CHANNEL_ID);
+        port.fail_text_channels
+            .lock()
+            .expect("fail_text_channels")
+            .insert(555);
+        use tracing::instrument::WithSubscriber;
+
+        let responder = LfgResponder::new(db.pool().clone(), port.clone());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CapturedTracing {
+            events: events.clone(),
+        };
+        async {
+            responder
+                .handle_message(1, LFG_CHANNEL_ID, 42, "lfg", false)
+                .await;
+            responder.handle_message(1, 555, 42, "!lfgtest", true).await;
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let captured = events.lock().expect("events").clone();
+        assert!(
+            !captured
+                .iter()
+                .any(|(_, msg)| msg.contains("LFG-Antwort gepostet")),
+            "failed post_embed must not log success: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|(level, msg)| {
+                *level == tracing::Level::WARN
+                    && msg.contains("LFG-Antwort konnte nicht gepostet werden")
+                    && msg.contains("discord embed rejected")
+            }),
+            "failed post_embed must log warn: {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|(level, msg)| {
+                *level == tracing::Level::WARN
+                    && msg.contains("LFG-Test-Antwort konnte nicht gepostet werden")
+                    && msg.contains("discord text rejected")
+            }),
+            "failed post_text must log warn: {captured:?}"
+        );
+        Ok(())
     }
 }
