@@ -5,7 +5,7 @@ use std::time::Duration;
 use dl_community::coaching_requests::{
     CoachingDmIntent, CoachingRequests, DmOutcome, RequestAttachment, COACH_ROLE_ID,
 };
-use dl_discord::dm_gate::{DmDelivery, DmError, DmIntent};
+use dl_discord::dm_gate::{DmDelivery, DmError, DmFailureKind, DmIntent};
 use serde_json::{json, Map, Value};
 
 use crate::serversync::{discord_send_within_wait_budget, DiscordRestResponse, ServerSyncError};
@@ -175,7 +175,13 @@ pub fn dm_outcome(result: Result<DmDelivery, DmError>) -> Result<DmOutcome, Stri
         Err(DmError::OptedOut) => Ok(DmOutcome::OptedOut),
         Err(err) => match err.discord().and_then(discord_code) {
             Some(code) if CLOSED_DM_CODES.contains(&code) => Ok(DmOutcome::Closed),
-            _ => Err(err.to_string()),
+            _ => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(%err, "Coaching-DM: Zustellung unklar, wird nicht wiederholt");
+                    Ok(DmOutcome::Uncertain)
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         },
     }
 }
@@ -491,6 +497,16 @@ mod tests {
     fn opted_out_dm_is_typed() {
         assert_eq!(dm_outcome(Err(DmError::OptedOut)), Ok(DmOutcome::OptedOut));
         assert!(dm_outcome(Err(DmError::GateUnavailable("x".into()))).is_err());
+        assert_eq!(
+            dm_outcome(Err(DmError::send_message(serenity::Error::Other(
+                dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE
+            )))),
+            Ok(DmOutcome::Uncertain)
+        );
+        assert!(dm_outcome(Err(DmError::open_channel(serenity::Error::Other(
+            dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE
+        ))))
+        .is_err());
     }
 
     #[test]

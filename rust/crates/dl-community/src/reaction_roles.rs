@@ -36,11 +36,17 @@ pub enum DmErr {
     Permanent(String),
     #[error("transient DM error: {0}")]
     Transient(String),
+    #[error("uncertain DM error: {0}")]
+    Uncertain(String),
 }
 
 impl DmErr {
     pub fn is_permanent(&self) -> bool {
         matches!(self, Self::Permanent(_))
+    }
+
+    pub fn is_uncertain(&self) -> bool {
+        matches!(self, Self::Uncertain(_))
     }
 }
 
@@ -283,6 +289,14 @@ impl ReactionRoleService {
                     mapping_id = mapping.id,
                     user_id,
                     "Reaction-Role: permanente DM-Ablehnung protokolliert"
+                );
+            }
+            Err(err) if err.is_uncertain() => {
+                tracing::warn!(
+                    %err,
+                    mapping_id = mapping.id,
+                    user_id,
+                    "Reaction-Role: DM-Zustellung unklar, Reservierung bleibt erhalten"
                 );
             }
             Err(err) => {
