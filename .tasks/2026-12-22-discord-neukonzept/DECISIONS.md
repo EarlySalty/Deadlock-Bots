@@ -81,3 +81,10 @@
 
 - Owner on the three round 3 variants: „Interessant aber überladen“.
 - Round 4 (agent's proposal, not approved yet): one dark ground, one big hero at the top with the official name lettering, one font for all names, no tilts, tears or grain, an even grid of all 44 heroes. Filters by role and difficulty stay. Files: `website/d.py`, `website/show4-1.html` to `show4-3.html`.
+
+## Website round 5 (2026-12-29)
+
+- Owner on round 4: „Naja also schau doch selber mal stimm dich mit Gemini ab die sehen nicht gut aus“.
+- Causes found: portraits scaled above 280x380, near-black empty surfaces, one boxing ring for all heroes. Gemini named the same points independently (`website/runde5/KRITIK.md`).
+- New drafts, not live: hero page as a closed wall of 44 coloured strips with the official art of the chosen hero, patch notes as a subway line under the official Broadway station scene. Sources and screenshots in `website/runde5/`.
+- Own choices: filters dim the other heroes instead of removing them, months are station signs, patches are stops, official art from playdeadlock.com.
