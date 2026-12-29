@@ -1988,6 +1988,7 @@ mod tests {
             "support:manage",
             "support:twitch",
             "twitch_link_panel:open",
+            "welcome:team",
             "steam:openid",
             "privacy:confirm",
             "privacy:export",
