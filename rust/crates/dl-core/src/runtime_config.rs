@@ -24,6 +24,7 @@ pub const SUPPORTER_DEFAULT_MAX_REVOKES: u64 = 10;
 pub const SUPPORTER_DEFAULT_SYNC_INTERVAL_SECONDS: u64 = 300;
 pub const SUPPORTER_DEFAULT_FUNDING_GOAL_CENTS: i64 = 25_000;
 pub const SUPPORTER_DEFAULT_TIERS_EUR: &[u64] = &[5, 10, 20, 50];
+pub const STEAM_INVITE_TASK_WAIT_SECS: u64 = 90;
 pub const STEAM_BOT_STRIPE_TIMEOUT_MS: u64 = 10_000;
 pub const SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TIMEOUT_MS);
@@ -129,6 +130,8 @@ pub mod supporter_wire {
     pub const TIER_FIELD: &str = "tier";
     pub const URL_FIELD: &str = "url";
     pub const ERROR_FIELD: &str = "error";
+    pub const STATUS_FIELD: &str = "status";
+    pub const STATUS_INCOMPLETE: &str = "incomplete";
     pub const FUNDING_CENTS_FIELD: &str = "monthly_cents_active";
     pub const NO_SUBSCRIPTION: &str = "no_subscription";
     pub const ALREADY_SUBSCRIBED: &str = "already_subscribed";
@@ -400,7 +403,6 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
-    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
@@ -1216,21 +1218,12 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
-        assert_eq!(
-            super::AiOptions::default().brain_discord_build_publish_enabled,
-            None
-        );
-        assert_eq!(
-            config.runtime.ai.brain_discord_build_publish_enabled,
-            Some(true)
-        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
-            "runtime.ai.brain_discord_build_publish_enabled",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
         ] {
