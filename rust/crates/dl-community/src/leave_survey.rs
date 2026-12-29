@@ -185,6 +185,23 @@ pub struct LeaveSurvey {
     pub guild_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberRemoveOutcome {
+    LookupFailed,
+    Skipped,
+    Dispatched,
+}
+
+impl MemberRemoveOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LookupFailed => "lookup_failed",
+            Self::Skipped => "skipped",
+            Self::Dispatched => "dispatched",
+        }
+    }
+}
+
 impl LeaveSurvey {
     pub fn new(
         pool: PgPool,
@@ -199,14 +216,36 @@ impl LeaveSurvey {
     }
 
     pub async fn on_member_remove(self: &Arc<Self>, guild_id: u64, user_id: u64) {
+        let outcome = self.process_member_remove(guild_id, user_id).await;
+        tracing::debug!(
+            guild_id,
+            user_id,
+            outcome = outcome.as_str(),
+            "Leave-Survey: Member-Remove abgeschlossen"
+        );
+    }
+
+    async fn process_member_remove(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+    ) -> MemberRemoveOutcome {
         let (Ok(guild_id_i64), Ok(user_id_i64)) = (
             u64_to_i64(guild_id, "guild_id"),
             u64_to_i64(user_id, "user_id"),
         ) else {
-            return;
+            return MemberRemoveOutcome::Skipped;
         };
-        // Opt-out + frischer Ban (15 s) + Survey-Sperre (30 Tage)
-        let opted_out = crate::privacy::is_opted_out(&self.pool, user_id_i64).await;
+        let opted_out = match crate::privacy::read_opted_out(&self.pool, user_id_i64).await {
+            Ok(opted_out) => opted_out,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Datenschutz-Prüfung fehlgeschlagen, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
+        if opted_out {
+            return MemberRemoveOutcome::Skipped;
+        }
         let recent_ban = match sqlx::query_scalar!(
             r#"
             SELECT EXISTS(
@@ -227,7 +266,7 @@ impl LeaveSurvey {
             Ok(exists) => exists,
             Err(err) => {
                 tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Bann-Prüfung fehlgeschlagen, kein Versand");
-                return;
+                return MemberRemoveOutcome::LookupFailed;
             }
         };
         let min_created = chrono::Utc::now() - chrono::Duration::days(MIN_DAYS_BETWEEN_SURVEYS);
@@ -249,19 +288,18 @@ impl LeaveSurvey {
             Ok(exists) => exists,
             Err(err) => {
                 tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Sperrprüfung fehlgeschlagen, kein Versand");
-                return;
+                return MemberRemoveOutcome::LookupFailed;
             }
         };
-        let skip = opted_out || recent_ban || recent_survey;
-        if skip {
-            return;
+        if recent_ban || recent_survey {
+            return MemberRemoveOutcome::Skipped;
         }
 
         let (days, bucket) = match self.classify_user(guild_id, user_id).await {
             Ok(classified) => classified,
             Err(err) => {
                 tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Einstufung fehlgeschlagen, kein Versand");
-                return;
+                return MemberRemoveOutcome::LookupFailed;
             }
         };
         let token = {
@@ -293,11 +331,11 @@ impl LeaveSurvey {
                     user_id,
                     "Leave-Survey: Doppelter Survey-Token, kein Versand"
                 );
-                return;
+                return MemberRemoveOutcome::Skipped;
             }
             Err(err) => {
                 tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Survey konnte nicht gespeichert werden, kein Versand");
-                return;
+                return MemberRemoveOutcome::LookupFailed;
             }
         };
 
@@ -347,6 +385,7 @@ impl LeaveSurvey {
         {
             tracing::warn!(%err, survey_id, user_id, "Leave-Survey: Log konnte nicht gesendet werden");
         }
+        MemberRemoveOutcome::Dispatched
     }
 
     async fn insert_survey(
@@ -968,5 +1007,66 @@ mod pg_tests {
             "log: {}",
             logs[0]
         );
+    }
+
+    #[tokio::test]
+    async fn fehlgeschlagene_datenschutzpruefung_ueberspringt_und_erlaubt_spaeteren_versuch() {
+        let db = test_pool().await.expect("test_pool");
+        let mock = Arc::new(MockSurveyPort::new());
+        let survey = LeaveSurvey::new(db.pool().clone(), mock.clone(), "Test Guild");
+
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_unavailable")
+            .execute(db.pool())
+            .await
+            .expect("rename user_privacy");
+
+        assert!(crate::privacy::read_opted_out(db.pool(), 7133)
+            .await
+            .is_err());
+        assert_eq!(
+            survey.process_member_remove(1, 7133).await,
+            MemberRemoveOutcome::LookupFailed
+        );
+
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mock.log_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows_before = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM activity.member_leave_surveys WHERE user_id = 7133",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("survey count before restore");
+        assert_eq!(rows_before, 0);
+
+        sqlx::query("ALTER TABLE core.user_privacy_unavailable RENAME TO user_privacy")
+            .execute(db.pool())
+            .await
+            .expect("restore user_privacy");
+
+        sqlx::query(
+            "INSERT INTO core.user_privacy(user_id, opted_out, updated_at) VALUES (7134, TRUE, now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("seed opt-out");
+        assert_eq!(
+            survey.process_member_remove(1, 7134).await,
+            MemberRemoveOutcome::Skipped
+        );
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        assert_eq!(
+            survey.process_member_remove(1, 7133).await,
+            MemberRemoveOutcome::Dispatched
+        );
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mock.log_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let rows_after = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM activity.member_leave_surveys WHERE user_id = 7133",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("survey count after restore");
+        assert_eq!(rows_after, 1);
     }
 }
