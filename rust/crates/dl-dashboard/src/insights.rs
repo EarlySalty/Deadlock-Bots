@@ -1640,10 +1640,10 @@ mod tests {
         let query = InsightQuery {
             interval: Interval::Weekly,
             guild_id: Some(7001),
-            from: NaiveDate::from_ymd_opt(2026, 8, 24).unwrap(),
-            to: NaiveDate::from_ymd_opt(2026, 9, 7).unwrap(),
+            from: NaiveDate::from_ymd_opt(2026, 8, 24).expect("Testfixture muss erfolgreich sein"),
+            to: NaiveDate::from_ymd_opt(2026, 9, 7).expect("Testfixture muss erfolgreich sein"),
         };
-        let today = NaiveDate::from_ymd_opt(2026, 9, 8).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 9, 8).expect("Testfixture muss erfolgreich sein");
         let activation = participation_cohorts(db.pool(), &query, false, today).await?;
         assert_eq!(
             activation[0]["new_members"], 3,
@@ -1661,8 +1661,8 @@ mod tests {
             "Online und Verify sind keine Communityteilnahme"
         );
         let partial = InsightQuery {
-            from: NaiveDate::from_ymd_opt(2026, 8, 26).unwrap(),
-            to: NaiveDate::from_ymd_opt(2026, 9, 3).unwrap(),
+            from: NaiveDate::from_ymd_opt(2026, 8, 26).expect("Testfixture muss erfolgreich sein"),
+            to: NaiveDate::from_ymd_opt(2026, 9, 3).expect("Testfixture muss erfolgreich sein"),
             ..query
         };
         assert!(participation_cohorts(db.pool(), &partial, true, today)
@@ -1672,8 +1672,8 @@ mod tests {
             .await?
             .is_empty());
         let old = InsightQuery {
-            from: NaiveDate::from_ymd_opt(2026, 2, 2).unwrap(),
-            to: NaiveDate::from_ymd_opt(2026, 2, 9).unwrap(),
+            from: NaiveDate::from_ymd_opt(2026, 2, 2).expect("Testfixture muss erfolgreich sein"),
+            to: NaiveDate::from_ymd_opt(2026, 2, 9).expect("Testfixture muss erfolgreich sein"),
             ..query
         };
         for following_week in [false, true] {
