@@ -379,6 +379,18 @@ pub struct TempVoiceEngine {
     new_lanes: std::sync::OnceLock<NewLaneSender>,
 }
 
+const OWNER_BAN_ATTEMPTS: u32 = 3;
+#[cfg(not(test))]
+const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnerBans {
+    Apply,
+    Clear,
+}
+
 type NewLaneSender = tokio::sync::mpsc::UnboundedSender<super::lane_panel::service::NewLane>;
 
 impl TempVoiceEngine {
@@ -1114,7 +1126,14 @@ impl TempVoiceEngine {
             return Ok(None);
         }
         let category_id = TEMPVOICE_ONE_CATEGORY_ID;
-        let default_preset = self.store.get_default_preset(user_id).await.ok().flatten();
+        let default_preset = self
+            .store
+            .get_default_preset(user_id)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, user_id, "TempVoice: Voreinstellung nicht lesbar, Lane bekommt Standardwerte");
+                None
+            });
         let matching_default = default_preset
             .as_ref()
             .filter(|preset| entry != RouterLaneEntry::Group && preset.mode == mode)
@@ -1744,12 +1763,31 @@ impl TempVoiceEngine {
         target_members: Option<Vec<u64>>,
         disconnect_blocked: bool,
     ) {
-        let filter = self.store.lane_tag_filter(channel_id).await;
-        let members = match target_members {
+        let filter = match self.store.try_lane_tag_filter(channel_id).await {
+            Ok(filter) => filter,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "TempVoice: Tag-Filter nicht lesbar, Sperren bleiben bestehen");
+                return;
+            }
+        };
+        let whole_lane = target_members.is_none();
+        let mut members = match target_members {
             Some(members) => members,
             None => self.port.channel_members(guild_id, channel_id).await,
         };
         if !filter.is_enabled() {
+            if whole_lane {
+                let state = self.state.lock().await;
+                if let Some(blocked) = state.tag_blocked.get(&channel_id) {
+                    members.extend(
+                        blocked
+                            .iter()
+                            .filter(|id| !members.contains(id))
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
             for user_id in members {
                 self.set_tag_block(channel_id, user_id, false).await;
             }
@@ -1777,6 +1815,7 @@ impl TempVoiceEngine {
     /// (wie `_set_tag_filter_permission`).
     async fn set_tag_block(&self, channel_id: u64, user_id: u64, deny: bool) {
         if deny {
+            let _operation = self.voice_pair_operations.lock().await;
             let fresh = {
                 let mut state = self.state.lock().await;
                 state
@@ -1786,7 +1825,6 @@ impl TempVoiceEngine {
                     .insert(user_id)
             };
             if fresh {
-                let _operation = self.voice_pair_operations.lock().await;
                 let _ = self
                     .port
                     .set_member_connect(channel_id, user_id, Some(false))
@@ -1794,33 +1832,48 @@ impl TempVoiceEngine {
             }
             return;
         }
-        let was_blocked = {
-            let mut state = self.state.lock().await;
-            state
-                .tag_blocked
-                .get_mut(&channel_id)
-                .map(|set| set.remove(&user_id))
-                .unwrap_or(false)
-        };
-        if !was_blocked {
+        if !self.is_tag_blocked(channel_id, user_id).await {
             return;
         }
         let _operation = self.voice_pair_operations.lock().await;
-        // Owner-Bann hat Vorrang: Overwrite dann NICHT löschen
         if let Some(owner_id) = self.lane_owner(channel_id).await {
-            if self
-                .store
-                .is_banned_by_owner(owner_id, user_id)
-                .await
-                .unwrap_or(false)
-            {
-                return;
+            match self.store.is_banned_by_owner(owner_id, user_id).await {
+                Ok(true) => {
+                    self.forget_tag_block(channel_id, user_id).await;
+                    return;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, channel_id, user_id, "TempVoice: Bann-Stand nicht lesbar, Sperre bleibt bestehen");
+                    return;
+                }
             }
         }
-        let _ = self
+        match self
             .port
             .set_member_connect(channel_id, user_id, None)
-            .await;
+            .await
+        {
+            Ok(()) => self.forget_tag_block(channel_id, user_id).await,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Sperre nicht aufgehoben");
+            }
+        }
+    }
+
+    async fn is_tag_blocked(&self, channel_id: u64, user_id: u64) -> bool {
+        self.state
+            .lock()
+            .await
+            .tag_blocked
+            .get(&channel_id)
+            .is_some_and(|set| set.contains(&user_id))
+    }
+
+    async fn forget_tag_block(&self, channel_id: u64, user_id: u64) {
+        if let Some(set) = self.state.lock().await.tag_blocked.get_mut(&channel_id) {
+            set.remove(&user_id);
+        }
     }
 
     /// Filter speichern + sofort durchsetzen (Panel-Save).
@@ -2250,32 +2303,103 @@ impl TempVoiceEngine {
         }
     }
 
-    /// Owner-Bans als Connect-Overwrites auf die Lane legen.
-    async fn apply_owner_bans(&self, _guild_id: u64, channel_id: u64, owner_id: u64) {
-        let _operation = self.voice_pair_operations.lock().await;
-        let bans = self.store.list_bans(owner_id).await.unwrap_or_default();
-        if bans.is_empty() {
-            return;
-        }
-        let denied: HashSet<u64> = bans.into_iter().collect();
-        let _ = self
-            .port
-            .apply_member_connect_batch(channel_id, &denied, &HashSet::new())
+    async fn apply_owner_bans(self: &Arc<Self>, channel_id: u64, owner_id: u64) {
+        self.settle_owner_bans(channel_id, owner_id, OwnerBans::Apply)
             .await;
     }
 
-    async fn apply_owner_settings(&self, guild_id: u64, channel_id: u64, owner_id: u64) {
-        let region = self
-            .store
-            .region_pref(owner_id)
-            .await
-            .unwrap_or_else(|_| "EU".to_string());
-        let connect = if region == "DE" { Some(false) } else { None };
-        let _ = self
-            .port
-            .set_role_connect(channel_id, ENGLISH_ONLY_ROLE_ID, connect)
+    async fn clear_owner_bans(self: &Arc<Self>, channel_id: u64, owner_id: u64) {
+        self.settle_owner_bans(channel_id, owner_id, OwnerBans::Clear)
             .await;
-        self.apply_owner_bans(guild_id, channel_id, owner_id).await;
+    }
+
+    async fn settle_owner_bans(self: &Arc<Self>, channel_id: u64, owner_id: u64, step: OwnerBans) {
+        let Err(first) = self.try_owner_bans(channel_id, owner_id, step).await else {
+            return;
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut last = first;
+            for attempt in 1..OWNER_BAN_ATTEMPTS {
+                tokio::time::sleep(OWNER_BAN_RETRY_PAUSE * attempt).await;
+                match engine.try_owner_bans(channel_id, owner_id, step).await {
+                    Ok(()) => return,
+                    Err(err) => last = err,
+                }
+            }
+            tracing::error!(
+                err = %last,
+                channel_id,
+                owner_id,
+                ?step,
+                "TempVoice: Owner-Banns auch nach den Wiederholungen nicht angewendet"
+            );
+        });
+    }
+
+    async fn try_owner_bans(
+        &self,
+        channel_id: u64,
+        owner_id: u64,
+        step: OwnerBans,
+    ) -> Result<(), String> {
+        let _operation = self.voice_pair_operations.lock().await;
+        let Some(current) = self.lane_owner(channel_id).await else {
+            return Ok(());
+        };
+        if (current == owner_id) != (step == OwnerBans::Apply) {
+            return Ok(());
+        }
+        let bans: HashSet<u64> = self
+            .store
+            .list_bans(owner_id)
+            .await
+            .map_err(|err| err.to_string())?
+            .into_iter()
+            .collect();
+        if bans.is_empty() {
+            return Ok(());
+        }
+        let (denied, cleared) = match step {
+            OwnerBans::Apply => (bans, HashSet::new()),
+            OwnerBans::Clear => {
+                let kept = self
+                    .store
+                    .list_bans(current)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                let state = self.state.lock().await;
+                let tagged = state.tag_blocked.get(&channel_id);
+                let cleared = bans
+                    .into_iter()
+                    .filter(|id| !kept.contains(id))
+                    .filter(|id| !tagged.is_some_and(|set| set.contains(id)))
+                    .collect();
+                (HashSet::new(), cleared)
+            }
+        };
+        if denied.is_empty() && cleared.is_empty() {
+            return Ok(());
+        }
+        self.port
+            .apply_member_connect_batch(channel_id, &denied, &cleared)
+            .await
+    }
+
+    async fn apply_owner_settings(self: &Arc<Self>, guild_id: u64, channel_id: u64, owner_id: u64) {
+        match self.store.region_pref(owner_id).await {
+            Ok(region) => {
+                let connect = if region == "DE" { Some(false) } else { None };
+                let _ = self
+                    .port
+                    .set_role_connect(channel_id, ENGLISH_ONLY_ROLE_ID, connect)
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(%err, channel_id, owner_id, "TempVoice: Sprachfilter nicht lesbar, Lane bleibt unverändert");
+            }
+        }
+        self.apply_owner_bans(channel_id, owner_id).await;
         self.apply_tag_filter(guild_id, channel_id, None, true)
             .await;
     }
@@ -2286,7 +2410,14 @@ impl TempVoiceEngine {
         channel_id: u64,
         owner_id: u64,
     ) {
-        let Some(default) = self.store.get_default_preset(owner_id).await.ok().flatten() else {
+        let stored = match self.store.get_default_preset(owner_id).await {
+            Ok(stored) => stored,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, owner_id, "TempVoice: Voreinstellung beim Besitzerwechsel nicht lesbar, Lane bleibt unverändert");
+                return;
+            }
+        };
+        let Some(default) = stored else {
             // Kein gespeichertes Preset: Modus, Limit und Rang-Gate bleiben
             // unangetastet — nur der Name folgt dem neuen Owner und seinem
             // Rang, auch wenn die Lane schon aelter als das 45s-Fenster ist.
@@ -2401,19 +2532,6 @@ impl TempVoiceEngine {
             }
         }
     }
-
-    async fn clear_owner_bans(&self, channel_id: u64, owner_id: u64) {
-        let _operation = self.voice_pair_operations.lock().await;
-        let bans = self.store.list_bans(owner_id).await.unwrap_or_default();
-        if bans.is_empty() {
-            return;
-        }
-        let cleared: HashSet<u64> = bans.into_iter().collect();
-        let _ = self
-            .port
-            .apply_member_connect_batch(channel_id, &HashSet::new(), &cleared)
-            .await;
-    }
 }
 
 /// Ragebaiter-Tag gesetzt → Lane des Users sofort nachziehen
@@ -2435,8 +2553,8 @@ pub fn spawn_tag_listener(
                         state.lanes.keys().map(|id| (*id, user_id)).collect()
                     };
                     for (channel_id, user_id) in lanes {
-                        let filter = engine.store.lane_tag_filter(channel_id).await;
-                        if !filter.deny_ragebaiter {
+                        let filter = engine.store.try_lane_tag_filter(channel_id).await;
+                        if filter.is_ok_and(|filter| !filter.deny_ragebaiter) {
                             continue;
                         }
                         // Nur anwenden, wenn der User wirklich in dieser Lane sitzt
@@ -2557,6 +2675,8 @@ mod tests {
         role_overwrite_batches: StdMutex<Vec<RoleOverwriteBatch>>,
         member_batches: StdMutex<Vec<MemberBatch>>,
         member_connect: StdMutex<HashMap<(u64, u64), Option<bool>>>,
+        fail_member_batch: AtomicBool,
+        member_batch_attempts: AtomicU64,
         pause_member_batch: AtomicBool,
         member_batch_started: tokio::sync::Notify,
         resume_member_batch: tokio::sync::Notify,
@@ -2718,6 +2838,10 @@ mod tests {
             denied_user_ids: &HashSet<u64>,
             clear_user_ids: &HashSet<u64>,
         ) -> Result<(), String> {
+            self.member_batch_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_member_batch.load(Ordering::SeqCst) {
+                return Err("Discord nicht erreichbar".to_string());
+            }
             if self.pause_member_batch.swap(false, Ordering::SeqCst) {
                 self.member_batch_started.notify_one();
                 self.resume_member_batch.notified().await;
@@ -3813,6 +3937,102 @@ mod tests {
         );
     }
 
+    async fn insert_lane(engine: &Arc<TempVoiceEngine>, channel_id: u64, owner_id: u64) {
+        engine.state.lock().await.lanes.insert(
+            channel_id,
+            LaneState {
+                owner_id,
+                initial_owner_id: owner_id,
+                base_name: "Lane".to_string(),
+                min_rank: "unknown".to_string(),
+                category_id: None,
+                prefix_from_rank: false,
+                source_staging_id: None,
+            },
+        );
+    }
+
+    async fn rename_table(engine: &Arc<TempVoiceEngine>, statement: &str) {
+        sqlx::query(statement)
+            .execute(&engine.store.pool)
+            .await
+            .expect("rename table");
+    }
+
+    const HIDE_BANS: &str = "ALTER TABLE voice.tempvoice_bans RENAME TO bans_unreadable";
+    const SHOW_BANS: &str = "ALTER TABLE voice.bans_unreadable RENAME TO tempvoice_bans";
+
+    #[tokio::test]
+    async fn unreadable_bans_keep_the_tag_deny_until_a_later_release() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        engine.set_tag_block(5_001, 666, true).await;
+
+        rename_table(&engine, HIDE_BANS).await;
+        engine.set_tag_block(5_001, 666, false).await;
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&Some(false))
+        );
+        assert!(engine.is_tag_blocked(5_001, 666).await);
+
+        rename_table(&engine, SHOW_BANS).await;
+        engine.set_tag_block(5_001, 666, false).await;
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&None)
+        );
+        assert!(!engine.is_tag_blocked(5_001, 666).await);
+    }
+
+    #[tokio::test]
+    async fn owner_bans_are_retried_after_a_failed_read() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        engine.store.add_ban(100, 666).await.expect("ban");
+
+        rename_table(&engine, HIDE_BANS).await;
+        engine.apply_owner_bans(5_001, 100).await;
+        assert!(port.member_batches.lock().expect("lock").is_empty());
+        rename_table(&engine, SHOW_BANS).await;
+        tokio::time::sleep(OWNER_BAN_RETRY_PAUSE * 5).await;
+
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&Some(false))
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_ban_retry_ends_after_three_attempts() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        engine.store.add_ban(100, 666).await.expect("ban");
+        port.fail_member_batch.store(true, Ordering::SeqCst);
+
+        engine.apply_owner_bans(5_001, 100).await;
+        tokio::time::sleep(OWNER_BAN_RETRY_PAUSE * 8).await;
+
+        assert_eq!(port.member_batch_attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_denies_of_the_new_owner_and_the_tag_filter() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 200).await;
+        for target in [666, 667, 668] {
+            engine.store.add_ban(100, target).await.expect("ban");
+        }
+        engine.store.add_ban(200, 667).await.expect("ban");
+        engine.set_tag_block(5_001, 668, true).await;
+
+        engine.clear_owner_bans(5_001, 100).await;
+
+        let batches = port.member_batches.lock().expect("lock").clone();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].cleared, HashSet::from([666]));
+    }
+
     #[tokio::test]
     async fn owner_bans_landen_als_overwrites() {
         let (_dir, engine, port, staging) = setup().await;
@@ -3847,12 +4067,13 @@ mod tests {
         let owner_id = 100;
         let target = 666;
         engine.store.add_ban(owner_id, target).await.expect("ban");
+        insert_lane(&engine, channel_id, owner_id).await;
         port.pause_member_batch.store(true, Ordering::SeqCst);
 
         let apply = {
             let engine = engine.clone();
             tokio::spawn(async move {
-                engine.apply_owner_bans(1, channel_id, owner_id).await;
+                engine.apply_owner_bans(channel_id, owner_id).await;
             })
         };
         tokio::time::timeout(
