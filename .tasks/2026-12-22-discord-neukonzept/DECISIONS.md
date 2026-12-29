@@ -63,3 +63,9 @@
 
 - Owner: green (`geist`) is the look; keep all looks; show red again without the ring. Red without ring (`rot/banner2.png`) and four more looks (`code`, `laden`, `abend`, `ubahn`) shown and saved under `looks/`.
 - All 13 banners rendered in green (`looks/green.py`, output `looks/geist/banner-satz/`), shown to the owner. Not live. Own choices: small line "SO GEHT'S" above "ANLEITUNG", "DEADLOCK" above "COACHING", "SPRACHKANAL" instead of "LANE".
+
+## 2026-12-29: one style per category
+
+- Owner: "Können wir nicht einfach mehr solcher verwenden und einfach dis styles variieren Pro Kategorie oder Kanal lass noch mal 2 generieren". This replaces the all-green banner set. Two more looks: `ring` (boxing arena), `bar` (jazz club).
+- Mapping is my proposal, shown to the owner, not confirmed: Information `code`, Voice `geist`, Community `bar`, Neue Spieler `abend`, Coaching `laden`, Streamer `rot`, Turniere/Scrims `ring`, Custom Games `plakat`, Support `ubahn`. Logo and layout stay the same everywhere (`plakat` has no logo). Script: `looks/bereiche.py`.
+- Some previewed titles have no message on the server yet (Frag die Community, Neue Spieler, Streamer, Turniere, Custom Games, Support Ticket); they are examples, new messages need the owner's yes.

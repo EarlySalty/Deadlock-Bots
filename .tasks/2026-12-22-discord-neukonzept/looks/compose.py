@@ -5,6 +5,8 @@ B = pathlib.Path(__file__).parent
 R = pathlib.Path("/home/nathanael/repos/Deadlock-Bots/.claude/worktrees/discord-neukonzept/assets")
 OUT = B / "out"; OUT.mkdir(exist_ok=True)
 P = {
+ "ring": dict(cy=.62, font="Limelight-Regular.ttf", small="Federo-Regular.ttf", top=(250,238,210), bot=(204,168,112), sh=(4,6,14), glow=None, logo=(228,204,152), ic=(246,226,184), disc=((40,54,82),(14,20,36)), ring=(168,54,48)),
+ "bar": dict(font="Federo-Regular.ttf", small="Federo-Regular.ttf", top=(255,230,170), bot=(214,152,70), sh=(0,12,16), glow=None, logo=(228,204,152), ic=(255,222,156), disc=((20,72,78),(6,28,34)), ring=(204,156,82)),
  "code": dict(font="Federo-Regular.ttf", small="Federo-Regular.ttf", top=(252,232,184), bot=(204,156,86), sh=(0,14,12), glow=None, logo=(228,204,152), ic=(250,226,172), disc=((20,74,62),(6,30,28)), ring=(200,158,90)),
  "ubahn": dict(font="Federo-Regular.ttf", small="Federo-Regular.ttf", top=(250,228,176), bot=(206,154,82), sh=(0,14,10), glow=None, logo=(228,204,152), ic=(250,226,172), disc=((24,74,56),(8,30,24)), ring=(190,146,80)),
  "laden": dict(font="Cinzel.ttf", small="Cinzel.ttf", top=(252,226,166), bot=(204,142,62), sh=(16,7,0), glow=None, logo=(228,204,152), ic=(150,232,178), disc=((74,46,24),(32,18,8)), ring=(200,152,82)),
@@ -55,11 +57,13 @@ def hero(k, small, big, name, h=380):
     if k != "plakat":
         l = logo(168 if k=="rot" else 190, p["logo"]); cx, cy = (833, 165 if h==380 else 125) if k=="rot" else (820, h//2-20)
         m = Image.new("L", im.size, 0); m.paste(l.getchannel("A"), (cx-l.width//2, cy-l.height//2))
+        if k in ("ring","bar"):
+            q = Image.new("L", im.size, 0); ImageDraw.Draw(q).ellipse((cx-95,cy-95,cx+95,cy+95), fill=185); v = Image.new("RGBA", im.size, p["sh"]+(0,)); v.putalpha(q.filter(ImageFilter.GaussianBlur(42))); im.alpha_composite(v)
         d = Image.new("RGBA", im.size, (0,24,22,0) if k=="geist" else (20,2,4,0)); d.putalpha(m.filter(ImageFilter.GaussianBlur(9)).point(lambda v:min(255,int(v*1.5)))); im.alpha_composite(d)
         c = Image.new("RGBA", im.size, ((228,204,152) if k=="geist" else p["logo"])+(0,)); c.putalpha(m); im.alpha_composite(c)
     rounded(im).save(OUT/f"{k}-{name}.png")
 def strip(k, text, name, h=92):
-    p = P[k]; im = cover(B/k/"strip.png", 1100, h)
+    p = P[k]; im = cover(B/k/"strip.png", 1100, h, p.get("cy",.5))
     f = fit(p["font"], text, 800, 46, 3); m,_ = mask_text(im.size,(34,h//2),text,f,3,"lm")
     lay(im,m,p); rounded(im,14).save(OUT/f"{k}-s-{name}.png")
 def coin(k, src, name, n=160):
@@ -73,7 +77,7 @@ def coin(k, src, name, n=160):
     a = Image.open(src).convert("RGBA").getchannel("A").resize((int(n*.56),)*2,Image.LANCZOS)
     g = Image.new("RGBA",a.size,p["ic"]+(0,)); g.putalpha(a); im.alpha_composite(g,((n-a.width)//2,)*2)
     im.save(OUT/f"{k}-i-{name}.png")
-for k in sys.argv[1:] or P:
+for k in (sys.argv[1:] or P) if __name__=="__main__" else []:
     hero(k,"SPRACHKANAL","VERWALTEN","lane"); hero(k,"DEADLOCK","COACHING","coach",300)
     for t,n in (("KANAL","kanal"),("OWNER","owner"),("MODERATION","mod"),("MITSPIELER","lfg")): strip(k,t,n)
     for n in ("rename","limit","mode","crown","kick","ban","unban","ranked"): coin(k,R/f"router-emojis/dl_{n}.png",n)

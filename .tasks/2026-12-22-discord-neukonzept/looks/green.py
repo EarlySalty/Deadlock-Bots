@@ -1,5 +1,4 @@
 import sys
-sys.argv=[sys.argv[0],"geist"]
 import compose as c
 from PIL import Image
 c.OUT=c.B/"green"; c.OUT.mkdir(exist_ok=True)
