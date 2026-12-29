@@ -73,3 +73,5 @@ Checks on 2d3c995bb: `test-db-run` for dl-voice, dl-bot, dl-core: 634 and 507 pa
 - Fresh fixer (Sonnet 5.6, high) rebuilt surface ownership and the lane permission rules, member lists in `SWEEP-gate-4.md`; thread settled.
 - Integrator commit `a583d8145`: with the switch off only serversync writes the central panel.
 - Merged origin/main (docs sync, migration `20261229120000`, already applied live).
+- Checks on the merged state: `test-db-run` for dl-voice, dl-bot, dl-central-db 1230 passed, 0 failed, 47 ignored; clippy with the four older exceptions exit 0; `git diff --check` and rustfmt on the changed files clean.
+- Steam rank fix (`account-link/rank-endpoint`): gate ALLOW in round 2, live as Steam release `7b4cc94` since 04:31, branch removed.
