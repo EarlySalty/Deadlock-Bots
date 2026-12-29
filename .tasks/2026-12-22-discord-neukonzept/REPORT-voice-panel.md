@@ -394,11 +394,11 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 
 ### Open
 
-- `tracker.rs` `is_opted_out`: a failed privacy read counts as "not opted out". Same class, outside the brief's four state types; belongs in `OFFENE-URSACHEN.md`.
+- `tracker.rs` `is_opted_out`: exempt after a check by the integrator. The read only decides about dropping runtime state early; every session write checks the opt-out again under `lock_user_privacy_and_is_opted_out` in its transaction and fails with it.
 - `feedback.rs` purge and `nudge.rs` DM reads swallow errors (unchanged from main).
 - `rank.rs` `subrank_from_db`: a failed read counts as subrank 3 in a rank channel anchor (unchanged from main).
-- `TagService` in `dl-community` returns plain values, so a swallowed read there can release a tag deny (outside the write scope).
-- Ignored write errors: `tv_rank_pref_sel` and `set_user_pref` report success; a failed tag-deny write is not retried.
+- Fixed by the integrator afterwards: `TagService::rehydrate` returns the read error and keeps its cache; `load_until_ready` retries every 5 s and the tag filter only starts once the tags are loaded, so an unread tag table never blocks or releases a member.
+- Fixed by the integrator afterwards: `tv_rank_pref_sel` and `set_user_pref` answer with the save-failed sentence; a failed tag-deny write is forgotten, so the next run tries again (test `failed_tag_deny_is_tried_again_by_the_next_run`).
 - After a failed startup rehydrate, panels say "not in a lane" until a join restores it; the lurker role stays if the leave cleanup cannot read.
 - The brief covers only failed reads. The user's message of 2026-12-22 11:23 UTC carries an image that was not forwarded (`26781.webp`); it concerns the server design, not this part.
 
@@ -608,7 +608,7 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `tempvoice/interface.rs` | `handle "tv_prefs_name_limit_modal"` | 1397 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_prefs_rank_sub"` | 1484 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_limit_modal"` | 1677 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
-| `tempvoice/interface.rs` | `handle "tv_rank_pref_sel"` | 2175 | open | ignored write error, the member is told it was saved |
+| `tempvoice/interface.rs` | `handle "tv_rank_pref_sel"` | 2175 | fixed | save-failed sentence |
 | `tempvoice/interface.rs` | `handle "tv_rename_modal"` | 2214 | exempt | in-memory lane state, no read that can fail |
 | `tempvoice/interface.rs` | `handle "tv_minrank"` | 2372 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tempvoice/interface.rs` | `handle "tv_subrank_perm"` | 2400 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
@@ -630,8 +630,8 @@ Low findings from round 4: duplicate emoji constant removed; router and staging 
 | `tracker/reconcile.rs` | `reconcile_keepalive` | 114 | exempt | session statistics and logging |
 | `tracker.rs` | `from_json` | 58, 63, 65 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `config` | 227 | fixed | a failed KV read no longer stores or caches the defaults |
-| `tracker.rs` | `is_opted_out` | 289, 302, 303, 304 | open | privacy: a failed read counts as "not opted out", unchanged from main |
-| `tracker.rs` | `opted_out_among` | 310, 321, 324 | open | privacy: falls back to is_opted_out per user |
+| `tracker.rs` | `is_opted_out` | 289, 302, 303, 304 | exempt | privacy: a failed read counts as "not opted out", unchanged from main; the session write checks again under the privacy lock |
+| `tracker.rs` | `opted_out_among` | 310, 321, 324 | exempt | privacy: falls back to is_opted_out per user; the session write checks again under the privacy lock |
 | `tracker.rs` | `visible_co_players` | 382, 388 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `update_channel` | 486, 512, 547 | exempt | parsing, id conversion, formatting or an Option default on a value already in hand |
 | `tracker.rs` | `finalize` | 587, 597 | exempt | session statistics and feedback reads: a failed read skips the feedback prompt or leaves the co-player list empty |

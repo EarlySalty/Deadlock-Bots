@@ -63,7 +63,7 @@ const TV_RANK_GATE_DISABLED: &str =
     "Das Rang-Gate ist zurzeit abgeschaltet. An deiner Lane hat sich nichts geändert.";
 const TV_RANK_PREF_DISABLED: &str =
     "Einen Mindest-Rang gibt es zurzeit nicht, in deinen Sprachkanal kommen alle Ränge.";
-const TV_SAVE_FAILED: &str =
+pub(crate) const TV_SAVE_FAILED: &str =
     "Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
@@ -2172,10 +2172,13 @@ impl InteractionHandler for PanelHandler {
                 let Some(rank) = interaction.values.first() else {
                     return BridgeReply::ephemeral_text("Keine Auswahl.");
                 };
-                let _ = engine
+                if let Err(err) = engine
                     .store
                     .set_rank_pref(interaction.user_id, rank, 0)
-                    .await;
+                    .await
+                {
+                    return failed_reply(err, &interaction, TV_SAVE_FAILED);
+                }
                 BridgeReply::ephemeral_text(format!(
                     "Rang-Präferenz gespeichert: **{}** — gilt für deine nächste Chill-Lane.",
                     super::logic::capitalize(rank)
