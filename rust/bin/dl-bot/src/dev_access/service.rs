@@ -10,7 +10,8 @@ use tokio::time::Instant;
 use super::config::{valid_github_name, DevAccessConfig};
 use super::ports::{
     Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, DiscordError, GithubInvite,
-    GithubPort, Grant, IntentExtractor, NewRequest, Request, StepRecord, StepState, TailscalePort,
+    GithubPort, Grant, IntentExtractor, LinkDelivery, NewRequest, Request, StepRecord, StepState,
+    TailscalePort,
 };
 use super::text::{is_dev_access_candidate, login_in_text, own_text, target_ids};
 use super::CUSTOM_ID_PREFIX;
@@ -1029,7 +1030,7 @@ impl DevAccess {
             github_login: login.map(str::to_owned),
             github_user_id: login.and(request.github_user_id),
             external_id: Some(external_id.to_owned()),
-            link_sent: false,
+            link_delivery: LinkDelivery::Pending,
             prior_share_unknown,
         };
         self.store
@@ -1058,6 +1059,7 @@ impl DevAccess {
         };
         let mut links = Vec::new();
         let mut pending = Vec::new();
+        let mut uncertain_machines = Vec::new();
         for result in results {
             let key = result.record.key.as_str();
             let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) else {
@@ -1071,18 +1073,45 @@ impl DevAccess {
             else {
                 continue;
             };
-            if grants.get(key).is_some_and(|grant| {
-                grant.link_sent && grant.external_id.as_deref() == Some(invite_id)
-            }) {
-                continue;
+            let matching_delivery = grants
+                .get(key)
+                .filter(|grant| grant.external_id.as_deref() == Some(invite_id))
+                .map(|grant| grant.link_delivery);
+            match matching_delivery {
+                Some(LinkDelivery::Sent) => continue,
+                Some(LinkDelivery::Uncertain { request_id }) if request_id == request.id => {
+                    self.hold(request).await?;
+                    match tailscale.invite(invite_id).await {
+                        Ok(Some(invite)) if invite.accepted => {
+                            if let Err(err) = self
+                                .store
+                                .mark_link_sent(request.target_user_id, key, invite_id)
+                                .await
+                            {
+                                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+                            }
+                        }
+                        _ => uncertain_machines.push(machine),
+                    }
+                    continue;
+                }
+                _ => {}
             }
             self.hold(request).await?;
             match tailscale.invite(invite_id).await {
                 Ok(Some(invite)) if !invite.accepted => {
                     links.push(format!("• {machine}: {}", invite.url));
-                    pending.push((key, invite_id));
+                    pending.push((key, invite_id, machine));
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    if let Err(err) = self
+                        .store
+                        .mark_link_sent(request.target_user_id, key, invite_id)
+                        .await
+                    {
+                        tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+                    }
+                }
                 Ok(None) | Err(ApiError::NotFound) => {
                     return Ok(failed(
                         STEP_DM,
@@ -1095,6 +1124,13 @@ impl DevAccess {
             }
         }
         if links.is_empty() {
+            if !uncertain_machines.is_empty() {
+                return Ok(uncertain_dm_step(
+                    request.target_user_id,
+                    &uncertain_machines,
+                    false,
+                ));
+            }
             return Ok(previous
                 .filter(|step| step.state == StepState::Ok)
                 .cloned()
@@ -1105,10 +1141,61 @@ impl DevAccess {
             links.join("\n")
         );
         self.hold(request).await?;
-        if let Err(err) = self.discord.send_dm(request.target_user_id, &text).await {
-            return Ok(dm_failure(request.target_user_id, err));
+        let mut reserved = Vec::with_capacity(pending.len());
+        for &(key, invite_id, _) in &pending {
+            if let Err(err) = self
+                .store
+                .mark_link_uncertain(request.target_user_id, key, invite_id, request.id)
+                .await
+            {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_uncertain_mark_failed");
+                for (prev_key, prev_invite) in reserved {
+                    let _ = self
+                        .store
+                        .clear_link_uncertain(
+                            request.target_user_id,
+                            prev_key,
+                            prev_invite,
+                            request.id,
+                        )
+                        .await;
+                }
+                return Ok(failed(
+                    STEP_DM,
+                    "der Versandstatus konnte nicht gespeichert werden, bitte erneut versuchen.",
+                ));
+            }
+            reserved.push((key, invite_id));
         }
-        for (key, invite_id) in pending {
+        if let Err(err) = self.discord.send_dm(request.target_user_id, &text).await {
+            if err == DiscordError::Uncertain {
+                let mut all_uncertain = uncertain_machines;
+                all_uncertain.extend(pending.iter().map(|(_, _, machine)| *machine));
+                return Ok(uncertain_dm_step(
+                    request.target_user_id,
+                    &all_uncertain,
+                    false,
+                ));
+            }
+            for (key, invite_id, _) in pending {
+                if let Err(clear_err) = self
+                    .store
+                    .clear_link_uncertain(request.target_user_id, key, invite_id, request.id)
+                    .await
+                {
+                    tracing::warn!(%clear_err, request_id = request.id, step = key, "dev_access_link_uncertain_clear_failed");
+                }
+            }
+            let mut step = dm_failure(request.target_user_id, err);
+            if !uncertain_machines.is_empty() {
+                step.detail.push_str(&format!(
+                    " Außerdem bleibt die frühere DM-Zustellung ({}) unklar.",
+                    uncertain_machines.join(", ")
+                ));
+            }
+            return Ok(step);
+        }
+        for (key, invite_id, _) in pending {
             if let Err(err) = self
                 .store
                 .mark_link_sent(request.target_user_id, key, invite_id)
@@ -1116,6 +1203,13 @@ impl DevAccess {
             {
                 tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
             }
+        }
+        if !uncertain_machines.is_empty() {
+            return Ok(uncertain_dm_step(
+                request.target_user_id,
+                &uncertain_machines,
+                true,
+            ));
         }
         Ok(ok(STEP_DM, None, "Links per DM geschickt"))
     }
@@ -1515,13 +1609,27 @@ fn dm_failure(target: u64, err: DiscordError) -> StepRecord {
         DiscordError::Temporary => {
             failed("Discord ist gerade nicht erreichbar, bitte erneut versuchen.")
         }
-        DiscordError::Unknown => record(
+        DiscordError::Uncertain => manual(
             STEP_DM,
-            StepState::Failed,
-            None,
-            &format!("unklar, ob die DM an <@{target}> angekommen ist. Frag die Person bitte, bevor du es erneut versuchst. Die Links poste ich nicht öffentlich."),
+            &format!(
+                "die DM-Zustellung an <@{target}> ist unklar; bitte prüf direkt bei der Person, ob die Links ankamen. Die Links poste ich nicht öffentlich."
+            ),
         ),
     }
+}
+
+fn uncertain_dm_step(target: u64, machines: &[&str], sent_newer_links: bool) -> StepRecord {
+    let list = machines.join(", ");
+    let detail = if sent_newer_links {
+        format!(
+            "neue Links wurden per DM geschickt, aber die frühere DM-Zustellung an <@{target}> ({list}) bleibt unklar; bitte prüf direkt bei der Person, ob alle Links ankamen. Die Links poste ich nicht öffentlich."
+        )
+    } else {
+        format!(
+            "die DM-Zustellung an <@{target}> ({list}) ist unklar; bitte prüf direkt bei der Person, ob die Links ankamen. Die Links poste ich nicht öffentlich."
+        )
+    };
+    manual(STEP_DM, &detail)
 }
 
 fn result_lines(results: &[StepResult]) -> Vec<String> {

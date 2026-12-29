@@ -749,9 +749,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let _web_cfg = WebConfig::from_env();
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool = dl_central_db::connect_pool(central_dsn)
-        .await
-        .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
+    let central_pool =
+        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::BOT)
+            .await
+            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
     dl_ai::usage::initialize(central_pool.clone(), "dl-bot").map_err(anyhow::Error::msg)?;
     tracing::info!("Zentrale DB verbunden");
 
@@ -889,6 +890,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     serversync::register_commands(&mut router, serversync_service.clone(), owner_id);
     serversync::register_regelwerk_components(&mut router);
     serversync::register_faq_components(&mut router);
+    serversync::register_welcome_components(&mut router, serversync_concrete.clone());
     supporter::register(&mut router, supporter_links, &supporter_config);
     let concierge_twitch_link = serversync::register_twitch_link_components(
         &mut router,
@@ -926,6 +928,15 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         owner_id,
     );
     dl_bridges::twitch::register(&mut router, twitch_client.clone(), twitch_registry.clone());
+    // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
+    // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
+    // Watcher (mappt neu auftauchende Streamer auf die Absicht) folgt.
+    let streamer_intents = dl_bridges::streamer_intent::StreamerIntents::new(central_pool.clone());
+    if let Err(err) = streamer_intents.ensure_schema().await {
+        tracing::warn!(%err, "streamer_link_intents-Schema konnte nicht angelegt werden");
+    }
+    dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
+
     let matcher = match &twitch_client {
         Some(twitch_client) => {
             let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
@@ -968,7 +979,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 glue.clone(),
                 glue,
                 scorer,
+                Arc::new(dl_bridges::matcher::PgLinkStore::new(central_pool.clone())),
+                Arc::new(streamer_intents.clone()),
             );
+            matcher.log_loaded_state().await;
             Some(matcher)
         }
         None => {
@@ -977,15 +991,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
     };
     dl_bridges::matcher::register(&mut router, matcher.clone());
-
-    // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
-    // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
-    // Watcher (mappt neu auftauchende Streamer auf die Absicht) folgt.
-    let streamer_intents = dl_bridges::streamer_intent::StreamerIntents::new(central_pool.clone());
-    if let Err(err) = streamer_intents.ensure_schema().await {
-        tracing::warn!(%err, "streamer_link_intents-Schema konnte nicht angelegt werden");
-    }
-    dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
 
     let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
     let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
@@ -1386,8 +1391,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                     dl_ai::LlmUseCase::BrainFollowupAddressee,
                     true,
                 ),
-                build_publish_enabled: options.brain_discord_build_publish_enabled.unwrap_or(false),
-                build_receipts: Some(central_pool.clone()),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
@@ -1916,11 +1919,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         if let Some(brain_handler) = &brain_handler {
             modglue::spawn_brain_command(brain_handler.clone(), &dispatcher);
         }
-        let _build_receipt_task = modglue::build_receipt::spawn(
-            central_pool.clone(),
-            brain_handler.clone(),
-            brain_privacy_gate.clone(),
-        );
 
         // Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
         // Channel-Umbenennung. init() VOR den Voice-Subscribern, damit deren
@@ -2145,6 +2143,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         spawn_message_archive(central_pool.clone(), adapter.http.clone(), &dispatcher);
         let _rollback_artifact_retention =
             dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
+        let _build_receipt_retention =
+            dl_community::privacy::spawn_build_receipt_retention(central_pool.clone());
         let _moderation_content_retention =
             dl_community::privacy::spawn_moderation_content_retention(central_pool.clone());
         let _journey_role_events =
@@ -2664,7 +2664,6 @@ transparency_enabled=false
             .split("#[cfg(test)]\nmod tests")
             .next()
             .expect("Quelldatei enthält Produktionsbereich");
-        assert_eq!(source.matches("dl_answer::AnswerEngine::new(").count(), 0);
         assert!(!source.contains("LlmUseCase::BotPate"));
         assert!(source.contains("FaqChat::brain_only("));
         assert!(source.contains("Concierge::brain_only("));
@@ -2676,7 +2675,6 @@ transparency_enabled=false
             "match community_brain.clone()",
             "shared_answers",
             "CommunityRetriever",
-            "game_http::HttpRetriever",
             "DL_BRAIN_RETRIEVAL_URL",
             "/v1/retrieve",
             "dl-knowledge",

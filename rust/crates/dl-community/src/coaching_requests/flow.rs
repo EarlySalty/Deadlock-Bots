@@ -177,10 +177,17 @@ impl CoachingRequests {
         Ok(())
     }
 
-    async fn open_card_body(&self, request_id: i64) -> Option<Map<String, Value>> {
-        let (request, _, _, _, _, _) = self.load_request(request_id).await?;
-        let unavailable = self.unavailable_coaches(request_id).await;
-        Some(request_body_v2(
+    async fn open_card_body(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Map<String, Value>, String> {
+        let (request, _, _, _, _, _) = Self::load_request_on(conn, request_id)
+            .await
+            .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
+        let unavailable = Self::unavailable_coaches_on(conn, request_id)
+            .await
+            .map_err(db_err)?;
+        Ok(request_body_v2(
             &request,
             &RequestView {
                 headline: "🎮 Neue Coaching-Anfrage",
@@ -226,10 +233,7 @@ impl CoachingRequests {
         {
             return Ok(false);
         }
-        let body = self
-            .open_card_body(request_key)
-            .await
-            .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
+        let body = Self::open_card_body(&mut tx, request_key).await?;
         let (channel_id, message_id) = self
             .port
             .post_card(
@@ -458,6 +462,14 @@ impl CoachingRequests {
             let outcome = self.send_coach_duty_dm(recipient.discord_id, body).await;
             let cleanup = match outcome {
                 Ok(DmOutcome::Sent) => Ok(()),
+                Ok(DmOutcome::Uncertain) => {
+                    tracing::warn!(
+                        request_id,
+                        coach_id = recipient.discord_id,
+                        "Coaching-Vorschlag: Zustellung unklar, wird nicht wiederholt"
+                    );
+                    Ok(())
+                }
                 Ok(DmOutcome::Closed) => {
                     suggestion_log::mark_mention(
                         &self.pool,

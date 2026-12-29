@@ -26,7 +26,11 @@ async fn main() -> anyhow::Result<()> {
     let base = validate_base_url(&base)?;
     let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
         .ok_or_else(|| anyhow::anyhow!("Zentraler Datenbankzugang fehlt im privaten Snapshot"))?;
-    let pool = dl_central_db::connect_pool(central_dsn).await?;
+    let pool = dl_central_db::connect_pool_profile(
+        central_dsn,
+        &dl_central_db::PoolProfile::COMMUNITY_POINTS_SYNC,
+    )
+    .await?;
     let client = http_client()?;
 
     let viewer_sink = ConsentViewerDbSink {

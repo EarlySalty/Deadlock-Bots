@@ -7,6 +7,9 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use dl_ai::{GenerateRequest, TextGenerator};
 use dl_bridges::card_action::{ActionClaim, ActionGuardState};
+use dl_core::runtime_config::{
+    HTTP_POOL_IDLE_TIMEOUT_MS, INTERNAL_API_CONNECT_TIMEOUT_MS, TURNIER_PROPOSAL_TIMEOUT_MS,
+};
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
     ModalField, ModalSpec,
@@ -21,11 +24,13 @@ const COMMUNITY_MOD_ROLE_ID: u64 = 1_401_891_955_931_222_110;
 const GOLD: u64 = 0xC8A86B;
 const COMPONENTS_V2: u64 = 32_768;
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
+const INTERNAL_API_CONNECT_TIMEOUT: Duration =
+    Duration::from_millis(INTERNAL_API_CONNECT_TIMEOUT_MS);
+const INTERNAL_API_POOL_IDLE_TIMEOUT: Duration = Duration::from_millis(HTTP_POOL_IDLE_TIMEOUT_MS);
+const PROPOSAL_REQUEST_TIMEOUT: Duration = Duration::from_millis(TURNIER_PROPOSAL_TIMEOUT_MS);
 pub(crate) const INTERNAL_API_ERROR: &str =
     "Die Turnierverwaltung antwortet gerade nicht. Bitte versuch es gleich noch einmal.";
 const WRITE_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob das gespeichert wurde. Bitte prüf die Karte, bevor du es noch einmal versuchst. Sie kann noch den alten Stand zeigen.";
-const REQUEST_SECS: u64 = 10;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_SECS);
 const PREFIX: &str = "turnier-proposal:";
 
 #[derive(Debug, PartialEq)]
@@ -153,7 +158,10 @@ struct TurnierClient {
 impl TurnierClient {
     fn new(base_url: String, token: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: internal_api_client_builder()
+                .timeout(PROPOSAL_REQUEST_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
         }
@@ -298,7 +306,6 @@ impl TurnierClient {
             return Err(RequestFailure::NotSent);
         }
         let response = request
-            .timeout(REQUEST_TIMEOUT)
             .header(INTERNAL_TOKEN_HEADER, &self.token)
             .send()
             .await
@@ -332,6 +339,12 @@ impl TurnierClient {
             RequestFailure::Unknown
         })
     }
+}
+
+pub fn internal_api_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(INTERNAL_API_CONNECT_TIMEOUT)
+        .pool_idle_timeout(INTERNAL_API_POOL_IDLE_TIMEOUT)
 }
 
 pub fn internal_api_target(lookup: impl Fn(&str) -> Option<String>) -> (String, String) {

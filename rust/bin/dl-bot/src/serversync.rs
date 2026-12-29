@@ -1,14 +1,18 @@
 #![allow(clippy::result_large_err)]
 
 pub(crate) mod faq_publish;
+mod onboarding_build;
+pub(crate) mod publish_check;
 pub(crate) mod rang_guide_publish;
 pub(crate) mod regelwerk_publish;
+mod serverguide_build;
 pub(crate) mod support_publish;
 mod twitch_link;
 pub(crate) mod voice_ux_publish;
 mod welcome_publish;
+mod welcome_team;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -41,7 +45,8 @@ pub use faq_publish::FaqPublishOutput;
 pub use rang_guide_publish::RangGuidePublishOutput;
 pub use support_publish::SupportPublishOutput;
 pub use voice_ux_publish::VoiceUxPublishOutput as RouterApplyOutput;
-pub use welcome_publish::{WelcomePublishOutput, WelcomeTeamMember};
+pub use welcome_publish::WelcomePublishOutput;
+use welcome_team::WelcomeTeamMember;
 
 pub const GUILD_ID: u64 = dl_server_as_code::DEFAULT_GUILD_ID;
 pub const PORT: u16 = 8901;
@@ -95,6 +100,11 @@ const DEFAULT_ONBOARDING_CHANNELS: [(&str, u64); 9] = [
     ("deadlock-rang", DEADLOCK_RANG_CHANNEL_ID),
     ("server-support", support_publish::SUPPORT_CHANNEL_ID),
 ];
+
+use onboarding_build::{
+    build_welle2b_onboarding_config, unsent_ping_problems, validate_onboarding_references,
+};
+use serverguide_build::{build_server_guide_config, validate_server_guide_config};
 
 pub type SharedServerSync = Arc<dyn ServerSyncOps>;
 type ServerSyncResult<T> = Result<T, ServerSyncError>;
@@ -1779,14 +1789,14 @@ impl ServerSyncService {
             .load_serversync_kv_prefix("welcome_message_id_")
             .await?;
         let mut ids = BTreeMap::new();
-        for section in welcome_publish::welcome_sections() {
+        for section_id in welcome_publish::welcome_stored_section_ids() {
             let mut by_index = BTreeMap::<usize, u64>::new();
-            let legacy_key = welcome_publish::welcome_legacy_message_id_key(section.id);
+            let legacy_key = welcome_publish::welcome_legacy_message_id_key(section_id);
             if let Some(raw) = indexed.get(&legacy_key) {
                 by_index.insert(0, parse_stored_discord_id(&legacy_key, raw)?);
             }
 
-            let prefix = welcome_publish::welcome_message_id_key_prefix(section.id);
+            let prefix = welcome_publish::welcome_message_id_key_prefix(section_id);
             for (key, raw) in indexed
                 .iter()
                 .filter(|(key, _)| key.starts_with(prefix.as_str()))
@@ -1797,40 +1807,25 @@ impl ServerSyncService {
                 by_index.insert(message_index, parse_stored_discord_id(key, raw)?);
             }
             if !by_index.is_empty() {
-                ids.insert(section.id.to_string(), by_index.into_values().collect());
+                ids.insert((*section_id).to_string(), by_index.into_values().collect());
             }
         }
         Ok(ids)
     }
 
-    async fn store_welcome_message_id(
-        &self,
-        section_id: &str,
-        message_index: usize,
-        message_id: u64,
-    ) -> ServerSyncResult<()> {
+    async fn store_welcome_message_id(&self, message_id: u64) -> ServerSyncResult<()> {
         self.store_serversync_kv(
-            &welcome_publish::welcome_message_id_key(section_id, message_index),
+            &welcome_publish::welcome_message_id_key(welcome_publish::WELCOME_MESSAGE_SECTION, 0),
             &stored_discord_id(message_id),
         )
-        .await?;
-        if message_index == 0 {
-            self.delete_serversync_kv(&welcome_publish::welcome_legacy_message_id_key(section_id))
-                .await?;
-        }
-        Ok(())
+        .await
     }
 
-    async fn clear_welcome_message_id_keys(
-        &self,
-        _stored_message_ids: &BTreeMap<String, Vec<u64>>,
-    ) -> ServerSyncResult<()> {
+    async fn clear_welcome_message_id_keys(&self, keep: Option<&str>) -> ServerSyncResult<()> {
         let keys = self
             .load_serversync_kv_prefix("welcome_message_id_")
-            .await?
-            .into_keys()
-            .collect::<Vec<_>>();
-        for key in keys {
+            .await?;
+        for key in keys.into_keys().filter(|key| Some(key.as_str()) != keep) {
             self.delete_serversync_kv(&key).await?;
         }
         Ok(())
@@ -2201,10 +2196,14 @@ impl ServerSyncService {
         let stored_payload_hash = self
             .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await?;
+        let stored_text_hash = self
+            .load_serversync_kv(support_publish::SUPPORT_TEXT_HASH_KEY)
+            .await?;
         let stored = support_publish::SupportStoredState {
             message_ids: &stored_message_ids,
             payload_format: stored_payload_format.as_deref(),
             payload_hash: stored_payload_hash.as_deref(),
+            text_hash: stored_text_hash.as_deref(),
         };
         let snapshot = support_publish::load_support_snapshot(&self.rang_guide_repo_root)
             .map_err(ServerSyncError::internal)?;
@@ -2219,7 +2218,7 @@ impl ServerSyncService {
         if current.messages.len() != stored_message_ids.len() {
             return Ok(FundingRefresh::Skipped("Panel-Nachrichten fehlen"));
         }
-        if !support_publish::support_payload_is_unchanged(&current) {
+        if !support_publish::support_text_is_unchanged(&current) {
             return Ok(FundingRefresh::Skipped(
                 "Panel-Text weicht vom veröffentlichten Stand ab",
             ));
@@ -2270,6 +2269,7 @@ impl ServerSyncService {
                 support_publish::SUPPORT_PAYLOAD_HASH_KEY,
                 &next.payload_hash,
             ),
+            (support_publish::SUPPORT_TEXT_HASH_KEY, &next.text_hash),
             (support_publish::SUPPORT_FUNDING_LIVE_KEY, &funding.to_kv()),
             (support_publish::SUPPORT_PANEL_OPTIONS_KEY, &options_kv),
         ])
@@ -2334,6 +2334,9 @@ impl ServerSyncService {
                         author_id,
                         flags: message.flags,
                         has_embeds: !message.embeds.is_empty(),
+                        has_v2_marker: rang_guide_publish::has_rang_guide_v2_marker(
+                            &message.components,
+                        ),
                         custom_ids,
                     };
                     if rang_guide_publish::is_legacy_rank_guide_cleanup_candidate(
@@ -2841,7 +2844,17 @@ impl ServerSyncService {
         output: &mut rang_guide_publish::RangGuidePublishOutput,
     ) -> ServerSyncResult<()> {
         let candidates = output.legacy_cleanup_candidates.clone();
+        let protected: BTreeSet<u64> = output
+            .messages
+            .iter()
+            .filter_map(|message| message.message_id)
+            .chain(output.posted_message_ids.iter().copied())
+            .chain(output.edited_message_ids.iter().copied())
+            .collect();
         for candidate in candidates {
+            if protected.contains(&candidate.message_id) {
+                continue;
+            }
             match self
                 .discord_delete(self.discord_api_url(&format!(
                     "/channels/{}/messages/{}",
@@ -2867,17 +2880,8 @@ impl ServerSyncService {
     async fn delete_welcome_messages(
         &self,
         channel_id: u64,
-        stored_message_ids: &BTreeMap<String, Vec<u64>>,
-        discovered_message_ids: &BTreeMap<String, Vec<u64>>,
+        message_ids: &[u64],
     ) -> ServerSyncResult<Vec<u64>> {
-        let mut message_ids = stored_message_ids
-            .values()
-            .chain(discovered_message_ids.values())
-            .flat_map(|ids| ids.iter().copied())
-            .collect::<Vec<_>>();
-        message_ids.sort_unstable();
-        message_ids.dedup();
-
         let mut deleted = Vec::new();
         for message_id in message_ids {
             if self
@@ -2886,10 +2890,58 @@ impl ServerSyncService {
                 )
                 .await?
             {
-                deleted.push(message_id);
+                deleted.push(*message_id);
             }
         }
         Ok(deleted)
+    }
+
+    async fn publish_welcome_message(
+        &self,
+        output: &mut WelcomePublishOutput,
+        known_message_ids: &[u64],
+    ) -> ServerSyncResult<()> {
+        let (action, message_id) = if known_message_ids.is_empty() {
+            let message_id = self
+                .post_welcome_message(output.channel_id, &output.payload)
+                .await?;
+            ("posted", message_id)
+        } else {
+            let message_id = self
+                .edit_first_welcome_message(output, known_message_ids)
+                .await?;
+            ("edited", message_id)
+        };
+        self.store_welcome_message_id(message_id).await?;
+        output.settle(action, Some(message_id), known_message_ids);
+        output.deleted_message_ids = self
+            .delete_welcome_messages(output.channel_id, &output.surplus_message_ids)
+            .await?;
+        let current_key =
+            welcome_publish::welcome_message_id_key(welcome_publish::WELCOME_MESSAGE_SECTION, 0);
+        self.clear_welcome_message_id_keys(Some(&current_key))
+            .await?;
+        self.store_welcome_payload_format().await
+    }
+
+    async fn edit_first_welcome_message(
+        &self,
+        output: &WelcomePublishOutput,
+        known_message_ids: &[u64],
+    ) -> ServerSyncResult<u64> {
+        for message_id in known_message_ids {
+            if let Some(edited) = self
+                .edit_welcome_message(output.channel_id, *message_id, &output.payload)
+                .await?
+            {
+                return Ok(edited);
+            }
+        }
+        self.clear_welcome_message_id_keys(None).await?;
+        Err(ServerSyncError::internal(format!(
+            "Keine der gemerkten Willkommensnachrichten existiert noch: {known_message_ids:?}. \
+             Es wurde nichts gepostet; der nächste Aufruf postet neu"
+        )))
     }
 
     async fn fetch_welcome_marker_message_ids(
@@ -2951,11 +3003,11 @@ impl ServerSyncService {
         &self,
         channel_id: u64,
         message_id: u64,
-        section: &welcome_publish::WelcomeSectionOutput,
+        payload: &welcome_publish::WelcomeMessagePayload,
     ) -> ServerSyncResult<Option<u64>> {
         let url = self.discord_api_url(&format!("/channels/{channel_id}/messages/{message_id}"));
         let response = self
-            .send_welcome_message_payload("PATCH", url, &section.payload)
+            .send_welcome_message_payload("PATCH", url, payload)
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -2968,11 +3020,11 @@ impl ServerSyncService {
     async fn post_welcome_message(
         &self,
         channel_id: u64,
-        section: &welcome_publish::WelcomeSectionOutput,
+        payload: &welcome_publish::WelcomeMessagePayload,
     ) -> ServerSyncResult<u64> {
         let url = self.discord_api_url(&format!("/channels/{channel_id}/messages"));
         let response = self
-            .send_welcome_message_payload("POST", url, &section.payload)
+            .send_welcome_message_payload("POST", url, payload)
             .await?;
         let message: DiscordMessageWriteResponse =
             discord_regelwerk_json_response(response, "POST")?;
@@ -3397,6 +3449,14 @@ impl ServerSyncOps for ServerSyncService {
             )));
         }
 
+        let unsent = unsent_ping_problems(&preview.config);
+        if !unsent.is_empty() {
+            return Err(ServerSyncError::bad_request(format!(
+                "Native-Onboarding-Apply blockiert:\n- {}",
+                unsent.join("\n- ")
+            )));
+        }
+
         let live = self.fetch_live_guild_model_bounded().await?;
         let live_onboarding = self.fetch_native_onboarding_config().await?;
         ensure_live_onboarding_unchanged(&preview.live_at_preview, &live_onboarding)?;
@@ -3567,6 +3627,8 @@ impl ServerSyncOps for ServerSyncService {
         }
 
         let live = self.fetch_live_guild_model_bounded().await?;
+        let live_serverguide = self.fetch_server_guide_config().await?;
+        ensure_live_serverguide_unchanged(&preview.live_at_preview, &live_serverguide)?;
         validate_server_guide_config(&live, &preview.config)
             .map_err(ServerSyncError::bad_request)?;
 
@@ -3985,12 +4047,16 @@ impl ServerSyncOps for ServerSyncService {
         let stored_payload_hash = self
             .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await?;
+        let stored_text_hash = self
+            .load_serversync_kv(support_publish::SUPPORT_TEXT_HASH_KEY)
+            .await?;
         let mut output = support_publish::build_support_publish_output(
             &self.rang_guide_repo_root,
             &support_publish::SupportStoredState {
                 message_ids: &stored_message_ids,
                 payload_format: stored_payload_format.as_deref(),
                 payload_hash: stored_payload_hash.as_deref(),
+                text_hash: stored_text_hash.as_deref(),
             },
             funding,
             &options,
@@ -4072,6 +4138,7 @@ impl ServerSyncOps for ServerSyncService {
             tracing::warn!(%warning, "Support-Publish-Warnung");
         }
         let payload_hash = output.payload_hash.clone();
+        let text_hash = output.text_hash.clone();
         let funding_kv = output.funding.to_kv();
         let published_state = [
             (
@@ -4082,6 +4149,7 @@ impl ServerSyncOps for ServerSyncService {
                 support_publish::SUPPORT_PAYLOAD_HASH_KEY,
                 payload_hash.as_str(),
             ),
+            (support_publish::SUPPORT_TEXT_HASH_KEY, text_hash.as_str()),
             (
                 support_publish::SUPPORT_FUNDING_LIVE_KEY,
                 funding_kv.as_str(),
@@ -4373,190 +4441,36 @@ impl ServerSyncOps for ServerSyncService {
     }
 
     async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput> {
-        let live = self.fetch_live_guild_model_bounded().await?;
-        let team_members = self.fetch_welcome_team_members().await?;
-        let stored_message_ids = self.load_welcome_message_ids().await?;
-        let stored_payload_format = self.load_welcome_payload_format().await?;
-        let bot_user_id = self.fetch_current_bot_user_id().await.ok();
-        welcome_publish::build_welcome_publish_output(
-            &live,
-            &team_members,
-            &welcome_publish::welcome_repo_root(),
-            &stored_message_ids,
-            stored_payload_format.as_deref(),
-            true,
-            bot_user_id,
-        )
-        .map_err(ServerSyncError::bad_request)
+        self.welcome_apply(false).await
     }
 
     async fn welcome_apply(&self, confirm: bool) -> ServerSyncResult<WelcomePublishOutput> {
         let _apply_guard = self.panel_apply_lock.lock().await;
         let live = self.fetch_live_guild_model_bounded().await?;
-        let team_members = self.fetch_welcome_team_members().await?;
         let stored_message_ids = self.load_welcome_message_ids().await?;
         let stored_payload_format = self.load_welcome_payload_format().await?;
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
         let mut output = welcome_publish::build_welcome_publish_output(
             &live,
-            &team_members,
             &welcome_publish::welcome_repo_root(),
             &stored_message_ids,
             stored_payload_format.as_deref(),
             !confirm,
-            Some(bot_user_id),
         )
         .map_err(ServerSyncError::bad_request)?;
-
+        let bot_user_id = self.fetch_current_bot_user_id().await?;
         let discovered_message_ids = self
             .fetch_welcome_marker_message_ids(output.channel_id, bot_user_id)
             .await?;
-        let mut hero_message_id = output
-            .sections
-            .iter()
-            .find(|section| section.section_id == "hero")
-            .and_then(|section| section.message_id)
-            .or_else(|| {
-                discovered_message_ids
-                    .get("hero")
-                    .and_then(|ids| ids.first())
-                    .copied()
-            });
-
-        if !confirm {
-            if !output.repost_required {
-                for section in &mut output.sections {
-                    if section.stored_message_id.is_none() {
-                        if let Some(discovered) = discovered_message_ids
-                            .get(&section.section_id)
-                            .and_then(|ids| ids.get(section.message_index))
-                        {
-                            section.action = "planned_edit".to_string();
-                            section.message_id = Some(*discovered);
-                        }
-                    }
-                }
-                hero_message_id = output
-                    .sections
-                    .iter()
-                    .find(|section| section.section_id == "hero")
-                    .and_then(|section| section.message_id);
-            } else {
-                for section in &mut output.sections {
-                    let discovered = discovered_message_ids
-                        .get(&section.section_id)
-                        .and_then(|ids| ids.get(section.message_index))
-                        .copied();
-                    section.message_id = section.stored_message_id.or(discovered);
-                    section.action = if section.message_id.is_some() {
-                        "planned_repost".to_string()
-                    } else {
-                        "planned_post".to_string()
-                    };
-                }
-            }
-            welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-            return Ok(output);
-        }
-
-        if output.repost_required {
-            self.delete_welcome_messages(
-                output.channel_id,
-                &stored_message_ids,
-                &discovered_message_ids,
-            )
-            .await?;
-            self.clear_welcome_message_id_keys(&stored_message_ids)
+        let known_message_ids = welcome_publish::welcome_known_message_ids(
+            &stored_message_ids,
+            &discovered_message_ids,
+        );
+        if confirm {
+            self.publish_welcome_message(&mut output, &known_message_ids)
                 .await?;
-            hero_message_id = None;
-
-            for section_index in 0..output.sections.len() {
-                if output.sections[section_index].section_id == "quickstart" {
-                    welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-                }
-                let section = &mut output.sections[section_index];
-                let section_id = section.section_id.clone();
-                let message_index = section.message_index;
-                let message_id = self
-                    .post_welcome_message(output.channel_id, section)
-                    .await?;
-                self.store_welcome_message_id(&section_id, message_index, message_id)
-                    .await?;
-                section.action = "posted".to_string();
-                section.message_id = Some(message_id);
-                output
-                    .posted_message_ids
-                    .entry(section_id.clone())
-                    .or_default()
-                    .push(message_id);
-                if section_id == "hero" {
-                    hero_message_id = Some(message_id);
-                }
-            }
-            self.store_welcome_payload_format().await?;
-        } else {
-            for section_index in 0..output.sections.len() {
-                if output.sections[section_index].section_id == "quickstart" {
-                    welcome_publish::refresh_quickstart_jump_button(&mut output, hero_message_id);
-                }
-                let section = &mut output.sections[section_index];
-                let section_id = section.section_id.clone();
-                let message_index = section.message_index;
-                let discovered_message_id = discovered_message_ids
-                    .get(&section_id)
-                    .and_then(|ids| ids.get(message_index))
-                    .copied();
-                let candidates = welcome_publish::welcome_candidate_message_ids(
-                    section.stored_message_id,
-                    discovered_message_id,
-                );
-                let mut edited_message_id = None;
-                for candidate in candidates {
-                    if let Some(message_id) = self
-                        .edit_welcome_message(output.channel_id, candidate, section)
-                        .await?
-                    {
-                        edited_message_id = Some(message_id);
-                        break;
-                    }
-                }
-
-                if let Some(message_id) = edited_message_id {
-                    self.store_welcome_message_id(&section.section_id, message_index, message_id)
-                        .await?;
-                    section.action = "edited".to_string();
-                    section.message_id = Some(message_id);
-                    output
-                        .edited_message_ids
-                        .entry(section_id.clone())
-                        .or_default()
-                        .push(message_id);
-                    if section_id == "hero" {
-                        hero_message_id = Some(message_id);
-                    }
-                } else {
-                    let message_id = self
-                        .post_welcome_message(output.channel_id, section)
-                        .await?;
-                    self.store_welcome_message_id(&section_id, message_index, message_id)
-                        .await?;
-                    section.action = "posted".to_string();
-                    section.message_id = Some(message_id);
-                    output
-                        .posted_message_ids
-                        .entry(section_id.clone())
-                        .or_default()
-                        .push(message_id);
-                    if section_id == "hero" {
-                        hero_message_id = Some(message_id);
-                    }
-                }
-            }
-            self.store_welcome_payload_format().await?;
+        } else if let Some(message_id) = known_message_ids.first() {
+            output.settle("planned_edit", Some(*message_id), &known_message_ids);
         }
-
-        output.dry_run = false;
-        output.repost_required = false;
         Ok(output)
     }
 
@@ -6004,351 +5918,7 @@ fn require_channel_mention(
     }
 }
 
-fn build_server_guide_config(_live_config: &Value, model: &GuildModel) -> ServerGuideBuildOutput {
-    let mut blockers = Vec::new();
-    let warnings = Vec::new();
-
-    let frag_die_community = require_channel_id_by_id(
-        model,
-        FRAG_DIE_COMMUNITY_CHANNEL_ID,
-        "frag-die-community",
-        &mut blockers,
-    );
-    let deadlock_rang = require_channel_id_by_id(
-        model,
-        DEADLOCK_RANG_CHANNEL_ID,
-        "deadlock-rang",
-        &mut blockers,
-    );
-    let mitspieler_suche = require_channel_id_by_id(
-        model,
-        MITSPIELER_SUCHE_CHANNEL_ID,
-        "mitspieler-suche",
-        &mut blockers,
-    );
-    let patchnotes =
-        require_channel_id_by_id(model, PATCHNOTES_CHANNEL_ID, "patchnotes", &mut blockers);
-    let support_ticket = require_channel_id_by_id(
-        model,
-        SUPPORT_TICKET_CHANNEL_ID,
-        "Support-Tickets",
-        &mut blockers,
-    );
-    let regelwerk = require_channel_id_by_id(model, RULES_CHANNEL_ID, "Regelwerk", &mut blockers);
-
-    let (
-        Some(frag_die_community),
-        Some(deadlock_rang),
-        Some(mitspieler_suche),
-        Some(patchnotes),
-        Some(support_ticket),
-        Some(regelwerk),
-    ) = (
-        frag_die_community,
-        deadlock_rang,
-        mitspieler_suche,
-        patchnotes,
-        support_ticket,
-        regelwerk,
-    )
-    else {
-        return ServerGuideBuildOutput {
-            config: None,
-            blockers,
-            warnings,
-        };
-    };
-
-    let config = ServerGuideConfig {
-        enabled: true,
-        welcome_message: ServerGuideWelcomeMessage {
-            author_ids: vec!["662995601738170389".to_string()],
-            message: "Schön, dass du da bist! Schau dich in Ruhe um — und wenn du Deadlock noch nicht hast, fragst du in #frag-die-community nach einem Invite.".to_string(),
-        },
-        new_member_actions: vec![
-            ServerGuideAction {
-                channel_id: frag_die_community.to_string(),
-                action_type: SERVER_GUIDE_ACTION_TYPE_CHAT,
-                title: "Sag Hallo".to_string(),
-                description: Some(String::new()),
-            },
-            ServerGuideAction {
-                channel_id: deadlock_rang.to_string(),
-                // Rang-Wahl laeuft ueber das Panel, nicht per Chat — Kanal ist nicht @everyone-sendbar.
-                action_type: SERVER_GUIDE_ACTION_TYPE_VIEW,
-                title: "Steam verknüpfen & Rang eintragen".to_string(),
-                description: Some(String::new()),
-            },
-            ServerGuideAction {
-                channel_id: mitspieler_suche.to_string(),
-                // LFG laeuft ueber das Forum-/Panel-Entry, nicht per freiem Chat.
-                action_type: SERVER_GUIDE_ACTION_TYPE_VIEW,
-                title: "Such dir Mitspieler".to_string(),
-                description: Some(String::new()),
-            },
-        ],
-        resource_channels: vec![
-            ServerGuideResourceChannel {
-                channel_id: regelwerk.to_string(),
-                title: "Regelwerk".to_string(),
-                description: Some(String::new()),
-            },
-            ServerGuideResourceChannel {
-                channel_id: patchnotes.to_string(),
-                title: "Patchnotes".to_string(),
-                description: Some(String::new()),
-            },
-            ServerGuideResourceChannel {
-                channel_id: support_ticket.to_string(),
-                title: "Hilfe & Support".to_string(),
-                description: Some(String::new()),
-            },
-        ],
-    };
-
-    if let Err(err) = validate_server_guide_config(model, &config) {
-        blockers.push(err);
-        return ServerGuideBuildOutput {
-            config: None,
-            blockers,
-            warnings,
-        };
-    }
-
-    ServerGuideBuildOutput {
-        config: Some(config),
-        blockers,
-        warnings,
-    }
-}
-
-fn validate_server_guide_config(
-    model: &GuildModel,
-    config: &ServerGuideConfig,
-) -> Result<(), String> {
-    if config.new_member_actions.len() < 3 {
-        return Err(format!(
-            "Server Guide braucht mindestens 3 new_member_actions, gefunden {}",
-            config.new_member_actions.len()
-        ));
-    }
-
-    let mut missing = Vec::new();
-    for action in &config.new_member_actions {
-        match action.channel_id.parse::<u64>() {
-            Ok(channel_id) if model.channels.contains_key(&channel_id) => {
-                if !everyone_can_view(model, channel_id) {
-                    missing.push(format!(
-                        "Action `{}`: Kanal `{channel_id}` ist nicht @everyone-sichtbar",
-                        action.title
-                    ));
-                }
-                if action.action_type == SERVER_GUIDE_ACTION_TYPE_CHAT
-                    && !everyone_can_view_and_send(model, channel_id)
-                {
-                    missing.push(format!(
-                        "Action `{}`: Kanal `{channel_id}` ist nicht @everyone-sendbar",
-                        action.title
-                    ));
-                }
-            }
-            Ok(channel_id) => missing.push(format!(
-                "Action `{}`: Kanal `{channel_id}` fehlt",
-                action.title
-            )),
-            Err(_) => missing.push(format!(
-                "Action `{}`: Kanal `{}` ist keine Discord-ID",
-                action.title, action.channel_id
-            )),
-        }
-    }
-    for resource in &config.resource_channels {
-        match resource.channel_id.parse::<u64>() {
-            Ok(channel_id) if model.channels.contains_key(&channel_id) => {
-                if !everyone_can_view(model, channel_id) {
-                    missing.push(format!(
-                        "Resource `{}`: Kanal `{channel_id}` ist nicht @everyone-sichtbar",
-                        resource.title
-                    ));
-                }
-            }
-            Ok(channel_id) => missing.push(format!(
-                "Resource `{}`: Kanal `{channel_id}` fehlt",
-                resource.title
-            )),
-            Err(_) => missing.push(format!(
-                "Resource `{}`: Kanal `{}` ist keine Discord-ID",
-                resource.title, resource.channel_id
-            )),
-        }
-    }
-
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Server Guide Preview blockiert:\n- {}",
-            missing.join("\n- ")
-        ))
-    }
-}
-
-fn build_welle2b_onboarding_config(
-    live_config: &Value,
-    model: &GuildModel,
-) -> ServerSyncResult<OnboardingBuildOutput> {
-    let live = parse_live_onboarding_config(live_config)?;
-    let mut blockers = Vec::new();
-    let mut warnings = Vec::new();
-
-    let default_channel_ids = if live.default_channel_ids.is_empty() {
-        let ids = resolve_default_channel_ids(model, &mut blockers);
-        if !ids.is_empty() {
-            if let Err(err) = validate_default_channels_7_5(model, &ids) {
-                blockers.push(err);
-            }
-        }
-        ids
-    } else {
-        let (kept, dropped): (Vec<String>, Vec<String>) = live
-            .default_channel_ids
-            .iter()
-            .cloned()
-            .partition(|id| is_default_channel_target(model, id));
-        if !dropped.is_empty() {
-            warnings.push(format!(
-                "Default-Kanaele: stale Live-IDs entfernt: {}",
-                dropped.join(", ")
-            ));
-        }
-        kept
-    };
-
-    let mitspieler_suche = require_channel_id_by_id(
-        model,
-        dl_activity::lfg::LFG_CHANNEL_ID,
-        "mitspieler-suche",
-        &mut blockers,
-    );
-    let invite_role = require_role_id_by_id(
-        model,
-        dl_community::onboarding::ROLE_INVITE_GAST_ID,
-        "Invite-Gast",
-        &mut blockers,
-    );
-    let frischling_role = require_role_id_by_id(
-        model,
-        dl_community::concierge::FRESHLING_ROLE_ID,
-        "Frischling",
-        &mut blockers,
-    );
-    let rank_prompt = find_rank_prompt(&live);
-    if rank_prompt.is_none() {
-        blockers.push(
-            "Rang-Prompt mit 12 Optionen auf die unverifizierten Rang-Rollen wurde in der Live-Onboarding-Config nicht gefunden"
-                .to_string(),
-        );
-    }
-
-    let mut prompts = vec![
-        weiche_prompt(invite_role, frischling_role, mitspieler_suche),
-        interest_prompt(model, &mut blockers),
-        ping_prompt(model, &mut blockers),
-    ];
-    let rank_prompt_id = rank_prompt.as_ref().and_then(|prompt| prompt.id.clone());
-    if let Some(mut prompt) = rank_prompt {
-        sanitize_carried_over_channel_ids(&mut prompt, model, &mut warnings);
-        prompts.push(prompt);
-    }
-    let carried = carry_over_foreign_prompts(
-        &live,
-        &prompts,
-        rank_prompt_id.as_deref(),
-        model,
-        &mut warnings,
-    );
-    prompts.extend(carried);
-    if mitspieler_suche.is_some() {
-        warnings.push(
-            "`Ich spiele Deadlock und suche Mitspieler` nutzt `mitspieler-suche` als channel_id-Fallback, damit Discord Optionen ohne Rollen/Kanaele sicher akzeptiert."
-                .to_string(),
-        );
-    }
-
-    let config = NativeOnboardingConfig {
-        prompts,
-        default_channel_ids,
-        enabled: true,
-        mode: live_config.get("mode").cloned().unwrap_or(live.mode),
-    };
-    if let Err(err) = validate_onboarding_references(model, &config) {
-        blockers.push(err);
-    }
-    Ok(OnboardingBuildOutput {
-        config,
-        blockers,
-        warnings,
-    })
-}
-
 const MAX_IN_ONBOARDING_PROMPTS: usize = 4;
-
-fn carry_over_foreign_prompts(
-    live: &NativeOnboardingConfig,
-    built: &[NativeOnboardingPrompt],
-    rank_prompt_id: Option<&str>,
-    model: &GuildModel,
-    warnings: &mut Vec<String>,
-) -> Vec<NativeOnboardingPrompt> {
-    let built_titles = built
-        .iter()
-        .map(|prompt| normalized_name(&prompt.title))
-        .collect::<Vec<_>>();
-    let built_role_ids = prompt_role_ids(built);
-    let retired_role_ids = dl_community::onboarding::RETIRED_STARTHILFE_ROLE_IDS
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>();
-    let mut carried = Vec::new();
-    for prompt in &live.prompts {
-        if rank_prompt_id.is_some() && prompt.id.as_deref() == rank_prompt_id {
-            continue;
-        }
-        let role_ids = prompt_role_ids(std::slice::from_ref(prompt));
-        if role_ids.iter().any(|id| retired_role_ids.contains(id)) {
-            warnings.push(format!(
-                "Prompt `{}` entfällt: er vergibt Rollen der eingestellten Starthilfe",
-                prompt.title
-            ));
-            continue;
-        }
-        if built_titles.contains(&normalized_name(&prompt.title))
-            || role_ids.iter().any(|id| built_role_ids.contains(id))
-        {
-            warnings.push(format!(
-                "Prompt `{}` wird durch die Code-Fassung ersetzt",
-                prompt.title
-            ));
-            continue;
-        }
-        let mut prompt = prompt.clone();
-        sanitize_carried_over_channel_ids(&mut prompt, model, warnings);
-        warnings.push(format!(
-            "Prompt `{}` stammt nicht aus dem Code und wird unverändert übernommen",
-            prompt.title
-        ));
-        carried.push(prompt);
-    }
-    carried
-}
-
-fn prompt_role_ids(prompts: &[NativeOnboardingPrompt]) -> Vec<String> {
-    prompts
-        .iter()
-        .flat_map(|prompt| prompt.options.iter())
-        .flat_map(|option| option.role_ids.iter().cloned())
-        .collect()
-}
 
 fn is_default_channel_target(model: &GuildModel, raw: &str) -> bool {
     raw.parse::<u64>()
@@ -6470,172 +6040,6 @@ fn put_extra_without_emoji_fields(extra: &BTreeMap<String, Value>) -> BTreeMap<S
         .collect()
 }
 
-fn weiche_prompt(
-    invite_role: Option<u64>,
-    frischling_role: Option<u64>,
-    spieler_suche: Option<u64>,
-) -> NativeOnboardingPrompt {
-    NativeOnboardingPrompt {
-        // Neue Prompts/Optionen lassen `id` im PUT weg. Falls Discord im
-        // Live-Apply jemals ein `id`-Feld erzwingt (400), ist der Fallback
-        // generierte Platzhalter-Strings; Default bleibt bewusst `None`.
-        id: None,
-        prompt_type: 0,
-        title: "Wo stehst du gerade?".to_string(),
-        options: vec![
-            NativeOnboardingOption {
-                id: None,
-                title: "Ich spiele Deadlock und suche Mitspieler".to_string(),
-                description: None,
-                emoji: Some(json!({ "name": "🎮" })),
-                role_ids: Vec::new(),
-                // Discord lehnt je nach Guild-Validierung Optionen ohne role_ids
-                // UND channel_ids ab; diese neutrale Option zeigt deshalb auf
-                // den ohnehin vorgesehenen Default-Kanal `mitspieler-suche`.
-                channel_ids: spieler_suche
-                    .map(|id| vec![id.to_string()])
-                    .unwrap_or_default(),
-                extra: BTreeMap::new(),
-            },
-            NativeOnboardingOption {
-                id: None,
-                title: "Ich brauche noch einen Invite".to_string(),
-                // Discord-Limit: Options-Titel max. 50 Zeichen — der volle
-                // Konsens-Wortlaut steht in der Description (max. 100).
-                description: Some(
-                    "Ich hab Deadlock noch nicht — ich brauche einen Invite".to_string(),
-                ),
-                emoji: Some(json!({ "name": "🔑" })),
-                role_ids: invite_role
-                    .map(|id| vec![id.to_string()])
-                    .unwrap_or_default(),
-                channel_ids: Vec::new(),
-                extra: BTreeMap::new(),
-            },
-            NativeOnboardingOption {
-                id: None,
-                title: "Ich bin ganz neu — nehmt mich an die Hand".to_string(),
-                description: Some(
-                    "Ich bin ganz neu und will's lernen, ein Pate aus der Community zeigt mir alles"
-                        .to_string(),
-                ),
-                emoji: Some(json!({ "name": "🌱" })),
-                role_ids: frischling_role
-                    .map(|id| vec![id.to_string()])
-                    .unwrap_or_default(),
-                channel_ids: Vec::new(),
-                extra: BTreeMap::new(),
-            },
-        ],
-        single_select: true,
-        required: true,
-        in_onboarding: true,
-        extra: BTreeMap::new(),
-    }
-}
-
-const PING_OPTIONS: [(&str, u64); 3] = [
-    (
-        "Patchnotes",
-        dl_community::onboarding::ROLE_PATCHNOTES_PING_ID,
-    ),
-    (
-        "Spielersuche",
-        dl_community::onboarding::ROLE_SPIELER_SUCHE_PING_ID,
-    ),
-    ("Streams", dl_community::onboarding::ROLE_STREAMS_PING_ID),
-];
-
-fn ping_prompt(model: &GuildModel, blockers: &mut Vec<String>) -> NativeOnboardingPrompt {
-    let options = PING_OPTIONS
-        .into_iter()
-        .map(|(title, role_id)| NativeOnboardingOption {
-            id: None,
-            title: title.to_string(),
-            description: None,
-            emoji: None,
-            role_ids: require_role_id_by_id(model, role_id, title, blockers)
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
-            channel_ids: Vec::new(),
-            extra: BTreeMap::new(),
-        })
-        .collect();
-
-    NativeOnboardingPrompt {
-        id: None,
-        prompt_type: 0,
-        title: "Wofür willst du Pings bekommen?".to_string(),
-        options,
-        single_select: false,
-        required: false,
-        in_onboarding: true,
-        extra: BTreeMap::new(),
-    }
-}
-
-struct InterestOption {
-    title: &'static str,
-    description: &'static str,
-    emoji: (&'static str, &'static str),
-    role_id: u64,
-}
-
-const INTEREST_OPTIONS: [InterestOption; 3] = [
-    InterestOption {
-        title: "Scrims",
-        description: "Trainingsspiele mit festen Teams. Danach mit /scrim-signup eintragen.",
-        emoji: dl_voice::router::ROUTER_EMOJI_RANKED,
-        role_id: dl_community::reaction_roles::SCRIM_SIGNUP_ROLE_ID,
-    },
-    InterestOption {
-        title: "Lustige Custom Games",
-        description:
-            "Hide and Seek, Spaßmodi und andere Customs. Du wirst gepingt, wenn eine Runde startet.",
-        emoji: dl_voice::router::ROUTER_EMOJI_BRAWL,
-        role_id: dl_community::onboarding::ROLE_CUSTOM_GAMES_ID,
-    },
-    InterestOption {
-        title: "Turniere",
-        description:
-            "Schaltet den Turnier-Bereich frei: Regeln, Ankündigungen, Team- und Spielersuche.",
-        emoji: dl_voice::router::ROUTER_EMOJI_CROWN,
-        role_id: dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID,
-    },
-];
-
-fn interest_prompt(model: &GuildModel, blockers: &mut Vec<String>) -> NativeOnboardingPrompt {
-    let options = INTEREST_OPTIONS
-        .iter()
-        .map(|option| NativeOnboardingOption {
-            id: None,
-            title: option.title.to_string(),
-            description: Some(option.description.to_string()),
-            emoji: Some(json!({
-                "id": option.emoji.1,
-                "name": option.emoji.0,
-                "animated": false,
-            })),
-            role_ids: require_role_id_by_id(model, option.role_id, option.title, blockers)
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
-            channel_ids: Vec::new(),
-            extra: BTreeMap::new(),
-        })
-        .collect();
-
-    NativeOnboardingPrompt {
-        id: None,
-        prompt_type: 0,
-        title: "Worauf hast du Lust?".to_string(),
-        options,
-        single_select: false,
-        required: false,
-        in_onboarding: true,
-        extra: BTreeMap::new(),
-    }
-}
-
 fn find_rank_prompt(live: &NativeOnboardingConfig) -> Option<NativeOnboardingPrompt> {
     live.prompts
         .iter()
@@ -6649,31 +6053,6 @@ fn find_rank_prompt(live: &NativeOnboardingConfig) -> Option<NativeOnboardingPro
                     >= 10
         })
         .cloned()
-}
-
-fn sanitize_carried_over_channel_ids(
-    prompt: &mut NativeOnboardingPrompt,
-    model: &GuildModel,
-    warnings: &mut Vec<String>,
-) {
-    for option in &mut prompt.options {
-        let (kept, dropped): (Vec<String>, Vec<String>) =
-            option.channel_ids.drain(..).partition(|channel_id| {
-                channel_id
-                    .parse::<u64>()
-                    .ok()
-                    .is_some_and(|id| model.channels.contains_key(&id))
-            });
-        if !dropped.is_empty() {
-            warnings.push(format!(
-                "Prompt `{}` Option `{}`: stale Kanal-IDs entfernt: {}",
-                prompt.title,
-                option.title,
-                dropped.join(", ")
-            ));
-        }
-        option.channel_ids = kept;
-    }
 }
 
 fn option_points_to_unverified_rank_role(option: &NativeOnboardingOption) -> bool {
@@ -6707,22 +6086,6 @@ fn require_channel_id_by_id(
     } else {
         blockers.push(format!(
             "Kanal `{label}` ({channel_id}) wurde im Live-Guild-Modell nicht gefunden"
-        ));
-        None
-    }
-}
-
-fn require_role_id_by_id(
-    model: &GuildModel,
-    role_id: u64,
-    label: &str,
-    blockers: &mut Vec<String>,
-) -> Option<u64> {
-    if model.roles.contains_key(&role_id) {
-        Some(role_id)
-    } else {
-        blockers.push(format!(
-            "Rolle `{label}` ({role_id}) wurde im Live-Guild-Modell nicht gefunden"
         ));
         None
     }
@@ -6762,35 +6125,6 @@ fn validate_default_channels_7_5(
     Ok(())
 }
 
-fn validate_onboarding_references(
-    model: &GuildModel,
-    config: &NativeOnboardingConfig,
-) -> Result<(), String> {
-    let mut missing = Vec::new();
-    for raw in &config.default_channel_ids {
-        if !is_default_channel_target(model, raw) {
-            missing.push(format!(
-                "default_channel_ids: Kanal oder Kategorie `{raw}` fehlt"
-            ));
-        }
-    }
-    for prompt in &config.prompts {
-        for option in &prompt.options {
-            let context = format!("Prompt `{}` Option `{}`", prompt.title, option.title);
-            validate_role_ids_present(model, &context, &option.role_ids, &mut missing);
-            validate_channel_ids_present(model, &context, &option.channel_ids, &mut missing);
-        }
-    }
-
-    if !missing.is_empty() {
-        return Err(format!(
-            "Native-Onboarding-Apply blockiert: Live-Guild-Modell enthaelt referenzierte Rollen/Kanaele nicht mehr:\n- {}",
-            missing.join("\n- ")
-        ));
-    }
-    validate_onboarding_prompt_count(config)
-}
-
 fn validate_onboarding_prompt_count(config: &NativeOnboardingConfig) -> Result<(), String> {
     let in_onboarding = config
         .prompts
@@ -6820,28 +6154,9 @@ fn validate_role_ids_present(
     }
 }
 
-fn validate_channel_ids_present(
-    model: &GuildModel,
-    context: &str,
-    channel_ids: &[String],
-    missing: &mut Vec<String>,
-) {
-    for raw in channel_ids {
-        match raw.parse::<u64>() {
-            Ok(id) if model.channels.contains_key(&id) => {}
-            Ok(id) => missing.push(format!("{context}: Kanal `{id}` fehlt")),
-            Err(_) => missing.push(format!("{context}: Kanal `{raw}` ist keine Discord-ID")),
-        }
-    }
-}
-
 fn everyone_can_view_and_send(model: &GuildModel, channel_id: u64) -> bool {
     everyone_permissions_for_channel(model, channel_id)
         .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
-}
-
-fn everyone_can_view(model: &GuildModel, channel_id: u64) -> bool {
-    everyone_permissions_for_channel(model, channel_id).contains(Permissions::VIEW_CHANNEL)
 }
 
 fn everyone_permissions_for_channel(model: &GuildModel, channel_id: u64) -> Permissions {
@@ -6935,40 +6250,30 @@ fn serverguide_diff(
     live_config: &Value,
     desired_config: &ServerGuideConfig,
 ) -> ServerSyncResult<ServerDiff> {
-    let actual_config: ServerGuideConfig = serde_json::from_value(live_config.clone())?;
-    let actual_config_value = serde_json::to_value(&actual_config)?;
     let desired_value = json!({
         "name": SERVER_GUIDE_DIFF_MESSAGE_KEY,
         "config": desired_config,
     });
     let actual_value = json!({
         "name": SERVER_GUIDE_DIFF_MESSAGE_KEY,
-        "config": actual_config_value.clone(),
+        "config": live_config,
     });
     let desired_config_value = serde_json::to_value(desired_config)?;
-    let mut fields = Vec::new();
-    for field in [
-        "enabled",
-        "welcome_message",
-        "new_member_actions",
-        "resource_channels",
-    ] {
-        let desired = desired_config_value
-            .get(field)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let actual = actual_config_value
-            .get(field)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if desired != actual {
-            fields.push(FieldDiff {
-                field: field.to_string(),
-                desired,
-                actual,
-            });
-        }
-    }
+    let names: BTreeSet<&String> = [&desired_config_value, live_config]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|config| config.keys())
+        .filter(|name| name.as_str() != "guild_id")
+        .collect();
+    let fields = names
+        .into_iter()
+        .filter(|name| desired_config_value[name.as_str()] != live_config[name.as_str()])
+        .map(|name| FieldDiff {
+            field: name.clone(),
+            desired: desired_config_value[name.as_str()].clone(),
+            actual: live_config[name.as_str()].clone(),
+        })
+        .collect();
     Ok(ServerDiff {
         guild_id,
         changes: vec![DiffChange {
@@ -7050,6 +6355,7 @@ struct StoredServerGuidePreview {
     guild_id: u64,
     diff_hash: String,
     config: ServerGuideConfig,
+    live_at_preview: Value,
 }
 
 async fn persist_onboarding_preview(
@@ -7197,10 +6503,12 @@ async fn load_serverguide_preview(
         )));
     }
     let config = extract_serverguide_config_from_diff(&diff, guild_id)?;
+    let live_at_preview = extract_serverguide_live_config_from_diff(&diff, guild_id)?;
     Ok(StoredServerGuidePreview {
         guild_id: i64_to_u64(row.try_get::<i64, _>("guild_id")?)?,
         diff_hash: stored_hash,
         config,
+        live_at_preview,
     })
 }
 
@@ -7280,6 +6588,33 @@ fn extract_serverguide_config_from_diff(
     serde_json::from_value(desired["config"].clone()).map_err(|err| {
         ServerSyncError::bad_request(format!("Server-Guide-Zielconfig ist ungueltig: {err}"))
     })
+}
+
+fn extract_serverguide_live_config_from_diff(
+    diff: &ServerDiff,
+    expected_guild_id: u64,
+) -> ServerSyncResult<Value> {
+    diff.changes
+        .iter()
+        .find(|change| is_serverguide_change(change, expected_guild_id))
+        .and_then(|change| change.actual.as_ref())
+        .and_then(|actual| actual.get("config"))
+        .cloned()
+        .ok_or_else(|| {
+            ServerSyncError::bad_request("Preview enthaelt keine Live-Server-Guide-Config")
+        })
+}
+
+fn ensure_live_serverguide_unchanged(
+    live_at_preview: &Value,
+    live_config: &Value,
+) -> ServerSyncResult<()> {
+    if live_config != live_at_preview {
+        return Err(ServerSyncError::bad_request(
+            "Server-Guide-Apply blockiert: Der Live-Server-Guide wurde seit der Preview geändert. Bitte eine neue Preview erstellen.",
+        ));
+    }
+    Ok(())
 }
 
 fn is_native_onboarding_change(change: &DiffChange, expected_guild_id: u64) -> bool {
@@ -7716,6 +7051,13 @@ pub fn register_regelwerk_components(router: &mut dl_discord::InteractionRouter)
 
 pub fn register_faq_components(router: &mut dl_discord::InteractionRouter) {
     faq_publish::register_components(router);
+}
+
+pub fn register_welcome_components(
+    router: &mut dl_discord::InteractionRouter,
+    service: Arc<ServerSyncService>,
+) {
+    welcome_team::register_components(router, service);
 }
 
 /// Button "Twitch verknüpfen" im Verify-Panel: holt den Discord-Link beim
@@ -9695,6 +9037,7 @@ title = "**📜 Regelwerk · Deutsche Deadlock Community**"
                 message_ids,
                 payload_format,
                 payload_hash,
+                text_hash: None,
             },
             FixedFundingSource::standard_funding(),
             &FixedFundingSource::standard_options(),
@@ -9777,69 +9120,10 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     fn mock_welcome_output(dry_run: bool) -> WelcomePublishOutput {
-        WelcomePublishOutput {
-            guild_id: GUILD_ID,
-            channel_id: 9001,
-            channel_name: "🧭willkommen".to_string(),
-            dry_run,
-            payload_format: welcome_publish::WELCOME_PAYLOAD_FORMAT.to_string(),
-            stored_payload_format: Some(welcome_publish::WELCOME_PAYLOAD_FORMAT.to_string()),
-            repost_required: false,
-            warnings: vec!["banner fehlt".to_string()],
-            team_roles: vec![welcome_publish::WelcomeTeamRoleOutput {
-                key: "community-moderator".to_string(),
-                aliases: vec![
-                    "Community Moderator".to_string(),
-                    "Community Mod".to_string(),
-                ],
-                matched_role_id: Some(42),
-                matched_role_name: Some("Community Moderator".to_string()),
-                member_ids: vec![100],
-                member_mentions: vec!["<@100>".to_string()],
-            }],
-            bot_team: Some(welcome_publish::WelcomeTeamBotOutput {
-                user_id: 999,
-                mention: "<@999>".to_string(),
-                group_title: "🤖 Server-Management".to_string(),
-                description:
-                    "unser Bot: verwaltet Rollen, Voice-Lanes, Onboarding, Coaching und diesen Hub."
-                        .to_string(),
-            }),
-            sections: vec![welcome_publish::WelcomeSectionOutput {
-                section_id: "hero".to_string(),
-                message_index: 0,
-                message_key: "welcome:hero".to_string(),
-                marker: welcome_publish::welcome_marker("hero"),
-                action: if dry_run { "planned_edit" } else { "edited" }.to_string(),
-                stored_message_id: Some(7001),
-                message_id: Some(7001),
-                banner: Some(welcome_publish::WelcomeBannerOutput {
-                    filename: "hero.png".to_string(),
-                    relative_path: "assets/welcome-banners/hero.png".to_string(),
-                    present: false,
-                }),
-                payload: welcome_publish::WelcomeMessagePayload {
-                    flags: welcome_publish::WELCOME_COMPONENTS_V2_FLAG,
-                    allowed_mentions: welcome_publish::WelcomeAllowedMentions { parse: Vec::new() },
-                    components: vec![json!({
-                        "type": 17,
-                        "accent_color": welcome_publish::WELCOME_ACCENT_GOLD,
-                        "components": [{
-                            "type": 10,
-                            "content": "Platzhalter",
-                        }],
-                    })],
-                    attachments: Vec::new(),
-                },
-            }],
-            stored_message_ids: BTreeMap::from([("hero".to_string(), vec![7001])]),
-            posted_message_ids: BTreeMap::new(),
-            edited_message_ids: if dry_run {
-                BTreeMap::new()
-            } else {
-                BTreeMap::from([("hero".to_string(), vec![7001])])
-            },
-        }
+        let action = if dry_run { "planned_edit" } else { "edited" };
+        let mut output = welcome_publish::tests::shipped_output(dry_run);
+        output.settle(action, Some(7001), &[7001, 7002]);
+        output
     }
 
     fn mock_rang_guide_output(dry_run: bool) -> RangGuidePublishOutput {
@@ -10385,7 +9669,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         }
     }
 
-    fn onboarding_model() -> GuildModel {
+    pub(super) fn onboarding_model() -> GuildModel {
         let mut model = GuildModel::new(GUILD_ID);
         model.roles.insert(
             GUILD_ID,
@@ -10468,6 +9752,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             (DEADLOCK_RANG_CHANNEL_ID, "deadlock-rang"),
             (GAMEPLAY_CLIPS_CHANNEL_ID, "📼gameplay-clips"),
             (support_publish::SUPPORT_CHANNEL_ID, "server-support"),
+            (
+                dl_community::invite_lounge::CHECK_IN_CHANNEL_ID,
+                "deadlock-invite",
+            ),
+            (dl_activity::lfg::NEW_PLAYER_LANE_ID, "Neue Spieler Lane"),
         ] {
             model.channels.insert(id, onboarding_channel(id, name));
         }
@@ -10534,7 +9823,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .contains(&FRAG_DIE_COMMUNITY_CHANNEL_ID.to_string()));
     }
 
-    fn serverguide_model() -> GuildModel {
+    pub(super) fn serverguide_model() -> GuildModel {
         let mut model = onboarding_model();
         model
             .overwrites
@@ -10543,10 +9832,15 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             RULES_CHANNEL_ID,
             onboarding_channel(RULES_CHANNEL_ID, "regelwerk"),
         );
-        model.channels.insert(
-            SUPPORT_TICKET_CHANNEL_ID,
-            onboarding_channel(SUPPORT_TICKET_CHANNEL_ID, "ticket-eröffnen"),
-        );
+        for (channel_id, name) in [
+            (welcome_publish::WELCOME_CHANNEL_ID, "willkommen"),
+            (faq_publish::FAQ_CHANNEL_ID, "server-faq"),
+            (dl_voice::router::ROUTER_VC_ID, "Sprachkanal erstellen"),
+        ] {
+            model
+                .channels
+                .insert(channel_id, onboarding_channel(channel_id, name));
+        }
         model
     }
 
@@ -10562,7 +9856,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .unwrap_or(dl_community::onboarding::ONBOARD_COMPLETE_ROLE_ID)
     }
 
-    fn rank_live_onboarding_config() -> Value {
+    pub(super) fn rank_live_onboarding_config() -> Value {
         let rank_options = (0..12)
             .map(|idx| {
                 let mut option = json!({
@@ -10577,10 +9871,17 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 option
             })
             .collect::<Vec<_>>();
+        let answer = |id: &str, role_id: u64| {
+            json!({
+                "id": id,
+                "title": id,
+                "role_ids": [role_id.to_string()],
+                "channel_ids": []
+            })
+        };
         json!({
             "enabled": false,
             "mode": 1,
-            // 9 gueltige Modell-IDs + eine stale ID (Kanal existiert nicht mehr)
             "default_channel_ids": DEFAULT_ONBOARDING_CHANNELS
                 .iter()
                 .map(|(_, id)| id.to_string())
@@ -10588,15 +9889,45 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .collect::<Vec<_>>(),
             "prompts": [
                 {
-                    "id": "starthilfe",
+                    "id": "intent-prompt",
                     "type": 0,
-                    "title": "Willst du Starthilfe?",
-                    "options": [{
-                        "id": "starthilfe-rang",
-                        "title": "Echten Rang automatisch bekommen",
-                        "role_ids": [dl_community::onboarding::RETIRED_STARTHILFE_ROLE_IDS[0].to_string()],
-                        "channel_ids": []
-                    }],
+                    "title": "Wo stehst du gerade?",
+                    "options": [
+                        {
+                            "id": "intent-lfg",
+                            "title": "Mitspieler",
+                            "role_ids": [],
+                            "channel_ids": [MITSPIELER_SUCHE_CHANNEL_ID.to_string()]
+                        },
+                        answer("intent-invite", ONBOARDING_INVITE_ROLE),
+                        answer("intent-help", ONBOARDING_FRISCHLING_ROLE)
+                    ],
+                    "single_select": true,
+                    "required": true,
+                    "in_onboarding": true
+                },
+                {
+                    "id": "interest-prompt",
+                    "type": 0,
+                    "title": "Worauf hast du Lust?",
+                    "options": [
+                        answer("interest-scrims", dl_community::reaction_roles::SCRIM_SIGNUP_ROLE_ID),
+                        answer("interest-customs", dl_community::onboarding::ROLE_CUSTOM_GAMES_ID),
+                        answer("interest-turniere", dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID)
+                    ],
+                    "single_select": false,
+                    "required": false,
+                    "in_onboarding": true
+                },
+                {
+                    "id": "ping-prompt",
+                    "type": 0,
+                    "title": "Wofür willst du Pings bekommen?",
+                    "options": [
+                        answer("ping-patchnotes", ONBOARDING_PATCHNOTES_ROLE),
+                        answer("ping-lfg", dl_community::onboarding::ROLE_SPIELER_SUCHE_PING_ID),
+                        answer("ping-streams", ONBOARDING_STREAMS_ROLE)
+                    ],
                     "single_select": false,
                     "required": false,
                     "in_onboarding": true
@@ -10607,18 +9938,18 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                     "title": "Dein Rang",
                     "options": rank_options,
                     "single_select": true,
-                    "required": false,
+                    "required": true,
                     "in_onboarding": true
                 },
                 {
-                    "id": "account-link",
+                    "id": onboarding_build::ACCOUNT_LINK_PROMPT_ID,
                     "type": 0,
                     "title": "Deinen Account verknüpfen",
                     "options": [{
                         "id": "account-link-steam",
                         "title": "Steam",
                         "role_ids": [],
-                        "channel_ids": [DEADLOCK_RANG_CHANNEL_ID.to_string(), "1"]
+                        "channel_ids": [DEADLOCK_RANG_CHANNEL_ID.to_string()]
                     }],
                     "single_select": false,
                     "required": false,
@@ -10628,17 +9959,17 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         })
     }
 
-    fn live_serverguide_config_with_action_type(action_type: i64) -> Value {
+    pub(super) fn live_serverguide_config() -> Value {
         json!({
-            "enabled": false,
+            "enabled": true,
             "welcome_message": {
                 "author_ids": ["1"],
-                "message": "alt"
+                "message": "Hallöchen [@username] :)\n\nMach einfach ein Ticket auf 🥰."
             },
             "new_member_actions": [
                 {
                     "channel_id": FRAG_DIE_COMMUNITY_CHANNEL_ID.to_string(),
-                    "action_type": action_type,
+                    "action_type": 0,
                     "title": "Alt",
                     "description": ""
                 }
@@ -10648,151 +9979,52 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[test]
-    fn serverguide_builder_baut_sollconfig_mit_dokumentiertem_action_type() {
-        let model = serverguide_model();
-        let built = build_server_guide_config(&live_serverguide_config_with_action_type(0), &model);
-        let config = built.config.expect("serverguide config");
+    fn serverguide_apply_blockt_geaenderten_live_guide_seit_preview() {
+        let live = live_serverguide_config();
+        let config = serverguide_build::build_server_guide_config(&live, &serverguide_model())
+            .config
+            .expect("serverguide config");
+        let diff = serverguide_diff(GUILD_ID, &live, &config).expect("diff");
+        let at_preview =
+            extract_serverguide_live_config_from_diff(&diff, GUILD_ID).expect("live at preview");
+        assert!(ensure_live_serverguide_unchanged(&at_preview, &live).is_ok());
 
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
-        assert!(config.enabled);
-        assert_eq!(
-            config.welcome_message.author_ids,
-            vec!["662995601738170389".to_string()]
-        );
-        assert_eq!(
-            config.welcome_message.message,
-            "Schön, dass du da bist! Schau dich in Ruhe um — und wenn du Deadlock noch nicht hast, fragst du in #frag-die-community nach einem Invite."
-        );
-        assert_eq!(config.new_member_actions.len(), 3);
-        assert_eq!(config.new_member_actions[0].title, "Sag Hallo");
-        assert_eq!(
-            config.new_member_actions[0].channel_id,
-            FRAG_DIE_COMMUNITY_CHANNEL_ID.to_string()
-        );
-        assert_eq!(
-            config.new_member_actions[0].action_type,
-            SERVER_GUIDE_ACTION_TYPE_CHAT
-        );
-        assert_eq!(
-            config.new_member_actions[1].title,
-            "Steam verknüpfen & Rang eintragen"
-        );
-        assert_eq!(
-            config.new_member_actions[1].channel_id,
-            DEADLOCK_RANG_CHANNEL_ID.to_string()
-        );
-        assert_eq!(config.new_member_actions[2].title, "Such dir Mitspieler");
-        assert_eq!(
-            config.new_member_actions[2].channel_id,
-            MITSPIELER_SUCHE_CHANNEL_ID.to_string()
-        );
-        assert_eq!(
-            config.new_member_actions[2].action_type,
-            SERVER_GUIDE_ACTION_TYPE_VIEW
-        );
-        assert_eq!(config.resource_channels[0].title, "Regelwerk");
-        assert_eq!(
-            config.resource_channels[0].channel_id,
-            RULES_CHANNEL_ID.to_string()
-        );
-        assert_eq!(config.resource_channels[1].title, "Patchnotes");
-        assert_eq!(config.resource_channels[2].title, "Hilfe & Support");
-        assert_eq!(
-            config.resource_channels[2].channel_id,
-            SUPPORT_TICKET_CHANNEL_ID.to_string()
-        );
+        let mut changed = live.clone();
+        changed["welcome_message"]["message"] = json!("Neu vom Owner");
+        assert!(ensure_live_serverguide_unchanged(&at_preview, &changed).is_err());
     }
 
     #[test]
-    fn serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat() {
-        let without_live_actions = build_server_guide_config(
-            &json!({"enabled": false, "new_member_actions": []}),
-            &serverguide_model(),
-        );
-        assert!(
-            without_live_actions.config.is_some(),
-            "blockers: {:?}",
-            without_live_actions.blockers
-        );
+    fn serverguide_diff_and_guard_see_fields_the_bot_does_not_know() {
+        let live = live_serverguide_config();
+        let config = serverguide_build::build_server_guide_config(&live, &serverguide_model())
+            .config
+            .expect("serverguide config");
+        let diff = serverguide_diff(GUILD_ID, &live, &config).expect("diff");
+        let at_preview =
+            extract_serverguide_live_config_from_diff(&diff, GUILD_ID).expect("live at preview");
 
-        let mut rang_read_only = serverguide_model();
-        let rang_overwrite = PermissionOverwriteSpec {
-            guild_id: GUILD_ID,
-            key: OverwriteKey {
-                channel_id: DEADLOCK_RANG_CHANNEL_ID,
-                target_kind: TargetKind::Role,
-                target_id: GUILD_ID,
-            },
-            allow_bits: Permissions::VIEW_CHANNEL.bits(),
-            deny_bits: Permissions::SEND_MESSAGES.bits(),
-        };
-        rang_read_only
-            .overwrites
-            .insert(rang_overwrite.key.clone(), rang_overwrite);
-        let view_ok = build_server_guide_config(
-            &live_serverguide_config_with_action_type(0),
-            &rang_read_only,
-        );
-        assert!(view_ok.config.is_some(), "blockers: {:?}", view_ok.blockers);
+        let mut decorated = live.clone();
+        decorated["guild_id"] = json!(GUILD_ID.to_string());
+        decorated["new_member_actions"][0]["emoji"] = json!({"id": "7", "name": "dl_logo"});
+        decorated["header"] = json!("Neu");
+        assert!(ensure_live_serverguide_unchanged(&at_preview, &decorated).is_err());
 
-        let mut lfg_forum_read_only = serverguide_model();
-        lfg_forum_read_only
-            .channels
-            .get_mut(&MITSPIELER_SUCHE_CHANNEL_ID)
-            .expect("lfg channel")
-            .kind = ChannelKind::Forum;
-        let overwrite = PermissionOverwriteSpec {
-            guild_id: GUILD_ID,
-            key: OverwriteKey {
-                channel_id: MITSPIELER_SUCHE_CHANNEL_ID,
-                target_kind: TargetKind::Role,
-                target_id: GUILD_ID,
-            },
-            allow_bits: Permissions::VIEW_CHANNEL.bits(),
-            deny_bits: Permissions::SEND_MESSAGES.bits(),
-        };
-        lfg_forum_read_only
-            .overwrites
-            .insert(overwrite.key.clone(), overwrite);
-        let lfg_view_ok = build_server_guide_config(
-            &live_serverguide_config_with_action_type(0),
-            &lfg_forum_read_only,
+        let diff = serverguide_diff(GUILD_ID, &decorated, &config).expect("diff");
+        let fields = &diff.changes[0].fields;
+        let field = |name: &str| fields.iter().find(|field| field.field == name);
+        assert_eq!(
+            field("new_member_actions").expect("actions").actual[0]["emoji"]["name"],
+            "dl_logo"
         );
-        assert!(
-            lfg_view_ok.config.is_some(),
-            "blockers: {:?}",
-            lfg_view_ok.blockers
-        );
-
-        let mut read_only_chat = serverguide_model();
-        let overwrite = PermissionOverwriteSpec {
-            guild_id: GUILD_ID,
-            key: OverwriteKey {
-                channel_id: FRAG_DIE_COMMUNITY_CHANNEL_ID,
-                target_kind: TargetKind::Role,
-                target_id: GUILD_ID,
-            },
-            allow_bits: Permissions::VIEW_CHANNEL.bits(),
-            deny_bits: Permissions::SEND_MESSAGES.bits(),
-        };
-        read_only_chat
-            .overwrites
-            .insert(overwrite.key.clone(), overwrite);
-        let blocked = build_server_guide_config(
-            &live_serverguide_config_with_action_type(0),
-            &read_only_chat,
-        );
-        assert!(blocked.config.is_none());
-        assert!(blocked
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("nicht @everyone-sendbar")));
+        assert_eq!(field("header").expect("header").desired, Value::Null);
+        assert!(field("guild_id").is_none());
     }
 
     #[test]
     fn serverguide_put_payload_serialisiert_title_description_statt_name() {
-        let config = build_server_guide_config(
-            &json!({"enabled": false, "new_member_actions": []}),
+        let config = serverguide_build::build_server_guide_config(
+            &live_serverguide_config(),
             &serverguide_model(),
         )
         .config
@@ -10800,9 +10032,12 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let payload = serde_json::to_value(&config).expect("payload");
 
         assert_json_key_absent_recursive(&payload, "name");
-        assert_eq!(payload["new_member_actions"][0]["title"], "Sag Hallo");
+        assert_eq!(
+            payload["new_member_actions"][0]["title"],
+            "Account verknüpfen (freiwillig)"
+        );
         assert_eq!(payload["new_member_actions"][0]["description"], "");
-        assert_eq!(payload["resource_channels"][0]["title"], "Regelwerk");
+        assert_eq!(payload["resource_channels"][0]["title"], "willkommen");
         assert_eq!(payload["resource_channels"][0]["description"], "");
 
         let parsed: ServerGuideConfig = serde_json::from_value(json!({
@@ -10835,18 +10070,14 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
 
     #[test]
     fn serverguide_diff_parst_get_response_mit_title() {
-        let config = build_server_guide_config(
-            &json!({"enabled": false, "new_member_actions": []}),
+        let config = serverguide_build::build_server_guide_config(
+            &live_serverguide_config(),
             &serverguide_model(),
         )
         .config
         .expect("serverguide config");
-        let diff = serverguide_diff(
-            GUILD_ID,
-            &live_serverguide_config_with_action_type(SERVER_GUIDE_ACTION_TYPE_CHAT),
-            &config,
-        )
-        .expect("serverguide diff");
+        let diff = serverguide_diff(GUILD_ID, &live_serverguide_config(), &config)
+            .expect("serverguide diff");
         let actual = diff.changes[0].actual.as_ref().expect("actual");
 
         assert_eq!(actual["config"]["new_member_actions"][0]["title"], "Alt");
@@ -11092,136 +10323,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[test]
-    fn onboarding_builder_baut_vier_prompts_und_uebernimmt_rank_prompt_unveraendert() {
-        let model = onboarding_model();
-        let live = rank_live_onboarding_config();
-
-        let built = build_welle2b_onboarding_config(&live, &model).expect("build");
-
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
-        assert!(built.config.enabled);
-        assert_eq!(built.config.mode, json!(1));
-        assert_eq!(
-            built.config.default_channel_ids,
-            DEFAULT_ONBOARDING_CHANNELS
-                .iter()
-                .map(|(_, id)| id.to_string())
-                .collect::<Vec<_>>()
-        );
-        assert!(built
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("stale Live-IDs")));
-        assert_eq!(built.config.prompts.len(), 5);
-        assert_eq!(built.config.prompts[0].title, "Wo stehst du gerade?");
-        assert!(built.config.prompts[0].single_select);
-        assert!(built.config.prompts[0].required);
-        assert!(built.config.prompts[0].in_onboarding);
-        assert_eq!(built.config.prompts[1].title, "Worauf hast du Lust?");
-        assert!(!built.config.prompts[1].single_select);
-        assert!(!built.config.prompts[1].required);
-        assert_eq!(
-            built.config.prompts[2].title,
-            "Wofür willst du Pings bekommen?"
-        );
-        assert!(!built.config.prompts[2].single_select);
-        assert!(!built.config.prompts[2].required);
-        assert_eq!(built.config.prompts[3].title, "Dein Rang");
-        assert_eq!(built.config.prompts[3].id.as_deref(), Some("rank-prompt"));
-        assert_eq!(built.config.prompts[3].options.len(), 12);
-        assert_eq!(
-            serde_json::to_value(&built.config.prompts[3]).expect("rank prompt"),
-            live["prompts"][1]
-        );
-        assert_eq!(
-            built
-                .config
-                .prompts
-                .iter()
-                .filter(|prompt| prompt.in_onboarding)
-                .count(),
-            MAX_IN_ONBOARDING_PROMPTS
-        );
-    }
-
-    #[test]
-    fn onboarding_builder_uebernimmt_fremde_prompts_und_verwirft_starthilfe() {
-        let built =
-            build_welle2b_onboarding_config(&rank_live_onboarding_config(), &onboarding_model())
-                .expect("build");
-
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
-        let titles = built
-            .config
-            .prompts
-            .iter()
-            .map(|prompt| prompt.title.as_str())
-            .collect::<Vec<_>>();
-        assert!(!titles.contains(&"Willst du Starthilfe?"));
-        assert!(built
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Willst du Starthilfe?")
-                && warning.contains("Starthilfe")));
-        let account = built
-            .config
-            .prompts
-            .iter()
-            .find(|prompt| prompt.title == "Deinen Account verknüpfen")
-            .expect("owner prompt carried over");
-        assert_eq!(account.id.as_deref(), Some("account-link"));
-        assert!(!account.in_onboarding);
-        assert_eq!(
-            account.options[0].channel_ids,
-            vec![DEADLOCK_RANG_CHANNEL_ID.to_string()]
-        );
-    }
-
-    #[test]
-    fn onboarding_builder_blockt_zu_viele_onboarding_fragen() {
-        let mut live = rank_live_onboarding_config();
-        live["prompts"][2]["in_onboarding"] = json!(true);
-
-        let built = build_welle2b_onboarding_config(&live, &onboarding_model()).expect("build");
-
-        assert!(built
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("5 Fragen im Onboarding")));
-        let err = validate_onboarding_references(&onboarding_model(), &built.config)
-            .expect_err("apply must reject five onboarding prompts");
-        assert!(err.contains(&format!("höchstens {MAX_IN_ONBOARDING_PROMPTS}")));
-    }
-
-    #[test]
-    fn onboarding_builder_ersetzt_alte_code_prompts_mit_gleichen_rollen() {
-        let mut live = rank_live_onboarding_config();
-        live["prompts"][0] = json!({
-            "id": "old-pings",
-            "type": 0,
-            "title": "Alte Ping-Frage",
-            "options": [{
-                "id": "old-pings-patchnotes",
-                "title": "Patchnotes",
-                "role_ids": [ONBOARDING_PATCHNOTES_ROLE.to_string()],
-                "channel_ids": []
-            }],
-            "single_select": false,
-            "required": false,
-            "in_onboarding": true
-        });
-
-        let built = build_welle2b_onboarding_config(&live, &onboarding_model()).expect("build");
-
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
-        assert!(!built
-            .config
-            .prompts
-            .iter()
-            .any(|prompt| prompt.title == "Alte Ping-Frage"));
-    }
-
-    #[test]
     fn server_as_code_rollen_ids_stimmen_mit_onboarding_ueberein() {
         use dl_server_as_code::rules;
         assert_eq!(
@@ -11246,150 +10347,26 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[test]
-    fn onboarding_builder_haelt_rollen_ids_trotz_umbenennung() {
-        let mut model = onboarding_model();
-        for (role_id, new_name) in [
-            (ONBOARDING_INVITE_ROLE, "Gast ohne Spiel"),
-            (ONBOARDING_FRISCHLING_ROLE, "Neuling"),
-            (ONBOARDING_PATCHNOTES_ROLE, "Update-Ping"),
-            (
-                dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID,
-                "Turnier Spieler",
-            ),
-        ] {
-            model.roles.get_mut(&role_id).expect("role").name = new_name.to_string();
-        }
-        for (id, _, _) in crate::modglue::UNVERIFIED_RANK_ROLES {
-            model.roles.get_mut(&id).expect("rank role").name = format!("Rang {id}");
-        }
-
-        let built =
-            build_welle2b_onboarding_config(&rank_live_onboarding_config(), &model).expect("build");
-
-        assert!(built.blockers.is_empty(), "blockers: {:?}", built.blockers);
-        let weiche = &built.config.prompts[0].options;
-        assert_eq!(weiche[1].role_ids, vec![ONBOARDING_INVITE_ROLE.to_string()]);
-        assert_eq!(
-            weiche[2].role_ids,
-            vec![ONBOARDING_FRISCHLING_ROLE.to_string()]
-        );
-        assert_eq!(
-            built.config.prompts[1].options[2].role_ids,
-            vec![dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID.to_string()]
-        );
-        assert_eq!(
-            built.config.prompts[2].options[0].role_ids,
-            vec![ONBOARDING_PATCHNOTES_ROLE.to_string()]
-        );
-        assert_eq!(built.config.prompts[3].id.as_deref(), Some("rank-prompt"));
-    }
-
-    #[test]
-    fn onboarding_interest_prompt_zeigt_auf_turnier_scrim_und_custom_games_rollen() {
-        let built =
-            build_welle2b_onboarding_config(&rank_live_onboarding_config(), &onboarding_model())
-                .expect("build");
-        let interest = &built.config.prompts[1];
-
-        assert!(interest.in_onboarding);
-        let role_ids = interest
-            .options
-            .iter()
-            .map(|option| (option.title.as_str(), option.role_ids.clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            role_ids,
-            vec![
-                (
-                    "Scrims",
-                    vec![dl_community::reaction_roles::SCRIM_SIGNUP_ROLE_ID.to_string()]
-                ),
-                (
-                    "Lustige Custom Games",
-                    vec![dl_community::onboarding::ROLE_CUSTOM_GAMES_ID.to_string()]
-                ),
-                (
-                    "Turniere",
-                    vec![dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID.to_string()]
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn onboarding_payload_laesst_neue_ids_weg_und_nutzt_feste_rollen_ids() {
-        let model = onboarding_model();
-        let live = rank_live_onboarding_config();
-
-        let built = build_welle2b_onboarding_config(&live, &model).expect("build");
-        let payload = serde_json::to_value(&built.config).expect("payload");
-
-        let prompts = payload["prompts"].as_array().expect("prompts");
-        assert_eq!(prompts.len(), 5);
-        for prompt in [&prompts[0], &prompts[1], &prompts[2]] {
-            assert!(!prompt.as_object().expect("prompt").contains_key("id"));
-            for option in prompt["options"].as_array().expect("options") {
-                assert!(!option.as_object().expect("option").contains_key("id"));
-            }
-        }
-        assert_eq!(prompts[3]["id"], "rank-prompt");
-        assert_eq!(prompts[3]["options"][0]["id"], "rank-option-0");
-
-        let weiche = &payload["prompts"][0]["options"];
-        assert_eq!(
-            weiche[0]["title"],
-            "Ich spiele Deadlock und suche Mitspieler"
-        );
-        assert_eq!(weiche[0]["role_ids"], json!([]));
-        assert_eq!(
-            weiche[0]["channel_ids"],
-            json!([dl_activity::lfg::LFG_CHANNEL_ID.to_string()])
-        );
-        assert_eq!(
-            weiche[1]["role_ids"],
-            json!([ONBOARDING_INVITE_ROLE.to_string()])
-        );
-        assert_eq!(
-            weiche[2]["role_ids"],
-            json!([ONBOARDING_FRISCHLING_ROLE.to_string()])
-        );
-
-        let ping_options = payload["prompts"][2]["options"]
-            .as_array()
-            .expect("ping options");
-        assert_eq!(ping_options.len(), 3);
-        assert_eq!(ping_options[0]["title"], "Patchnotes");
-        assert_eq!(
-            ping_options[0]["role_ids"],
-            json!([ONBOARDING_PATCHNOTES_ROLE.to_string()])
-        );
-        assert_eq!(ping_options[2]["title"], "Streams");
-        assert_eq!(
-            ping_options[2]["role_ids"],
-            json!([ONBOARDING_STREAMS_ROLE.to_string()])
-        );
-    }
-
-    #[test]
     fn onboarding_put_payload_wandelt_get_emoji_objekte_in_put_emoji_felder() {
         let model = onboarding_model();
         let live = rank_live_onboarding_config();
 
-        let built = build_welle2b_onboarding_config(&live, &model).expect("build");
+        let mut built = build_welle2b_onboarding_config(&live, &model).expect("build");
+        built.config.prompts[0].id = None;
         let payload =
             serde_json::to_value(native_onboarding_put_payload(&built.config)).expect("payload");
 
         assert_json_key_absent_recursive(&payload, "emoji");
         let prompts = payload["prompts"].as_array().expect("prompts");
-        assert_eq!(prompts[0]["options"][0]["emoji_name"], "🎮");
+        assert_eq!(prompts[0]["options"][0]["emoji_name"], "dl_lfg_sucht");
         assert_eq!(prompts[0]["options"][0]["emoji_animated"], false);
-        assert_eq!(prompts[0]["options"][1]["emoji_name"], "🔑");
-        assert_eq!(prompts[0]["options"][2]["emoji_name"], "🌱");
+        assert_eq!(prompts[0]["options"][1]["emoji_name"], "dl_logo");
+        assert_eq!(prompts[0]["options"][2]["emoji_name"], "dl_rang_einsteiger");
         assert_eq!(prompts[0]["id"], "0");
-        assert!(prompts[1]["id"].is_string());
-        assert_eq!(prompts[1]["options"][0]["emoji_name"], "dl_ranked");
+        assert_eq!(prompts[2]["id"], "interest-prompt");
+        assert_eq!(prompts[2]["options"][3]["emoji_name"], "dl_ranked");
 
-        let rank_option = &prompts[3]["options"][0];
+        let rank_option = &prompts[1]["options"][0];
         assert_eq!(rank_option["id"], "rank-option-0");
         assert_eq!(rank_option["emoji_id"], "9000");
         assert_eq!(rank_option["emoji_name"], "ranked");
@@ -11414,24 +10391,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             }
             _ => {}
         }
-    }
-
-    #[test]
-    fn onboarding_ping_rolle_wird_nicht_per_namen_ersetzt() {
-        let mut model = onboarding_model();
-        model.roles.remove(&ONBOARDING_PATCHNOTES_ROLE);
-        model
-            .roles
-            .insert(5999, onboarding_role(5999, "Patchnotes Ping Rolle", true));
-
-        let built = build_welle2b_onboarding_config(&rank_live_onboarding_config(), &model)
-            .expect("builder returns blockers");
-
-        assert!(built
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("Rolle `Patchnotes`")));
-        assert!(built.config.prompts[2].options[0].role_ids.is_empty());
     }
 
     #[test]
@@ -11476,26 +10435,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[test]
-    fn onboarding_apply_blockt_geaenderte_live_config_seit_preview() {
-        let model = onboarding_model();
-        let live = rank_live_onboarding_config();
-        let config = build_welle2b_onboarding_config(&live, &model)
-            .expect("build")
-            .config;
-        let diff = onboarding_diff(GUILD_ID, &live, &config).expect("diff");
-        let live_at_preview =
-            extract_onboarding_live_config_from_diff(&diff, GUILD_ID).expect("live at preview");
-
-        assert!(ensure_live_onboarding_unchanged(&live_at_preview, &live).is_ok());
-
-        let mut changed = live.clone();
-        changed["prompts"][2]["title"] = json!("Neu vom Owner");
-        let err = ensure_live_onboarding_unchanged(&live_at_preview, &changed)
-            .expect_err("owner edit after preview must block apply");
-        assert!(err.to_string().contains("seit der Preview geändert"));
-    }
-
-    #[test]
     fn onboarding_preview_extraktion_blockt_falschen_message_key() {
         let model = onboarding_model();
         let live = rank_live_onboarding_config();
@@ -11511,6 +10450,39 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert!(err
             .to_string()
             .contains("keine Native-Onboarding-Zielconfig"));
+    }
+
+    #[tokio::test]
+    async fn onboarding_apply_refuses_a_ping_nothing_sends() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let live = rank_live_onboarding_config();
+        let config = build_welle2b_onboarding_config(&live, &onboarding_model())
+            .expect("build")
+            .config;
+        let diff = onboarding_diff(GUILD_ID, &live, &config).expect("diff");
+        let preview = persist_onboarding_preview(db.pool(), None, &diff, "test", None)
+            .await
+            .expect("preview");
+        let service = ServerSyncService::new_for_test(
+            db.pool().clone(),
+            "http://127.0.0.1:1".to_string(),
+            std::env::temp_dir(),
+        );
+
+        let refused = service
+            .onboarding_apply(preview.preview_id, preview.diff_hash, true, None)
+            .await
+            .expect_err("apply must be refused");
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            refused
+                .to_string()
+                .contains("Antwort `Streams` verspricht einen Ping"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]
@@ -11570,18 +10542,13 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .await
             .is_err());
 
-        let serverguide_config = build_server_guide_config(
-            &json!({"enabled": false, "new_member_actions": []}),
-            &serverguide_model(),
-        )
-        .config
-        .expect("serverguide config");
-        let serverguide = serverguide_diff(
-            GUILD_ID,
-            &live_serverguide_config_with_action_type(SERVER_GUIDE_ACTION_TYPE_CHAT),
-            &serverguide_config,
-        )
-        .expect("serverguide diff");
+        let serverguide_config =
+            build_server_guide_config(&live_serverguide_config(), &serverguide_model())
+                .config
+                .expect("serverguide config");
+        let serverguide =
+            serverguide_diff(GUILD_ID, &live_serverguide_config(), &serverguide_config)
+                .expect("serverguide diff");
         let serverguide_id = insert_raw_onboarding_preview(pool, GUILD_ID, &serverguide).await?;
         sqlx::query(
             "UPDATE server_config.diff_previews
@@ -11619,39 +10586,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         .fetch_one(pool)
         .await?;
         Ok(preview_id)
-    }
-
-    #[test]
-    fn onboarding_builder_listet_fehlende_rollen_und_kanaele_als_blocker() {
-        let mut model = onboarding_model();
-        model.roles.remove(&ONBOARDING_INVITE_ROLE);
-        model
-            .roles
-            .remove(&dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID);
-        model
-            .channels
-            .retain(|_, channel| channel.name != "server-support");
-
-        let built = build_welle2b_onboarding_config(&rank_live_onboarding_config(), &model)
-            .expect("builder returns blockers");
-
-        assert!(built
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains("Rolle `Invite-Gast`")));
-        assert!(built
-            .blockers
-            .iter()
-            .any(|blocker| blocker.contains(&format!(
-                "Rolle `Turniere` ({})",
-                dl_community::onboarding::ROLE_TURNIER_TEILNEHMER_ID
-            ))));
-        assert!(built.config.prompts[1].options[2].role_ids.is_empty());
-        assert!(built
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("stale Live-IDs")
-                && warning.contains(&support_publish::SUPPORT_CHANNEL_ID.to_string())));
     }
 
     #[test]
@@ -12170,6 +11104,56 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[tokio::test]
+    async fn rang_guide_legacy_cleanup_preserves_repaired_messages() {
+        let flag = rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG;
+        let components = vec![json!({
+            "type": 1,
+            "components": [{"type": 2, "custom_id": rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID}],
+        })];
+        let history = vec![
+            fake_discord_message(8100, 42, flag, components.clone(), Vec::new()),
+            fake_discord_message(8201, 42, flag, components.clone(), Vec::new()),
+            fake_discord_message(8300, 43, flag, components.clone(), Vec::new()),
+            fake_discord_message(
+                8400,
+                42,
+                flag,
+                vec![
+                    components[0].clone(),
+                    json!({"type": 10, "id": rang_guide_publish::RANG_GUIDE_MARKER_COMPONENT_IDS[0]}),
+                ],
+                Vec::new(),
+            ),
+        ];
+        let fake = spawn_fake_discord(42, history, Vec::new()).await;
+        let service = service_without_database(fake.base_url.clone());
+        let mut output = mock_rang_guide_output(false);
+        output.deleted_legacy_message_ids.clear();
+        output.legacy_cleanup_candidates = service
+            .fetch_rang_guide_legacy_cleanup_candidates(42)
+            .await
+            .expect("legacy scan")
+            .candidates;
+        assert_eq!(
+            output
+                .legacy_cleanup_candidates
+                .iter()
+                .map(|candidate| candidate.message_id)
+                .collect::<Vec<_>>(),
+            vec![8100, 8201]
+        );
+        service
+            .cleanup_rang_guide_legacy_messages(&mut output)
+            .await
+            .expect("cleanup");
+        assert_eq!(output.deleted_legacy_message_ids, vec![8100]);
+        assert_eq!(
+            *fake.state.delete_calls.lock().expect("delete calls"),
+            vec![8100]
+        );
+    }
+
+    #[tokio::test]
     async fn history_scans_melden_den_abbruch_nach_der_letzten_seite() {
         let cap = (HISTORY_SCAN_MAX_PAGES * DISCORD_HISTORY_PAGE_LIMIT) as u64;
         for (count, expected_ids, expected_truncated) in [
@@ -12400,6 +11384,90 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         );
     }
 
+    async fn seed_old_welcome_messages(service: &ServerSyncService) {
+        for (section_id, message_id) in [
+            ("hero", 7001),
+            ("navigation", 7002),
+            ("team", 7003),
+            ("socials", 7004),
+            ("quickstart", 7005),
+        ] {
+            service
+                .store_serversync_kv(
+                    &welcome_publish::welcome_message_id_key(section_id, 0),
+                    &stored_discord_id(message_id),
+                )
+                .await
+                .expect("seed welcome id");
+        }
+    }
+
+    #[tokio::test]
+    async fn welcome_apply_edits_the_first_message_and_deletes_the_surplus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("central test database");
+        let messages = (7001..=7005)
+            .map(|id| fake_discord_message(id, 42, 0, Vec::new(), Vec::new()))
+            .collect();
+        let fake = spawn_fake_discord(42, messages, Vec::new()).await;
+        let service = ServerSyncService::new_for_test(
+            db.clone(),
+            fake.base_url.clone(),
+            std::env::temp_dir(),
+        );
+        seed_old_welcome_messages(&service).await;
+        let stored = service.load_welcome_message_ids().await.expect("stored");
+        let known = welcome_publish::welcome_known_message_ids(&stored, &BTreeMap::new());
+        let mut output = welcome_publish::tests::shipped_output(false);
+
+        fake.state
+            .patch_overrides
+            .lock()
+            .expect("patch overrides")
+            .insert(7001, StatusCode::BAD_REQUEST);
+        service
+            .publish_welcome_message(&mut output, &known)
+            .await
+            .expect_err("failed edit");
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert!(fake.state.delete_calls.lock().expect("deletes").is_empty());
+        assert_eq!(
+            service.load_welcome_message_ids().await.expect("unchanged"),
+            stored
+        );
+
+        fake.state
+            .patch_overrides
+            .lock()
+            .expect("patch overrides")
+            .clear();
+        service
+            .publish_welcome_message(&mut output, &known)
+            .await
+            .expect("apply");
+        assert_eq!(output.action, "edited");
+        assert_eq!(output.message_id, Some(7001));
+        assert_eq!(output.deleted_message_ids, [7002, 7003, 7004, 7005]);
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert_eq!(
+            service.load_welcome_message_ids().await.expect("settled"),
+            BTreeMap::from([("hero".to_string(), vec![7001])])
+        );
+
+        fake.state.messages.lock().expect("messages").clear();
+        service
+            .publish_welcome_message(&mut output, &[7001])
+            .await
+            .expect_err("message is gone");
+        assert!(fake.state.post_calls.lock().expect("posts").is_empty());
+        assert!(service
+            .load_welcome_message_ids()
+            .await
+            .expect("forgotten")
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn welcome_preview_http_liefert_komplette_payload_shape() {
         let service = Arc::new(MockServerSync::default());
@@ -12418,29 +11486,18 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["channel_name"], "🧭willkommen");
         assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["sections"][0]["section_id"], "hero");
+        assert_eq!(body["result"]["action"], "planned_edit");
+        assert_eq!(body["result"]["surplus_message_ids"], json!([7002]));
+        let payload = &body["result"]["payload"];
         assert_eq!(
-            body["result"]["sections"][0]["payload"]["flags"],
-            welcome_publish::WELCOME_COMPONENTS_V2_FLAG
+            payload["flags"],
+            dl_discord::components_v2::COMPONENTS_V2_FLAG
         );
-        assert!(body["result"]["sections"][0]["payload"]["content"].is_null());
-        assert!(body["result"]["sections"][0]["payload"]["embeds"].is_null());
-        assert_eq!(
-            body["result"]["sections"][0]["payload"]["allowed_mentions"]["parse"]
-                .as_array()
-                .expect("parse")
-                .len(),
-            0
-        );
-        assert_eq!(
-            body["result"]["sections"][0]["payload"]["components"][0]["components"][0]["content"],
-            "Platzhalter"
-        );
-        assert_eq!(
-            body["result"]["team_roles"][0]["matched_role_name"],
-            "Community Moderator"
-        );
-        assert_eq!(body["result"]["sections"][0]["banner"]["present"], false);
+        assert!(payload["content"].is_null());
+        assert!(payload["embeds"].is_null());
+        assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(payload["components"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["result"]["banner"]["present"], true);
     }
 
     #[tokio::test]
@@ -12456,7 +11513,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let (status, body) = response_json(dry_run).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["sections"][0]["action"], "planned_edit");
+        assert_eq!(body["result"]["action"], "planned_edit");
 
         let confirmed = app
             .oneshot(request(
@@ -12469,8 +11526,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let (status, body) = response_json(confirmed).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["dry_run"], false);
-        assert_eq!(body["result"]["sections"][0]["action"], "edited");
-        assert_eq!(body["result"]["edited_message_ids"]["hero"][0], 7001);
+        assert_eq!(body["result"]["action"], "edited");
+        assert_eq!(body["result"]["message_id"], 7001);
         assert_eq!(
             service
                 .welcome_apply_calls
@@ -13374,6 +12431,40 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(restored, FundingRefresh::Updated);
         assert!(!patches_since(&fake, before).is_empty());
         assert_eq!(support_perks_shown(&fake, 9801), Some(true));
+
+        std::fs::write(
+            repo.path().join(format!(
+                "{}/{}",
+                support_publish::SUPPORT_BANNER_DIR,
+                support_publish::SUPPORT_HERO_FILENAME
+            )),
+            b"support-banner-neu",
+        )
+        .expect("replace banner");
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Unchanged
+        );
+        let calls_before = fake.state.patch_calls.lock().expect("patch calls").len();
+        let mut other_tiers = changed_tiers.clone();
+        other_tiers.tiers_eur = vec![4, 14];
+        for options in [other_tiers, changed_tiers.clone()] {
+            let before = patch_count(&fake);
+            source.set(Ok(with_new_goal), options);
+            assert_eq!(
+                service.support_funding_refresh().await.expect("refresh"),
+                FundingRefresh::Updated
+            );
+            assert!(!patches_since(&fake, before).is_empty());
+        }
+        assert!(
+            fake.state.patch_calls.lock().expect("patch calls")[calls_before..].contains(&9801)
+        );
+        let settled = service.support_apply(true).await.expect("settled apply");
+        assert!(settled
+            .messages
+            .iter()
+            .all(|message| message.action == "no_op"));
 
         std::fs::write(
             repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
@@ -15017,13 +14108,25 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .as_array()
             .expect("mode buttons");
         assert!(mode_buttons.iter().all(|button| button["style"] == 2));
-        // Verwalten-Reihe endet ohne ⚙️ Voreinstellungen bei Rang-Gate.
         let lane_row = messages[1]["payload"]["components"][0]["components"][8]["components"]
             .as_array()
             .expect("lane row");
-        assert_eq!(lane_row.len(), 5);
-        assert_eq!(lane_row[3]["custom_id"], "tv_mode_switch_btn");
-        assert_eq!(lane_row[4]["custom_id"], "tv_rank_gate");
+        let mut lane_ids = vec![
+            "tv_owner_claim",
+            "tv_rename_btn",
+            "tv_limit_btn",
+            "tv_mode_switch_btn",
+        ];
+        if dl_voice::tempvoice::RANK_GATE_ENABLED {
+            lane_ids.push("tv_rank_gate");
+        }
+        assert_eq!(
+            lane_row
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str())
+                .collect::<Vec<_>>(),
+            lane_ids
+        );
         assert_eq!(
             body["result"]["forum_post"]["payload"]["allowed_mentions"]["parse"]
                 .as_array()

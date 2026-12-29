@@ -3,10 +3,11 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
+    time::Duration,
 };
 
-use dl_discord::dm_gate::{attach_optout_button, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmFailureKind, DmIntent};
 use dl_discord::DiscordAdapter;
 use serde_json::{json, Map, Value};
 use serenity::all::{
@@ -327,6 +328,24 @@ fn raw_bot_messages_from_value(value: &Value, bot_id: u64) -> Vec<RawBotMessage>
     parsed
 }
 
+const DISCORD_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+const DISCORD_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
+fn discord_http() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(DISCORD_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(DISCORD_REQUEST_TIMEOUT_MS))
+        .pool_idle_timeout(Duration::from_millis(DISCORD_POOL_IDLE_TIMEOUT_MS))
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
 async fn recent_raw_bot_messages(
     adapter: &DiscordAdapter,
     channel_id: u64,
@@ -343,7 +362,7 @@ async fn recent_raw_bot_messages(
         "{DISCORD_API_BASE}/channels/{channel_id}/messages?limit={}",
         limit.min(100)
     );
-    let response = reqwest::Client::new()
+    let response = discord_http()?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, adapter.http.token())
         .send()
@@ -484,7 +503,7 @@ async fn send_router_message_payload(
     files: Vec<RouterPanelFile>,
 ) -> Result<RouterDiscordResponse, String> {
     let payload_text = serde_json::to_string(&body).map_err(|err| err.to_string())?;
-    let client = reqwest::Client::new();
+    let client = discord_http()?;
     let request = match method {
         "POST" => client.post(url),
         "PATCH" => client.patch(url),
@@ -1673,16 +1692,26 @@ impl crate::nudge::NudgePort for NudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<crate::nudge::NudgeDmOutcome, String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!(embeds));
         body.insert("components".into(), components.clone());
-        let delivery = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("steam_link_nudge"), &body)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok((delivery.channel_id, delivery.message_id))
+        {
+            Ok(delivery) => Ok(crate::nudge::NudgeDmOutcome::Sent {
+                channel_id: delivery.channel_id,
+                message_id: delivery.message_id,
+            }),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    Ok(crate::nudge::NudgeDmOutcome::Uncertain(err.to_string()))
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
+        }
     }
 
     async fn send_log(&self, text: String) {

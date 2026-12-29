@@ -4,34 +4,32 @@ use thiserror::Error;
 
 pub mod api_ingest;
 pub mod brain_api;
+mod deadline;
 pub mod dialog;
 mod identity;
 pub mod images;
 pub mod links;
 mod receipt;
-mod request_sent;
 pub mod voice;
+
+const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const HTTP_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
 };
 pub use brain_contracts::bot_conversation::{
-    BuildPublicationUpdate, DiscordBuildPublishMode, DiscordBuildPublishOrigin, MAX_CHAT_LINES,
-    MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
+    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
-pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
 pub use brain_contracts::discord_task::DiscordMessage;
-
-pub fn build_publish_is_english(question: &str) -> bool {
-    brain_contracts::discord_build_publish::selection(question)
-        .is_some_and(|selection| selection.language == brain_contracts::language::Language::English)
-}
 pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
     InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
     InviteTurnDecision, NoticeTarget,
 };
+pub use deadline::answered_by;
 pub use dialog::UserDialog;
 pub use identity::{MessagePlace, TextOrigin};
 pub use images::{
@@ -39,7 +37,6 @@ pub use images::{
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
 pub use receipt::{split_graphics, with_receipt};
-pub use request_sent::{answered_by, mark_identified_request_sent};
 pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
@@ -79,14 +76,6 @@ pub enum DiscordConversation {
         question: String,
         history: Vec<DialogEntry>,
         readable_channel_ids: BTreeSet<u64>,
-    },
-    PublishBuild {
-        question: String,
-        origin: DiscordBuildPublishOrigin,
-        deadline: tokio::time::Instant,
-    },
-    BuildPublishStatus {
-        origin: DiscordBuildPublishOrigin,
     },
     Faq {
         question: String,
@@ -128,10 +117,6 @@ pub enum ConversationReply {
         text: String,
         actions: Vec<AnswerAction>,
     },
-    BuildPublication {
-        text: String,
-        update: BuildPublicationUpdate,
-    },
     Silent,
     Delivered {
         content: String,
@@ -163,7 +148,6 @@ pub const BRAIN_UNAVAILABLE_TEXT: &str =
     "Ich komme gerade nicht an die Antwort. Frag bitte gleich noch einmal.";
 pub const BRAIN_TIMEOUT_TEXT: &str =
     "Das hat zu lange gedauert, deshalb habe ich abgebrochen. Frag bitte gleich noch einmal.";
-pub const BRAIN_OUTCOME_UNKNOWN_TEXT: &str = "Ich habe gerade keine Antwort bekommen. Frag bitte gleich noch einmal. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
 pub const BRAIN_DAILY_LIMIT_TEXT: &str =
     "Deine Brain-Fragen für heute sind aufgebraucht. Morgen geht es weiter.";
 pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out aktiv, deshalb beantwortet dir das Brain keine Fragen. Mit /datenschutz-optin kannst du das wieder ändern.";
@@ -179,7 +163,6 @@ pub enum BrainOutcome {
     OutOfDomain,
     NoAnswer,
     BackendError,
-    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +372,6 @@ pub async fn answer_discord_query_with_history(
     {
         Ok(outcome) => outcome,
         Err(BrainError::Withheld) => BrainOutcome::OptedOut,
-        Err(BrainError::OutcomeUnknown) => BrainOutcome::OutcomeUnknown,
         Err(_) => {
             tracing::warn!("Discord-Brain-Anfrage fehlgeschlagen");
             BrainOutcome::BackendError

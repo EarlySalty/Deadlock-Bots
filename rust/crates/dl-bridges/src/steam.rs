@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dl_central_db::kv;
+use dl_core::runtime_config;
 use dl_discord::interactions::{ChannelMessage, ModalField, ModalSpec};
 use dl_discord::{
     BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, Dispatcher, ImmediateDefer,
@@ -21,21 +22,10 @@ pub const DEFAULT_API_URL: &str = "http://127.0.0.1:8783";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const RANKCHECK_FORWARD_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// `/invite` wartet steam-seitig synchron auf ZWEI Steam-Tasks (erst der
-/// Freundschafts-Check, dann der Invite), jeder mit bis zu 45 s Budget.
-/// Der Bridge-Timeout muss echt darüber liegen. Bei den ursprünglichen 30 s
-/// brach die Bridge mitten im Vorgang ab, während der Invite-Task bei Steam
-/// weiterlief: der Admin sah einen Fehler, die Einladung ging trotzdem raus,
-/// und der Poller schickte sie später ein zweites Mal.
-pub const INVITE_FORWARD_TIMEOUT_SECS: u64 = 120;
+pub const INVITE_FORWARD_TIMEOUT_SECS: u64 = 300;
 pub const STEAM_BOT_FRIEND_CODE: u32 = 820_142_646;
-/// Worst Case auf der Steam-Seite: `steam-flows::invite::TASK_WAIT` (45 s) mal
-/// die zwei Tasks, die `/invite` nacheinander abwartet. Liegt drüben in einem
-/// anderen Repo, deshalb hier als Vertrag festgehalten statt importiert.
-const STEAM_INVITE_WORST_CASE_SECS: u64 = 45 * 2;
+const STEAM_INVITE_WORST_CASE_SECS: u64 = 3 * runtime_config::STEAM_INVITE_TASK_WAIT_SECS;
 
-// Der Vertrag gilt zur Compile-Zeit: wer das Bridge-Timeout senkt oder das
-// Steam-Budget hebt, bekommt keinen roten Test, sondern gar kein Binary.
 const _: () = assert!(
     INVITE_FORWARD_TIMEOUT_SECS > STEAM_INVITE_WORST_CASE_SECS,
     "Bridge-Timeout für /invite liegt unter dem Steam-Worst-Case: die Bridge \
@@ -71,6 +61,11 @@ const FRIEND_CODE_MODAL_CUSTOM_ID: &str = dl_discord::STEAM_FRIEND_CODE_MODAL_CU
 const FRIEND_CODE_SUBMIT_CUSTOM_ID: &str = "steam_link_panel:friend_code:submit";
 pub const STEAM_PANEL_KV_NS: &str = "steam_link_panel";
 pub const STEAM_PANEL_KV_KEY: &str = "panel_ref";
+pub const RANG_GUIDE_OWNED_CHANNEL_ID: u64 = 1_398_021_105_339_334_666;
+
+fn steam_panel_write_blocked(channel_id: u64) -> bool {
+    channel_id == RANG_GUIDE_OWNED_CHANNEL_ID
+}
 pub const BRD09_STEAM_PANEL_POSTED_MSG: &str = "✅ Steam-Panel gepostet.";
 pub const BRD09_STEAM_PANEL_MESSAGE_ID_OPTION_DESC: &str =
     "ID einer bestehenden Message, die editiert werden soll (optional)";
@@ -94,6 +89,7 @@ const MSG_STEAM_REJECTED: &str =
 const MSG_STEAM_UNKNOWN: &str = "Ob die Aktion geklappt hat, ist nicht bekannt. Der Steam-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe den aktuellen Stand, bevor du es noch einmal versuchst.";
 const MSG_STEAM_PANEL_CONTENT_FAILED: &str = "Der Inhalt für das Panel konnte gerade nicht geladen werden. Es wurde kein Panel gepostet oder geändert. Bitte versuch es gleich noch einmal.";
 const MSG_STEAM_PANEL_REF_LOAD_FAILED: &str = "Die gespeicherte Panel-Referenz konnte gerade nicht geladen werden. Es wurde kein neues Panel gepostet. Bitte versuch es gleich noch einmal.";
+const MSG_STEAM_PANEL_GUIDE_CHANNEL: &str = "In diesem Channel steht der Rang-Guide. Hier wird kein Steam-Panel gepostet oder geändert. Bitte nutz dafür einen anderen Channel.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SteamEventOutcome {
@@ -116,8 +112,19 @@ const ADMIN_COMMANDS: [&str; 6] = [
 
 // ── HTTP-Client ────────────────────────────────────────────────────────────
 
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(
+            runtime_config::INTERNAL_API_CONNECT_TIMEOUT_MS,
+        ))
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ))
+}
+
 pub struct SteamBotClient {
     pub(crate) http: reqwest::Client,
+    pub(crate) operating_http: Option<reqwest::Client>,
     pub(crate) base_url: String,
     pub(crate) token: Option<String>,
 }
@@ -140,7 +147,12 @@ impl SteamBotClient {
 
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
-            http: reqwest::Client::new(),
+            http: http_client_builder().build().unwrap_or_default(),
+            operating_http: http_client_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token,
         })
@@ -707,6 +719,15 @@ struct PublishPanel {
 #[async_trait::async_trait]
 impl InteractionHandler for PublishPanel {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
+        let target_channel_id = interaction
+            .options
+            .get("channel")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .unwrap_or(interaction.channel_id);
+        if steam_panel_write_blocked(target_channel_id) {
+            return BridgeReply::ephemeral_text(MSG_STEAM_PANEL_GUIDE_CHANNEL);
+        }
         let result = match fetch_panel_result(
             &self.client,
             self.wire_name,
@@ -721,12 +742,6 @@ impl InteractionHandler for PublishPanel {
             }
             other => return render(other),
         };
-        let target_channel_id = interaction
-            .options
-            .get("channel")
-            .and_then(Value::as_u64)
-            .filter(|id| *id > 0)
-            .unwrap_or(interaction.channel_id);
         let explicit_message_id = interaction
             .options
             .get("message_id")
@@ -1026,6 +1041,14 @@ pub fn spawn_panel_restore(
                 return;
             }
         };
+        if steam_panel_write_blocked(panel_ref.channel_id) {
+            tracing::info!(
+                channel_id = panel_ref.channel_id,
+                message_id = panel_ref.message_id,
+                "Steam-Panel-Restore übersprungen: Kanal gehört dem Rang-Guide (rang-guide-owned-channel-skip)"
+            );
+            return;
+        }
         let SteamEventOutcome::Ok(result) =
             fetch_panel_result(&client, "publish_steam_panel", 0, 0).await
         else {
@@ -1589,6 +1612,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn publish_panel_laesst_den_rang_guide_kanal_unberuehrt() {
+        let (url, received, server) =
+            mock_steam_bot(json!({ "reply_embed": { "title": "Steam" } })).await;
+        let handler = PublishPanel {
+            client: SteamBotClient::new(url, None),
+            wire_name: "publish_steam_panel",
+            panel_buttons: steam_panel_components(),
+            confirmation: BRD09_STEAM_PANEL_POSTED_MSG,
+            panel_store: None,
+        };
+        for message_id in [None, Some("555")] {
+            let mut itx = BridgeInteraction {
+                channel_id: RANG_GUIDE_OWNED_CHANNEL_ID,
+                ..interaction("")
+            };
+            if let Some(id) = message_id {
+                itx.options.insert("message_id".to_string(), json!(id));
+            }
+            let reply = handler.handle(itx).await;
+            assert!(reply.channel_message.is_none(), "{message_id:?}");
+            assert!(reply.ephemeral, "{message_id:?}");
+            assert_eq!(
+                reply.content.as_deref(),
+                Some(MSG_STEAM_PANEL_GUIDE_CHANNEL),
+                "{message_id:?}"
+            );
+        }
+        assert!(received.lock().expect("lock").is_empty());
+        server.abort();
+    }
+
     #[test]
     fn admin_command_reply_never_stays_empty() {
         for empty in [
@@ -1618,6 +1673,12 @@ mod tests {
         assert!(should_clear_panel_ref_after_restore_status(Some(404)));
         assert!(!should_clear_panel_ref_after_restore_status(Some(403)));
         assert!(!should_clear_panel_ref_after_restore_status(None));
+    }
+
+    #[test]
+    fn panel_restore_ueberspringt_rang_guide_kanal() {
+        assert!(steam_panel_write_blocked(RANG_GUIDE_OWNED_CHANNEL_ID));
+        assert!(!steam_panel_write_blocked(9));
     }
 
     #[tokio::test]

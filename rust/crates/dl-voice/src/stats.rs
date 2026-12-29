@@ -573,8 +573,13 @@ impl VoiceStatsCommands {
             return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
         };
         let pool = &self.store.pool;
-        if dl_community::privacy::is_opted_out(pool, discord_id).await {
-            return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT);
+        match dl_community::privacy::read_opted_out(pool, discord_id).await {
+            Ok(false) => {}
+            Ok(true) => return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT),
+            Err(err) => {
+                tracing::warn!(%err, "Opt-out-Status für Community-Punkte nicht lesbar");
+                return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
+            }
         }
         let today = cp::berlin_day(chrono::Utc::now());
         let boards = tokio::try_join!(

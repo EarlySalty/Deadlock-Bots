@@ -13,4 +13,6 @@ pub mod store;
 pub use engine::{LanePort, StagingRules, TempVoiceConfig, TempVoiceEngine};
 pub use store::TempVoiceStore;
 
+pub const RANK_GATE_ENABLED: bool = false;
+
 pub mod live_streamer;

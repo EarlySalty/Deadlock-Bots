@@ -27,20 +27,23 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-async fn require_admin(app: &SharedApp, headers: &HeaderMap) -> Result<ValidatedSession, Response> {
+async fn require_admin(
+    app: &SharedApp,
+    headers: &HeaderMap,
+) -> Result<ValidatedSession, Box<Response>> {
     let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
-        return Err(unauthorized_tierlist());
+        return Err(Box::new(unauthorized_tierlist()));
     };
     match app.dashboard.validate_session(&session_id).await {
         Some(session) => Ok(session),
-        None => Err(unauthorized_tierlist()),
+        None => Err(Box::new(unauthorized_tierlist())),
     }
 }
 
 async fn require_viewer(
     app: &SharedApp,
     headers: &HeaderMap,
-) -> Result<ValidatedSession, Response> {
+) -> Result<ValidatedSession, Box<Response>> {
     match dl_webcore::agent_access::current() {
         Some(agent) => Ok(ValidatedSession {
             user_id: agent.discord_user_id().to_string(),
@@ -68,7 +71,7 @@ fn internal(err: impl std::fmt::Display) -> Response {
 pub async fn handle_admin_me(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
     let session = match require_viewer(&app, &headers).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let id = session.user_id.parse::<i64>().unwrap_or(0);
     let username = if session.display_name.is_empty() {
@@ -85,7 +88,7 @@ pub async fn handle_admin_hero_get(
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) = require_viewer(&app, &headers).await {
-        return resp;
+        return *resp;
     }
     let Ok(hero_id) = hero_id.trim().parse::<i64>() else {
         return bad_request("invalid_hero_id", "Ungültige Hero-ID.");
@@ -108,7 +111,7 @@ pub async fn handle_admin_hero_put(
     body: Option<Json<Value>>,
 ) -> Response {
     if let Err(resp) = require_admin(&app, &headers).await {
-        return resp;
+        return *resp;
     }
     let Ok(hero_id) = hero_id.trim().parse::<i64>() else {
         return bad_request("invalid_hero_id", "Ungültige Hero-ID.");
@@ -338,7 +341,7 @@ pub async fn handle_admin_settings_get(
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) = require_viewer(&app, &headers).await {
-        return resp;
+        return *resp;
     }
     match read_settings(&app.pool).await {
         Ok(settings) => Json(settings).into_response(),
@@ -352,7 +355,7 @@ pub async fn handle_admin_settings_put(
     body: Option<Json<Value>>,
 ) -> Response {
     if let Err(resp) = require_admin(&app, &headers).await {
-        return resp;
+        return *resp;
     }
     let Some(payload) = read_json_object(body) else {
         return bad_request("invalid_json", "Ungültiger JSON-Body.");
@@ -467,7 +470,7 @@ pub async fn handle_admin_settings_put(
 
 pub async fn handle_admin_refresh(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_admin(&app, &headers).await {
-        return resp;
+        return *resp;
     }
     match refresh_once(&app).await {
         Ok(summary) => Json(summary).into_response(),

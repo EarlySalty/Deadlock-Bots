@@ -62,7 +62,7 @@ pub enum DiscordError {
     DmOptedOut,
     Refused(u16),
     Temporary,
-    Unknown,
+    Uncertain,
 }
 
 #[async_trait::async_trait]
@@ -226,13 +226,20 @@ pub struct StepRecord {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkDelivery {
+    Pending,
+    Uncertain { request_id: i64 },
+    Sent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub resource: String,
     pub github_login: Option<String>,
     pub github_user_id: Option<u64>,
     pub external_id: Option<String>,
-    pub link_sent: bool,
+    pub link_delivery: LinkDelivery,
     pub prior_share_unknown: bool,
 }
 
@@ -257,6 +264,20 @@ pub trait DevAccessStore: Send + Sync {
         target_user_id: u64,
         resource: &str,
         external_id: &str,
+    ) -> Result<(), String>;
+    async fn mark_link_uncertain(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
+    ) -> Result<(), String>;
+    async fn clear_link_uncertain(
+        &self,
+        target_user_id: u64,
+        resource: &str,
+        external_id: &str,
+        request_id: i64,
     ) -> Result<(), String>;
     async fn active_grants(&self, target_user_id: u64) -> Result<Vec<Grant>, String>;
     async fn record_grant(

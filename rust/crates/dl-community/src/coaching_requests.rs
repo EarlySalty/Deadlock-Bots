@@ -27,7 +27,7 @@ use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 
 use crate::db::{
     advisory_lock, i64_to_i32, pg_i64_to_u64, u64_to_i64, unix_from_utc, utc_from_unix,
@@ -95,6 +95,15 @@ pub fn normalize_inline(value: &str, fallback: &str, limit: usize) -> String {
 const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
+
+type LoadedRequest = (
+    RequestData,
+    String,
+    Option<u64>,
+    Option<i64>,
+    Option<u64>,
+    Option<i64>,
+);
 
 async fn new_flow_request_settled(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -625,6 +634,7 @@ pub enum DmOutcome {
     Closed,
     OptedOut,
     Suppressed,
+    Uncertain,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1021,7 +1031,7 @@ pub trait CoachingPort: Send + Sync {
         files: Vec<RequestAttachment>,
     );
     async fn send_channel_text(&self, channel_id: u64, content: &str);
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool;
+    async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String>;
     async fn add_role(
         &self,
         guild_id: u64,
@@ -1329,17 +1339,12 @@ impl CoachingRequests {
         });
     }
 
-    async fn load_request(
-        &self,
-        request_id: i64,
-    ) -> Option<(
-        RequestData,
-        String,
-        Option<u64>,
-        Option<i64>,
-        Option<u64>,
-        Option<i64>,
-    )> {
+    async fn load_request(&self, request_id: i64) -> Option<LoadedRequest> {
+        let mut conn = self.pool.acquire().await.ok()?;
+        Self::load_request_on(&mut conn, request_id).await
+    }
+
+    async fn load_request_on(conn: &mut PgConnection, request_id: i64) -> Option<LoadedRequest> {
         let request_id_i32 = i64_to_i32(request_id, "request_id").ok()?;
         let row = sqlx::query!(
             r#"
@@ -1364,7 +1369,7 @@ impl CoachingRequests {
             "#,
             request_id_i32,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *conn)
         .await
         .ok()??;
         let user_id = pg_i64_to_u64(row.discord_user_id, "discord_user_id").ok()?;
@@ -1413,8 +1418,29 @@ impl CoachingRequests {
     }
 
     async fn unavailable_coaches(&self, request_id: i64) -> Vec<u64> {
+        let coaches = match self.pool.acquire().await {
+            Ok(mut conn) => Self::unavailable_coaches_on(&mut conn, request_id).await,
+            Err(err) => Err(err),
+        };
+        match coaches {
+            Ok(coaches) => coaches,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    request_id,
+                    "Coaching-Opt-outs konnten nicht geladen werden"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn unavailable_coaches_on(
+        conn: &mut PgConnection,
+        request_id: i64,
+    ) -> Result<Vec<u64>, sqlx::Error> {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let rows = sqlx::query(
             r#"
@@ -1425,26 +1451,16 @@ impl CoachingRequests {
             "#,
         )
         .bind(request_id_i32)
-        .fetch_all(&self.pool)
-        .await;
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    request_id,
-                    "Coaching-Opt-outs konnten nicht geladen werden"
-                );
-                return Vec::new();
-            }
-        };
-        rows.into_iter()
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
             .filter_map(|row| {
                 row.try_get::<i64, _>("coach_discord_id")
                     .ok()
                     .and_then(|value| pg_i64_to_u64(value, "coach_discord_id").ok())
             })
-            .collect()
+            .collect())
     }
 
     async fn toggle_unavailable(&self, request_id: i64, coach_id: u64) -> Result<bool, String> {
@@ -2446,8 +2462,19 @@ impl CoachingRequests {
             .port
             .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
             .await?;
-        if outcome != DmOutcome::Sent {
-            return Ok(effect_attempts::Attempt::Permanent);
+        match outcome {
+            DmOutcome::Sent => {}
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id,
+                    user_id,
+                    "Coaching-Survey-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
+            DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed => {
+                return Ok(effect_attempts::Attempt::Permanent);
+            }
         }
         sqlx::query(
             "UPDATE coaching.sessions SET survey_sent_at = COALESCE(survey_sent_at, $1) WHERE id = $2",
@@ -2947,7 +2974,7 @@ impl InteractionHandler for CoachingHandler {
                 .request_delivery_allowed(request_id)
                 .await
                 .unwrap_or(false);
-            let dm_ok = if dm_permitted {
+            let dm_outcome = if dm_permitted {
                 c.port
                     .send_dm(
                         request.user_id,
@@ -2957,7 +2984,7 @@ impl InteractionHandler for CoachingHandler {
                     )
                     .await
             } else {
-                false
+                Ok(DmOutcome::Suppressed)
             };
             c.port
                 .send_channel_text(
@@ -2984,10 +3011,15 @@ impl InteractionHandler for CoachingHandler {
             });
             let dm_note = if !dm_permitted {
                 " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
-            } else if dm_ok {
-                ""
             } else {
-                " (DM an User fehlgeschlagen – bitte im Channel anpingen.)"
+                match dm_outcome {
+                    Ok(DmOutcome::Sent) => "",
+                    Ok(DmOutcome::Uncertain) => {
+                        " (DM-Zustellung an den Spieler ist unklar, bitte im Channel kurz nachhaken.)"
+                    }
+                    Ok(DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed)
+                    | Err(_) => " (DM an User fehlgeschlagen – bitte im Channel anpingen.)",
+                }
             };
             return BridgeReply::ephemeral_text(format!(
                 "✅ Session mit {} gestartet!{dm_note}",
@@ -3245,7 +3277,8 @@ impl InteractionHandler for CoachingHandler {
                 .await
                 .unwrap_or(false)
             {
-                c.port
+                let _ = c
+                    .port
                     .send_dm(
                         author_id,
                         "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
@@ -3375,10 +3408,8 @@ pub fn spawn(
                         }
                         | dl_discord::VoiceEvent::Move {
                             guild_id, user_id, ..
-                        }
-                        | dl_discord::VoiceEvent::Update {
-                            guild_id, user_id, ..
                         } => (guild_id, user_id),
+                        dl_discord::VoiceEvent::Update { .. } => continue,
                     };
                     if guild_id == coaching.guild_id {
                         coaching.survey_sessions_for_member(user_id).await;
@@ -4048,12 +4079,12 @@ mod pg_tests {
                 .push((channel_id, content.to_string()));
         }
 
-        async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+        async fn send_dm(&self, user_id: u64, content: &str) -> Result<DmOutcome, String> {
             self.dm_texts
                 .lock()
                 .expect("dm_texts lock")
                 .push((user_id, content.to_string()));
-            true
+            Ok(DmOutcome::Sent)
         }
 
         async fn add_role(

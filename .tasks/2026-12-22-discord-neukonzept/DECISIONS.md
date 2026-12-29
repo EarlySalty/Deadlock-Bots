@@ -1,0 +1,38 @@
+# Decisions
+
+## Owner, 2026-12-22
+
+| Topic | Decision |
+|---|---|
+| Channel order | Nothing moves, merges or gets renamed. Both teammate searches stay. Support ticket stays its own category. |
+| Rank gate | Switched off, code stays. |
+| Linking | "Rang verknüpfen" becomes "Account verknüpfen": voluntary, friendly wording, no friend request, no rank. Purpose: estimate MMR and where people fit. |
+| Promotion | Link the own Twitch channels, the YouTube channel, the website and the streamer programme. |
+| Onboarding | Three questions. The rank question keeps its wording and all twelve answers. Ping answers stay separate. |
+| Banners | Keep the heavy amber look, one logo. Flat variants A, B, C rejected; clockwork, Art Nouveau and medallion plates too busy; the calm frame too plain and too light. Current direction: rich 1880s goldsmith frame, dark brown field with a subtle pattern. The original logo keeps its shape; its colour is tinted slightly darker to a cream gold on the owner's request (`LOGO_TINT`). Frame and field approved. Thirteen banners rendered with `rust/scripts/welcome-banners/generate.py`. Still in the old look: rang-guide-schritt-2 to 4 (titles depend on the new linking text), bot-profile-banner, and files no code uses. |
+| Brain | Knows the whole server and can explain it. |
+| Clips | Submissions and admin dashboard go to another agent. |
+| Compass (2026-12-28) | Approved for publishing, together with deleting the four old messages below it and putting the new banner into server-support. The owner is not promoted personally: the button "Twitch: EarlySalty" goes, both Dach Lock buttons stay. |
+| Banner field (2026-12-28) | Lighter: the owner found the dark brown too dark and picked the middle of three steps ("Das mittlere", asked in the voice panel thread). `FIELD_LIFT` in `rust/scripts/welcome-banners/generate.py` lifts only the plate; logo and lettering are drawn afterwards and keep their colours. Replaces the dark brown field approved on 2026-12-22. |
+
+## Asked on 2026-12-22, open
+
+| # | Question | Recommendation | State |
+|---|---|---|---|
+| 1 | Banner direction | goldsmith frame, dark brown field, original logo shape in cream gold | APPROVED 2026-12-22 ("ja das ist gut") |
+| 2 | YouTube channel link | `https://www.youtube.com/@earlysalty` (shows the dach_lock streams, links to the community site). "Dach Lock oder DDL" from the owner may mean the button label | DEFAULT TAKEN 2026-12-28 after six days without an answer: this URL, label "YouTube: Dach Lock" |
+| 3 | Members who are already friends and hold a rank | leave them; only new links change. Never strip by timeout. | DEFAULT TAKEN: nothing is stripped |
+| 4 | Brain: knowledge only, or also look and voice | knowledge only | DEFAULT TAKEN: knowledge only |
+| 5 | Deletions (3 legacy panels, 16 closed tickets, 2 empty hidden channels) | ask with the list, never by timeout | OPEN |
+
+## Own choices, not wishes of the owner
+
+- "dachlog" is read as `https://www.twitch.tv/dach_lock`.
+- The ping answers sit as separate answers in the third onboarding question.
+- The voice panel moves into the chat of each voice channel; only there can it show owner and limit. This reverses the central panel of 2026-07-03 (c9f5ac86e). The old buttons keep working.
+- Ticket Tool stays, its panel gets German texts.
+- "Sprachkanal" replaces Lane and Router in user texts.
+- Banner plates are generated with the image tool of the local Codex CLI from a generic style prompt; logo and lettering (Cinzel, OFL) are set on top by script.
+- Voice panel package (2026-12-28): one switch in `config/bot.toml`, off until the owner says yes; lanes that already exist get no automatic panel but a button "Mein Kanal"; a click on a panel acts on the channel of that panel; the surplus second message in sprachkanal-verwalten is only reported.
+- Account linking (2026-12-28): the Steam bot stores where a link came from, so a voluntary link stays without a friend request, and the privacy sentence on the linking page is corrected to match.
+- Rank gate off (2026-12-28): the lane presets show and offer no rank any more. Stored ranks stay untouched, and everything returns with the switch.

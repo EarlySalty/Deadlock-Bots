@@ -10,7 +10,7 @@ use dl_discord::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::answer_support::acquire_stateful_support_turn;
 use crate::concierge_community as community;
@@ -175,7 +175,7 @@ pub const OPTOUT_PERSIST_ERROR_TEXT: &str =
     "Dein globales Stopp konnte gerade nicht zuverlässig gespeichert werden, und wir wissen nicht sicher, ob davon schon etwas angekommen ist. Versuch es bitte gleich nochmal. Klappt es weiterhin nicht, meld dich in <#1459628609705738539>, dann kümmert sich ein Mensch darum.";
 pub const FORGET_TEXT: &str = "Erledigt: Die zusätzliche Gesprächskopie in meiner Datenbank, dein Concierge-Profil und meine internen Merker zu dir sind gelöscht. Was direkt in Discord liegt, also bereits gesendete Nachrichten, Kanäle, ein öffentlicher Steckbrief und interne Patenposts, bleibt davon unberührt. Zusätzlich ist jetzt dein globaler Datenschutz-Opt-out gesetzt: Ich speichere nichts Neues zu dir, und das Brain beantwortet dir keine Fragen mehr, bis du `/datenschutz-optin` nutzt.";
 pub const FORGET_PERSIST_ERROR_TEXT: &str = "Wir konnten die Löschung gerade nicht bestätigen. Ob deine Daten noch da sind oder schon weg, lässt sich im Moment nicht sicher sagen. Probier es bitte nochmal, und wenn es dabei bleibt, öffne ein Ticket in <#1459628609705738539>.";
-pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
+pub const ANSWER_UNCERTAIN_TEXT: &str = "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf.";
 pub const PATE_CLAIM_FALLBACK_LINE: &str = "Wer Zeit und Lust hat, drückt auf Übernehmen.";
 pub const PATE_CLAIM_BUTTON_LABEL: &str = "Ich übernehme";
 pub const PATE_ROLE_RESERVED_TEXT: &str = "Der Knopf ist für unsere Paten reserviert. Wenn du selbst Pate werden willst, meld dich bei den Mods, wir freuen uns über jeden.";
@@ -1657,6 +1657,36 @@ async fn privacy_write_allowed(
     .fetch_one(&mut **tx)
     .await?;
     Ok(!opted_out)
+}
+
+async fn fallback_owner_on(
+    conn: &mut PgConnection,
+    channel_id: u64,
+) -> CommunityDbResult<Option<u64>> {
+    let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
+    let raw = sqlx::query_scalar::<_, i64>(
+        "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
+        .transpose()
+}
+
+fn fallback_owner_matches(
+    stored_owner: CommunityDbResult<Option<u64>>,
+    guild_id: u64,
+    channel_id: u64,
+    user_id: u64,
+) -> bool {
+    match stored_owner {
+        Ok(owner) => owner.is_none_or(|owner| owner == user_id),
+        Err(err) => {
+            tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
+            false
+        }
+    }
 }
 
 async fn upsert_profile(
@@ -3482,15 +3512,8 @@ impl ConciergeStore {
     }
 
     pub async fn fallback_owner(&self, channel_id: u64) -> CommunityDbResult<Option<u64>> {
-        let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
-        let raw = sqlx::query_scalar::<_, i64>(
-            "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
-        )
-        .bind(channel_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
-            .transpose()
+        let mut conn = self.pool.acquire().await?;
+        fallback_owner_on(&mut conn, channel_id).await
     }
 
     pub async fn save_fallback_channel(
@@ -5414,16 +5437,34 @@ impl Concierge {
         channel_id: u64,
         user_id: u64,
     ) -> bool {
-        let stored_owner = match self.store.fallback_owner(channel_id).await {
-            Ok(owner) => owner,
-            Err(err) => {
-                tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
-                return false;
-            }
-        };
-        if stored_owner.is_some() && stored_owner != Some(user_id) {
-            return false;
-        }
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                self.store.fallback_owner(channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn verified_private_fallback_on(
+        &self,
+        conn: &mut PgConnection,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> bool {
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                fallback_owner_on(conn, channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn private_fallback_channel(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
         self.port
             .private_channel_owned_by_user(
                 guild_id,
@@ -5475,11 +5516,7 @@ impl Concierge {
             images: binding.images.clone(),
             message: self.member_message(&binding),
         };
-        let request = dl_brain::answered_by(
-            binding.deadline,
-            self.brain.converse(&conversation),
-            Err(dl_brain::BrainError::OutcomeUnknown),
-        );
+        let request = dl_brain::answered_by(binding.deadline, self.brain.converse(&conversation));
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -5513,12 +5550,6 @@ impl Concierge {
                 Vec::new(),
                 false,
                 ConciergeAnswerOutcome::PrivacyStateless,
-            ),
-            Some(Err(dl_brain::BrainError::OutcomeUnknown)) => (
-                notice(dl_brain::BrainNotice::OutcomeUnknown),
-                Vec::new(),
-                false,
-                ConciergeAnswerOutcome::Error,
             ),
             Some(Err(_)) => (
                 notice(dl_brain::BrainNotice::Unavailable),
@@ -6391,7 +6422,12 @@ impl Concierge {
             Ok(ConciergeDmDelivery::CannotSend50007) => {
                 if let Some(channel_id) = profile.fallback_channel_id {
                     if !self
-                        .verified_private_fallback(profile.guild_id, channel_id, profile.user_id)
+                        .verified_private_fallback_on(
+                            &mut tx,
+                            profile.guild_id,
+                            channel_id,
+                            profile.user_id,
+                        )
                         .await
                     {
                         tracing::warn!(
@@ -8362,6 +8398,7 @@ mod tests {
 
     use super::*;
     use crate::answer_support::test_brain::{evidence_reply, ScriptedBrain};
+    #[cfg(feature = "testing")]
     use std::sync::atomic::AtomicUsize;
 
     async fn knowledge_server(
@@ -8376,6 +8413,7 @@ mod tests {
         (brain, requests, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_knowledge_server(
         json: &'static str,
     ) -> (
@@ -8389,6 +8427,7 @@ mod tests {
         (brain, started, release, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_two_response_knowledge_server(
         first_json: &'static str,
         second_json: &'static str,
@@ -8601,14 +8640,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_concierge_answer_never_invites_a_blind_repeat() {
+    async fn a_lost_concierge_answer_gives_the_general_notice() {
         for (message_id, scripted, expected) in [
-            (Some(77), None, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT),
+            (Some(77), None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
             (
                 Some(77),
                 Some(dl_brain::BrainError::OutcomeUnknown),
-                dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT,
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
             ),
         ] {
             let hanging = scripted.is_none();
@@ -9394,6 +9433,7 @@ mod tests {
         Arc::new(MockConciergePort::default())
     }
 
+    #[cfg(feature = "testing")]
     fn block_next_port_call(
         port: &MockConciergePort,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -11622,14 +11662,6 @@ mod tests {
     }
 
     #[test]
-    fn texts_after_an_uncertain_answer_ask_to_look_first() {
-        let look_first = "Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat.";
-        for text in [ANSWER_UNCERTAIN_TEXT, dl_brain::BRAIN_OUTCOME_UNKNOWN_TEXT] {
-            assert!(text.ends_with(look_first), "{text}");
-        }
-    }
-
-    #[test]
     fn optout_reply_text_bestaetigt_nur_bei_persistenz() {
         // Fail-closed: die Erfolgsbestätigung liegt ausschließlich im Ok-Zweig, der Fehlerfall
         // liefert die ehrliche Fehlermeldung.
@@ -12425,7 +12457,7 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(
             sent_v2_content(&sent[1]),
-            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf. Falls du ein Build oder eine Ankündigung wolltest, schau bitte erst nach, ob es schon geklappt hat."
+            "Die Antwort von eben steht vielleicht noch oben im Verlauf, verlass dich aber nicht drauf. Auf unserer Seite ist beim Speichern etwas schiefgelaufen, der Gesprächsstand ist also nicht sicher abgelegt. Frag später einfach nochmal nach oder mach ein Ticket in <#1459628609705738539> auf."
         );
     }
 
@@ -13425,6 +13457,59 @@ mod tests {
 
         assert_eq!(*port.sent_channel_ids.lock().unwrap(), vec![100]);
         assert!(port.deleted_messages.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn kadenz_fallback_kommt_mit_einer_verbindung_aus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let store = ConciergeStore::new(db.pool().clone());
+        assert!(store
+            .ensure_profile(42, 1, Utc::now())
+            .await
+            .expect("profile"));
+        store
+            .save_fallback_channel(42, 100, Utc::now())
+            .await
+            .expect("fallback channel");
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(StdDuration::from_secs(2))
+            .connect_with((*db.pool().connect_options()).clone())
+            .await
+            .expect("single connection pool");
+        let port = Arc::new(MockConciergePort::default());
+        *port.dm_cannot_send.lock().expect("dm flag") = true;
+        let config = test_config(true, &[]);
+        port.private_channel_owners.lock().expect("owners").insert((
+            1,
+            100,
+            42,
+            config.fallback_category_id,
+        ));
+        let concierge = Concierge::new(single.clone(), port.clone(), config);
+        let mut profile = profile_at(Utc::now() - Duration::days(3));
+        profile.fallback_channel_id = Some(100);
+
+        assert!(
+            concierge
+                .send_cadence_message(
+                    &profile,
+                    v2_body(T7_TEXT, Vec::new()),
+                    "T7",
+                    CadenceAction::T7,
+                    Utc::now(),
+                )
+                .await
+        );
+
+        assert_eq!(
+            *port.sent_channel_ids.lock().expect("sent channels"),
+            vec![100]
+        );
+        single.close().await;
     }
 
     #[cfg(feature = "testing")]

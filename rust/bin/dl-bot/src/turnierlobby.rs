@@ -6,7 +6,7 @@ use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler, Interaction
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::turnierglue::{internal_api_target, INTERNAL_API_ERROR};
+use crate::turnierglue::{internal_api_client_builder, internal_api_target, INTERNAL_API_ERROR};
 
 const PREFIX: &str = "turnier-lobby:create:";
 const LOBBY_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob die Lobby erstellt wurde. Bitte schau erst im Match-Channel oder auf der Turnierseite nach, bevor du es noch einmal versuchst.";
@@ -46,7 +46,9 @@ impl TurnierLobbyHandler {
         let request_timeout = request_timeout(lookup(REQUEST_TIMEOUT_KEY));
         let (base_url, token) = internal_api_target(lookup);
         Self {
-            http: reqwest::Client::new(),
+            http: internal_api_client_builder()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             request_timeout,

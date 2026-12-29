@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 
 use reqwest::header::HeaderValue;
 
-use super::backend::{BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend};
+use super::backend::{
+    output_token_limit, BackendError, CallTarget, FailureKind, StoppedReply, ToolBackend,
+    CLAUDE_MAX_OUTPUT_TOKENS,
+};
 use super::config::ConfigError;
 use super::types::{
     ContentBlock, StopReason, ToolChatRequest, ToolChatResponse, ToolChoice, Usage,
@@ -36,7 +39,7 @@ impl AnthropicHttpBackend {
         api_key: Option<HeaderValue>,
         forwards_tool_choice: bool,
     ) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::http_client_builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -69,10 +72,14 @@ fn sensitive_header(value: &str, label: &str) -> Result<HeaderValue, ConfigError
     Ok(header)
 }
 
+fn sent_output_tokens(max_tokens: u32) -> u32 {
+    output_token_limit(max_tokens, 0, CLAUDE_MAX_OUTPUT_TOKENS).unwrap_or(0)
+}
+
 pub fn wire_request(request: &ToolChatRequest, target: &CallTarget) -> Value {
     let mut body = json!({
         "model": target.model,
-        "max_tokens": target.max_tokens,
+        "max_tokens": sent_output_tokens(target.max_tokens),
         "messages": request.messages,
     });
     if let Some(system) = request.system.wire() {
@@ -256,6 +263,10 @@ async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, Backen
 impl ToolBackend for AnthropicHttpBackend {
     fn forwards_tool_choice(&self) -> bool {
         self.forwards_tool_choice
+    }
+
+    fn sent_max_tokens(&self, target: &CallTarget) -> Option<u32> {
+        Some(sent_output_tokens(target.max_tokens))
     }
 
     async fn complete(
@@ -595,5 +606,30 @@ mod tests {
         assert!(key.is_sensitive());
         assert!(!format!("{:?}", built.headers()).contains("sk-test"));
         assert!(built.headers().get("anthropic-workspace-id").is_none());
+    }
+
+    #[test]
+    fn wire_request_adds_thinking_reserve_up_to_the_model_limit() {
+        let backend = AnthropicHttpBackend::new("http://127.0.0.1:1/v1", Duration::from_secs(1));
+        for (asked, expected) in [
+            (0, 0),
+            (1_216, 9_408),
+            (16_384, 32_768),
+            (100_000, 128_000),
+            (u32::MAX, 128_000),
+        ] {
+            let target = CallTarget {
+                model: "claude-haiku-5-5".into(),
+                max_tokens: asked,
+                temperature: None,
+                effort: None,
+            };
+            assert_eq!(
+                wire_request(&plain_request(None), &target)["max_tokens"],
+                json!(expected),
+                "{asked}"
+            );
+            assert_eq!(backend.sent_max_tokens(&target), Some(expected), "{asked}");
+        }
     }
 }

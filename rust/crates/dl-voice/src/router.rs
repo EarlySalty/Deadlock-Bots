@@ -150,12 +150,16 @@ pub fn dm_headline((emoji_name, emoji_id): (&str, &str), title: &str) -> String 
     format!("## <:{emoji_name}:{emoji_id}> {title}")
 }
 
-pub const ROUTER_PANEL_MODE_HINT: &str = "-# Ranked ist offen; Rang-Gates setzt der Lane-Owner.";
+const ROUTER_PANEL_MODE_HINT: &str = "-# Ranked ist offen für alle.";
+const ROUTER_PANEL_MODE_HINT_RANK_GATE: &str =
+    "-# Ranked ist offen; Rang-Gates setzt der Lane-Owner.";
 pub const ROUTER_PANEL_LANE_CAPTION: &str = "-# Deine Lane";
 pub const ROUTER_PANEL_MOD_CAPTION: &str = "-# Moderation";
 pub const ROUTER_PANEL_GUIDE_CREATE: &str = "**Lane erstellen**\nKlick auf einen der drei Modus-Buttons — der Bot erstellt dir eine eigene Lane und zieht dich automatisch rüber. Du musst dafür in einem Sprachkanal sitzen; der Deadlock-Router-VC ist genau dafür da.";
 pub const ROUTER_PANEL_GUIDE_OWNER: &str = "**Deine Lane gehört dir**\nWer die Lane erstellt, ist ihr Owner: Nur der Owner kann umbenennen, das Limit setzen oder Leute rauswerfen. Verlässt der Owner die Lane, holt sie sich jemand anderes mit <:dl_crown:1522518265421631538> Owner übernehmen. Leere Lanes räumt der Bot automatisch weg.";
-pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen** — macht dich zum Owner, wenn der bisherige weg ist\n<:dl_rename:1522518272497418250> **Umbenennen** — gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen** — legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln** — ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban** — wirft Störer raus bzw. sperrt und entsperrt sie für deine Lane\n🔓 **Rang-Gate** *(nur Ranked, nur Owner)* — macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus, wirkt nur auf neue Joins; nochmal drücken schaltet es aus";
+pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen** — macht dich zum Owner, wenn der bisherige weg ist\n<:dl_rename:1522518272497418250> **Umbenennen** — gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen** — legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln** — ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban** — wirft Störer raus bzw. sperrt und entsperrt sie für deine Lane";
+const ROUTER_GUIDE_RANK_GATE_HINT: &str = " Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).";
+const ROUTER_PANEL_GUIDE_RANK_GATE: &str = "\n🔓 **Rang-Gate** *(nur Ranked, nur Owner)* — macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus, wirkt nur auf neue Joins; nochmal drücken schaltet es aus";
 pub const ROUTER_REPLY_NOT_IN_VOICE: &str =
     "Du bist gerade in keinem Sprachkanal — geh zuerst in Voice, dann klappt's. Einstieg:";
 pub const ROUTER_REPLY_UNKNOWN_MODE: &str =
@@ -459,12 +463,49 @@ fn log_auto_move_error(
     );
 }
 
-pub fn router_panel_body() -> Map<String, Value> {
+pub fn router_panel_body(rank_gate_enabled: bool) -> Map<String, Value> {
     let attachments = router_panel_attachments();
-    router_panel_body_for_attachments(&attachments)
+    router_panel_body_for_attachments(&attachments, rank_gate_enabled)
 }
 
-fn router_panel_body_for_attachments(attachments: &[RouterPanelAttachment]) -> Map<String, Value> {
+fn router_lane_buttons(rank_gate_enabled: bool) -> Vec<Value> {
+    let mut buttons = vec![
+        router_emoji_button(ROUTER_BUTTON_CLAIM, 3, "tv_owner_claim", ROUTER_EMOJI_CROWN),
+        router_emoji_button(
+            ROUTER_BUTTON_RENAME,
+            2,
+            "tv_rename_btn",
+            ROUTER_EMOJI_RENAME,
+        ),
+        router_emoji_button(ROUTER_BUTTON_LIMIT, 2, "tv_limit_btn", ROUTER_EMOJI_LIMIT),
+        router_emoji_button(
+            ROUTER_BUTTON_MODE,
+            2,
+            "tv_mode_switch_btn",
+            ROUTER_EMOJI_MODE,
+        ),
+    ];
+    if rank_gate_enabled {
+        buttons.push(json!({
+            "type": 2,
+            "style": 2,
+            "label": ROUTER_BUTTON_RANK_GATE,
+            "custom_id": "tv_rank_gate",
+            "emoji": { "name": "🔓" },
+        }));
+    }
+    buttons
+}
+
+fn router_panel_body_for_attachments(
+    attachments: &[RouterPanelAttachment],
+    rank_gate_enabled: bool,
+) -> Map<String, Value> {
+    let mode_hint = if rank_gate_enabled {
+        ROUTER_PANEL_MODE_HINT_RANK_GATE
+    } else {
+        ROUTER_PANEL_MODE_HINT
+    };
     let mut body = Map::new();
     body.insert("flags".to_string(), json!(ROUTER_COMPONENTS_V2_FLAG));
     body.insert(
@@ -489,34 +530,12 @@ fn router_panel_body_for_attachments(attachments: &[RouterPanelAttachment]) -> M
                     })
                     .collect(),
             ),
-            router_text_display(ROUTER_PANEL_MODE_HINT.to_string()),
+            router_text_display(mode_hint.to_string()),
             router_separator(false, 2),
             router_media_gallery(ROUTER_MANAGE_BANNER_FILENAME),
             router_text_display(ROUTER_PANEL_MANAGE_INTRO.to_string()),
             router_text_display(ROUTER_PANEL_LANE_CAPTION.to_string()),
-            router_action_row(vec![
-                router_emoji_button(ROUTER_BUTTON_CLAIM, 3, "tv_owner_claim", ROUTER_EMOJI_CROWN),
-                router_emoji_button(
-                    ROUTER_BUTTON_RENAME,
-                    2,
-                    "tv_rename_btn",
-                    ROUTER_EMOJI_RENAME
-                ),
-                router_emoji_button(ROUTER_BUTTON_LIMIT, 2, "tv_limit_btn", ROUTER_EMOJI_LIMIT),
-                router_emoji_button(
-                    ROUTER_BUTTON_MODE,
-                    2,
-                    "tv_mode_switch_btn",
-                    ROUTER_EMOJI_MODE
-                ),
-                json!({
-                    "type": 2,
-                    "style": 2,
-                    "label": ROUTER_BUTTON_RANK_GATE,
-                    "custom_id": "tv_rank_gate",
-                    "emoji": { "name": "🔓" },
-                }),
-            ]),
+            router_action_row(router_lane_buttons(rank_gate_enabled)),
             router_text_display(ROUTER_PANEL_MOD_CAPTION.to_string()),
             router_action_row(vec![
                 router_emoji_button(ROUTER_BUTTON_KICK, 4, "tv_kick", ROUTER_EMOJI_KICK),
@@ -580,14 +599,24 @@ fn router_emoji_button(label: &str, style: u8, custom_id: &str, emoji: (&str, &s
     })
 }
 
-pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool) -> String {
+pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: bool) -> String {
+    let (gate_hint, gate_button) = if rank_gate_enabled {
+        (ROUTER_GUIDE_RANK_GATE_HINT, ROUTER_PANEL_GUIDE_RANK_GATE)
+    } else {
+        ("", "")
+    };
+    let (preset_limits, preset_saved) = if rank_gate_enabled {
+        ("Name, Limit (und Rang-Bereich)", "Name, Plätze und Rang")
+    } else {
+        ("Name und Limit", "Name und Plätze")
+    };
     let router_join_line = if lobby_fill_enabled {
         "Router-VC-Join: Meistens landest du in einer offenen Lane, die zu deinem Modus passt, sonst bekommst du eine eigene. Lieber gleich eine eigene? Dann wechsle direkt aus einem anderen Sprachkanal in den Router. Hat dich der Bot in eine offene Lane gesetzt, reicht es auch, wenn du innerhalb von fünf Minuten danach nochmal in den Router gehst."
     } else {
         "Router-VC-Join: Der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual)."
     };
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle. Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).\n{}\n{}\n**⚙️ Voreinstellungen:** Name, Limit (und Rang-Bereich) jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
         ROUTER_PANEL_GUIDE_CREATE,
         router_join_line,
         ROUTER_PANEL_GUIDE_OWNER,
@@ -595,8 +624,11 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool) -> String {
     )
 }
 
-pub fn voice_guide_detail_reply_for(lobby_fill_enabled: bool) -> BridgeReply {
-    let text = voice_guide_detail_text_for(lobby_fill_enabled);
+pub fn voice_guide_detail_reply_for(
+    lobby_fill_enabled: bool,
+    rank_gate_enabled: bool,
+) -> BridgeReply {
+    let text = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
     let banner_path = router_repo_root()
         .join(ROUTER_BANNER_DIR)
         .join(ROUTER_GUIDE_BANNER_FILENAME);
@@ -718,7 +750,8 @@ impl RouterInterface {
 
     pub async fn apply_panel(&self, confirm: bool) -> Result<RouterApplyOutput, String> {
         let attachments = router_panel_attachments();
-        let body = router_panel_body_for_attachments(&attachments);
+        let body =
+            router_panel_body_for_attachments(&attachments, crate::tempvoice::RANK_GATE_ENABLED);
         let recent = match self
             .port
             .recent_bot_messages(ROUTER_TEXT_CHANNEL_ID, 15)
@@ -2248,6 +2281,10 @@ pub fn router_intro_dm_body(lane_id: Option<u64>) -> Value {
 }
 
 pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value {
+    router_intro_dm_body_with(placement, crate::tempvoice::RANK_GATE_ENABLED)
+}
+
+fn router_intro_dm_body_with(placement: IntroDmPlacement, rank_gate_enabled: bool) -> Value {
     let (headline, situation) = match placement {
         IntroDmPlacement::Created(_) => (
             dm_headline(ROUTER_EMOJI_CASUAL, "Deine Lane steht"),
@@ -2268,6 +2305,15 @@ pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value 
     };
     let closing = format!("Dein Preset kannst du jederzeit in <#{ROUTER_TEXT_CHANNEL_ID}> ändern.");
     let step_two = "### 2. Feinschliff, wenn du magst";
+    let mut preset_buttons = vec![
+        json!({ "type": 2, "style": 2, "label": "Name+Limit ändern", "custom_id": "tv_prefs_name_limit" }),
+    ];
+    if rank_gate_enabled {
+        preset_buttons.push(
+            json!({ "type": 2, "style": 2, "label": "Rang ändern", "custom_id": "tv_prefs_rank" }),
+        );
+    }
+    preset_buttons.push(json!({ "type": 2, "style": 3, "label": "Fertig", "custom_id": "router_dm_done", "emoji": { "name": "dl_crown", "id": "1522518265421631538" } }));
 
     json!({
         "flags": ROUTER_COMPONENTS_V2_FLAG,
@@ -2290,11 +2336,7 @@ pub fn router_intro_dm_body_for_placement(placement: IntroDmPlacement) -> Value 
                 ]},
                 { "type": 14, "divider": false, "spacing": 2 },
                 { "type": 10, "content": step_two },
-                { "type": 1, "components": [
-                    { "type": 2, "style": 2, "label": "Name+Limit ändern", "custom_id": "tv_prefs_name_limit" },
-                    { "type": 2, "style": 2, "label": "Rang ändern", "custom_id": "tv_prefs_rank" },
-                    { "type": 2, "style": 3, "label": "Fertig", "custom_id": "router_dm_done", "emoji": { "name": "dl_crown", "id": "1522518265421631538" } }
-                ]},
+                { "type": 1, "components": preset_buttons },
                 { "type": 14, "divider": true, "spacing": 2 },
                 { "type": 10, "content": closing }
             ]
@@ -2338,9 +2380,9 @@ fn router_dm_stay_reply(mode: &str, lane_id: u64) -> BridgeReply {
 
 fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) -> BridgeReply {
     match outcome {
-        RouterSpawnOutcome::Created { lane_id } => {
-            router_dm_reply(format!("Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."))
-        }
+        RouterSpawnOutcome::Created { lane_id } => router_dm_reply(format!(
+            "Fertig, du bist in deiner Lane <#{lane_id}>. Viel Spaß."
+        )),
         RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
             router_dm_reply(format!("Du bist schon in deiner Lane <#{lane_id}>."))
         }
@@ -2370,7 +2412,10 @@ struct RouterPanelHandler {
 impl InteractionHandler for RouterPanelHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         if interaction.custom_id == "voice:guide:detail" {
-            return voice_guide_detail_reply_for(self.router.auto_move.lobby_fill_enabled);
+            return voice_guide_detail_reply_for(
+                self.router.auto_move.lobby_fill_enabled,
+                crate::tempvoice::RANK_GATE_ENABLED,
+            );
         }
         if interaction.custom_id == ROUTER_FEEDBACK_START_CUSTOM_ID {
             return handle_feedback_start_button(&self.router.pool, &interaction).await;
@@ -2614,22 +2659,31 @@ mod tests {
         let body = router_intro_dm_body(Some(4242));
         assert_eq!(body["flags"], json!(32768));
         let text = serde_json::to_string(&body).expect("json");
-        // Enthält die echten Voreinstellungen-Buttons + den Fertig-Button.
         assert!(text.contains("tv_prefs_mode_casual"));
         assert!(text.contains("tv_prefs_mode_ranked"));
         assert!(text.contains("tv_prefs_mode_street_brawl"));
         assert!(text.contains("tv_prefs_name_limit"));
-        assert!(text.contains("tv_prefs_rank"));
         assert!(
             text.contains("router_dm_done"),
             "Fertig bleibt der Abschluss"
         );
-        // Kernbotschaft: die Lane steht schon, der Standard fehlt noch.
         assert!(text.contains("Deine Lane steht"));
         assert!(text.contains("Was spielst du am liebsten"));
-        // Der Abschluss ist ein Satz mit Link aufs Panel, keine Feature-Liste.
         assert!(text.contains("Preset kannst du jederzeit in"));
         assert!(text.contains(&format!("<#{ROUTER_TEXT_CHANNEL_ID}>")));
+    }
+
+    #[test]
+    fn intro_dm_bietet_den_rang_nur_mit_rang_gate_an() {
+        for rank_gate_enabled in [false, true] {
+            let body =
+                router_intro_dm_body_with(IntroDmPlacement::Created(4242), rank_gate_enabled);
+            let text = serde_json::to_string(&body).expect("json");
+            assert_eq!(text.contains("tv_prefs_rank"), rank_gate_enabled);
+            assert_eq!(text.contains("Rang ändern"), rank_gate_enabled);
+            assert!(text.contains("tv_prefs_name_limit"));
+            assert!(text.contains("router_dm_done"));
+        }
     }
 
     #[test]
@@ -2756,73 +2810,76 @@ mod tests {
 
     #[test]
     fn router_panel_body_ist_components_v2_mit_router_und_tv_buttons() {
-        let body = router_panel_body();
-        assert_eq!(body.get("flags"), Some(&json!(ROUTER_COMPONENTS_V2_FLAG)));
-        assert!(body
-            .get("allowed_mentions")
-            .and_then(|value| value["parse"].as_array())
-            .expect("allowed mentions")
-            .is_empty());
-        assert!(body.get("embeds").is_none());
-        let container = &body
-            .get("components")
-            .and_then(serde_json::Value::as_array)
-            .expect("components")[0];
-        assert_eq!(container["type"], 17);
-        assert_eq!(container["accent_color"], ROUTER_ACCENT_GOLD);
-        let container_components = container["components"]
-            .as_array()
-            .expect("container components");
-        let media_urls: Vec<&str> = container_components
-            .iter()
-            .filter(|component| component["type"] == 12)
-            .filter_map(|component| component["items"][0]["media"]["url"].as_str())
-            .collect();
-        assert_eq!(
-            media_urls,
-            vec![
-                "attachment://divider-lane-erstellen.png",
-                "attachment://divider-lane-verwalten.png",
-            ]
-        );
-        let text_displays: Vec<&str> = container_components
-            .iter()
-            .filter(|component| component["type"] == 10)
-            .filter_map(|component| component["content"].as_str())
-            .collect();
-        assert_eq!(
-            text_displays,
-            vec![
-                ROUTER_PANEL_INTRO,
-                ROUTER_PANEL_MODE_HINT,
-                ROUTER_PANEL_MANAGE_INTRO,
-                ROUTER_PANEL_LANE_CAPTION,
-                ROUTER_PANEL_MOD_CAPTION,
-            ]
-        );
-        assert_eq!(
-            container_components
+        for rank_gate_enabled in [false, true] {
+            let body = router_panel_body(rank_gate_enabled);
+            assert_eq!(body.get("flags"), Some(&json!(ROUTER_COMPONENTS_V2_FLAG)));
+            assert!(body
+                .get("allowed_mentions")
+                .and_then(|value| value["parse"].as_array())
+                .expect("allowed mentions")
+                .is_empty());
+            assert!(body.get("embeds").is_none());
+            let container = &body
+                .get("components")
+                .and_then(serde_json::Value::as_array)
+                .expect("components")[0];
+            assert_eq!(container["type"], 17);
+            assert_eq!(container["accent_color"], ROUTER_ACCENT_GOLD);
+            let container_components = container["components"]
+                .as_array()
+                .expect("container components");
+            let media_urls: Vec<&str> = container_components
                 .iter()
-                .filter(|component| component["type"] == 14)
-                .count(),
-            1
-        );
-        assert_eq!(
-            body.get("attachments").expect("attachments"),
-            &json!([
-                {"id": 0, "filename": "divider-lane-erstellen.png"},
-                {"id": 1, "filename": "divider-lane-verwalten.png"},
-            ])
-        );
-        let custom_ids: Vec<&str> = container_components
-            .iter()
-            .flat_map(|row| row["components"].as_array().into_iter().flatten())
-            .filter_map(|component| component["custom_id"].as_str())
-            .collect();
-        assert!(!custom_ids.contains(&"tv_tag_filter"));
-        assert_eq!(
-            custom_ids,
-            vec![
+                .filter(|component| component["type"] == 12)
+                .filter_map(|component| component["items"][0]["media"]["url"].as_str())
+                .collect();
+            assert_eq!(
+                media_urls,
+                vec![
+                    "attachment://divider-lane-erstellen.png",
+                    "attachment://divider-lane-verwalten.png",
+                ]
+            );
+            let text_displays: Vec<&str> = container_components
+                .iter()
+                .filter(|component| component["type"] == 10)
+                .filter_map(|component| component["content"].as_str())
+                .collect();
+            assert_eq!(
+                text_displays,
+                vec![
+                    ROUTER_PANEL_INTRO,
+                    if rank_gate_enabled {
+                        ROUTER_PANEL_MODE_HINT_RANK_GATE
+                    } else {
+                        ROUTER_PANEL_MODE_HINT
+                    },
+                    ROUTER_PANEL_MANAGE_INTRO,
+                    ROUTER_PANEL_LANE_CAPTION,
+                    ROUTER_PANEL_MOD_CAPTION,
+                ]
+            );
+            assert_eq!(
+                container_components
+                    .iter()
+                    .filter(|component| component["type"] == 14)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                body.get("attachments").expect("attachments"),
+                &json!([
+                    {"id": 0, "filename": "divider-lane-erstellen.png"},
+                    {"id": 1, "filename": "divider-lane-verwalten.png"},
+                ])
+            );
+            let custom_ids: Vec<&str> = container_components
+                .iter()
+                .flat_map(|row| row["components"].as_array().into_iter().flatten())
+                .filter_map(|component| component["custom_id"].as_str())
+                .collect();
+            assert!(!custom_ids.contains(&"tv_tag_filter"));
+            let mut expected_ids = vec![
                 "router_spawn_casual",
                 "router_spawn_ranked",
                 "router_spawn_street_brawl",
@@ -2830,29 +2887,36 @@ mod tests {
                 "tv_rename_btn",
                 "tv_limit_btn",
                 "tv_mode_switch_btn",
-                "tv_rank_gate",
-                "tv_kick",
-                "tv_ban",
-                "tv_unban",
-            ]
-        );
-        let mode_styles: Vec<u64> = container_components
-            .iter()
-            .flat_map(|row| row["components"].as_array().into_iter().flatten())
-            .filter(|component| {
-                component["custom_id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("router_spawn_"))
-            })
-            .filter_map(|component| component["style"].as_u64())
-            .collect();
-        assert_eq!(mode_styles, vec![2, 2, 2]);
+            ];
+            if rank_gate_enabled {
+                expected_ids.push("tv_rank_gate");
+            }
+            expected_ids.extend(["tv_kick", "tv_ban", "tv_unban"]);
+            assert_eq!(custom_ids, expected_ids);
+            let mode_styles: Vec<u64> = container_components
+                .iter()
+                .flat_map(|row| row["components"].as_array().into_iter().flatten())
+                .filter(|component| {
+                    component["custom_id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("router_spawn_"))
+                })
+                .filter_map(|component| component["style"].as_u64())
+                .collect();
+            assert_eq!(mode_styles, vec![2, 2, 2]);
+        }
     }
 
     #[test]
     fn voice_guide_detail_reply_ist_v2_mit_banner() {
-        for lobby_fill_enabled in [false, true] {
-            let reply = voice_guide_detail_reply_for(lobby_fill_enabled);
+        for (lobby_fill_enabled, rank_gate_enabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled);
+            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+            for rank_promise in ["Rang-Gate", "Rang-Bereich", "Plätze und Rang"] {
+                assert_eq!(guide.contains(rank_promise), rank_gate_enabled, "{guide}");
+            }
             assert_eq!(reply.message_flags, Some(64 | ROUTER_COMPONENTS_V2_FLAG));
             assert_eq!(reply.attachments.len(), 1);
             assert_eq!(reply.attachments[0].filename, ROUTER_GUIDE_BANNER_FILENAME);
@@ -4940,8 +5004,8 @@ mod tests {
             .iter()
             .any(|l| l.channel_id == 9001 && l.owner_id == 43));
 
-        assert!(!voice_guide_detail_text_for(false).contains("offenen Lane"));
-        assert!(voice_guide_detail_text_for(true).contains("offenen Lane"));
+        assert!(!voice_guide_detail_text_for(false, false).contains("offenen Lane"));
+        assert!(voice_guide_detail_text_for(true, false).contains("offenen Lane"));
     }
 
     #[tokio::test]

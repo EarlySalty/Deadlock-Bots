@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::dm_gate::{DmError, DmIntent};
+use dl_discord::dm_gate::{DmError, DmFailureKind, DmIntent};
 use dl_discord::DiscordAdapter;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -513,20 +513,6 @@ fn logged(err: &serenity::Error, call: &str) -> DiscordError {
     discord_error(err)
 }
 
-fn dm_error(err: &serenity::Error) -> DiscordError {
-    use serenity::http::HttpError;
-    let error = logged(err, "send_dm");
-    match err {
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
-            if !matches!(response.status_code.as_u16(), 408 | 500..) =>
-        {
-            error
-        }
-        serenity::Error::Http(HttpError::Request(err)) if err.is_connect() => error,
-        _ => DiscordError::Unknown,
-    }
-}
-
 #[async_trait::async_trait]
 impl DiscordAccessPort for DiscordAccess {
     async fn member_roles(
@@ -593,7 +579,13 @@ impl DiscordAccessPort for DiscordAccess {
             .map_err(|err| match err {
                 DmError::OptedOut => DiscordError::DmOptedOut,
                 DmError::GateUnavailable(_) => DiscordError::Temporary,
-                DmError::Discord(err) => dm_error(&err),
+                DmError::Discord { ref source, .. } => match err.failure_kind() {
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, call = "send_dm", "dev_access_discord_dm_unclear");
+                        DiscordError::Uncertain
+                    }
+                    DmFailureKind::NotSent => logged(source, "send_dm"),
+                },
             })
     }
 

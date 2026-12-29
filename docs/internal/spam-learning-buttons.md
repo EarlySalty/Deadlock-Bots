@@ -64,7 +64,7 @@ Row-ID oder Muster stehen in der `custom_id`
 (`rust/crates/dl-changelog/src/lib.rs:239-272`). Der Rust-Twitch-Bridge-Handler
 nimmt den Button-Klick entgegen und sendet das Urteil an die Twitch-API. Im
 Speicher merkt er sich je Karte, welcher Klick läuft oder erledigt ist
-(`rust/crates/dl-bridges/src/twitch.rs:987-991`, `:1049-1084`).
+(`rust/crates/dl-bridges/src/twitch.rs:1036-1040`, `:1098-1133`).
 
 Die Python-Implementierung ist Legacy-Paritaet fuer alte Changelog-Pfade; live
 entscheidend ist der Rust-Bot.
