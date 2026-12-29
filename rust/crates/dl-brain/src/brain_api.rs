@@ -14,10 +14,9 @@ use brain_client::{
     BOT_TASK_VERSION,
 };
 use brain_contracts::bot_tasks::{
-    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, ReplySignal, SilentReason,
-    TaskFailure, BUILD_PUBLICATION_STATUS_QUESTION, MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS,
-    MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS, MAX_READABLE_CHANNELS,
-    MAX_TASK_TEXT_CHARS,
+    BotReply, ChatLine, ConversationTask, DialogRole, DialogTurn, SilentReason, TaskFailure,
+    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_DIALOG_CHARS, MAX_DIALOG_TURNS, MAX_LABEL_CHARS,
+    MAX_READABLE_CHANNELS, MAX_TASK_TEXT_CHARS,
 };
 use brain_contracts::image::QueryImage;
 use brain_contracts::invite::{
@@ -184,34 +183,6 @@ impl BrainApiAnswerer {
         tokio::time::timeout(self.timeout, answer)
             .await
             .unwrap_or_else(|_| Err(classified_backend_error("transport")))
-    }
-
-    async fn publish(
-        &self,
-        request: &DiscordConversationRequest,
-        deadline: tokio::time::Instant,
-    ) -> Result<ConversationReply, BrainError> {
-        let Ok(prepared) =
-            tokio::time::timeout_at(deadline, self.prepare_conversation(request)).await
-        else {
-            return Err(classified_backend_error("frist"));
-        };
-        let (_permit, task_request) = prepared?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(classified_backend_error("frist"));
-        }
-        let Ok(sent) = tokio::time::timeout_at(deadline, self.client.task(&task_request)).await
-        else {
-            tracing::warn!(klasse = "frist", "Build-Veröffentlichung ohne Antwort");
-            return Err(BrainError::OutcomeUnknown);
-        };
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => return publication_error(error),
-        };
-        tracing::info!(request_id = %response.request_id, "Discord-Brain-Aufgabe beantwortet");
-        project_conversation_bounded(response.result, conversation_units(&request.task))
-            .map_err(|_| BrainError::OutcomeUnknown)
     }
 
     async fn answer_ticket(
@@ -477,14 +448,12 @@ fn follows_up(task: &DiscordConversation) -> bool {
 fn conversation_text(task: &DiscordConversation) -> &str {
     match task {
         DiscordConversation::Concierge { question, .. }
-        | DiscordConversation::PublishBuild { question, .. }
         | DiscordConversation::Faq { question, .. } => question,
         DiscordConversation::PassiveHelp { message, .. }
         | DiscordConversation::VoiceHint { message } => message,
         DiscordConversation::InviteTurn { turn } => &turn.message,
         DiscordConversation::InviteHandled { check } => &check.request,
         DiscordConversation::InviteNotice { .. } => "",
-        DiscordConversation::BuildPublishStatus { .. } => BUILD_PUBLICATION_STATUS_QUESTION,
     }
 }
 
@@ -496,9 +465,7 @@ fn conversation_task(
     if !images.is_empty()
         && matches!(
             task,
-            DiscordConversation::PublishBuild { .. }
-                | DiscordConversation::BuildPublishStatus { .. }
-                | DiscordConversation::VoiceHint { .. }
+            DiscordConversation::VoiceHint { .. }
                 | DiscordConversation::InviteNotice { .. }
                 | DiscordConversation::InviteTurn { .. }
                 | DiscordConversation::InviteHandled { .. }
@@ -519,26 +486,6 @@ fn conversation_task(
             images,
             publish_origin: None,
             voice,
-        },
-        DiscordConversation::PublishBuild {
-            question, origin, ..
-        } => ConversationTask::DiscordConcierge {
-            question: question.clone(),
-            history: Vec::new(),
-            readable_channel_ids: BTreeSet::from([origin.channel_id]),
-            member_facts: Vec::new(),
-            images: Vec::new(),
-            publish_origin: Some(*origin),
-            voice: false,
-        },
-        DiscordConversation::BuildPublishStatus { origin } => ConversationTask::DiscordConcierge {
-            question: BUILD_PUBLICATION_STATUS_QUESTION.to_owned(),
-            history: Vec::new(),
-            readable_channel_ids: BTreeSet::from([origin.channel_id]),
-            member_facts: Vec::new(),
-            images: Vec::new(),
-            publish_origin: Some(*origin),
-            voice: false,
         },
         DiscordConversation::Faq {
             question,
@@ -631,23 +578,14 @@ fn project_conversation_bounded(
                 BotReply::Answered {
                     text,
                     actions,
-                    signals,
                     citations,
                     ..
                 },
             ..
-        } if !text.trim().is_empty() => {
-            let text = conversation_reply_text(&text, &citations, max_units);
-            match signals.as_slice() {
-                [ReplySignal::BuildPublication { update }] if actions.is_empty() => {
-                    Ok(ConversationReply::BuildPublication {
-                        text,
-                        update: *update,
-                    })
-                }
-                _ => Ok(ConversationReply::Answered { text, actions }),
-            }
-        }
+        } if !text.trim().is_empty() => Ok(ConversationReply::Answered {
+            text: conversation_reply_text(&text, &citations, max_units),
+            actions,
+        }),
         BotTaskResult::Conversation {
             reply:
                 BotReply::Delivered {
@@ -712,44 +650,24 @@ fn classified_backend_error(class: &'static str) -> BrainError {
     backend_error()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PublishFailure {
-    Refused,
-    NotSent,
-    OutcomeUnknown,
-}
-
-fn publish_failure(error: &ClientError) -> PublishFailure {
+fn outcome_unknown(error: &ClientError) -> bool {
     match error {
         ClientError::InvalidBaseUrl | ClientError::InvalidToken | ClientError::InvalidQuery(_) => {
-            PublishFailure::NotSent
+            false
         }
-        ClientError::Http(transport) if transport.is_connect() => PublishFailure::NotSent,
-        ClientError::HttpStatus { status, .. } => match status.as_u16() {
-            401 | 429 => PublishFailure::NotSent,
-            400 | 403 | 413 => PublishFailure::Refused,
-            _ => PublishFailure::OutcomeUnknown,
-        },
-        ClientError::Http(_)
-        | ClientError::Contract(_)
+        ClientError::Http(transport) => !transport.is_connect(),
+        ClientError::HttpStatus { status, .. } => {
+            !matches!(status.as_u16(), 400 | 401 | 403 | 413 | 429)
+        }
+        ClientError::Contract(_)
         | ClientError::InvalidResponse
         | ClientError::ResponseTooLarge
-        | ClientError::BodyRead(_) => PublishFailure::OutcomeUnknown,
-    }
-}
-
-fn publication_error(error: ClientError) -> Result<ConversationReply, BrainError> {
-    let failure = publish_failure(&error);
-    let backend = client_error(error);
-    match failure {
-        PublishFailure::Refused => Ok(ConversationReply::Rejected),
-        PublishFailure::NotSent => Err(backend),
-        PublishFailure::OutcomeUnknown => Err(BrainError::OutcomeUnknown),
+        | ClientError::BodyRead(_) => true,
     }
 }
 
 fn request_error(error: ClientError, identified: bool) -> BrainError {
-    let unknown = identified && publish_failure(&error) == PublishFailure::OutcomeUnknown;
+    let unknown = identified && outcome_unknown(&error);
     let backend = client_error(error);
     if unknown {
         BrainError::OutcomeUnknown
@@ -893,9 +811,6 @@ impl AiAnswerer for BrainApiAnswerer {
         &self,
         request: &DiscordConversationRequest,
     ) -> Result<ConversationReply, BrainError> {
-        if let DiscordConversation::PublishBuild { deadline, .. } = &request.task {
-            return self.publish(request, *deadline).await;
-        }
         self.within_timeout(async {
             let (_permit, task_request) = self.prepare_conversation(request).await?;
             let identified = task_request.discord_message.is_some();
@@ -1989,27 +1904,25 @@ mod tests {
     }
 
     #[test]
-    fn publish_status_codes_separate_refused_not_sent_and_unknown() {
-        for (status, expected) in [
-            (400, PublishFailure::Refused),
-            (403, PublishFailure::Refused),
-            (413, PublishFailure::Refused),
-            (401, PublishFailure::NotSent),
-            (429, PublishFailure::NotSent),
-            (404, PublishFailure::OutcomeUnknown),
-            (500, PublishFailure::OutcomeUnknown),
-            (503, PublishFailure::OutcomeUnknown),
+    fn nur_ein_unklarer_ausgang_erlaubt_die_wiederholung() {
+        for (status, unknown) in [
+            (400, false),
+            (401, false),
+            (403, false),
+            (413, false),
+            (429, false),
+            (404, true),
+            (500, true),
+            (503, true),
         ] {
             let error = ClientError::HttpStatus {
                 status: status.try_into().expect("Teststatus"),
                 body: "http_error".into(),
             };
-            assert_eq!(publish_failure(&error), expected, "{status}");
+            assert_eq!(outcome_unknown(&error), unknown, "{status}");
         }
-        assert_eq!(
-            publish_failure(&ClientError::InvalidResponse),
-            PublishFailure::OutcomeUnknown
-        );
+        assert!(outcome_unknown(&ClientError::InvalidResponse));
+        assert!(!outcome_unknown(&ClientError::InvalidToken));
     }
 
     #[test]
