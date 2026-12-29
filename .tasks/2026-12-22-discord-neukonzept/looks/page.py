@@ -43,3 +43,9 @@ N=[("code","4: Art déco, nur mit Code gezeichnet","Kein Bildmodell: Strahlen, T
 h='<!doctype html><html lang="de"><head><meta charset="utf-8"><style>'+CSS+'</style></head><body>'
 for k,t,n,c in N: h+=f'<h2>{t}</h2><p class="n">{n}</p><div class="dc">{leisten(k,c,"g" if k=="code" else "")}{coach(k,c)}</div>'
 (B/"neu.html").write_text(h+'</body></html>'); print(len(h))
+
+def lies(n): 
+    im=Image.open(B/"green"/f"geist-{n}.png").convert("RGBA"); im.thumbnail((900,900),Image.LANCZOS); o=io.BytesIO(); im.save(o,"WEBP",quality=84); return "data:image/webp;base64,"+base64.b64encode(o.getvalue()).decode()
+G=[("Willkommen","hero"),("Router","router-hero"),("Regelwerk","regelwerk-hero"),("Server unterstützen","support-hero"),("FAQ","faq-hero"),("Anleitung","divider-anleitung"),("Coaching","divider-coaching"),("Sprachkanal erstellen","divider-lane-erstellen"),("Sprachkanal verwalten","divider-lane-verwalten"),("Mitspieler finden","divider-mitspieler-finden"),("Account verknüpfen","rang-guide-hero"),("Account verknüpfen, Schritt 1","rang-guide-schritt-1"),("Account verknüpfen, Hilfe","rang-guide-hilfe")]
+h='<!doctype html><html lang="de"><head><meta charset="utf-8"><style>html{font-family:var(--font-sans)}.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}img{width:100%;display:block}</style></head><body><div class="g">'+"".join(f'<img alt="{t}" src="{lies(n)}">' for t,n in G)+'</div></body></html>'
+(B/"gruen.html").write_text(h); print(len(h))

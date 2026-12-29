@@ -48,8 +48,9 @@ def logo(size, col, alpha=1.):
     l = l.crop(a.getbbox()); l.thumbnail((size,size), Image.LANCZOS); return l
 def hero(k, small, big, name, h=380):
     p = P[k]; im = cover(B/k/("banner2.png" if k=="rot" else "banner-300.png" if k=="code" and h==300 else "banner.png"), 1100, h)
-    f = fit(p["font"], big, 450 if k=="rot" else 490, 104, 3); fs = fit(p["small"], small, 560, 36 if k!="plakat" else 46, 7)
-    m1,_ = mask_text(im.size,(62,h//2-34),small,fs,7); m2,_ = mask_text(im.size,(58,h//2+72),big,f,3)
+    f = fit(p["font"], big, 450 if k=="rot" else 490, 80 if k=="geist" else 104, 3); fs = fit(p["small"], small, 560, 36 if k!="plakat" else 46, 7)
+    cap = -f.getbbox("H",anchor="ls")[1]; ty = (h//2-34, h//2+72) if k!="geist" else (round(h/2-(cap+62)/2+26), round(h/2+(cap+62)/2))
+    m1,_ = mask_text(im.size,(62,ty[0]),small,fs,7); m2,_ = mask_text(im.size,(58,ty[1]),big,f,3)
     lay(im,m1,p); lay(im,m2,p)
     if k != "plakat":
         l = logo(168 if k=="rot" else 190, p["logo"]); cx, cy = (833, 165 if h==380 else 125) if k=="rot" else (820, h//2-20)

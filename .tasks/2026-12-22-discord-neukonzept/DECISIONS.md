@@ -58,3 +58,8 @@
 - Verbatim: „Lass das grüne nehmen speiche beide bzw alle Looks. Und lass noch mal weiter le generieren“. The green look `geist` is chosen and replaces the open A/B question; every look is kept in `looks/`; more looks get generated (`ubahn`, `laden`, `abend`: own choice of motifs).
 - On the red look: „wieder unser Logo hässlich eingearbeitet wieder der doppelte Kreis“ and „die roten fetten Bilder wir der Stift und die Krone sind halt zu fett wenn man die so klein lässt gehen die fit“. Rule for every look: no painted ring behind the logo, symbols only small inside buttons. The owner wants to see the red look again without the ring.
 - Nothing goes live before the owner has seen the finished green set.
+
+## 2026-12-29: looks, second round
+
+- Owner: green (`geist`) is the look; keep all looks; show red again without the ring. Red without ring (`rot/banner2.png`) and four more looks (`code`, `laden`, `abend`, `ubahn`) shown and saved under `looks/`.
+- All 13 banners rendered in green (`looks/green.py`, output `looks/geist/banner-satz/`), shown to the owner. Not live. Own choices: small line "SO GEHT'S" above "ANLEITUNG", "DEADLOCK" above "COACHING", "SPRACHKANAL" instead of "LANE".
