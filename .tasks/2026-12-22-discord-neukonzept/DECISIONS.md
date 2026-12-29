@@ -88,3 +88,9 @@
 - Causes found: portraits scaled above 280x380, near-black empty surfaces, one boxing ring for all heroes. Gemini named the same points independently (`website/runde5/KRITIK.md`).
 - New drafts, not live: hero page as a closed wall of 44 coloured strips with the official art of the chosen hero, patch notes as a subway line under the official Broadway station scene. Sources and screenshots in `website/runde5/`.
 - Own choices: filters dim the other heroes instead of removing them, months are station signs, patches are stops, official art from playdeadlock.com.
+
+## Website round 6 (2026-12-29)
+
+- Two Gemini reviews of my drafts plus one counter-draft of the hero page by Gemini. Verdict of the independent judge: my hero page is stronger (8/10), patch archive 6/10 before the last fixes.
+- Applied: banner follows the filter, filters wrap on phones, active page underlined, heading line height, darker non-matching heroes, one stop per patch, same-day order, narrower date column, six portraits per row, matching hero highlighted in the search, clear button. Yellow and the tile wallpaper are gone.
+- Sources and screenshots in `website/runde6/`. Drafts only, nothing live, owner has not decided.
