@@ -213,29 +213,66 @@ impl CoachingRequests {
         if let Err(err) = tx.commit().await {
             let classified = classify_write_error(err);
             if let DbWriteError::Unknown(detail) = classified {
-                match sqlx::query_scalar::<_, i32>(
-                    r#"
-                    SELECT r.cycle
-                      FROM coaching.sessions s
-                      JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id
-                     WHERE s.id = $1
-                    "#,
-                )
-                .bind(&session_id)
-                .fetch_optional(&self.pool)
-                .await
-                {
-                    Ok(Some(committed_cycle)) => return Ok(Some(committed_cycle)),
-                    Ok(None) => return Err(DbWriteError::Refused(detail)),
-                    Err(verify_err) => {
-                        tracing::warn!(%verify_err, request_id, "Claim-Prüfung nach Commit-Fehler fehlgeschlagen");
-                        return Err(DbWriteError::Unknown(detail));
-                    }
-                }
+                return self
+                    .verify_take_request_after_unknown(request_id, &session_id, detail)
+                    .await;
             }
             return Err(classified);
         }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_new_flow_claim_reply
+            .swap(false, Ordering::SeqCst)
+        {
+            return self
+                .verify_take_request_after_unknown(
+                    request_id,
+                    &session_id,
+                    "simulated lost take_request commit reply".to_string(),
+                )
+                .await;
+        }
         Ok(Some(cycle))
+    }
+
+    async fn verify_take_request_after_unknown(
+        &self,
+        request_id: i32,
+        session_id: &str,
+        detail: String,
+    ) -> Result<Option<i32>, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, Ordering::SeqCst)
+        {
+            tracing::warn!(
+                request_id,
+                "Claim-Prüfung nach Commit-Fehler fehlgeschlagen"
+            );
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, i32>(
+            r#"
+            SELECT r.cycle
+              FROM coaching.sessions s
+              JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id
+             WHERE s.id = $1
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(committed_cycle)) => Ok(Some(committed_cycle)),
+            Ok(None) => Err(DbWriteError::Refused(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, request_id, "Claim-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
+            }
+        }
     }
 
     async fn after_take(&self, request_id: i32, coach_id: u64, coach_name: String) -> Option<u64> {
@@ -287,6 +324,7 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Claim blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
                 if self.redraw_card_from_db(request_id).await {
                     return BridgeReply::ephemeral_text(
                         "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
@@ -555,6 +593,7 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
                 if self.redraw_card_from_db(request_id).await {
                     BridgeReply::ephemeral_text(
                         "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
@@ -687,19 +726,9 @@ impl CoachingRequests {
         }
         match self.reopen_legacy(request_id_i32, &session.id).await {
             Ok(Some(player_id)) => {
-                self.drop_legacy_session_role(request_id_i32, player_id)
+                let card_ok = self
+                    .run_legacy_release_followups(request_id, request_id_i32, player_id)
                     .await;
-                let card_ok = match self.refresh_open_request_message(request_id).await {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::warn!(%err, request_id, "Coaching-Karte nach Freigabe nicht aktualisiert");
-                        false
-                    }
-                };
-                self.mirror_to_website(MirrorOpts {
-                    request_id,
-                    ..MirrorOpts::default()
-                });
                 if card_ok {
                     BridgeReply::ephemeral_text(
                         "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.",
@@ -719,6 +748,7 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
                 if self.redraw_card_from_db(request_id).await {
                     BridgeReply::ephemeral_text(
                         "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
@@ -730,6 +760,49 @@ impl CoachingRequests {
                 }
             }
         }
+    }
+
+    pub(super) async fn run_legacy_release_followups(
+        &self,
+        request_id: i64,
+        request_id_i32: i32,
+        player_id: u64,
+    ) -> bool {
+        self.drop_legacy_session_role(request_id_i32, player_id)
+            .await;
+        let card_ok = match self.refresh_open_request_message(request_id).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Coaching-Karte nach Freigabe nicht aktualisiert");
+                false
+            }
+        };
+        self.mirror_to_website(MirrorOpts {
+            request_id,
+            ..MirrorOpts::default()
+        });
+        card_ok
+    }
+
+    pub(super) async fn latest_session_was_legacy_release(
+        &self,
+        request_id: i32,
+    ) -> Result<bool, String> {
+        let released = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT status = 'aborted' AND end_reason = $2
+              FROM coaching.sessions
+             WHERE bot_request_id = $1
+             ORDER BY completed_at DESC NULLS LAST, created_at DESC
+             LIMIT 1
+            "#,
+        )
+        .bind(request_id)
+        .bind(RELEASED_END_REASON)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(released.unwrap_or(false))
     }
 
     async fn reopen_legacy(
@@ -792,33 +865,67 @@ impl CoachingRequests {
         if let Err(err) = tx.commit().await {
             let classified = classify_write_error(err);
             if let DbWriteError::Unknown(detail) = classified {
-                match sqlx::query_scalar::<_, Option<String>>(
-                    "SELECT status FROM coaching.sessions WHERE id = $1",
-                )
-                .bind(session_id)
-                .fetch_optional(&self.pool)
-                .await
-                {
-                    Ok(Some(Some(status))) if status == "aborted" => {
-                        return pg_i64_to_u64(player_id, "discord_user_id")
-                            .map(Some)
-                            .map_err(|err| DbWriteError::Unknown(err.to_string()));
-                    }
-                    Ok(Some(_)) | Ok(None) => return Err(DbWriteError::Refused(detail)),
-                    Err(verify_err) => {
-                        tracing::warn!(%verify_err, %session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
-                        return Err(DbWriteError::Unknown(detail));
-                    }
-                }
+                return self
+                    .verify_reopen_legacy_after_unknown(session_id, player_id, detail)
+                    .await;
             }
             return Err(classified);
+        }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_reopen_legacy_reply
+            .swap(false, Ordering::SeqCst)
+        {
+            return self
+                .verify_reopen_legacy_after_unknown(
+                    session_id,
+                    player_id,
+                    "simulated lost reopen_legacy commit reply".to_string(),
+                )
+                .await;
         }
         pg_i64_to_u64(player_id, "discord_user_id")
             .map(Some)
             .map_err(|err| DbWriteError::Refused(err.to_string()))
     }
 
-    async fn drop_legacy_session_role(&self, request_id: i32, player_id: u64) {
+    async fn verify_reopen_legacy_after_unknown(
+        &self,
+        session_id: &str,
+        player_id: i64,
+        detail: String,
+    ) -> Result<Option<u64>, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, Ordering::SeqCst)
+        {
+            tracing::warn!(%session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, Option<String>>(
+            "SELECT status FROM coaching.sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(Some(status))) if status == "aborted" => {
+                pg_i64_to_u64(player_id, "discord_user_id")
+                    .map(Some)
+                    .map_err(|err| DbWriteError::Unknown(err.to_string()))
+            }
+            Ok(Some(_)) | Ok(None) => Err(DbWriteError::Refused(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, %session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
+            }
+        }
+    }
+
+    pub(super) async fn drop_legacy_session_role(&self, request_id: i32, player_id: u64) {
         let Ok(player_key) = u64_to_i64(player_id, "discord_user_id") else {
             return;
         };

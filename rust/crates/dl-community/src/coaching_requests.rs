@@ -97,15 +97,6 @@ const MAX_SLOT_LINES: usize = 8;
 const MAX_SLOT_CHARS: usize = 700;
 const MAX_SLOT_NOTE_CHARS: usize = 80;
 
-type LoadedRequest = (
-    RequestData,
-    String,
-    Option<u64>,
-    Option<i64>,
-    Option<u64>,
-    Option<i64>,
-);
-
 async fn new_flow_request_settled(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     website_request_id: &str,
@@ -1139,12 +1130,55 @@ enum SessionCompletionState {
     NotActive,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyFollowupMarker {
+    ClaimPlayerDm,
+    ClaimChannelNotice,
+    CancelPlayerDm,
+    CancelChannelNotice,
+}
+
+impl LegacyFollowupMarker {
+    fn column(self) -> &'static str {
+        match self {
+            Self::ClaimPlayerDm => "claim_player_dm_at",
+            Self::ClaimChannelNotice => "claim_channel_notice_at",
+            Self::CancelPlayerDm => "cancel_player_dm_at",
+            Self::CancelChannelNotice => "cancel_channel_notice_at",
+        }
+    }
+}
+
+enum LegacyClaimCommit {
+    Claimed {
+        session_id: String,
+        assigned_at: chrono::DateTime<chrono::Utc>,
+    },
+    NotClaimed,
+}
+
+enum LegacyCancelCommit {
+    Cancelled,
+    AlreadyCancelled,
+    NotActive,
+}
+
+struct LegacyClaimSession {
+    id: String,
+    coach_id: Option<u64>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct TestFaults {
     drop_next_claim_completion_reply: std::sync::atomic::AtomicBool,
     drop_next_open_to_all_reply: std::sync::atomic::AtomicBool,
     drop_next_toggle_unavailable_reply: std::sync::atomic::AtomicBool,
+    drop_next_legacy_claim_reply: std::sync::atomic::AtomicBool,
+    drop_next_legacy_cancel_reply: std::sync::atomic::AtomicBool,
+    drop_next_reopen_legacy_reply: std::sync::atomic::AtomicBool,
+    drop_next_new_flow_claim_reply: std::sync::atomic::AtomicBool,
     fail_next_unknown_verify_read: std::sync::atomic::AtomicBool,
 }
 
@@ -1431,6 +1465,57 @@ impl CoachingRequests {
             }
             client.sync_coaching(&payload).await;
         });
+    }
+
+    pub(super) async fn mirror_request_from_db(&self, request_id: i64) {
+        if self.website.is_none() {
+            return;
+        }
+        let status = match self.load_request(request_id).await {
+            Ok(Some((_, status, _, _, _, _))) => status,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Website-Mirror nach unklarem Stand nicht lesbar");
+                return;
+            }
+        };
+        let opts = match status.as_str() {
+            "matched" => {
+                let active = match i64_to_i32(request_id, "request_id") {
+                    Ok(id) => match self.active_session(id).await {
+                        Ok(session) => session,
+                        Err(err) => {
+                            tracing::warn!(%err, request_id, "Aktive Session für Website-Mirror nicht lesbar");
+                            None
+                        }
+                    },
+                    Err(_) => None,
+                };
+                let coach_discord_id = active.as_ref().and_then(|s| s.coach_id);
+                let coach_username = match coach_discord_id {
+                    Some(cid) => Some(self.port.member_display_name(self.guild_id, cid).await),
+                    None => None,
+                };
+                MirrorOpts {
+                    request_id,
+                    coach_discord_id,
+                    coach_username,
+                    session_status: Some("active".to_string()),
+                    bot_session_id: active.map(|s| s.id),
+                    ..MirrorOpts::default()
+                }
+            }
+            "completed" | "cancelled" => MirrorOpts {
+                request_id,
+                session_status: Some(status),
+                ..MirrorOpts::default()
+            },
+            _ => MirrorOpts {
+                request_id,
+                ..MirrorOpts::default()
+            },
+        };
+        self.mirror_to_website(opts);
     }
 
     async fn load_request(&self, request_id: i64) -> Result<Option<LoadedRequest>, String> {
@@ -2166,8 +2251,7 @@ impl CoachingRequests {
     }
 
     pub(super) async fn redraw_card_from_db(&self, request_id: i64) -> bool {
-        let Ok(Some((request, status, _, _, message_id, _))) = self.load_request(request_id).await
-        else {
+        let Ok(Some((_, status, _, _, _, _))) = self.load_request(request_id).await else {
             return false;
         };
         match status.as_str() {
@@ -2194,23 +2278,42 @@ impl CoachingRequests {
                 };
                 if new_flow {
                     let _message_guard = self.lock_request_message(request_id).await;
+                    let Ok(Some((_, current_status, _, _, _, _))) =
+                        self.load_request(request_id).await
+                    else {
+                        return false;
+                    };
+                    if current_status != "matched" {
+                        return false;
+                    }
                     return self.delete_card_locked(request_id).await.is_ok();
                 }
                 let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
                     return false;
                 };
-                let (Some(message_id), Ok(Some(session))) =
-                    (message_id, self.active_session(request_id_i32).await)
+                let _message_guard = self.lock_request_message(request_id).await;
+                let Ok(Some((current_request, current_status, _, _, Some(current_message_id), _))) =
+                    self.load_request(request_id).await
                 else {
+                    return false;
+                };
+                if current_status != "matched" {
+                    return false;
+                }
+                let Ok(Some(session)) = self.active_session(request_id_i32).await else {
                     return false;
                 };
                 let Some(coach_id) = session.coach_id else {
                     return false;
                 };
-                let _message_guard = self.lock_request_message(request_id).await;
-                self.write_legacy_running_card(&request, &session.id, coach_id, message_id)
-                    .await
-                    .is_ok()
+                self.write_legacy_running_card(
+                    &current_request,
+                    &session.id,
+                    coach_id,
+                    current_message_id,
+                )
+                .await
+                .is_ok()
             }
             "completed" => self
                 .update_request_message_terminal(
@@ -3190,6 +3293,17 @@ impl CoachingRequests {
         assigned_at: chrono::DateTime<chrono::Utc>,
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), String> {
+        let _reward_guard = self.lock_session_reward(session_id).await;
+        let already_assigned = sqlx::query_scalar::<_, bool>(
+            "SELECT role_assigned_at IS NOT NULL FROM coaching.sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        if already_assigned == Some(true) {
+            return Ok(());
+        }
         if let Err(err) = self
             .add_role_if_missing(
                 guild_id,
@@ -3203,7 +3317,7 @@ impl CoachingRequests {
             return Err(err);
         }
         if let Err(err) = sqlx::query(
-            "UPDATE coaching.sessions SET role_assigned_at = $1, role_expires_at = $2 WHERE id = $3",
+            "UPDATE coaching.sessions SET role_assigned_at = COALESCE(role_assigned_at, $1), role_expires_at = COALESCE(role_expires_at, $2) WHERE id = $3",
         )
         .bind(assigned_at)
         .bind(expires_at)
@@ -3214,6 +3328,592 @@ impl CoachingRequests {
             tracing::warn!(%err, session_id, "Rollen-Zeitpunkt der Session nicht gespeichert");
         }
         Ok(())
+    }
+
+    async fn claim_legacy_followup(
+        &self,
+        session_id: &str,
+        marker: LegacyFollowupMarker,
+    ) -> Result<bool, String> {
+        let col = marker.column();
+        let rows = sqlx::query(&format!(
+            "UPDATE coaching.sessions SET {col} = $1 WHERE id = $2 AND {col} IS NULL"
+        ))
+        .bind(self.now())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?
+        .rows_affected();
+        Ok(rows > 0)
+    }
+
+    async fn release_legacy_followup(&self, session_id: &str, marker: LegacyFollowupMarker) {
+        let col = marker.column();
+        if let Err(err) = sqlx::query(&format!(
+            "UPDATE coaching.sessions SET {col} = NULL WHERE id = $1"
+        ))
+        .bind(session_id)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(
+                %err,
+                session_id,
+                marker = col,
+                "Follow-up-Marker konnte nach Fehler nicht freigegeben werden"
+            );
+        }
+    }
+
+    async fn active_legacy_claim_session(
+        &self,
+        request_id: i32,
+    ) -> Result<Option<LegacyClaimSession>, String> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id, s.created_at
+              FROM coaching.sessions s
+              LEFT JOIN coaching.coaches c ON c.id = s.coach_id
+             WHERE s.bot_request_id = $1 AND s.status = 'active'
+             ORDER BY s.created_at DESC
+             LIMIT 1
+            "#
+        ))
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| err.to_string())?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let coach_id = match row
+            .try_get::<Option<i64>, _>("coach_discord_id")
+            .map_err(|err| err.to_string())?
+        {
+            Some(value) => {
+                Some(pg_i64_to_u64(value, "coach_discord_id").map_err(|err| err.to_string())?)
+            }
+            None => None,
+        };
+        Ok(Some(LegacyClaimSession {
+            id: row.try_get("id").map_err(|err| err.to_string())?,
+            coach_id,
+            created_at: row.try_get("created_at").map_err(|err| err.to_string())?,
+        }))
+    }
+
+    async fn commit_legacy_claim(
+        &self,
+        request: &RequestData,
+        request_id_i32: i32,
+        uid: i64,
+        channel_id: i64,
+        coach_id: u64,
+        is_owner: bool,
+    ) -> Result<LegacyClaimCommit, DbWriteError> {
+        let session_id = new_session_id();
+        let assigned_at = self.now();
+        let coach_id_str = coach_id.to_string();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'matched',
+                   updated_at = $1
+             WHERE bot_request_id = $2
+               AND status = 'analyzed'
+               AND (
+                 $3
+                 OR assigned_coach_id IS NULL
+                 OR assigned_coach_id = $4
+                 OR reserved_until IS NULL
+                 OR reserved_until <= $1
+               )
+            "#,
+        )
+        .bind(assigned_at)
+        .bind(request_id_i32)
+        .bind(is_owner)
+        .bind(&coach_id_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?
+        .rows_affected();
+        if updated == 0 {
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+            return Ok(LegacyClaimCommit::NotClaimed);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
+            "#,
+        )
+        .bind(&session_id)
+        .bind(request_id_i32)
+        .bind(&coach_id_str)
+        .bind(uid)
+        .bind(request.username.clone())
+        .bind(channel_id)
+        .bind(assigned_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        if let Err(err) = tx.commit().await {
+            let classified = classify_write_error(err);
+            if let DbWriteError::Unknown(detail) = classified {
+                return self
+                    .verify_legacy_claim_after_unknown(request.id, &session_id, assigned_at, detail)
+                    .await;
+            }
+            return Err(classified);
+        }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_legacy_claim_reply
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return self
+                .verify_legacy_claim_after_unknown(
+                    request.id,
+                    &session_id,
+                    assigned_at,
+                    "simulated lost legacy claim commit reply".to_string(),
+                )
+                .await;
+        }
+        Ok(LegacyClaimCommit::Claimed {
+            session_id,
+            assigned_at,
+        })
+    }
+
+    async fn verify_legacy_claim_after_unknown(
+        &self,
+        request_id: i64,
+        session_id: &str,
+        assigned_at: chrono::DateTime<chrono::Utc>,
+        detail: String,
+    ) -> Result<LegacyClaimCommit, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tracing::warn!(
+                request_id,
+                "Claim-Prüfung nach Commit-Fehler fehlgeschlagen"
+            );
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, i32>("SELECT 1 FROM coaching.sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await
+        {
+            Ok(Some(_)) => Ok(LegacyClaimCommit::Claimed {
+                session_id: session_id.to_string(),
+                assigned_at,
+            }),
+            Ok(None) => Err(DbWriteError::Refused(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, request_id, "Claim-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_legacy_claim_followups(
+        &self,
+        request: &RequestData,
+        session_id: &str,
+        coach_id: u64,
+        coach_name: &str,
+        guild_id: u64,
+        channel_id: u64,
+        message_id: Option<u64>,
+        assigned_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> BridgeReply {
+        let mut failed_notes: Vec<&'static str> = Vec::new();
+        if self
+            .grant_legacy_session_role(
+                guild_id,
+                request.user_id,
+                session_id,
+                assigned_at,
+                expires_at,
+            )
+            .await
+            .is_err()
+        {
+            failed_notes.push("Coaching-Rolle konnte nicht vergeben werden");
+        }
+        let dm_note = match self
+            .claim_legacy_followup(session_id, LegacyFollowupMarker::ClaimPlayerDm)
+            .await
+        {
+            Ok(true) => match self.request_delivery_allowed(request.id).await {
+                Ok(true) => {
+                    if self
+                        .port
+                        .send_dm(
+                            request.user_id,
+                            &format!(
+                                "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
+                            ),
+                        )
+                        .await
+                    {
+                        ""
+                    } else {
+                        self.release_legacy_followup(
+                            session_id,
+                            LegacyFollowupMarker::ClaimPlayerDm,
+                        )
+                        .await;
+                        " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
+                    }
+                }
+                Ok(false) => {
+                    " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
+                }
+                Err(err) => {
+                    self.release_legacy_followup(session_id, LegacyFollowupMarker::ClaimPlayerDm)
+                        .await;
+                    tracing::warn!(%err, request_id = request.id, "DM-Freigabe nach Claim nicht prüfbar");
+                    " (DM-Freigabe konnte nicht geprüft werden, bitte im Channel anpingen.)"
+                }
+            },
+            Ok(false) => "",
+            Err(err) => {
+                tracing::warn!(%err, session_id, "DM-Marker nach Claim nicht speicherbar");
+                " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
+            }
+        };
+        match self
+            .claim_legacy_followup(session_id, LegacyFollowupMarker::ClaimChannelNotice)
+            .await
+        {
+            Ok(true) => {
+                if let Err(err) = self
+                    .port
+                    .send_channel_text(
+                        channel_id,
+                        &format!(
+                            "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
+                            request.user_id
+                        ),
+                    )
+                    .await
+                {
+                    self.release_legacy_followup(
+                        session_id,
+                        LegacyFollowupMarker::ClaimChannelNotice,
+                    )
+                    .await;
+                    tracing::warn!(%err, request_id = request.id, "Channel-Hinweis nach Claim fehlgeschlagen");
+                    failed_notes.push("Hinweis im Channel kam nicht an");
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, session_id, "Channel-Marker nach Claim nicht speicherbar");
+                failed_notes.push("Hinweis im Channel kam nicht an");
+            }
+        }
+        if let Some(message_id) = message_id {
+            let _message_guard = self.lock_request_message(request.id).await;
+            if let Err(err) = self
+                .write_legacy_running_card(request, session_id, coach_id, message_id)
+                .await
+            {
+                tracing::warn!(%err, request_id = request.id, "Coaching-Karte nach Claim nicht aktualisiert");
+                failed_notes.push("Coaching-Karte konnte nicht aktualisiert werden");
+            }
+        }
+        self.mirror_to_website(MirrorOpts {
+            request_id: request.id,
+            coach_discord_id: Some(coach_id),
+            coach_username: Some(coach_name.to_string()),
+            session_status: Some("active".to_string()),
+            ..MirrorOpts::default()
+        });
+        let extra = if failed_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" Hinweis: {}.", failed_notes.join(", "))
+        };
+        BridgeReply::ephemeral_text(format!(
+            "✅ Session mit {} gestartet!{dm_note}{extra}",
+            request.username
+        ))
+    }
+
+    async fn commit_legacy_cancel(
+        &self,
+        session_id: &str,
+        request_id_i32: i32,
+    ) -> Result<LegacyCancelCommit, DbWriteError> {
+        let now_dt = self.now();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        let cancelled = sqlx::query(
+            r#"
+            UPDATE coaching.sessions
+               SET status = 'cancelled',
+                   end_reason = 'no_show',
+                   completed_at = $1
+             WHERE id = $2
+               AND status = 'active'
+            "#,
+        )
+        .bind(now_dt)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?
+        .rows_affected();
+        if cancelled == 0 {
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+            let status = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT status FROM coaching.sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?
+            .flatten();
+            return Ok(if status.as_deref() == Some("cancelled") {
+                LegacyCancelCommit::AlreadyCancelled
+            } else {
+                LegacyCancelCommit::NotActive
+            });
+        }
+        sqlx::query!(
+            r#"
+                    UPDATE coaching.requests
+                       SET status = 'cancelled',
+                           updated_at = $1
+                     WHERE bot_request_id = $2
+                    "#,
+            now_dt,
+            request_id_i32,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        if let Err(err) = tx.commit().await {
+            let classified = classify_write_error(err);
+            if let DbWriteError::Unknown(detail) = classified {
+                return self
+                    .verify_legacy_cancel_after_unknown(session_id, detail)
+                    .await;
+            }
+            return Err(classified);
+        }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_legacy_cancel_reply
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return self
+                .verify_legacy_cancel_after_unknown(
+                    session_id,
+                    "simulated lost legacy cancel commit reply".to_string(),
+                )
+                .await;
+        }
+        Ok(LegacyCancelCommit::Cancelled)
+    }
+
+    async fn verify_legacy_cancel_after_unknown(
+        &self,
+        session_id: &str,
+        detail: String,
+    ) -> Result<LegacyCancelCommit, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tracing::warn!(%session_id, "Abbruch-Prüfung nach Commit-Fehler fehlgeschlagen");
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, Option<String>>(
+            "SELECT status FROM coaching.sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(Some(status))) if status == "cancelled" => Ok(LegacyCancelCommit::Cancelled),
+            Ok(Some(_)) => Err(DbWriteError::Refused(detail)),
+            Ok(None) => Err(DbWriteError::Unknown(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, %session_id, "Abbruch-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_legacy_cancel_followups(
+        &self,
+        session_id: &str,
+        request_id: i64,
+        request_id_i32: i32,
+        author_id: u64,
+        actor_id: u64,
+        guild_id: u64,
+        channel_id: u64,
+        committed_now: bool,
+    ) -> BridgeReply {
+        let mut failed_notes: Vec<&'static str> = Vec::new();
+        let mut did_catchup = committed_now;
+        if !self
+            .remove_role_logged(
+                guild_id,
+                author_id,
+                COACHING_ACTIVE_ROLE_ID,
+                "Coaching abgebrochen",
+            )
+            .await
+        {
+            failed_notes.push("Coaching-Rolle konnte nicht entfernt werden");
+        }
+        let coach_name = self.port.member_display_name(guild_id, actor_id).await;
+        match self
+            .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelPlayerDm)
+            .await
+        {
+            Ok(true) => {
+                did_catchup = true;
+                match self.session_delivery_allowed(session_id).await {
+                    Ok(true) => {
+                        if !self
+                            .port
+                            .send_dm(
+                                author_id,
+                                "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                                 Du kannst jederzeit eine neue Anfrage stellen.",
+                            )
+                            .await
+                        {
+                            self.release_legacy_followup(
+                                session_id,
+                                LegacyFollowupMarker::CancelPlayerDm,
+                            )
+                            .await;
+                            failed_notes.push("DM an den Spieler kam nicht an");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.release_legacy_followup(
+                            session_id,
+                            LegacyFollowupMarker::CancelPlayerDm,
+                        )
+                        .await;
+                        tracing::warn!(%err, %session_id, "DM-Freigabe bei Abbruch nicht prüfbar");
+                        failed_notes.push("DM an den Spieler konnte nicht geprüft werden");
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, %session_id, "DM-Marker bei Abbruch nicht speicherbar");
+                failed_notes.push("DM an den Spieler kam nicht an");
+            }
+        }
+        match self
+            .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelChannelNotice)
+            .await
+        {
+            Ok(true) => {
+                did_catchup = true;
+                if let Err(err) = self
+                    .port
+                    .send_channel_text(
+                        channel_id,
+                        &format!(
+                            "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."
+                        ),
+                    )
+                    .await
+                {
+                    self.release_legacy_followup(
+                        session_id,
+                        LegacyFollowupMarker::CancelChannelNotice,
+                    )
+                    .await;
+                    tracing::warn!(%err, %session_id, "Channel-Hinweis bei Abbruch fehlgeschlagen");
+                    failed_notes.push("Hinweis im Channel kam nicht an");
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, %session_id, "Channel-Marker bei Abbruch nicht speicherbar");
+                failed_notes.push("Hinweis im Channel kam nicht an");
+            }
+        }
+        if let Err(err) = self
+            .update_request_message_terminal(
+                request_id,
+                "🚫 Coaching abgebrochen",
+                "🚫 abgebrochen",
+                COACHING_ACCENT_CANCELLED,
+            )
+            .await
+        {
+            tracing::warn!(%err, request_id, "Coaching-Karte bei Abbruch nicht aktualisiert");
+            failed_notes.push("Coaching-Karte konnte nicht aktualisiert werden");
+        }
+        self.mirror_to_website(MirrorOpts {
+            request_id,
+            coach_discord_id: Some(actor_id),
+            coach_username: Some(coach_name),
+            session_status: Some("cancelled".to_string()),
+            ..MirrorOpts::default()
+        });
+        match self.uses_new_flow(request_id).await {
+            Ok(true) => self.clean_up_terminal(request_id, author_id).await,
+            Ok(false) => self.close_request_thread(request_id_i32).await,
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Thread-Aufräumen bei Abbruch nicht prüfbar");
+                failed_notes.push("Thread konnte nicht aufgeräumt werden");
+            }
+        }
+        if !failed_notes.is_empty() {
+            return BridgeReply::ephemeral_text(format!(
+                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.",
+                failed_notes.join(", ")
+            ));
+        }
+        if did_catchup {
+            return BridgeReply::ephemeral_text("✅ Coaching erfolgreich abgebrochen.");
+        }
+        BridgeReply::ephemeral_text(crate::coaching_rework::texts::session_not_active())
     }
 
     async fn remove_role_logged(
@@ -3486,14 +4186,16 @@ impl InteractionHandler for CoachingHandler {
                         request_id,
                         "Coaching-Opt-out blieb ohne Bestätigung"
                     );
-                    c.remember_unclear_notime(request_id, interaction.user_id, intended)
-                        .await;
                     let card_ok = c.redraw_card_from_db(request_id).await;
                     if card_ok {
+                        c.clear_unclear_notime(request_id, interaction.user_id)
+                            .await;
                         return BridgeReply::ephemeral_text(
                             "⚠️ Ich konnte nicht sicher prüfen, ob deine Auswahl gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
                         );
                     }
+                    c.remember_unclear_notime(request_id, interaction.user_id, intended)
+                        .await;
                     return BridgeReply::ephemeral_text(
                         "⚠️ Ich konnte nicht sicher prüfen, ob deine Auswahl gespeichert wurde, und die Coaching-Karte konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
                     );
@@ -3616,15 +4318,58 @@ impl InteractionHandler for CoachingHandler {
                         );
                 }
             };
+            let request_id_i32 = match i64_to_i32(request_id, "request_id") {
+                Ok(value) => value,
+                Err(_) => {
+                    return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
+                }
+            };
+            let guild_id = c.interaction_guild(&interaction);
+            let expires_at = role_expires.unwrap_or(now_ts + ROLE_EXPIRY_HOURS * 3600);
+            let expires_at_dt = match utc_from_unix(expires_at) {
+                Ok(value) => value,
+                Err(_) => return BridgeReply::ephemeral_text("❌ Ablaufzeit ungültig."),
+            };
             if status == "matched" {
-                return BridgeReply::ephemeral_text(
-                    "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
-                );
+                match c.active_legacy_claim_session(request_id_i32).await {
+                    Ok(Some(session)) if session.coach_id == Some(interaction.user_id) => {
+                        let coach_name = c
+                            .port
+                            .member_display_name(guild_id, interaction.user_id)
+                            .await;
+                        let assigned_at = session.created_at.unwrap_or_else(|| c.now());
+                        return c
+                            .run_legacy_claim_followups(
+                                &request,
+                                &session.id,
+                                interaction.user_id,
+                                &coach_name,
+                                guild_id,
+                                interaction.channel_id,
+                                message_id,
+                                assigned_at,
+                                expires_at_dt,
+                            )
+                            .await;
+                    }
+                    Ok(_) => {
+                        return BridgeReply::ephemeral_text(
+                            "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar");
+                        return BridgeReply::ephemeral_text(
+                            "❌ Session konnte nicht geladen werden. Bitte gleich nochmal versuchen.",
+                        );
+                    }
+                }
+            }
+            if status != "analyzed" {
+                return BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen.");
             }
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
-                || c.port
-                    .member_is_admin(interaction.guild_id, interaction.user_id)
-                    .await;
+                || c.port.member_is_admin(guild_id, interaction.user_id).await;
             if let (Some(coach), Some(until)) = (assigned, reserved_until) {
                 if now_ts < until && coach != interaction.user_id && !is_owner {
                     return BridgeReply::ephemeral_text(format!(
@@ -3632,18 +4377,10 @@ impl InteractionHandler for CoachingHandler {
                     ));
                 }
             }
-            let session_id = new_session_id();
-            let expires_at = role_expires.unwrap_or(now_ts + ROLE_EXPIRY_HOURS * 3600);
             let coach_name = c
                 .port
-                .member_display_name(interaction.guild_id, interaction.user_id)
+                .member_display_name(guild_id, interaction.user_id)
                 .await;
-            let request_id_i32 = match i64_to_i32(request_id, "request_id") {
-                Ok(value) => value,
-                Err(_) => {
-                    return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
-                }
-            };
             let uid = match u64_to_i64(request.user_id, "request.user_id") {
                 Ok(value) => value,
                 Err(_) => return BridgeReply::ephemeral_text("❌ Die Nutzer-ID ist ungültig."),
@@ -3652,93 +4389,66 @@ impl InteractionHandler for CoachingHandler {
                 Ok(value) => value,
                 Err(_) => return BridgeReply::ephemeral_text("❌ Channel-ID ungültig."),
             };
-            let assigned_at = chrono::Utc::now();
-            let expires_at_dt = match utc_from_unix(expires_at) {
-                Ok(value) => value,
-                Err(_) => return BridgeReply::ephemeral_text("❌ Ablaufzeit ungültig."),
-            };
-            let coach_id = interaction.user_id.to_string();
-            let is_owner_claim = is_owner;
-            let claim_result: Result<bool, DbWriteError> = async {
-                let mut tx = c
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                let updated = sqlx::query(
-                    r#"
-                    UPDATE coaching.requests
-                       SET status = 'matched',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                       AND status = 'analyzed'
-                       AND (
-                         $3
-                         OR assigned_coach_id IS NULL
-                         OR assigned_coach_id = $4
-                         OR reserved_until IS NULL
-                         OR reserved_until <= $1
-                       )
-                    "#,
+            match c
+                .commit_legacy_claim(
+                    &request,
+                    request_id_i32,
+                    uid,
+                    channel_id,
+                    interaction.user_id,
+                    is_owner,
                 )
-                .bind(assigned_at)
-                .bind(request_id_i32)
-                .bind(is_owner_claim)
-                .bind(&coach_id)
-                .execute(&mut *tx)
                 .await
-                .map_err(|err| DbWriteError::Refused(err.to_string()))?
-                .rows_affected();
-                if updated == 0 {
-                    tx.rollback()
-                        .await
-                        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                    return Ok(false);
-                }
-                sqlx::query(
-                    r#"
-                    INSERT INTO coaching.sessions(
-                        id, bot_request_id, coach_id, discord_user_id, discord_username,
-                        discord_channel_id, status, created_at
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, 'active', $7)
-                    "#,
-                )
-                .bind(&session_id)
-                .bind(request_id_i32)
-                .bind(&coach_id)
-                .bind(uid)
-                .bind(request.username.clone())
-                .bind(channel_id)
-                .bind(assigned_at)
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                if let Err(err) = tx.commit().await {
-                    let classified = classify_write_error(err);
-                    if let DbWriteError::Unknown(detail) = classified {
-                        match sqlx::query_scalar::<_, i32>(
-                            "SELECT 1 FROM coaching.sessions WHERE id = $1",
+            {
+                Ok(LegacyClaimCommit::Claimed {
+                    session_id,
+                    assigned_at,
+                }) => {
+                    return c
+                        .run_legacy_claim_followups(
+                            &request,
+                            &session_id,
+                            interaction.user_id,
+                            &coach_name,
+                            guild_id,
+                            interaction.channel_id,
+                            message_id,
+                            assigned_at,
+                            expires_at_dt,
                         )
-                        .bind(&session_id)
-                        .fetch_optional(&c.pool)
-                        .await
-                        {
-                            Ok(Some(_)) => return Ok(true),
-                            Ok(None) => return Err(DbWriteError::Refused(detail)),
-                            Err(verify_err) => {
-                                tracing::warn!(%verify_err, request_id, "Claim-Prüfung nach Commit-Fehler fehlgeschlagen");
-                                return Err(DbWriteError::Unknown(detail));
-                            }
+                        .await;
+                }
+                Ok(LegacyClaimCommit::NotClaimed) => {
+                    match c.active_legacy_claim_session(request_id_i32).await {
+                        Ok(Some(session)) if session.coach_id == Some(interaction.user_id) => {
+                            let assigned_at = session.created_at.unwrap_or_else(|| c.now());
+                            return c
+                                .run_legacy_claim_followups(
+                                    &request,
+                                    &session.id,
+                                    interaction.user_id,
+                                    &coach_name,
+                                    guild_id,
+                                    interaction.channel_id,
+                                    message_id,
+                                    assigned_at,
+                                    expires_at_dt,
+                                )
+                                .await;
+                        }
+                        Ok(_) => {
+                            return BridgeReply::ephemeral_text(
+                                "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar");
+                            return BridgeReply::ephemeral_text(
+                                "❌ Session konnte nicht geladen werden. Bitte gleich nochmal versuchen.",
+                            );
                         }
                     }
-                    return Err(classified);
                 }
-                Ok(true)
-            }
-            .await;
-            let claimed = match claim_result {
-                Ok(claimed) => claimed,
                 Err(DbWriteError::Refused(err)) => {
                     tracing::warn!(%err, request_id, "Coaching-Claim konnte nicht gespeichert werden");
                     return BridgeReply::ephemeral_text(
@@ -3747,103 +4457,11 @@ impl InteractionHandler for CoachingHandler {
                 }
                 Err(DbWriteError::Unknown(err)) => {
                     tracing::warn!(%err, request_id, "Coaching-Claim blieb ohne Bestätigung");
-                    if c.redraw_card_from_db(request_id).await {
-                        return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
-                        );
-                    }
                     return BridgeReply::ephemeral_text(
-                        "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde, und die Coaching-Karte konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                        "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
                     );
                 }
-            };
-            if !claimed {
-                return BridgeReply::ephemeral_text(
-                    "❌ Diese Anfrage wurde bereits von einem Coach geclaimt.",
-                );
             }
-            let mut failed_notes: Vec<&'static str> = Vec::new();
-            if c.grant_legacy_session_role(
-                interaction.guild_id,
-                request.user_id,
-                &session_id,
-                assigned_at,
-                expires_at_dt,
-            )
-            .await
-            .is_err()
-            {
-                failed_notes.push("Coaching-Rolle konnte nicht vergeben werden");
-            }
-            let dm_note = match c.request_delivery_allowed(request_id).await {
-                Ok(true) => {
-                    if c.port
-                        .send_dm(
-                            request.user_id,
-                            &format!(
-                                "🎉 Ein Coach hat sich für deine Anfrage gemeldet!\n\n**Coach:** {coach_name}\n\nSchau in den Coaching-Channel um euch abzustimmen und das Coaching innerhalb der nächsten **7 Tage** durchzuführen."
-                            ),
-                        )
-                        .await
-                    {
-                        ""
-                    } else {
-                        " (Die DM an den Spieler kam nicht an, bitte im Channel anpingen.)"
-                    }
-                }
-                Ok(false) => {
-                    " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
-                }
-                Err(err) => {
-                    tracing::warn!(%err, request_id, "DM-Freigabe nach Claim nicht prüfbar");
-                    " (DM-Freigabe konnte nicht geprüft werden, bitte im Channel anpingen.)"
-                }
-            };
-            if let Err(err) = c
-                .port
-                .send_channel_text(
-                    interaction.channel_id,
-                    &format!(
-                        "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
-                        request.user_id
-                    ),
-                )
-                .await
-            {
-                tracing::warn!(%err, request_id, "Channel-Hinweis nach Claim fehlgeschlagen");
-                failed_notes.push("Hinweis im Channel kam nicht an");
-            }
-            if let Some(message_id) = message_id {
-                let _message_guard = c.lock_request_message(request_id).await;
-                if let Err(err) = c
-                    .write_legacy_running_card(
-                        &request,
-                        &session_id,
-                        interaction.user_id,
-                        message_id,
-                    )
-                    .await
-                {
-                    tracing::warn!(%err, request_id, "Coaching-Karte nach Claim nicht aktualisiert");
-                    failed_notes.push("Coaching-Karte konnte nicht aktualisiert werden");
-                }
-            }
-            c.mirror_to_website(MirrorOpts {
-                request_id,
-                coach_discord_id: Some(interaction.user_id),
-                coach_username: Some(coach_name.clone()),
-                session_status: Some("active".to_string()),
-                ..MirrorOpts::default()
-            });
-            let extra = if failed_notes.is_empty() {
-                String::new()
-            } else {
-                format!(" Hinweis: {}.", failed_notes.join(", "))
-            };
-            return BridgeReply::ephemeral_text(format!(
-                "✅ Session mit {} gestartet!{dm_note}{extra}",
-                request.username
-            ));
         }
 
         if let Some(rest) = interaction.custom_id.strip_prefix("coaching_complete_") {
@@ -3859,11 +4477,13 @@ impl InteractionHandler for CoachingHandler {
             let row = match sqlx::query(&format!(
                 r#"
                 SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                       s.discord_user_id, s.voice_started_at
+                       s.discord_user_id, s.voice_started_at, COALESCE(s.status, '') AS status
                   FROM coaching.sessions s
                   LEFT JOIN coaching.coaches c ON c.id = s.coach_id
-                 WHERE s.bot_request_id = $1 AND s.status = 'active'
-                 ORDER BY s.created_at DESC
+                 WHERE s.bot_request_id = $1 AND s.status IN ('active', 'completed')
+                 ORDER BY CASE WHEN s.status = 'active' THEN 0 ELSE 1 END,
+                          s.completed_at DESC NULLS LAST,
+                          s.created_at DESC
                  LIMIT 1
                 "#
             ))
@@ -3895,6 +4515,7 @@ impl InteractionHandler for CoachingHandler {
                             {
                                 tracing::warn!(%err, request_id, "Abgeschlossene Coaching-Karte nicht aktualisiert");
                             }
+                            c.mirror_request_from_db(request_id).await;
                         });
                         return BridgeReply::ephemeral_text(
                             "ℹ️ Dieses Coaching wurde bereits abgeschlossen.",
@@ -3913,8 +4534,10 @@ impl InteractionHandler for CoachingHandler {
                     }
                 }
             };
-            let decoded: Result<SurveySession, String> = (|| {
+            let decoded: Result<(SurveySession, String), String> = (|| {
                 let id: String = row.try_get("id").map_err(|err| err.to_string())?;
+                let session_status: String =
+                    row.try_get("status").map_err(|err| err.to_string())?;
                 let coach_id = match row
                     .try_get::<Option<i64>, _>("coach_discord_id")
                     .map_err(|err| err.to_string())?
@@ -3934,18 +4557,21 @@ impl InteractionHandler for CoachingHandler {
                     .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_started_at")
                     .map_err(|err| err.to_string())?
                     .map(unix_from_utc);
-                Ok(SurveySession {
-                    id,
-                    coach_id,
-                    user_id,
-                    voice_started_at,
-                    voice_last_seen_at: None,
-                    request_id,
-                    completion_allowed: true,
-                })
+                Ok((
+                    SurveySession {
+                        id,
+                        coach_id,
+                        user_id,
+                        voice_started_at,
+                        voice_last_seen_at: None,
+                        request_id,
+                        completion_allowed: true,
+                    },
+                    session_status,
+                ))
             })();
-            let session = match decoded {
-                Ok(session) => session,
+            let (session, session_status) = match decoded {
+                Ok(decoded) => decoded,
                 Err(err) => {
                     tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar");
                     return BridgeReply::ephemeral_text(
@@ -3953,10 +4579,9 @@ impl InteractionHandler for CoachingHandler {
                     );
                 }
             };
+            let guild_id = c.interaction_guild(&interaction);
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
-                || c.port
-                    .member_is_admin(interaction.guild_id, interaction.user_id)
-                    .await;
+                || c.port.member_is_admin(guild_id, interaction.user_id).await;
             let Some(coach_id) = session.coach_id else {
                 if is_owner {
                     return BridgeReply::ephemeral_text(
@@ -3970,6 +4595,15 @@ impl InteractionHandler for CoachingHandler {
             if coach_id != interaction.user_id && !is_owner {
                 return BridgeReply::ephemeral_text(
                     "❌ Nur der zugewiesene Coach kann dieses Coaching abschließen.",
+                );
+            }
+            if session_status == "completed" {
+                let c = c.clone();
+                tokio::spawn(async move {
+                    c.finish_session_completion(session, coach_id).await;
+                });
+                return BridgeReply::ephemeral_text(
+                    "ℹ️ Dieses Coaching wurde bereits abgeschlossen.",
                 );
             }
             match c.claim_session_completion(&session.id).await {
@@ -3991,17 +4625,7 @@ impl InteractionHandler for CoachingHandler {
                         Ok(Some(Some(status))) if status == "completed" => {
                             let c = c.clone();
                             tokio::spawn(async move {
-                                if let Err(err) = c
-                                    .update_request_message_terminal(
-                                        request_id,
-                                        "✅ Coaching abgeschlossen",
-                                        "✅ abgeschlossen",
-                                        COACHING_ACCENT_DONE,
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(%err, request_id, "Abgeschlossene Coaching-Karte nicht aktualisiert");
-                                }
+                                c.finish_session_completion(session, coach_id).await;
                             });
                             return BridgeReply::ephemeral_text(
                                 "ℹ️ Dieses Coaching wurde bereits abgeschlossen.",
@@ -4074,7 +4698,7 @@ impl InteractionHandler for CoachingHandler {
             else {
                 return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
             };
-            let (_, status, assigned, _, _, _) = match c.load_request(request_id).await {
+            let (request, status, assigned, _, _, _) = match c.load_request(request_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => {
                     return BridgeReply::ephemeral_text("❌ Diese Anfrage wurde nicht gefunden.")
@@ -4113,6 +4737,30 @@ impl InteractionHandler for CoachingHandler {
                 return BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen.");
             }
             let Some(assigned) = assigned else {
+                if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
+                    match c.uses_new_flow(request_id).await {
+                        Ok(false) => {
+                            match c.latest_session_was_legacy_release(request_id_i32).await {
+                                Ok(true) => {
+                                    c.drop_legacy_session_role(request_id_i32, request.user_id)
+                                        .await;
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(%err, request_id, "Letzte Coaching-Session nach Freigabe nicht lesbar");
+                                }
+                            }
+                        }
+                        Ok(true) => {}
+                        Err(err) => {
+                            tracing::warn!(%err, request_id, "Coaching-Ablauf nach Freigabe nicht lesbar");
+                        }
+                    }
+                }
+                c.mirror_to_website(MirrorOpts {
+                    request_id,
+                    ..MirrorOpts::default()
+                });
                 if c.redraw_card_from_db(request_id).await {
                     return BridgeReply::ephemeral_text(
                         "ℹ️ Dieses Coaching ist bereits für alle offen.",
@@ -4122,10 +4770,9 @@ impl InteractionHandler for CoachingHandler {
                     "ℹ️ Dieses Coaching ist bereits für alle offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
                 );
             };
+            let guild_id = c.interaction_guild(&interaction);
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
-                || c.port
-                    .member_is_admin(interaction.guild_id, interaction.user_id)
-                    .await;
+                || c.port.member_is_admin(guild_id, interaction.user_id).await;
             if assigned != interaction.user_id && !is_owner {
                 return BridgeReply::ephemeral_text(
                     "❌ Nur der reservierte Coach oder ein Admin kann freigeben.",
@@ -4155,6 +4802,7 @@ impl InteractionHandler for CoachingHandler {
                 }
                 Err(DbWriteError::Unknown(err)) => {
                     tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
+                    c.mirror_request_from_db(request_id).await;
                     if c.redraw_card_from_db(request_id).await {
                         return BridgeReply::ephemeral_text(
                             "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
@@ -4175,7 +4823,7 @@ impl InteractionHandler for CoachingHandler {
             let row = match sqlx::query(&format!(
                 r#"
                 SELECT {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                       s.bot_request_id, s.discord_user_id
+                       s.bot_request_id, s.discord_user_id, COALESCE(s.status, '') AS status
                   FROM coaching.sessions s
                   LEFT JOIN coaching.coaches c ON c.id = s.coach_id
                  WHERE s.id = $1
@@ -4194,7 +4842,7 @@ impl InteractionHandler for CoachingHandler {
                     );
                 }
             };
-            let decoded: Result<(Option<u64>, i64, u64), String> = (|| {
+            let decoded: Result<(Option<u64>, i64, u64, String), String> = (|| {
                 let coach_id = match row
                     .try_get::<Option<i64>, _>("coach_discord_id")
                     .map_err(|err| err.to_string())?
@@ -4214,9 +4862,11 @@ impl InteractionHandler for CoachingHandler {
                     .ok_or_else(|| "discord_user_id fehlt".to_string())?;
                 let author_id =
                     pg_i64_to_u64(author_raw, "discord_user_id").map_err(|err| err.to_string())?;
-                Ok((coach_id, i64::from(request_id), author_id))
+                let session_status: String =
+                    row.try_get("status").map_err(|err| err.to_string())?;
+                Ok((coach_id, i64::from(request_id), author_id, session_status))
             })();
-            let (coach_id, request_id, author_id) = match decoded {
+            let (coach_id, request_id, author_id, session_status) = match decoded {
                 Ok(tuple) => tuple,
                 Err(err) => {
                     tracing::warn!(%err, %session_id, "Coaching-Session-Daten für Abbruch ungültig");
@@ -4225,10 +4875,9 @@ impl InteractionHandler for CoachingHandler {
                     );
                 }
             };
+            let guild_id = c.interaction_guild(&interaction);
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
-                || c.port
-                    .member_is_admin(interaction.guild_id, interaction.user_id)
-                    .await;
+                || c.port.member_is_admin(guild_id, interaction.user_id).await;
             if coach_id != Some(interaction.user_id) && !is_owner {
                 return BridgeReply::ephemeral_text(
                     "❌ Nur der zugewiesene Coach oder ein Admin kann abbrechen.",
@@ -4240,74 +4889,59 @@ impl InteractionHandler for CoachingHandler {
                     return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
                 }
             };
-            let now_dt = c.now();
-            let cancel_result: Result<bool, DbWriteError> = async {
-                let mut tx = c
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                let cancelled = sqlx::query(
-                    r#"
-                    UPDATE coaching.sessions
-                       SET status = 'cancelled',
-                           end_reason = 'no_show',
-                           completed_at = $1
-                     WHERE id = $2
-                       AND status = 'active'
-                    "#,
-                )
-                .bind(now_dt)
-                .bind(&session_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| DbWriteError::Refused(err.to_string()))?
-                .rows_affected();
-                if cancelled == 0 {
-                    tx.rollback()
-                        .await
-                        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                    return Ok(false);
-                }
-                sqlx::query!(
-                    r#"
-                    UPDATE coaching.requests
-                       SET status = 'cancelled',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                    "#,
-                    now_dt,
-                    request_id_i32,
-                )
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-                if let Err(err) = tx.commit().await {
-                    let classified = classify_write_error(err);
-                    if let DbWriteError::Unknown(detail) = classified {
-                        match sqlx::query_scalar::<_, Option<String>>(
-                            "SELECT status FROM coaching.sessions WHERE id = $1",
-                        )
-                        .bind(&session_id)
-                        .fetch_optional(&c.pool)
-                        .await
-                        {
-                            Ok(Some(Some(status))) if status == "cancelled" => return Ok(true),
-                            Ok(Some(_)) => return Err(DbWriteError::Refused(detail)),
-                            Ok(None) => return Err(DbWriteError::Unknown(detail)),
-                            Err(verify_err) => {
-                                tracing::warn!(%verify_err, %session_id, "Abbruch-Prüfung nach Commit-Fehler fehlgeschlagen");
-                                return Err(DbWriteError::Unknown(detail));
-                            }
-                        }
-                    }
-                    return Err(classified);
-                }
-                Ok(true)
+            if session_status == "cancelled" {
+                return c
+                    .run_legacy_cancel_followups(
+                        &session_id,
+                        request_id,
+                        request_id_i32,
+                        author_id,
+                        interaction.user_id,
+                        guild_id,
+                        interaction.channel_id,
+                        false,
+                    )
+                    .await;
             }
-            .await;
-            let cancelled = match cancel_result {
-                Ok(value) => value,
+            if session_status != "active" {
+                return BridgeReply::ephemeral_text(
+                    crate::coaching_rework::texts::session_not_active(),
+                );
+            }
+            match c.commit_legacy_cancel(&session_id, request_id_i32).await {
+                Ok(LegacyCancelCommit::Cancelled) => {
+                    return c
+                        .run_legacy_cancel_followups(
+                            &session_id,
+                            request_id,
+                            request_id_i32,
+                            author_id,
+                            interaction.user_id,
+                            guild_id,
+                            interaction.channel_id,
+                            true,
+                        )
+                        .await;
+                }
+                Ok(LegacyCancelCommit::AlreadyCancelled) => {
+                    return c
+                        .run_legacy_cancel_followups(
+                            &session_id,
+                            request_id,
+                            request_id_i32,
+                            author_id,
+                            interaction.user_id,
+                            guild_id,
+                            interaction.channel_id,
+                            false,
+                        )
+                        .await;
+                }
+                Ok(LegacyCancelCommit::NotActive) => {
+                    return BridgeReply::ephemeral_text(
+                        crate::coaching_rework::texts::session_not_active(),
+                    );
+                }
                 Err(DbWriteError::Refused(err)) => {
                     tracing::warn!(%err, %session_id, "Coaching-Abbruch konnte nicht gespeichert werden");
                     return BridgeReply::ephemeral_text(
@@ -4316,104 +4950,11 @@ impl InteractionHandler for CoachingHandler {
                 }
                 Err(DbWriteError::Unknown(err)) => {
                     tracing::warn!(%err, %session_id, "Coaching-Abbruch blieb ohne Bestätigung");
-                    if c.redraw_card_from_db(request_id).await {
-                        return BridgeReply::ephemeral_text(
-                            "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
-                        );
-                    }
                     return BridgeReply::ephemeral_text(
-                        "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde, und die Coaching-Karte konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                        "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
                     );
                 }
-            };
-            if !cancelled {
-                return BridgeReply::ephemeral_text(
-                    crate::coaching_rework::texts::session_not_active(),
-                );
             }
-            let mut failed_notes: Vec<&'static str> = Vec::new();
-            if !c
-                .remove_role_logged(
-                    interaction.guild_id,
-                    author_id,
-                    COACHING_ACTIVE_ROLE_ID,
-                    "Coaching abgebrochen",
-                )
-                .await
-            {
-                failed_notes.push("Coaching-Rolle konnte nicht entfernt werden");
-            }
-            let coach_name = c
-                .port
-                .member_display_name(interaction.guild_id, interaction.user_id)
-                .await;
-            match c.session_delivery_allowed(&session_id).await {
-                Ok(true) => {
-                    if !c
-                        .port
-                        .send_dm(
-                            author_id,
-                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                             Du kannst jederzeit eine neue Anfrage stellen.",
-                        )
-                        .await
-                    {
-                        failed_notes.push("DM an den Spieler kam nicht an");
-                    }
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    tracing::warn!(%err, %session_id, "DM-Freigabe bei Abbruch nicht prüfbar");
-                    failed_notes.push("DM an den Spieler konnte nicht geprüft werden");
-                }
-            }
-            if let Err(err) = c
-                .port
-                .send_channel_text(
-                    interaction.channel_id,
-                    &format!(
-                        "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."
-                    ),
-                )
-                .await
-            {
-                tracing::warn!(%err, %session_id, "Channel-Hinweis bei Abbruch fehlgeschlagen");
-                failed_notes.push("Hinweis im Channel kam nicht an");
-            }
-            if let Err(err) = c
-                .update_request_message_terminal(
-                    request_id,
-                    "🚫 Coaching abgebrochen",
-                    "🚫 abgebrochen",
-                    COACHING_ACCENT_CANCELLED,
-                )
-                .await
-            {
-                tracing::warn!(%err, request_id, "Coaching-Karte bei Abbruch nicht aktualisiert");
-                failed_notes.push("Coaching-Karte konnte nicht aktualisiert werden");
-            }
-            c.mirror_to_website(MirrorOpts {
-                request_id,
-                coach_discord_id: Some(interaction.user_id),
-                coach_username: Some(coach_name),
-                session_status: Some("cancelled".to_string()),
-                ..MirrorOpts::default()
-            });
-            match c.uses_new_flow(request_id).await {
-                Ok(true) => c.clean_up_terminal(request_id, author_id).await,
-                Ok(false) => c.close_request_thread(request_id_i32).await,
-                Err(err) => {
-                    tracing::warn!(%err, request_id, "Thread-Aufräumen bei Abbruch nicht prüfbar");
-                    failed_notes.push("Thread konnte nicht aufgeräumt werden");
-                }
-            }
-            if failed_notes.is_empty() {
-                return BridgeReply::ephemeral_text("✅ Coaching erfolgreich abgebrochen.");
-            }
-            return BridgeReply::ephemeral_text(format!(
-                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.",
-                failed_notes.join(", ")
-            ));
         }
 
         BridgeReply::ephemeral_text("Unbekannte Aktion.")
@@ -8968,6 +9509,745 @@ mod pg_tests {
             Some("Du stehst nicht mehr als keine Zeit auf der Anfrage.")
         );
         assert_eq!(opt_out_count(&db, request_id).await, 0);
+    }
+
+    async fn wait_website_payload(website: &MockWebsiteSync, expected_len: usize) -> Value {
+        for _ in 0..40 {
+            let found = {
+                let guard = website.payloads.lock().expect("website payloads lock");
+                guard.get(expected_len - 1).cloned()
+            };
+            if let Some(payload) = found {
+                return payload;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("expected at least {expected_len} website mirror payloads");
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_unknown_commit_second_click_completes_followups_and_rejects_other_coach()
+    {
+        let db = test_pool().await.expect("test pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let website = Arc::new(MockWebsiteSync::default());
+        let coaching = CoachingRequests::new(
+            db.pool().clone(),
+            port.clone(),
+            None,
+            1,
+            Some(website.clone()),
+        );
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-claim-retry", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'analyzed',
+                   message_id = 8820,
+                   channel_id = $1
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed analyzed request");
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+
+        coaching
+            .test_faults
+            .drop_next_legacy_claim_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            first.content.as_deref(),
+            Some(
+                "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand."
+            )
+        );
+        assert!(port.added_roles.lock().expect("roles lock").is_empty());
+        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
+        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
+        assert!(port.request_edits.lock().expect("edits lock").is_empty());
+        assert!(website.payloads.lock().expect("payloads lock").is_empty());
+
+        let other = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 201,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            other.content.as_deref(),
+            Some("❌ Diese Anfrage wurde bereits von einem Coach geclaimt.")
+        );
+        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
+        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
+        assert!(port.request_edits.lock().expect("edits lock").is_empty());
+
+        let retry = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            retry.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet!")
+        );
+        assert_eq!(port.added_roles.lock().expect("roles lock").len(), 1);
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+        let edits = port.request_edits.lock().expect("edits lock").clone();
+        assert_eq!(edits.len(), 1);
+        assert!(container_text(&edits[0].body).contains("geclaimt von <@200>"));
+        let mirror = wait_website_payload(&website, 1).await;
+        assert_eq!(mirror["status"], "matched");
+        assert_eq!(mirror["session_status"], "active");
+        assert_eq!(mirror["coach_discord_id"], 200);
+
+        let third = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            third.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet!")
+        );
+        assert_eq!(port.added_roles.lock().expect("roles lock").len(), 1);
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_claim_parallel_second_clicks_send_one_dm_and_one_notice() {
+        let (db, port, coaching) = test_coaching().await;
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-claim-par", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'analyzed',
+                   message_id = 8821,
+                   channel_id = $1
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed analyzed request");
+        let handler_a = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let handler_b = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+
+        coaching
+            .test_faults
+            .drop_next_legacy_claim_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = handler_a
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{request_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            first
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("⚠️ Ich konnte nicht sicher prüfen"),
+            "{first:?}"
+        );
+
+        port.display_name_barrier
+            .lock()
+            .expect("barrier lock")
+            .replace(Arc::new(tokio::sync::Barrier::new(2)));
+        let click = || BridgeInteraction {
+            custom_id: format!("coach_claim_{request_id}"),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            role_ids: vec![COACH_ROLE_ID],
+            ..BridgeInteraction::default()
+        };
+        let (r1, r2) = tokio::join!(handler_a.handle(click()), handler_b.handle(click()));
+        assert_eq!(
+            r1.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet!")
+        );
+        assert_eq!(
+            r2.content.as_deref(),
+            Some("✅ Session mit Player100 gestartet!")
+        );
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+        assert_eq!(port.added_roles.lock().expect("roles lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_cancel_unknown_commit_second_click_completes_followups_and_blocks_stranger() {
+        let db = test_pool().await.expect("test pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let website = Arc::new(MockWebsiteSync::default());
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((100, vec![COACHING_ACTIVE_ROLE_ID]));
+        let coaching = CoachingRequests::new(
+            db.pool().clone(),
+            port.clone(),
+            None,
+            1,
+            Some(website.clone()),
+        );
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-retry", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'matched',
+                   message_id = 8822,
+                   channel_id = $1
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed matched request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ('sess-cancel-unknown', $1, '200', 100, 'Player100', 500, 'active', now())
+            "#,
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed active session");
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+
+        coaching
+            .test_faults
+            .drop_next_legacy_cancel_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-unknown_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            first.content.as_deref(),
+            Some(
+                "⚠️ Ich konnte nicht sicher prüfen, ob der Abbruch gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand."
+            )
+        );
+        assert!(port.removed_roles.lock().expect("roles lock").is_empty());
+        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
+        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
+        assert!(port.request_edits.lock().expect("edits lock").is_empty());
+        assert!(website.payloads.lock().expect("payloads lock").is_empty());
+
+        let stranger = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-unknown_100".to_string(),
+                user_id: 201,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            stranger.content.as_deref(),
+            Some("❌ Nur der zugewiesene Coach oder ein Admin kann abbrechen.")
+        );
+        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
+        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
+        assert!(port.request_edits.lock().expect("edits lock").is_empty());
+
+        let retry = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-unknown_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            retry.content.as_deref(),
+            Some("✅ Coaching erfolgreich abgebrochen.")
+        );
+        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+        let edits = port.request_edits.lock().expect("edits lock").clone();
+        assert_eq!(edits.len(), 1);
+        assert!(container_text(&edits[0].body).contains("## 🚫 Coaching abgebrochen"));
+        assert!(container_buttons(&edits[0].body).is_empty());
+        let mirror = wait_website_payload(&website, 1).await;
+        assert_eq!(mirror["status"], "cancelled");
+        assert_eq!(mirror["session_status"], "cancelled");
+
+        let third = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-unknown_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            third.content.as_deref(),
+            Some("Diese Session läuft nicht mehr.")
+        );
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_cancel_parallel_second_clicks_send_one_dm_and_one_notice() {
+        let (db, port, coaching) = test_coaching().await;
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((100, vec![COACHING_ACTIVE_ROLE_ID]));
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-par", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            r#"
+            UPDATE coaching.requests
+               SET status = 'matched',
+                   message_id = 8823,
+                   channel_id = $1
+             WHERE bot_request_id = $2
+            "#,
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed matched request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ('sess-cancel-par', $1, '200', 100, 'Player100', 500, 'active', now())
+            "#,
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed active session");
+        let handler_a = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let handler_b = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+
+        coaching
+            .test_faults
+            .drop_next_legacy_cancel_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = handler_a
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-par_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            first
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("⚠️ Ich konnte nicht sicher prüfen"),
+            "{first:?}"
+        );
+
+        port.display_name_barrier
+            .lock()
+            .expect("barrier lock")
+            .replace(Arc::new(tokio::sync::Barrier::new(2)));
+        let click = || BridgeInteraction {
+            custom_id: "coach_cancel_sess-cancel-par_100".to_string(),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            ..BridgeInteraction::default()
+        };
+        let (_r1, _r2) = tokio::join!(handler_a.handle(click()), handler_b.handle(click()));
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+        assert!(!port.request_edits.lock().expect("edits lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_release_complete_and_backfilled_cancel_retries_stay_consistent() {
+        let db = test_pool().await.expect("test pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let website = Arc::new(MockWebsiteSync::default());
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((100, vec![COACHING_ACTIVE_ROLE_ID]));
+        port.role_ids
+            .lock()
+            .expect("role_ids lock")
+            .push((101, vec![COACHING_ACTIVE_ROLE_ID]));
+        let coaching = CoachingRequests::new(
+            db.pool().clone(),
+            port.clone(),
+            None,
+            1,
+            Some(website.clone()),
+        );
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+
+        let rel = coaching
+            .upsert_request_created_notification(&notification("legacy-rel-retry", 100))
+            .await
+            .expect("upsert rel");
+        let rel_id = i32::try_from(rel.local_request_id).expect("rel id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'matched', message_id = 8824, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(rel_id)
+        .execute(db.pool())
+        .await
+        .expect("seed rel request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ('sess-rel-unknown', $1, '200', 100, 'Player100', 500, 'active', now())
+            "#,
+        )
+        .bind(rel_id)
+        .execute(db.pool())
+        .await
+        .expect("seed rel session");
+        port.edit_request_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .drop_next_reopen_legacy_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let rel_first = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_release_{rel_id}_100"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            rel_first
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(
+                    "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde"
+                ),
+            "{rel_first:?}"
+        );
+        let rel_mirror_1 = wait_website_payload(&website, 1).await;
+        assert_eq!(rel_mirror_1["status"], "analyzed");
+        assert!(port.removed_roles.lock().expect("roles lock").is_empty());
+
+        port.edit_request_fails
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let rel_second = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_release_{rel_id}_100"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            rel_second.content.as_deref(),
+            Some("ℹ️ Dieses Coaching ist bereits für alle offen.")
+        );
+        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        let rel_mirror_2 = wait_website_payload(&website, 2).await;
+        assert_eq!(rel_mirror_2["status"], "analyzed");
+        assert_eq!(port.request_edits.lock().expect("edits lock").len(), 1);
+
+        let comp = coaching
+            .upsert_request_created_notification(&notification("legacy-comp-retry", 101))
+            .await
+            .expect("upsert comp");
+        let comp_id = i32::try_from(comp.local_request_id).expect("comp id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'matched', message_id = 8825, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(comp_id)
+        .execute(db.pool())
+        .await
+        .expect("seed comp request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ('sess-comp-unknown', $1, '200', 101, 'Player101', 500, 'active', now())
+            "#,
+        )
+        .bind(comp_id)
+        .execute(db.pool())
+        .await
+        .expect("seed comp session");
+        coaching
+            .test_faults
+            .drop_next_claim_completion_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let comp_first = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coaching_complete_{comp_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            comp_first
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(
+                    "⚠️ Ich konnte nicht sicher prüfen, ob der Abschluss gespeichert wurde"
+                ),
+            "{comp_first:?}"
+        );
+
+        let comp_other = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coaching_complete_{comp_id}"),
+                user_id: 201,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            comp_other.content.as_deref(),
+            Some("❌ Nur der zugewiesene Coach kann dieses Coaching abschließen.")
+        );
+
+        let comp_second = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coaching_complete_{comp_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            comp_second.content.as_deref(),
+            Some("ℹ️ Dieses Coaching wurde bereits abgeschlossen.")
+        );
+        let comp_mirror = wait_website_payload(&website, 3).await;
+        assert_eq!(comp_mirror["status"], "completed");
+        assert_eq!(comp_mirror["session_status"], "completed");
+        let comp_req_status: String = sqlx::query_scalar(
+            "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(comp_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("comp req status");
+        assert_eq!(comp_req_status, "completed");
+
+        let old_cancel = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-old", 102))
+            .await
+            .expect("upsert old cancel");
+        let old_id = i32::try_from(old_cancel.local_request_id).expect("old id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'cancelled', message_id = 8826, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(old_id)
+        .execute(db.pool())
+        .await
+        .expect("seed old cancelled request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, completed_at, created_at,
+                cancel_player_dm_at, cancel_channel_notice_at
+            )
+            VALUES ('sess-cancel-old', $1, '200', 102, 'Player102', 500, 'cancelled', now(), now(), now(), now())
+            "#,
+        )
+        .bind(old_id)
+        .execute(db.pool())
+        .await
+        .expect("seed old cancelled session");
+        port.dm_texts.lock().expect("dm lock").clear();
+        port.channel_texts.lock().expect("channel lock").clear();
+        port.request_edits.lock().expect("edits lock").clear();
+        let old_reply = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-old_102".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            old_reply.content.as_deref(),
+            Some("Diese Session läuft nicht mehr.")
+        );
+        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
+        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
+        assert_eq!(port.request_edits.lock().expect("edits lock").len(), 1);
+
+        let nf = coaching
+            .upsert_request_created_notification(&notification("new-flow-unknown-mirror", 103))
+            .await
+            .expect("upsert nf");
+        let nf_id = i32::try_from(nf.local_request_id).expect("nf id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'analyzed', deadline_start_at = now(), created_at = now() WHERE bot_request_id = $1",
+        )
+        .bind(nf_id)
+        .execute(db.pool())
+        .await
+        .expect("seed new-flow request");
+        coaching
+            .test_faults
+            .drop_next_new_flow_claim_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let nf_reply = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coach_claim_{nf_id}"),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                role_ids: vec![COACH_ROLE_ID],
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            nf_reply.content.as_deref().unwrap_or_default().starts_with(
+                "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde"
+            ),
+            "{nf_reply:?}"
+        );
+        let nf_mirror = wait_website_payload(&website, 4).await;
+        assert_eq!(nf_mirror["status"], "matched");
+        assert_eq!(nf_mirror["session_status"], "active");
+        assert_eq!(nf_mirror["coach_discord_id"], 200);
     }
 
     pub(super) const TEST_LAUNCH_AT: &str = "2026-01-01T00:00:00Z";

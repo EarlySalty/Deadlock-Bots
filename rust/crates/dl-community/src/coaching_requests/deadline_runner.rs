@@ -762,6 +762,7 @@ impl CoachingRequests {
             }
             Err(DbWriteError::Unknown(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe-Übernahme blieb ohne Bestätigung");
+                self.mirror_request_from_db(i64::from(request_id)).await;
                 if self.ensure_thread_for_claimed(request_id).await.is_ok() {
                     BridgeReply::ephemeral_text(
                         "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
@@ -860,6 +861,9 @@ impl CoachingRequests {
                    AND l.kind = 'handoff'
                    AND l.cycle = r.cycle
                    AND l.reaction = 'no_time'
+                   AND r.status = 'matched'
+                   AND r.handoff_21_at IS NOT NULL
+                   AND (r.claimed_at IS NULL OR r.claimed_at < r.handoff_21_at)
             )
             "#,
         )
