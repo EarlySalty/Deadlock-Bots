@@ -59,3 +59,15 @@ Search: unique indexes on `voice.lfg_posts`, readers of unique violations in `lf
 
 ## Files outside the brief's list
 `main.rs` (passes the switch), `lfg_panel.rs` (refusal path, required by class D), `lane_panel.rs` (class B twin).
+
+## Integrator sweep (own search over the tree merged with origin/main `d8d2e813c`)
+
+| Class | Pattern | Members found | Result |
+|---|---|---|---|
+| A | `ROUTER_PANEL_MESSAGE_KEY`, `LFG_PANEL_MESSAGE_KEY`, `cleanup_voice_ux_legacy`, `kv::delete` | `router_apply`, `RouterInterface::cleanup_legacy_panels`, `LfgPanelInterface::delete_panel_message_id` | first fixed; second deletes only the separate legacy keys and skips the current message; third clears only a stale LFG id |
+| B | `ist weg`, `weg ist`, `übernimm`, `übernehmen` in `dl-voice`, `dl-bot`, `assets`, `config` | 5 texts, 5 labels, unrelated FAQ/mentor/onboarding hits | texts fixed, rest exempt |
+| C | `voice:guide:detail`, `voice_guide_detail_`, `💾`, `Rang-Gate` | one text builder, one reply, one handler | all receive the switch |
+| D | every statement on `voice.lfg_posts` outside tests | reservation insert, `publish_blocked`, `link_post_lane` | first two aligned; `link_post_lane` links an existing post and is not behind the publish button |
+| E | `candidates.first`, `.or(kv_message_id)`, `.skip(1)` | `apply_open_panel` | fixed |
+
+Known product limit, unchanged by this branch: one search post per lane for the lifetime of the lane (`lane_id UNIQUE`).
