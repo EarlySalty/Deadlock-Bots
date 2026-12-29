@@ -2069,11 +2069,6 @@ impl LfgPanelInterface {
     }
 
     async fn handle_mode(&self, interaction: BridgeInteraction, mode: LfgMode) -> BridgeReply {
-        let guild_id = if interaction.guild_id == 0 {
-            LFG_GUILD_ID
-        } else {
-            interaction.guild_id
-        };
         let Some(draft) = self.load_user_preset_draft(interaction.user_id, mode).await else {
             return BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
         };
