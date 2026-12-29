@@ -185,6 +185,26 @@ impl StreamerIntents {
         Ok(IntentRecord::Recorded)
     }
 
+    async fn persist_pending_block(&self) {
+        let until = self.unpersisted_block_until.load(Ordering::SeqCst);
+        if until == 0 {
+            return;
+        }
+        match raise_block_marker(&self.pool, until).await {
+            Ok(()) => {
+                let _ = self.unpersisted_block_until.compare_exchange(
+                    until,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Sperre für die Zeit-Zuordnung noch nicht gespeichert")
+            }
+        }
+    }
+
     /// Noch offene Absichten im Fenster (jüngste zuerst — wer gerade `/streamer`
     /// gemacht hat, ist am wahrscheinlichsten der, der gerade autorisiert).
     pub async fn waiting(&self, now: i64) -> Result<Waiting, StreamerIntentError> {
@@ -241,12 +261,14 @@ impl StreamerIntents {
     }
 
     /// Markiert eine Absicht als verknüpft (vom Watcher aufgerufen).
-    pub async fn mark_linked(&self, discord_id: u64, login: &str) {
-        let Ok(discord_id) = discord_id_to_i64(discord_id) else {
-            return;
-        };
+    pub async fn mark_linked(
+        &self,
+        discord_id: u64,
+        login: &str,
+    ) -> Result<(), StreamerIntentError> {
+        let discord_id = discord_id_to_i64(discord_id)?;
         let login = login.to_string();
-        let _ = sqlx::query!(
+        sqlx::query!(
             r#"
             UPDATE bot.streamer_link_intents
             SET status = 'linked',
@@ -257,7 +279,8 @@ impl StreamerIntents {
             login,
         )
         .execute(&self.pool)
-        .await;
+        .await?;
+        Ok(())
     }
 
     /// Schließt abgelaufene Absichten (`pending` → `expired`).
@@ -460,6 +483,7 @@ async fn link_new_streamers(
         watch.seen.extend(logins);
         return;
     };
+    intents.persist_pending_block().await;
     let unseen: Vec<(String, Window)> = logins
         .into_iter()
         .filter(|login| !watch.seen.contains(login))
@@ -505,7 +529,12 @@ async fn link_new_streamers(
             .await
         {
             DiscordProfileLinkOutcome::Done => {
-                intents.mark_linked(discord_id, &login).await;
+                if let Err(err) = intents.mark_linked(discord_id, &login).await {
+                    tracing::warn!(%err, "Verknüpfte Streamer-Absicht nicht abgeschlossen");
+                    intents
+                        .unpersisted_block_until
+                        .fetch_max(now.saturating_add(INTENT_TTL_SECS), Ordering::SeqCst);
+                }
                 pending.retain(|i| i.discord_id != discord_id);
                 alive.retain(|i| i.discord_id != discord_id);
                 tracing::info!(
@@ -580,7 +609,7 @@ mod tests {
         let (_db, store) = mk().await?;
         let now = 1_000_000_000;
         store.record_intent(5, "Cara".into(), now).await?;
-        store.mark_linked(5, "cara_ttv").await;
+        store.mark_linked(5, "cara_ttv").await?;
         assert!(store.waiting(now).await?.intents.is_empty());
         Ok(())
     }
@@ -1026,6 +1055,28 @@ mod tests {
     #[cfg(feature = "testing")]
     #[tokio::test]
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn a_link_that_cannot_be_recorded_blocks_the_next_time_only_link(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, store) = mk().await?;
+        let (client, posted) = twitch_mock().await?;
+        let now = 1_000_000_000;
+        store.record_intent(1, "wwwwwwww".into(), now).await?;
+        sql(
+            db.pool(),
+            "ALTER TABLE bot.streamer_link_intents
+             ADD CONSTRAINT refuse_linked CHECK (status <> 'linked')",
+        )
+        .await?;
+        run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted).len(), 1);
+        run_step(&store, &client, "zweiter", now + 60).await;
+        assert_eq!(sent(&posted).len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
     async fn block_stays_in_memory_when_it_cannot_be_persisted(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (db, store) = mk().await?;
@@ -1049,6 +1100,13 @@ mod tests {
         .await?;
         assert_eq!(marker(db.pool()).await?, None);
         run_step(&store, &client, "beispiel", now).await;
+        assert_eq!(sent(&posted), Vec::<String>::new());
+        assert_eq!(
+            marker(db.pool()).await?,
+            Some((now + INTENT_TTL_SECS).to_string())
+        );
+        let restarted = StreamerIntents::new(db.pool().clone());
+        run_step(&restarted, &client, "zweiter", now + 60).await;
         assert_eq!(sent(&posted), Vec::<String>::new());
         Ok(())
     }
@@ -1087,7 +1145,7 @@ mod tests {
         let now = 1_000_000_000;
         let delete = "DELETE FROM bot.streamer_link_intents";
         store.record_intent(5, "Cara".into(), now).await?;
-        store.mark_linked(5, "cara_ttv").await;
+        store.mark_linked(5, "cara_ttv").await?;
         sql(db.pool(), delete).await?;
         assert_eq!(marker(db.pool()).await?, None);
 
