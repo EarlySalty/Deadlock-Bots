@@ -6239,40 +6239,30 @@ fn serverguide_diff(
     live_config: &Value,
     desired_config: &ServerGuideConfig,
 ) -> ServerSyncResult<ServerDiff> {
-    let actual_config: ServerGuideConfig = serde_json::from_value(live_config.clone())?;
-    let actual_config_value = serde_json::to_value(&actual_config)?;
     let desired_value = json!({
         "name": SERVER_GUIDE_DIFF_MESSAGE_KEY,
         "config": desired_config,
     });
     let actual_value = json!({
         "name": SERVER_GUIDE_DIFF_MESSAGE_KEY,
-        "config": actual_config_value.clone(),
+        "config": live_config,
     });
     let desired_config_value = serde_json::to_value(desired_config)?;
-    let mut fields = Vec::new();
-    for field in [
-        "enabled",
-        "welcome_message",
-        "new_member_actions",
-        "resource_channels",
-    ] {
-        let desired = desired_config_value
-            .get(field)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let actual = actual_config_value
-            .get(field)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if desired != actual {
-            fields.push(FieldDiff {
-                field: field.to_string(),
-                desired,
-                actual,
-            });
-        }
-    }
+    let names: BTreeSet<&String> = [&desired_config_value, live_config]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|config| config.keys())
+        .filter(|name| name.as_str() != "guild_id")
+        .collect();
+    let fields = names
+        .into_iter()
+        .filter(|name| desired_config_value[name.as_str()] != live_config[name.as_str()])
+        .map(|name| FieldDiff {
+            field: name.clone(),
+            desired: desired_config_value[name.as_str()].clone(),
+            actual: live_config[name.as_str()].clone(),
+        })
+        .collect();
     Ok(ServerDiff {
         guild_id,
         changes: vec![DiffChange {
@@ -6354,7 +6344,7 @@ struct StoredServerGuidePreview {
     guild_id: u64,
     diff_hash: String,
     config: ServerGuideConfig,
-    live_at_preview: ServerGuideConfig,
+    live_at_preview: Value,
 }
 
 async fn persist_onboarding_preview(
@@ -6592,28 +6582,23 @@ fn extract_serverguide_config_from_diff(
 fn extract_serverguide_live_config_from_diff(
     diff: &ServerDiff,
     expected_guild_id: u64,
-) -> ServerSyncResult<ServerGuideConfig> {
-    let actual = diff
-        .changes
+) -> ServerSyncResult<Value> {
+    diff.changes
         .iter()
         .find(|change| is_serverguide_change(change, expected_guild_id))
         .and_then(|change| change.actual.as_ref())
+        .and_then(|actual| actual.get("config"))
+        .cloned()
         .ok_or_else(|| {
             ServerSyncError::bad_request("Preview enthaelt keine Live-Server-Guide-Config")
-        })?;
-    serde_json::from_value(actual["config"].clone()).map_err(|err| {
-        ServerSyncError::bad_request(format!(
-            "Live-Server-Guide-Config der Preview ist ungueltig: {err}"
-        ))
-    })
+        })
 }
 
 fn ensure_live_serverguide_unchanged(
-    live_at_preview: &ServerGuideConfig,
+    live_at_preview: &Value,
     live_config: &Value,
 ) -> ServerSyncResult<()> {
-    let live_now: ServerGuideConfig = serde_json::from_value(live_config.clone())?;
-    if &live_now != live_at_preview {
+    if live_config != live_at_preview {
         return Err(ServerSyncError::bad_request(
             "Server-Guide-Apply blockiert: Der Live-Server-Guide wurde seit der Preview geändert. Bitte eine neue Preview erstellen.",
         ));
@@ -9951,6 +9936,33 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let mut changed = live.clone();
         changed["welcome_message"]["message"] = json!("Neu vom Owner");
         assert!(ensure_live_serverguide_unchanged(&at_preview, &changed).is_err());
+    }
+
+    #[test]
+    fn serverguide_diff_and_guard_see_fields_the_bot_does_not_know() {
+        let live = live_serverguide_config();
+        let config = serverguide_build::build_server_guide_config(&live, &serverguide_model())
+            .config
+            .expect("serverguide config");
+        let diff = serverguide_diff(GUILD_ID, &live, &config).expect("diff");
+        let at_preview =
+            extract_serverguide_live_config_from_diff(&diff, GUILD_ID).expect("live at preview");
+
+        let mut decorated = live.clone();
+        decorated["guild_id"] = json!(GUILD_ID.to_string());
+        decorated["new_member_actions"][0]["emoji"] = json!({"id": "7", "name": "dl_logo"});
+        decorated["header"] = json!("Neu");
+        assert!(ensure_live_serverguide_unchanged(&at_preview, &decorated).is_err());
+
+        let diff = serverguide_diff(GUILD_ID, &decorated, &config).expect("diff");
+        let fields = &diff.changes[0].fields;
+        let field = |name: &str| fields.iter().find(|field| field.field == name);
+        assert_eq!(
+            field("new_member_actions").expect("actions").actual[0]["emoji"]["name"],
+            "dl_logo"
+        );
+        assert_eq!(field("header").expect("header").desired, Value::Null);
+        assert!(field("guild_id").is_none());
     }
 
     #[test]
