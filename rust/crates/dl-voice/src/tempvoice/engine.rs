@@ -379,6 +379,8 @@ pub struct TempVoiceEngine {
     new_lanes: std::sync::OnceLock<NewLaneSender>,
 }
 
+const LURKER_UNREADABLE_REPLY: &str =
+    "Dein Lurker-Status ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 const OWNER_BAN_ATTEMPTS: u32 = 3;
 #[cfg(not(test))]
 const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -637,42 +639,61 @@ impl TempVoiceEngine {
     }
 
     /// Lanes aus der DB rehydrieren (Bot-Neustart).
+    async fn restore_stored_lane(&self, channel_id: u64) -> bool {
+        let lanes = match self.store.all_lanes().await {
+            Ok(lanes) => lanes,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, "TempVoice: Lane-Stand nicht lesbar, kein neuer Besitzer");
+                return true;
+            }
+        };
+        let Some(lane) = lanes.into_iter().find(|lane| lane.channel_id == channel_id) else {
+            return false;
+        };
+        let mut state = self.state.lock().await;
+        self.restore_lane(&mut state, lane);
+        true
+    }
+
+    fn restore_lane(
+        &self,
+        state: &mut EngineState,
+        lane: LaneRecord,
+    ) -> Option<(u64, u64, Option<u64>)> {
+        let category_id = Some(lane.category_id).filter(|c| *c > 0);
+        let (rules, inferred_source) = match lane.source_staging_id {
+            Some(source_id) => (self.config.rules_for_staging(source_id), Some(source_id)),
+            None => self.rules_from_base(&lane.base_name, category_id),
+        };
+        let source_staging_id = lane.source_staging_id.or(inferred_source);
+        let should_persist_source = lane.source_staging_id.is_none() && source_staging_id.is_some();
+        let channel_id = lane.channel_id;
+        let persisted_category_id = lane.category_id;
+        if rules.disable_min_rank {
+            state.minrank_blocked.insert(channel_id);
+        }
+        state.lanes.insert(
+            channel_id,
+            LaneState {
+                owner_id: lane.owner_id,
+                initial_owner_id: lane.initial_owner_id.unwrap_or(lane.owner_id),
+                base_name: lane.base_name,
+                min_rank: "unknown".to_string(),
+                category_id,
+                prefix_from_rank: rules.prefix_from_rank,
+                source_staging_id,
+            },
+        );
+        should_persist_source.then_some((channel_id, persisted_category_id, source_staging_id))
+    }
+
     pub async fn rehydrate(&self) {
         match self.store.all_lanes().await {
             Ok(lanes) => {
                 let mut state = self.state.lock().await;
                 let mut source_updates = Vec::new();
                 for lane in lanes {
-                    let category_id = Some(lane.category_id).filter(|c| *c > 0);
-                    let (rules, inferred_source) = match lane.source_staging_id {
-                        Some(source_id) => {
-                            (self.config.rules_for_staging(source_id), Some(source_id))
-                        }
-                        None => self.rules_from_base(&lane.base_name, category_id),
-                    };
-                    let source_staging_id = lane.source_staging_id.or(inferred_source);
-                    let should_persist_source =
-                        lane.source_staging_id.is_none() && source_staging_id.is_some();
-                    let channel_id = lane.channel_id;
-                    let persisted_category_id = lane.category_id;
-                    if rules.disable_min_rank {
-                        state.minrank_blocked.insert(channel_id);
-                    }
-                    state.lanes.insert(
-                        channel_id,
-                        LaneState {
-                            owner_id: lane.owner_id,
-                            initial_owner_id: lane.initial_owner_id.unwrap_or(lane.owner_id),
-                            base_name: lane.base_name,
-                            min_rank: "unknown".to_string(),
-                            category_id,
-                            prefix_from_rank: rules.prefix_from_rank,
-                            source_staging_id,
-                        },
-                    );
-                    if should_persist_source {
-                        source_updates.push((channel_id, persisted_category_id, source_staging_id));
-                    }
+                    source_updates.extend(self.restore_lane(&mut state, lane));
                 }
                 let lane_count = state.lanes.len();
                 drop(state);
@@ -769,6 +790,7 @@ impl TempVoiceEngine {
                 .insert(user_id, now);
             !state.lanes.contains_key(&channel_id)
         };
+        let needs_backfill = needs_backfill && !self.restore_stored_lane(channel_id).await;
 
         // Owner-Backfill: verwaltete Lane ohne bekannten Owner → Joiner wird Owner
         if needs_backfill {
@@ -1910,7 +1932,14 @@ impl TempVoiceEngine {
             .await
             .unwrap_or(0);
 
-        if let Some(original_nick) = self.store.get_lurker(channel_id, user_id).await {
+        let lurking = match self.store.get_lurker(channel_id, user_id).await {
+            Ok(lurking) => lurking,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar");
+                return (false, LURKER_UNREADABLE_REPLY.to_string());
+            }
+        };
+        if let Some(original_nick) = lurking {
             // Lurker entfernen: Rolle weg, Nick zurück, Limit-1
             if let Err(err) = self
                 .port
@@ -1982,8 +2011,13 @@ impl TempVoiceEngine {
 
     /// Lurker-Aufräumen beim Verlassen (wie der on_voice_state_update-Block).
     async fn cleanup_lurker_on_leave(&self, guild_id: u64, channel_id: u64, user_id: u64) {
-        let Some(original_nick) = self.store.get_lurker(channel_id, user_id).await else {
-            return;
+        let original_nick = match self.store.get_lurker(channel_id, user_id).await {
+            Ok(Some(original_nick)) => original_nick,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar, Lurker bleibt bestehen");
+                return;
+            }
         };
         let _ = self.store.remove_lurker(channel_id, user_id).await;
         let _ = self
@@ -2079,13 +2113,13 @@ impl TempVoiceEngine {
         Ok(())
     }
 
-    pub async fn rank_gate_active(&self, channel_id: u64) -> bool {
-        crate::rank::RankStore {
+    pub async fn rank_gate_active(&self, channel_id: u64) -> crate::db::VoiceDbResult<bool> {
+        let anchors = crate::rank::RankStore {
             pool: self.store.pool.clone(),
         }
         .load_anchors()
-        .await
-        .contains_key(&channel_id)
+        .await?;
+        Ok(anchors.contains_key(&channel_id))
     }
 
     pub async fn apply_rank_gate(
@@ -3428,7 +3462,7 @@ mod tests {
             .apply_rank_gate(1, lane_id, 100, "archon", 3, 9)
             .await
             .expect("gate on");
-        assert!(engine.rank_gate_active(lane_id).await);
+        assert!(engine.rank_gate_active(lane_id).await.expect("gate"));
 
         let batches = port.role_overwrite_batches.lock().expect("lock").clone();
         assert_eq!(batches.len(), 1);
@@ -3439,7 +3473,7 @@ mod tests {
         assert!(port.disconnects.lock().expect("lock").is_empty());
 
         engine.clear_rank_gate(1, lane_id).await.expect("gate off");
-        assert!(!engine.rank_gate_active(lane_id).await);
+        assert!(!engine.rank_gate_active(lane_id).await.expect("gate"));
 
         let batches = port.role_overwrite_batches.lock().expect("lock").clone();
         assert_eq!(batches.len(), 2);

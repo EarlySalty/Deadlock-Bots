@@ -214,7 +214,13 @@ impl VoiceTracker {
         }
         let defaults = TrackerConfig::default();
         let key = guild_id.to_string();
-        let stored = kv::get(&self.pool, KV_NAMESPACE, &key).await.ok().flatten();
+        let stored = match kv::get(&self.pool, KV_NAMESPACE, &key).await {
+            Ok(stored) => stored,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, "VoiceTracker: Konfiguration nicht lesbar, Standardwerte ohne Speichern");
+                return defaults;
+            }
+        };
         let cfg = match stored {
             Some(raw) => TrackerConfig::from_json(&raw, &defaults),
             None => {

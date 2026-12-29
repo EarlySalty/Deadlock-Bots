@@ -123,11 +123,18 @@ impl TempVoiceEngine {
             return;
         };
         let known_lanes: HashSet<u64> = self.state.lock().await.lanes.keys().copied().collect();
-        let anchors = crate::rank::RankStore {
+        let anchors = match (crate::rank::RankStore {
             pool: self.store.pool.clone(),
-        }
+        })
         .load_anchors()
-        .await;
+        .await
+        {
+            Ok(anchors) => anchors,
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: Rang-Gates nicht lesbar, nächster Zyklus versucht erneut");
+                return;
+            }
+        };
         for channel_id in anchors.into_keys() {
             let Some(category) = snapshot.channels.get(&channel_id) else {
                 continue;
