@@ -54,6 +54,7 @@ One `dl-bot` test from main, `every_route_gives_the_general_notice_when_no_answe
 
 ## Open points
 
+- `origin/main` moved on again during the last test run (18 commits up to `f64b56c94`, streamer linking in `dl-bridges`). A trial merge has no conflicts; it is not merged and not tested on this branch.
 - After the deploy, the integrator deletes Discord message `1523251449411403786` (server-faq).
 - The 15 written answers no longer exist as bot-readable text. Whether the concierge answers all of them from its other knowledge was not checked.
 - Nothing was run against Discord: no deploy, no apply call, no Discord write.
