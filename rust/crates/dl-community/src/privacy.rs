@@ -3845,6 +3845,19 @@ pub async fn anonymize_expired_moderation_content(
     Ok(cases + ragebait_hits + security_incidents)
 }
 
+pub async fn purge_expired_build_receipts(
+    pool: &PgPool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, sqlx::Error> {
+    Ok(
+        sqlx::query("DELETE FROM bot.brain_build_receipt_followup WHERE expires_at <= $1")
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}
+
 /// Raeumt beide Sorten Rollback-Artefakt im selben Takt: die Server-Sync-Exporte
 /// und die Kopien, die der Rueckweg von 2026081301 hinterlaesst. Der Name nennt
 /// beide, weil `..._server_sync_rollback_export_...` ueber die Haelfte der Arbeit
@@ -3886,6 +3899,21 @@ pub fn spawn_rollback_artifact_retention(pool: PgPool) -> tokio::task::JoinHandl
                         %err,
                         "Linked-Role-Rollback-Retention fehlgeschlagen"
                     ),
+                }
+            }
+            tokio::time::sleep(PRIVACY_RETENTION_JOB_INTERVAL).await;
+        }
+    })
+}
+
+pub fn spawn_build_receipt_retention(pool: PgPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match purge_expired_build_receipts(&pool, chrono::Utc::now()).await {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(deleted, "Abgelaufene Build-Belege gelöscht"),
+                Err(err) => {
+                    tracing::warn!(%err, "Löschen abgelaufener Build-Belege fehlgeschlagen")
                 }
             }
             tokio::time::sleep(PRIVACY_RETENTION_JOB_INTERVAL).await;
@@ -9992,6 +10020,45 @@ mod tests {
                 .expect("hash");
         assert_eq!(remaining, 1);
         assert_eq!(newest_hash, "new");
+    }
+
+    async fn build_receipt_authors(pool: &PgPool) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT author_id FROM bot.brain_build_receipt_followup ORDER BY author_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("Build-Belege lesen")
+    }
+
+    #[tokio::test]
+    async fn build_belege_verschwinden_nach_ablauf_und_bei_der_nutzerloeschung() {
+        let db = mk_db().await;
+        let now = Utc::now();
+        for (author, seconds) in [(41_i64, -1), (42, 600), (43, 600)] {
+            sqlx::query(
+                "INSERT INTO bot.brain_build_receipt_followup \
+                     (guild_id, channel_id, original_message_id, author_id, reply_message_id, \
+                      origin_sha256, english, expires_at) \
+                 VALUES (1, 2, $1, $1, $1 + 100, decode(repeat('00', 32), 'hex'), false, $2)",
+            )
+            .bind(author)
+            .bind(now + chrono::Duration::seconds(seconds))
+            .execute(db.pool())
+            .await
+            .expect("Build-Beleg anlegen");
+        }
+
+        let deleted = purge_expired_build_receipts(db.pool(), now)
+            .await
+            .expect("Ablauf");
+        assert_eq!(deleted, 1);
+        assert_eq!(build_receipt_authors(db.pool()).await, [42, 43]);
+
+        delete_user_data(db.pool(), 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("Nutzerlöschung");
+        assert_eq!(build_receipt_authors(db.pool()).await, [43]);
     }
 
     /// Legt die Kopien so an, wie der Rueckweg von Migration 2026081301 sie
