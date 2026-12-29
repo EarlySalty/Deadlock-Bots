@@ -47,3 +47,8 @@
 - Coaching: "einfach das gleiche embed in den threads haben die aufgemacht sind keinen nackten text": every bot post in a coaching thread uses the request card layout instead of plain `content`. Members: `claim.rs` `ensure_thread_for_claimed`, `launch.rs` legacy message, `deadline_runner.rs` 14 day reminder, `completion.rs` dashboard post.
 - Asked to see the lane panel in the Deadlock style: mockups A (gold frame, city) and B (art deco) shown; choice open.
 - Still open: other cards of question 1, Streams ping, Spielersuche ping.
+
+### Owner, 2026-12-29: coaching card logo
+
+- Verbatim: „Coaching, der Kreis mit den Logo sieht hässlich aus“. The round logo thumbnail leaves every coaching card; the banner stays.
+- server-faq: only the static question list goes. The „Frage stellen“ panel (private chat with the bot, message `1498461455916339210`) stays; the bot restores it at start and the owner did not mention it.
