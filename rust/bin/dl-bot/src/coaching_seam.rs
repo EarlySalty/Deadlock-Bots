@@ -619,7 +619,7 @@ mod tests {
         };
         let glue = coaching_glue(adapter, &options, None, true).expect("glue");
         let coaching = CoachingRequests::new(db.pool().clone(), Arc::new(glue), None, 1, None);
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, [2]));
         let hook = spawn_coach_role_hook(coaching, &dispatcher);
         let gained = |guild_id, user_id, role_ids| dl_discord::RoleEvent::Gained {
             guild_id,

@@ -261,8 +261,8 @@ impl StatusPort for DiscordStatusPort {
     fn snapshot(&self) -> MasterStatusSnapshot {
         let mut users = HashSet::new();
         let guilds = self.adapter.cache().guilds();
-        for guild_id in &guilds {
-            if let Some(guild) = self.adapter.cache().guild(*guild_id) {
+        for guild_id in self.adapter.scoped_guild_ids() {
+            if let Some(guild) = self.adapter.cache().guild(guild_id) {
                 users.extend(guild.members.keys().map(|user_id| user_id.get()));
             }
         }
@@ -836,7 +836,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_loop_continues_and_restarts_when_channel_send_fails() {
-        let dispatcher = Dispatcher::new();
+        let dispatcher = Dispatcher::new(dl_discord::GuildScope::new(1, []));
         let (action_tx, mut action_rx) = mpsc::unbounded_channel();
         let handle = spawn_control(
             &dispatcher,
