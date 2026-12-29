@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -7,8 +7,10 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::{
-    edit_body, lane_panel_components, post_body, LaneMode, LanePanelState, LanePanelView, OwnedLane,
+    edit_body, lane_panel_components, parse_lane_action, post_body, LaneMode, LanePanelState,
+    LanePanelView, OwnedLane,
 };
+use crate::lfg_panel::{category_takes_searches, lane_search_conflict};
 use crate::router;
 use crate::tempvoice::engine::TempVoiceEngine;
 use crate::tempvoice::interface::{looks_missing_message, TempVoiceInterfacePort};
@@ -18,7 +20,8 @@ use crate::tempvoice::store::InterfaceRecord;
 const SYNC_INTERVAL: Duration = Duration::from_secs(3);
 const EDIT_RETRY_DELAY: Duration = Duration::from_secs(60);
 const NEW_LANE_ATTEMPTS: u32 = 10;
-const OFF_TOPIC_CATEGORY_ID: u64 = 1513468298728308757;
+const POST_ATTEMPTS: u32 = 3;
+const PANEL_HISTORY_LIMIT: u8 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewLane {
@@ -41,11 +44,19 @@ struct Tracked {
     retry_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+struct Waiting {
+    guild_id: u64,
+    arrival_attempts: u32,
+    post_attempts: u32,
+}
+
 #[derive(Default)]
 struct Panels {
     restored: bool,
     tracked: BTreeMap<u64, Tracked>,
-    waiting: HashMap<u64, (u64, u32)>,
+    waiting: HashMap<u64, Waiting>,
+    unconfirmed: HashSet<u64>,
 }
 
 pub struct LanePanels {
@@ -99,11 +110,14 @@ impl LanePanels {
     }
 
     pub async fn queue_new_lane(&self, new_lane: NewLane) {
-        self.panels
-            .lock()
-            .await
-            .waiting
-            .insert(new_lane.lane_id, (new_lane.guild_id, NEW_LANE_ATTEMPTS));
+        self.panels.lock().await.waiting.insert(
+            new_lane.lane_id,
+            Waiting {
+                guild_id: new_lane.guild_id,
+                arrival_attempts: NEW_LANE_ATTEMPTS,
+                post_attempts: POST_ATTEMPTS,
+            },
+        );
     }
 
     pub async fn sync(&self) {
@@ -172,17 +186,29 @@ impl LanePanels {
         if !panels.restored {
             return;
         }
-        let Some((guild_id, attempts)) = panels.waiting.get(&lane_id).copied() else {
+        let Some(mut waiting) = panels.waiting.get(&lane_id).copied() else {
             return;
         };
-        if self.owner_arrived(guild_id, lane_id).await {
+        if self.engine.lane_snapshot(lane_id).await.is_none() {
             panels.waiting.remove(&lane_id);
-            self.post(&mut panels, guild_id, lane_id).await;
-        } else if attempts <= 1 {
+            panels.unconfirmed.remove(&lane_id);
+            return;
+        }
+        let retrying = panels.unconfirmed.contains(&lane_id);
+        if retrying || self.owner_arrived(waiting.guild_id, lane_id).await {
+            let outcome = self.post(&mut panels, waiting.guild_id, lane_id).await;
+            waiting.post_attempts -= 1;
+            if outcome != PostOutcome::Failed || waiting.post_attempts == 0 {
+                panels.waiting.remove(&lane_id);
+            } else {
+                panels.waiting.insert(lane_id, waiting);
+            }
+        } else if waiting.arrival_attempts <= 1 {
             panels.waiting.remove(&lane_id);
             tracing::debug!(lane_id, "Lane-Panel: Owner ist nicht im Kanal angekommen");
         } else {
-            panels.waiting.insert(lane_id, (guild_id, attempts - 1));
+            waiting.arrival_attempts -= 1;
+            panels.waiting.insert(lane_id, waiting);
         }
     }
 
@@ -207,6 +233,20 @@ impl LanePanels {
         let Some(components) = self.render(guild_id, lane_id).await else {
             return PostOutcome::NotEligible;
         };
+        if panels.unconfirmed.contains(&lane_id) {
+            match self.find_posted_panel(lane_id).await {
+                Ok(Some(message_id)) => {
+                    self.remember(panels, guild_id, lane_id, message_id, None)
+                        .await;
+                    return PostOutcome::Existing(message_id);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(%err, lane_id, "Lane-Panel: Kanalverlauf nicht lesbar");
+                    return PostOutcome::Failed;
+                }
+            }
+        }
         let message_id = match self
             .port
             .post_rich(lane_id, post_body(components.clone()))
@@ -215,9 +255,38 @@ impl LanePanels {
             Ok(message_id) => message_id,
             Err(err) => {
                 tracing::warn!(%err, lane_id, "Lane-Panel konnte nicht gepostet werden");
+                panels.unconfirmed.insert(lane_id);
                 return PostOutcome::Failed;
             }
         };
+        self.remember(panels, guild_id, lane_id, message_id, Some(components))
+            .await;
+        PostOutcome::Posted(message_id)
+    }
+
+    async fn find_posted_panel(&self, lane_id: u64) -> Result<Option<u64>, String> {
+        let messages = self
+            .port
+            .recent_bot_messages(lane_id, PANEL_HISTORY_LIMIT)
+            .await?;
+        Ok(messages
+            .into_iter()
+            .find(|message| {
+                message.custom_ids.iter().any(|custom_id| {
+                    parse_lane_action(custom_id).is_some_and(|(lane, _)| lane == lane_id)
+                })
+            })
+            .map(|message| message.message_id))
+    }
+
+    async fn remember(
+        &self,
+        panels: &mut Panels,
+        guild_id: u64,
+        lane_id: u64,
+        message_id: u64,
+        shown: Option<Vec<Value>>,
+    ) {
         let record = InterfaceRecord {
             guild_id,
             channel_id: lane_id,
@@ -228,16 +297,16 @@ impl LanePanels {
         if let Err(err) = self.engine.store.record_interface_message(record).await {
             tracing::warn!(%err, lane_id, message_id, "Lane-Panel konnte nicht gespeichert werden");
         }
+        panels.unconfirmed.remove(&lane_id);
         panels.tracked.insert(
             lane_id,
             Tracked {
                 guild_id,
                 message_id,
-                shown: Some(components),
+                shown,
                 retry_at: None,
             },
         );
-        PostOutcome::Posted(message_id)
     }
 
     async fn refresh(&self, panels: &mut Panels, lane_id: u64) {
@@ -373,7 +442,7 @@ impl LanePanels {
             Some(limit) => limit,
             None => self.engine.default_limit_for_lane(lane_id).await,
         };
-        let off_topic = category_id == OFF_TOPIC_CATEGORY_ID;
+        let off_topic = !category_takes_searches(category_id);
         let mode = if off_topic {
             Some(LaneMode {
                 label: "Off Topic",
@@ -404,21 +473,13 @@ impl LanePanels {
     }
 
     async fn publish_blocked(&self, lane_id: u64, owner_id: u64) -> bool {
-        let (Ok(lane_id), Ok(owner_id)) = (i64::try_from(lane_id), i64::try_from(owner_id)) else {
-            return true;
-        };
-        let blocked = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts
-              WHERE lane_id = $1 OR (owner_id = $2 AND status IN ('creating', 'open')))",
-        )
-        .bind(lane_id)
-        .bind(owner_id)
-        .fetch_one(&self.engine.store.pool)
-        .await;
-        blocked.unwrap_or_else(|err| {
-            tracing::warn!(%err, lane_id, "Lane-Panel: Gesuche nicht lesbar");
-            true
-        })
+        match lane_search_conflict(&self.engine.store.pool, lane_id, owner_id).await {
+            Ok(conflict) => conflict.is_some(),
+            Err(err) => {
+                tracing::warn!(%err, lane_id, "Lane-Panel: Gesuche nicht lesbar");
+                true
+            }
+        }
     }
 }
 

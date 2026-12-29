@@ -49,9 +49,6 @@ impl PanelHandler {
     }
 
     async fn lane_publish(&self, interaction: BridgeInteraction, lane: u64) -> BridgeReply {
-        if !self.can_manage_lane(&interaction, lane).await {
-            return BridgeReply::ephemeral_text(NOT_OWNER);
-        }
         let Some(lfg) = &self.lfg else {
             return BridgeReply::ephemeral_text(
                 crate::lfg_panel::LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN,

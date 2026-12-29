@@ -2,8 +2,8 @@ use dl_discord::components_v2 as kit;
 use serde_json::{json, Map, Value};
 
 use super::{
-    RouterApplyOutput, RouterInterface, RouterPanelMessage, ROUTER_PANEL_MESSAGE_KEY,
-    ROUTER_PAYLOAD_FORMAT, ROUTER_TEXT_CHANNEL_ID, ROUTER_VC_ID,
+    RouterApplyOutput, RouterInterface, RouterPanelMessage, ROUTER_PANEL_KV_NS,
+    ROUTER_PANEL_MESSAGE_KEY, ROUTER_PAYLOAD_FORMAT, ROUTER_TEXT_CHANNEL_ID, ROUTER_VC_ID,
 };
 use crate::tempvoice::interface::looks_missing_message;
 use crate::tempvoice::lane_panel::my_lane::MY_LANE_CUSTOM_ID;
@@ -47,43 +47,79 @@ fn secondary(label: &str, custom_id: &str) -> Value {
     kit::button(kit::ButtonStyle::Secondary, label, custom_id)
 }
 
-fn open_panel_candidates(messages: &[RouterPanelMessage]) -> Vec<u64> {
-    let mut candidates: Vec<u64> = messages
+fn carries_custom_id(message: &RouterPanelMessage, wanted: fn(&str) -> bool) -> bool {
+    !message.has_embeds
+        && message.has_components
+        && message.custom_ids.iter().any(|custom_id| wanted(custom_id))
+}
+
+fn is_panel_marker(custom_id: &str) -> bool {
+    custom_id.starts_with("router_spawn_")
+}
+
+fn is_voice_control(custom_id: &str) -> bool {
+    is_panel_marker(custom_id) || custom_id.starts_with("tv_") || custom_id == "voice:guide:detail"
+}
+
+fn matching_ids(messages: &[RouterPanelMessage], wanted: fn(&str) -> bool) -> Vec<u64> {
+    let mut ids: Vec<u64> = messages
         .iter()
-        .filter(|message| {
-            !message.has_embeds
-                && message.has_components
-                && message.custom_ids.iter().any(|custom_id| {
-                    custom_id.starts_with("router_spawn_")
-                        || custom_id.starts_with("tv_")
-                        || custom_id == "voice:guide:detail"
-                })
-        })
+        .filter(|message| carries_custom_id(message, wanted))
         .map(|message| message.message_id)
         .collect();
-    candidates.sort_unstable();
-    candidates
+    ids.sort_unstable();
+    ids
+}
+
+fn report_surplus(output: &mut RouterApplyOutput, history: &[RouterPanelMessage]) {
+    for surplus in matching_ids(history, is_voice_control) {
+        if Some(surplus) != output.message_id {
+            let warning =
+                format!("Offenes Panel: überzählige Nachricht {surplus} wird nicht gelöscht.");
+            if !output.dry_run {
+                tracing::warn!("{warning}");
+            }
+            output.warnings.push(warning);
+        }
+    }
 }
 
 impl RouterInterface {
+    async fn stored_open_panel_id(&self) -> Result<Option<u64>, String> {
+        let stored =
+            dl_central_db::kv::get(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
+                .await
+                .map_err(|err| format!("Gespeicherte Panel-ID ist nicht lesbar: {err}"))?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
+    }
+
+    async fn write_open_panel(
+        &self,
+        message_id: u64,
+        body: Map<String, Value>,
+    ) -> Result<(), String> {
+        self.port
+            .edit_rich(ROUTER_TEXT_CHANNEL_ID, message_id, body, &[])
+            .await?;
+        self.store_panel_metadata(message_id).await;
+        Ok(())
+    }
+
     pub(super) async fn apply_open_panel(
         &self,
         confirm: bool,
     ) -> Result<RouterApplyOutput, String> {
+        let kv_message_id = self.stored_open_panel_id().await?;
         let history = self
             .port
             .recent_bot_messages(ROUTER_TEXT_CHANNEL_ID, 15)
             .await;
-        let candidates = history
-            .as_deref()
-            .map(open_panel_candidates)
-            .unwrap_or_default();
-        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await;
-        let target = kv_message_id
-            .filter(|stored| candidates.contains(stored))
-            .or_else(|| candidates.first().copied())
-            .or(kv_message_id);
         let body = open_panel_body();
+        let adoptable = history
+            .as_deref()
+            .map(|messages| matching_ids(messages, is_panel_marker))
+            .unwrap_or_default();
+        let planned = kv_message_id.or_else(|| adoptable.first().copied());
         let mut output = RouterApplyOutput {
             guild_id: self.guild_id(),
             channel_id: ROUTER_TEXT_CHANNEL_ID,
@@ -91,41 +127,38 @@ impl RouterInterface {
             payload_format: ROUTER_PAYLOAD_FORMAT.to_string(),
             stored_payload_format: self.panel_payload_format().await,
             stored_message_id: kv_message_id,
-            action: if target.is_some() {
+            action: if planned.is_some() {
                 "planned_edit"
             } else {
                 "planned_post"
             }
             .to_string(),
-            message_id: target,
-            warnings: candidates
-                .iter()
-                .filter(|candidate| Some(**candidate) != target)
-                .map(|surplus| {
-                    format!("Offenes Panel: überzählige Nachricht {surplus} wird nicht gelöscht.")
-                })
-                .collect(),
+            message_id: planned,
+            warnings: Vec::new(),
             payload: Value::Object(body.clone()),
         };
-        if !confirm {
-            return Ok(output);
+        if confirm {
+            self.publish_open_panel(&mut output, history.as_ref(), body)
+                .await?;
         }
-        for warning in &output.warnings {
-            tracing::warn!("{warning}");
-        }
-        if let Some(message_id) = target {
-            match self
-                .port
-                .edit_rich(ROUTER_TEXT_CHANNEL_ID, message_id, body.clone(), &[])
-                .await
-            {
+        report_surplus(&mut output, history.as_deref().unwrap_or_default());
+        Ok(output)
+    }
+
+    async fn publish_open_panel(
+        &self,
+        output: &mut RouterApplyOutput,
+        history: Result<&Vec<RouterPanelMessage>, &String>,
+        body: Map<String, Value>,
+    ) -> Result<(), String> {
+        let stored = output.stored_message_id;
+        if let Some(message_id) = stored {
+            match self.write_open_panel(message_id, body.clone()).await {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
                     output.action = "edited".to_string();
-                    return Ok(output);
+                    return Ok(());
                 }
-                Err(err)
-                    if looks_missing_message(&err) && history.is_ok() && candidates.is_empty() => {}
+                Err(err) if looks_missing_message(&err) => {}
                 Err(err) => {
                     return Err(format!(
                         "Offenes Panel {message_id} konnte nicht editiert werden: {err}"
@@ -133,10 +166,20 @@ impl RouterInterface {
                 }
             }
         }
-        if let Err(err) = history {
-            return Err(format!(
-                "Offenes Panel wird ohne Kanalverlauf nicht gepostet: {err}"
-            ));
+        let history = history
+            .map_err(|err| format!("Offenes Panel wird ohne Kanalverlauf nicht gepostet: {err}"))?;
+        let adopted = matching_ids(history, is_panel_marker)
+            .into_iter()
+            .find(|candidate| Some(*candidate) != stored);
+        if let Some(message_id) = adopted {
+            self.write_open_panel(message_id, body)
+                .await
+                .map_err(|err| {
+                    format!("Offenes Panel {message_id} konnte nicht editiert werden: {err}")
+                })?;
+            output.action = "adopted_edit".to_string();
+            output.message_id = Some(message_id);
+            return Ok(());
         }
         let message_id = self
             .port
@@ -146,6 +189,6 @@ impl RouterInterface {
         self.store_panel_metadata(message_id).await;
         output.action = "posted".to_string();
         output.message_id = Some(message_id);
-        Ok(output)
+        Ok(())
     }
 }

@@ -2,6 +2,7 @@ use dl_discord::components_v2 as kit;
 use serde_json::{json, Map, Value};
 
 use crate::router;
+use crate::tempvoice::logic;
 
 pub mod my_lane;
 pub mod service;
@@ -188,19 +189,33 @@ pub fn lane_panel_components(state: &LanePanelState) -> Vec<Value> {
             kit::container(vec![kit::text(&heading), kit::text(status_line(lane))]),
             manage_container(&buttons, lane),
         ],
-        LanePanelView::Free { claim_ready } => vec![kit::container(vec![
-            kit::text(&heading),
-            kit::text(
-                "#### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
-            ),
-            kit::action_row(vec![buttons.button(
-                "Übernehmen",
-                ACTION_CLAIM,
-                router::ROUTER_EMOJI_CROWN,
-                *claim_ready,
-            )]),
-        ])],
+        LanePanelView::Free { claim_ready } => {
+            vec![free_container(&buttons, &heading, *claim_ready)]
+        }
     }
+}
+
+fn free_container(buttons: &LaneButtons, heading: &str, claim_ready: bool) -> Value {
+    let mut parts = vec![
+        kit::text(heading),
+        kit::text(
+            "#### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
+        ),
+        kit::action_row(vec![buttons.button(
+            "Übernehmen",
+            ACTION_CLAIM,
+            router::ROUTER_EMOJI_CROWN,
+            claim_ready,
+        )]),
+    ];
+    if !claim_ready {
+        parts.push(kit::text(format!(
+            "-# Übernehmen wird frei, sobald eine der {} Personen, die am längsten hier sind, {} Minuten im Kanal ist.",
+            logic::OWNER_CLAIM_TOP_N,
+            logic::OWNER_CLAIM_MIN_SECONDS / 60
+        )));
+    }
+    kit::container(parts)
 }
 
 fn panel_body(components: Vec<Value>, flags: u64) -> Map<String, Value> {

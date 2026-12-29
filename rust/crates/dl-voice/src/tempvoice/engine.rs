@@ -2122,7 +2122,7 @@ impl TempVoiceEngine {
     ) -> Option<String> {
         let category_id = match new_mode {
             "ranked" | "casual" | "street_brawl" => TEMPVOICE_ONE_CATEGORY_ID,
-            "off_topic" => 1513468298728308757,
+            "off_topic" => logic::OFF_TOPIC_CATEGORY_ID,
             _ => return Some("Unbekannter Modus.".to_string()),
         };
         if let Err(err) = self

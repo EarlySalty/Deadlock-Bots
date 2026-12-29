@@ -831,12 +831,18 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     supporter_config.log_effective();
     let supporter_links = supporter::links::HttpSupporterLinks::new(&supporter_config)
         .context("HTTP-Client für die Unterstützer-Knöpfe")?;
+    let voice_lane_panel_enabled = operating
+        .runtime
+        .community
+        .voice_lane_panel_enabled
+        .unwrap_or(false);
     let serversync_concrete = serversync::ServerSyncService::new(
         central_pool.clone(),
         adapter.clone(),
         discord_token.clone(),
         serversync::GUILD_ID,
         supporter_links.clone(),
+        voice_lane_panel_enabled,
     )
     .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
@@ -1121,12 +1127,10 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let (lfg_panel_channel_id, lfg_panel_channel_reason) = lfg_panel_channel_id_from_env();
     let (lfg_forum_channel_id, lfg_forum_channel_reason) = lfg_forum_channel_id_from_env();
     let lfg_cutover_active = lfg_cutover_active(lfg_forum_cutover_enabled, lfg_forum_channel_id);
-    let voice_lane_panel_enabled = operating
-        .runtime
-        .community
-        .voice_lane_panel_enabled
-        .unwrap_or(false);
-    let lane_panels = voice_lane_panel_enabled.then(|| {
+    let bot_maintains_lane_chats = dl_voice::voice_surfaces::VoiceSurface::LaneChats
+        .maintainer(voice_lane_panel_enabled)
+        == dl_voice::voice_surfaces::SurfaceMaintainer::BotLanePanels;
+    let lane_panels = bot_maintains_lane_chats.then(|| {
         dl_voice::tempvoice::lane_panel::service::LanePanels::new(
             tempvoice.clone(),
             cache_snapshot.clone(),
@@ -1186,9 +1190,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         voice_lane_panel_enabled,
     );
     router_interface.ensure_panel().await;
-    serversync_concrete
-        .set_router_interface(router_interface.clone())
-        .await;
     if lfg_forum_cutover_enabled && !lfg_cutover_active {
         let reason = lfg_forum_channel_reason
             .as_deref()

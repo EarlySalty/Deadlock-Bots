@@ -15,6 +15,8 @@ mod lane_panel_service {
         hold_next_edit: AtomicBool,
         edit_started: tokio::sync::Notify,
         release_edit: tokio::sync::Notify,
+        failing_posts: std::sync::atomic::AtomicU32,
+        history: StdMutex<Vec<TempVoicePanelMessage>>,
     }
 
     impl PanelPort {
@@ -36,6 +38,10 @@ mod lane_panel_service {
         ) -> Result<u64, String> {
             let mut posts = self.posts.lock().expect("lock");
             posts.push((channel_id, body));
+            if self.failing_posts.load(Ordering::SeqCst) > 0 {
+                self.failing_posts.fetch_sub(1, Ordering::SeqCst);
+                return Err("Discord antwortet nicht".to_string());
+            }
             Ok(9000 + posts.len() as u64)
         }
 
@@ -64,7 +70,7 @@ mod lane_panel_service {
             _channel_id: u64,
             _limit: u8,
         ) -> Result<Vec<TempVoicePanelMessage>, String> {
-            Ok(Vec::new())
+            Ok(self.history.lock().expect("lock").clone())
         }
 
         async fn member_can_manage_guild(&self, _guild_id: u64, _user_id: u64) -> bool {
@@ -221,6 +227,77 @@ mod lane_panel_service {
         let edits = panel_port.edits();
         assert_eq!(edits.len(), 2);
         assert!(edits[1].contains("3 von 6"));
+    }
+
+    fn custom_ids(value: &Value, found: &mut Vec<String>) {
+        if let Some(custom_id) = value["custom_id"].as_str() {
+            found.push(custom_id.to_string());
+        }
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| custom_ids(item, found)),
+            Value::Object(entries) => entries.values().for_each(|item| custom_ids(item, found)),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_post_is_retried_until_the_lane_has_its_panel() {
+        let (_db, engine, _port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        panel_port.failing_posts.store(1, Ordering::SeqCst);
+
+        queue(&panels).await;
+        assert_eq!(rows(&engine).await, 0);
+        panels.sync().await;
+        panels.sync().await;
+
+        assert_eq!(panel_port.posts(), 2);
+        assert_eq!(rows(&engine).await, 1);
+    }
+
+    #[tokio::test]
+    async fn retrying_a_post_stops_after_three_attempts() {
+        let (_db, engine, _port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        panel_port.failing_posts.store(10, Ordering::SeqCst);
+
+        queue(&panels).await;
+        for _ in 0..5 {
+            panels.sync().await;
+        }
+
+        assert_eq!(panel_port.posts(), 3);
+        assert_eq!(rows(&engine).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_post_discord_accepted_after_the_timeout_is_adopted_not_repeated() {
+        let (_db, engine, _port, panel_port, panels) = lane_setup(CASUAL_CATEGORY).await;
+        panel_port.failing_posts.store(1, Ordering::SeqCst);
+        queue(&panels).await;
+        let mut ids = Vec::new();
+        custom_ids(
+            &Value::Object(panel_port.posts.lock().expect("lock")[0].1.clone()),
+            &mut ids,
+        );
+        panel_port
+            .history
+            .lock()
+            .expect("lock")
+            .push(TempVoicePanelMessage {
+                message_id: 7777,
+                has_embeds: false,
+                has_components: true,
+                embed_titles: Vec::new(),
+                custom_ids: ids,
+            });
+
+        panels.sync().await;
+
+        assert_eq!(panel_port.posts(), 1);
+        assert_eq!(rows(&engine).await, 1);
+        assert_eq!(
+            panels.show_my_lane(1, LANE).await,
+            PostOutcome::Existing(7777)
+        );
     }
 
     fn publish_disabled(body: &str) -> bool {

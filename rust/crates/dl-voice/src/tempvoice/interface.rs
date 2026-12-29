@@ -113,6 +113,7 @@ pub struct TempVoicePanelMessage {
     pub has_embeds: bool,
     pub has_components: bool,
     pub embed_titles: Vec<String>,
+    pub custom_ids: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -2219,8 +2220,8 @@ impl InteractionHandler for PanelHandler {
 
             // ── Modus wechseln ────────────────────────────────────────
             "tv_mode_switch_btn" => {
-                if self.lane_of(&interaction).await.is_none() {
-                    return BridgeReply::ephemeral_text(NOT_IN_LANE);
+                if let Err(reply) = self.owned_lane_of(&interaction).await {
+                    return reply;
                 }
                 BridgeReply {
                     content: Some("Wähle den neuen Modus:".to_string()),
@@ -2272,9 +2273,8 @@ impl InteractionHandler for PanelHandler {
             }
 
             crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID => {
-                let lane = match self.owned_lane_of(&interaction).await {
-                    Ok(lane) => lane,
-                    Err(reply) => return reply,
+                let Some(lane) = self.lane_of(&interaction).await else {
+                    return BridgeReply::ephemeral_text(NOT_IN_LANE);
                 };
                 let Some(lfg) = &self.lfg else {
                     return BridgeReply::ephemeral_text(
@@ -2991,24 +2991,28 @@ mod tests {
                 has_embeds: true,
                 has_components: false,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 11,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 12,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec!["Anderes Panel".to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 13,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
         ];
 

@@ -45,6 +45,7 @@ use crate::tempvoice::store::DefaultPresetRecord;
 use crate::tempvoice::TempVoiceEngine;
 
 mod open_panel;
+use crate::voice_surfaces::{describes_lane_panels, SurfaceMaintainer, VoiceSurface};
 pub use open_panel::{open_panel_body, open_panel_components};
 
 pub const ROUTER_VC_ID: u64 = 1513468587195633674;
@@ -174,6 +175,8 @@ pub const ROUTER_REPLY_NOT_CREATED: &str =
     "Das hat gerade nicht geklappt — versuch es in ein paar Sekunden nochmal.";
 pub const ROUTER_REPLY_ALREADY_OWN_LANE: &str =
     "Du hast schon eine eigene Lane. Modus oder Name änderst du über <:dl_mode:1522518269456547962> Modus wechseln und <:dl_rename:1522518272497418250> Umbenennen:";
+pub const ROUTER_REPLY_ALREADY_OWN_LANE_PANEL: &str =
+    "Du hast schon eine eigene Lane. Modus oder Name änderst du über <:dl_mode:1522518269456547962> Modus und <:dl_rename:1522518272497418250> Umbenennen:";
 pub const ROUTER_REPLY_FLOOD_GUARD: &str =
     "Ganz schön viele Lanes auf einmal 😄 — warte kurz, dann geht's weiter.";
 pub const ROUTER_REPLY_DEFAULT_SAVED: &str = "Als dein Standard gespeichert — ändern über ⚙️";
@@ -777,10 +780,6 @@ impl RouterInterface {
         })
     }
 
-    pub fn owns_open_panel(&self) -> bool {
-        self.open_panel
-    }
-
     pub async fn ensure_panel(&self) {
         if let Err(err) = self.apply_panel(true).await {
             tracing::warn!(%err, "RouterInterface: Panel konnte nicht angewendet werden");
@@ -788,7 +787,9 @@ impl RouterInterface {
     }
 
     pub async fn apply_panel(&self, confirm: bool) -> Result<RouterApplyOutput, String> {
-        if self.open_panel {
+        if VoiceSurface::ManageChannel.maintainer(self.open_panel)
+            == SurfaceMaintainer::BotOpenPanel
+        {
             return self.apply_open_panel(confirm).await;
         }
         let attachments = router_panel_attachments();
@@ -2445,6 +2446,14 @@ fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) 
     }
 }
 
+fn already_own_lane_text(lane_panel_enabled: bool) -> &'static str {
+    if VoiceSurface::LaneChats.maintainer(lane_panel_enabled) == SurfaceMaintainer::BotLanePanels {
+        ROUTER_REPLY_ALREADY_OWN_LANE_PANEL
+    } else {
+        ROUTER_REPLY_ALREADY_OWN_LANE
+    }
+}
+
 /// Panel-Buttons: router_mode_{mode} + router_autojoin_toggle.
 struct RouterPanelHandler {
     router: Arc<LaneRouter>,
@@ -2458,7 +2467,7 @@ impl InteractionHandler for RouterPanelHandler {
             return voice_guide_detail_reply_for(
                 self.router.auto_move.lobby_fill_enabled,
                 crate::tempvoice::RANK_GATE_ENABLED,
-                self.open_panel,
+                describes_lane_panels(interaction.channel_id, self.open_panel),
             );
         }
         if interaction.custom_id == ROUTER_FEEDBACK_START_CUSTOM_ID {
@@ -2551,7 +2560,7 @@ impl InteractionHandler for RouterPanelHandler {
                 }
                 RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
                     BridgeReply::ephemeral_text(router_reply_with_default_hint(
-                        format!("{ROUTER_REPLY_ALREADY_OWN_LANE} <#{lane_id}>"),
+                        format!("{} <#{lane_id}>", already_own_lane_text(self.open_panel)),
                         default_saved,
                     ))
                 }
@@ -3105,6 +3114,58 @@ mod tests {
         assert_eq!(output.warnings.len(), 1);
         assert!(output.warnings[0].contains("11"));
         assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+    }
+
+    #[tokio::test]
+    async fn open_panel_edits_the_stored_message_even_outside_the_history() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = vec![RouterPanelMessage {
+            message_id: 11,
+            has_embeds: false,
+            has_components: true,
+            custom_ids: vec!["router_spawn_casual".to_string()],
+        }];
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(12));
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+        assert!(port.posts.lock().expect("posts").is_empty());
+        assert!(output.warnings[0].contains("11"));
+    }
+
+    #[tokio::test]
+    async fn open_panel_never_adopts_an_announcement_with_only_a_guide_button() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = vec![RouterPanelMessage {
+            message_id: 11,
+            has_embeds: false,
+            has_components: true,
+            custom_ids: vec!["tv_guide".to_string()],
+        }];
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_panel(true).await.expect("apply");
+
+        assert_eq!(output.action, "posted");
+        assert!(port.edits.lock().expect("edits").is_empty());
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+        assert!(output.warnings[0].contains("11"));
     }
 
     #[test]
