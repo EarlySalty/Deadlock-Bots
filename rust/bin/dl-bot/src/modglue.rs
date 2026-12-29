@@ -42,7 +42,7 @@ fn env_duration_secs(var: &str, default_secs: u64) -> Duration {
 }
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
-const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
+const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Du kannst dir auch einen Build bauen und im Spiel veröffentlichen lassen.";
 #[cfg(test)]
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
@@ -2411,7 +2411,7 @@ pub fn brain_command_spec(max_question_len: usize) -> CommandSpec {
     CommandSpec {
         definition: json!({
             "name": "brain",
-            "description": "Deadlock Brain fragen und Review-Builds fürs Spiel erzeugen",
+            "description": "Frag Deadlock Brain oder lass dir einen Build im Spiel veröffentlichen",
             "dm_permission": false,
             "options": [{
                 "type": 3,
@@ -6846,6 +6846,7 @@ mod tests {
                 .expect("Lokaler Testserver");
         });
         let (mut handler, _) = direct_test_handler();
+        handler.all_guild_channels = true;
         handler.answerer = real_brain(&endpoint);
 
         const POLITE: &str =
@@ -6897,6 +6898,32 @@ mod tests {
             assert_eq!((sent[0].0, sent[0].1), (event.channel_id, event.message_id));
             assert_eq!(brain_v2_text(&sent[0].2), format!("Brain zu: {command}"));
         }
+
+        let direct = answers.lock().await.len();
+        let reply = handler
+            .handle(BridgeInteraction {
+                command: "brain".into(),
+                interaction_id: 600,
+                options: HashMap::from([("frage".into(), json!(GERMAN))]),
+                guild_id: 1,
+                channel_id: 1,
+                user_id: 300,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let requests = answers.lock().await;
+        assert_eq!(requests.len(), direct + 1);
+        let (headers, body) = requests.last().expect("Slash-Anfrage");
+        assert_eq!(body.get("query").unwrap_or(body)["text"], GERMAN);
+        assert_eq!(headers["x-discord-user-id"], "300");
+        let message: Value = serde_json::from_slice(headers["x-discord-message"].as_bytes())
+            .expect("Nachrichtenidentität");
+        assert_eq!(message["guild_id"], 1);
+        assert_eq!(message["channel_id"], 1);
+        assert_eq!(message["message_id"], 600);
+        let mut slash = Map::new();
+        slash.insert("components".into(), reply.components.unwrap_or_default());
+        assert!(brain_v2_text(&slash).contains(&format!("Brain zu: {GERMAN}")));
         assert_eq!(tasks.load(Ordering::SeqCst), 0);
         server.abort();
     }
