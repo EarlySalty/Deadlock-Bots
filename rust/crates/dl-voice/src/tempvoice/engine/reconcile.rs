@@ -190,13 +190,15 @@ impl TempVoiceEngine {
                 .collect()
         };
         for (channel_id, user_id) in left {
-            self.set_tag_block(channel_id, user_id, false).await;
+            self.release_tag_block(channel_id, user_id, Some(self.config.guild_id_hint))
+                .await;
         }
     }
 
     pub(super) async fn retry_repairs(self: &Arc<Self>) {
         let guild_id = self.config.guild_id_hint;
-        let repairs: Vec<Repair> = self.state.lock().await.repairs.drain().collect();
+        let mut repairs: Vec<Repair> = self.state.lock().await.repairs.drain().collect();
+        repairs.sort_by_key(|repair| !matches!(repair, Repair::Category { .. }));
         for repair in repairs {
             match repair {
                 Repair::OwnerTransfer {
@@ -208,14 +210,19 @@ impl TempVoiceEngine {
                         continue;
                     }
                     let members = self.port.channel_members(guild_id, channel_id).await;
-                    if !members.contains(&old_owner) {
+                    if members.is_empty() {
+                        self.queue_repair(repair).await;
+                    } else if !members.contains(&old_owner) {
                         self.transfer_ownership(guild_id, channel_id, old_owner, &members)
                             .await;
                     }
                 }
-                Repair::Category { channel_id } => {
+                Repair::Category {
+                    channel_id,
+                    revision,
+                } => {
                     let category = self.port.channel_category(guild_id, channel_id).await;
-                    self.handle_category_changed(guild_id, channel_id, category)
+                    self.apply_category_change(guild_id, channel_id, category, revision)
                         .await;
                 }
                 Repair::OwnerBans {
@@ -225,7 +232,7 @@ impl TempVoiceEngine {
                 } => {
                     if let Err(err) = self.try_owner_bans(channel_id, owner_id, step).await {
                         tracing::warn!(%err, channel_id, owner_id, ?step, "TempVoice: Owner-Banns noch nicht angewendet, nächster Abgleich holt nach");
-                        self.state.lock().await.repairs.insert(repair);
+                        self.queue_repair(repair).await;
                     }
                 }
             }
@@ -462,6 +469,10 @@ impl TempVoiceEngine {
         state.cleanup_retry.remove(&channel_id);
         state.tag_blocked.remove(&channel_id);
         state.minrank_blocked.remove(&channel_id);
+        state.write_gates.remove(&channel_id);
+        state
+            .repairs
+            .retain(|repair| repair.channel_id() != channel_id);
         tracing::info!(channel_id, "TempVoice: Lane gelöscht und Zustand entfernt");
         true
     }

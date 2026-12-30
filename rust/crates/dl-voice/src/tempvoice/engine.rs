@@ -56,12 +56,23 @@ enum Repair {
     },
     Category {
         channel_id: u64,
+        revision: u64,
     },
     OwnerBans {
         channel_id: u64,
         owner_id: u64,
         step: OwnerBans,
     },
+}
+
+impl Repair {
+    fn channel_id(self) -> u64 {
+        match self {
+            Self::OwnerTransfer { channel_id, .. }
+            | Self::Category { channel_id, .. }
+            | Self::OwnerBans { channel_id, .. } => channel_id,
+        }
+    }
 }
 pub const MIN_RANK_DISABLED_REPLY: &str = "Mindest-Rang ist hier deaktiviert.";
 pub const TEMPVOICE_ONE_CATEGORY_ID: u64 = 1289721245281292290;
@@ -386,6 +397,7 @@ struct LaneState {
     category_id: Option<u64>,
     prefix_from_rank: bool,
     source_staging_id: Option<u64>,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -402,6 +414,7 @@ struct EngineState {
     tag_blocked: HashMap<u64, HashSet<u64>>,
     minrank_blocked: HashSet<u64>,
     repairs: HashSet<Repair>,
+    write_gates: HashMap<u64, Arc<tokio::sync::Mutex<()>>>,
 }
 
 pub struct TempVoiceEngine {
@@ -576,6 +589,82 @@ impl TempVoiceEngine {
         (StagingRules::default(), None)
     }
 
+    async fn write_gate(&self, channel_id: u64) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = self
+            .state
+            .lock()
+            .await
+            .write_gates
+            .entry(channel_id)
+            .or_default()
+            .clone();
+        gate.lock_owned().await
+    }
+
+    async fn revision(&self, channel_id: u64) -> u64 {
+        let state = self.state.lock().await;
+        state.lanes.get(&channel_id).map_or(0, |lane| lane.revision)
+    }
+
+    async fn committed(&self, channel_id: u64, apply: impl FnOnce(&mut LaneState)) {
+        if let Some(lane) = self.state.lock().await.lanes.get_mut(&channel_id) {
+            apply(lane);
+            lane.revision += 1;
+        }
+    }
+
+    async fn queue_repair(&self, repair: Repair) {
+        let mut state = self.state.lock().await;
+        if state.lanes.contains_key(&repair.channel_id()) {
+            state.repairs.insert(repair);
+        }
+    }
+
+    async fn put_owner(&self, channel_id: u64, owner_id: u64) -> crate::db::VoiceDbResult<()> {
+        let _gate = self.write_gate(channel_id).await;
+        self.store.set_owner(channel_id, owner_id).await?;
+        self.committed(channel_id, |lane| lane.owner_id = owner_id)
+            .await;
+        Ok(())
+    }
+
+    async fn put_base(&self, channel_id: u64, name: &str) -> crate::db::VoiceDbResult<()> {
+        let base_name = logic::strip_suffixes(name);
+        self.store
+            .set_lane_base(channel_id, base_name.clone())
+            .await?;
+        self.committed(channel_id, |lane| lane.base_name = base_name)
+            .await;
+        Ok(())
+    }
+
+    async fn put_limit(&self, channel_id: u64, limit: i64, reason: &str) -> Result<(), String> {
+        self.port.set_user_limit(channel_id, limit, reason).await?;
+        self.committed(channel_id, |_| {}).await;
+        Ok(())
+    }
+
+    async fn put_name(&self, channel_id: u64, name: &str, reason: &str) -> Result<(), String> {
+        self.port.rename_channel(channel_id, name, reason).await?;
+        self.committed(channel_id, |_| {}).await;
+        Ok(())
+    }
+
+    async fn change_limit(&self, channel_id: u64, limit: i64, reason: &str) -> Result<(), String> {
+        let _gate = self.write_gate(channel_id).await;
+        self.put_limit(channel_id, limit, reason).await
+    }
+
+    pub(super) async fn rename_lane(
+        &self,
+        channel_id: u64,
+        name: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let _gate = self.write_gate(channel_id).await;
+        self.put_name(channel_id, name, reason).await
+    }
+
     async fn apply_category_source(
         &self,
         channel_id: u64,
@@ -594,6 +683,7 @@ impl TempVoiceEngine {
                 if rules.disable_min_rank {
                     lane.min_rank = "unknown".to_string();
                 }
+                lane.revision += 1;
             }
             if rules.disable_min_rank {
                 state.minrank_blocked.insert(channel_id);
@@ -763,6 +853,7 @@ impl TempVoiceEngine {
                 category_id,
                 prefix_from_rank: rules.prefix_from_rank,
                 source_staging_id,
+                revision: 0,
             },
         );
         should_persist_source.then_some((channel_id, persisted_category_id, source_staging_id))
@@ -923,6 +1014,7 @@ impl TempVoiceEngine {
                     category_id,
                     prefix_from_rank: rules.prefix_from_rank,
                     source_staging_id,
+                    revision: 0,
                 },
             );
         }
@@ -1054,23 +1146,14 @@ impl TempVoiceEngine {
             candidates.first().copied()
         };
         let Some(new_owner) = new_owner else { return };
-        if let Err(err) = self.store.set_owner(channel_id, new_owner).await {
+        if let Err(err) = self.put_owner(channel_id, new_owner).await {
             tracing::warn!(%err, channel_id, "TempVoice: Owner-Transfer nicht gespeichert, nächster Abgleich holt nach");
-            self.state
-                .lock()
-                .await
-                .repairs
-                .insert(Repair::OwnerTransfer {
-                    channel_id,
-                    old_owner,
-                });
+            self.queue_repair(Repair::OwnerTransfer {
+                channel_id,
+                old_owner,
+            })
+            .await;
             return;
-        }
-        {
-            let mut state = self.state.lock().await;
-            if let Some(lane) = state.lanes.get_mut(&channel_id) {
-                lane.owner_id = new_owner;
-            }
         }
         self.clear_owner_bans(channel_id, old_owner).await;
         self.apply_owner_settings(guild_id, channel_id, new_owner)
@@ -1294,6 +1377,7 @@ impl TempVoiceEngine {
                     category_id: Some(category_id),
                     prefix_from_rank: false,
                     source_staging_id,
+                    revision: 0,
                 },
             );
             state.join_time.entry(lane_id).or_default();
@@ -1444,6 +1528,7 @@ impl TempVoiceEngine {
                     category_id,
                     prefix_from_rank: mode.is_none() && rules.prefix_from_rank,
                     source_staging_id: Some(staging_id),
+                    revision: 0,
                 },
             );
             state.join_time.entry(lane_id).or_default();
@@ -1589,10 +1674,7 @@ impl TempVoiceEngine {
                     .await)
             }
         };
-        self.store.set_owner(channel_id, new_owner).await?;
-        if let Some(lane) = self.state.lock().await.lanes.get_mut(&channel_id) {
-            lane.owner_id = new_owner;
-        }
+        self.put_owner(channel_id, new_owner).await?;
         self.clear_owner_bans(channel_id, previous).await;
         self.apply_owner_default_preset(guild_id, channel_id, new_owner)
             .await;
@@ -1621,6 +1703,11 @@ impl TempVoiceEngine {
 
     /// Limit setzen (Street-Brawl-Regel kappt auf max_limit).
     pub async fn set_limit(&self, channel_id: u64, requested: i64) -> Result<i64, String> {
+        let _gate = self.write_gate(channel_id).await;
+        self.limit_locked(channel_id, requested).await
+    }
+
+    async fn limit_locked(&self, channel_id: u64, requested: i64) -> Result<i64, String> {
         let max_limit = {
             let state = self.state.lock().await;
             state.lanes.get(&channel_id).and_then(|lane| {
@@ -1633,8 +1720,7 @@ impl TempVoiceEngine {
             Some(max) => requested.clamp(1, max),
             None => requested.clamp(0, 99),
         };
-        self.port
-            .set_user_limit(channel_id, effective, "TempVoice: Limit gesetzt")
+        self.put_limit(channel_id, effective, "TempVoice: Limit gesetzt")
             .await?;
         Ok(effective)
     }
@@ -1718,14 +1804,8 @@ impl TempVoiceEngine {
 
     /// Owner-Rename: Basisnamen mitführen, damit refresh_name nicht zurücksetzt.
     pub async fn set_base_name(&self, channel_id: u64, name: &str) -> crate::db::VoiceDbResult<()> {
-        let base_name = logic::strip_suffixes(name);
-        self.store
-            .set_lane_base(channel_id, base_name.clone())
-            .await?;
-        if let Some(lane) = self.state.lock().await.lanes.get_mut(&channel_id) {
-            lane.base_name = base_name;
-        }
-        Ok(())
+        let _gate = self.write_gate(channel_id).await;
+        self.put_base(channel_id, name).await
     }
 
     pub async fn set_lane_template(
@@ -1735,14 +1815,26 @@ impl TempVoiceEngine {
         base_name: &str,
         limit: i64,
     ) -> Result<i64, String> {
+        let _gate = self.write_gate(channel_id).await;
+        self.template_locked(guild_id, channel_id, base_name, limit)
+            .await
+    }
+
+    async fn template_locked(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        base_name: &str,
+        limit: i64,
+    ) -> Result<i64, String> {
         let base = logic::strip_suffixes(base_name);
         if base.trim().is_empty() {
             return Err("empty base name".to_string());
         }
-        self.set_base_name(channel_id, &base)
+        self.put_base(channel_id, &base)
             .await
             .map_err(|e| e.to_string())?;
-        let effective = self.set_limit(channel_id, limit).await?;
+        let effective = self.limit_locked(channel_id, limit).await?;
         let current = self.port.channel_name(guild_id, channel_id).await;
         if current.as_deref().is_some_and(logic::has_live_suffix) {
             return Ok(effective);
@@ -1758,8 +1850,7 @@ impl TempVoiceEngine {
                 .map_err(|e| e.to_string())?,
             None => base,
         };
-        self.port
-            .rename_channel(channel_id, &desired, "TempVoice: Template")
+        self.put_name(channel_id, &desired, "TempVoice: Template")
             .await?;
         Ok(effective)
     }
@@ -1811,42 +1902,23 @@ impl TempVoiceEngine {
         self.config.default_cap(category_id)
     }
 
-    pub async fn status_base_name(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-    ) -> crate::db::VoiceDbResult<Option<String>> {
-        let (base_name, prefix_from_rank, owner_id) = {
-            let state = self.state.lock().await;
-            let Some(lane) = state.lanes.get(&channel_id) else {
-                return Ok(None);
-            };
-            (lane.base_name.clone(), lane.prefix_from_rank, lane.owner_id)
-        };
-        if !prefix_from_rank {
-            return Ok(Some(base_name));
-        }
-        let rank_base = match self.store.rank_pref(owner_id).await? {
-            (rank, sub) if rank != "unknown" => {
-                let mut label = logic::capitalize(&rank);
-                if sub > 0 {
-                    label.push_str(&format!(" {sub}"));
-                }
-                Some(label)
-            }
-            _ => {
-                let roles = self.port.member_role_names(guild_id, owner_id).await;
-                logic::rank_prefix_for(&roles)
-            }
-        };
-        Ok(Some(rank_base.unwrap_or(base_name)))
-    }
-
     pub async fn handle_category_changed(
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
         after_category_id: Option<u64>,
+    ) {
+        let seen = self.revision(channel_id).await;
+        self.apply_category_change(guild_id, channel_id, after_category_id, seen)
+            .await;
+    }
+
+    async fn apply_category_change(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        after_category_id: Option<u64>,
+        seen: u64,
     ) {
         if self.config.fixed_lane_ids.contains(&channel_id)
             || self.config.staging_channels.contains(&channel_id)
@@ -1859,19 +1931,34 @@ impl TempVoiceEngine {
         if !self.config.tempvoice_categories.contains(&category_id) {
             return;
         }
-        let known = self.state.lock().await.lanes.contains_key(&channel_id);
-        if !known {
+        let _gate = self.write_gate(channel_id).await;
+        let current = {
+            let state = self.state.lock().await;
+            state
+                .lanes
+                .get(&channel_id)
+                .map(|lane| (lane.revision, lane.category_id))
+        };
+        let Some((revision, stored_category)) = current else {
+            return;
+        };
+        if revision != seen || stored_category == Some(category_id) {
+            tracing::info!(
+                channel_id,
+                category_id,
+                "TempVoice: Kategoriewechsel verworfen, Lane ist neuer eingestellt"
+            );
             return;
         }
         let rules = match self.apply_category_source(channel_id, category_id).await {
             Ok(rules) => rules,
             Err(err) => {
                 tracing::warn!(%err, channel_id, category_id, "TempVoice: Kategoriewechsel nicht gespeichert, nächster Abgleich holt nach");
-                self.state
-                    .lock()
-                    .await
-                    .repairs
-                    .insert(Repair::Category { channel_id });
+                self.queue_repair(Repair::Category {
+                    channel_id,
+                    revision: seen,
+                })
+                .await;
                 return;
             }
         };
@@ -1887,7 +1974,7 @@ impl TempVoiceEngine {
             .user_limit
             .unwrap_or_else(|| self.config.default_cap(Some(category_id)));
         if let Err(err) = self
-            .set_lane_template(guild_id, channel_id, &base, desired_limit)
+            .template_locked(guild_id, channel_id, &base, desired_limit)
             .await
         {
             tracing::warn!(%err, channel_id, "TempVoice: Vorlage zur neuen Kategorie nicht angewendet");
@@ -1994,7 +2081,7 @@ impl TempVoiceEngine {
             return enforced;
         }
         let Some(tags) = self.tags.read().await.clone() else {
-            return true; // wie Original ohne TagService-Cog
+            return true;
         };
         let mut enforced = true;
         for user_id in members {
@@ -2043,10 +2130,24 @@ impl TempVoiceEngine {
             }
             return true;
         }
+        self.release_tag_block(channel_id, user_id, None).await
+    }
+
+    async fn release_tag_block(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        only_if_absent: Option<u64>,
+    ) -> bool {
         if !self.is_tag_blocked(channel_id, user_id).await {
             return true;
         }
         let _operation = self.voice_pair_operations.lock().await;
+        if let Some(guild_id) = only_if_absent {
+            if self.port.member_voice_channel(guild_id, user_id).await == Some(channel_id) {
+                return true;
+            }
+        }
         if let Some(owner_id) = self.lane_owner(channel_id).await {
             match self.store.is_banned_by_owner(owner_id, user_id).await {
                 Ok(true) => {
@@ -2172,8 +2273,7 @@ impl TempVoiceEngine {
                 .await;
             if limit > 0 {
                 let _ = self
-                    .port
-                    .set_user_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker removed")
+                    .change_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker removed")
                     .await;
             }
             return (true, format!("{display} ist kein Lurker mehr."));
@@ -2206,8 +2306,7 @@ impl TempVoiceEngine {
             .await;
         if limit > 0 {
             let _ = self
-                .port
-                .set_user_limit(channel_id, (limit + 1).min(99), "TempVoice: Lurker added")
+                .change_limit(channel_id, (limit + 1).min(99), "TempVoice: Lurker added")
                 .await;
         }
         (true, format!("{display} ist jetzt Lurker."))
@@ -2278,8 +2377,7 @@ impl TempVoiceEngine {
         if let Some(limit) = self.port.channel_user_limit(guild_id, channel_id).await {
             if limit > 0 {
                 let _ = self
-                    .port
-                    .set_user_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker left")
+                    .change_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker left")
                     .await;
             }
         }
@@ -2336,6 +2434,7 @@ impl TempVoiceEngine {
                 clear_role_ids.insert(role_id);
             }
         }
+        let gate = self.write_gate(channel_id).await;
         self.port
             .apply_role_connect_batch(guild_id, channel_id, &allowed_role_ids, &clear_role_ids)
             .await
@@ -2345,12 +2444,9 @@ impl TempVoiceEngine {
                     .to_string()
             })?;
 
-        {
-            let mut state = self.state.lock().await;
-            if let Some(lane) = state.lanes.get_mut(&channel_id) {
-                lane.min_rank = min_rank.clone();
-            }
-        }
+        self.committed(channel_id, |lane| lane.min_rank = min_rank.clone())
+            .await;
+        drop(gate);
         self.refresh_name(guild_id, channel_id).await;
         Ok(())
     }
@@ -2482,6 +2578,7 @@ impl TempVoiceEngine {
         if matches!(new_mode, "ranked" | "casual" | "street_brawl") {
             let source_staging_id =
                 crate::router::router_mode(new_mode).map(|mode| mode.staging_id);
+            let _gate = self.write_gate(channel_id).await;
             if let Err(err) = self
                 .store
                 .set_lane_category_source(channel_id, category_id, source_staging_id)
@@ -2496,15 +2593,19 @@ impl TempVoiceEngine {
                 lane.prefix_from_rank = false;
                 lane.source_staging_id = source_staging_id;
                 lane.min_rank = "unknown".to_string();
+                lane.revision += 1;
             }
             if new_mode == "street_brawl" {
                 state.minrank_blocked.insert(channel_id);
             } else {
                 state.minrank_blocked.remove(&channel_id);
             }
-        } else if let Err(err) = self.apply_category_source(channel_id, category_id).await {
-            tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus nicht gespeichert");
-            return Some(MODE_NOT_SAVED.to_string());
+        } else {
+            let _gate = self.write_gate(channel_id).await;
+            if let Err(err) = self.apply_category_source(channel_id, category_id).await {
+                tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus nicht gespeichert");
+                return Some(MODE_NOT_SAVED.to_string());
+            }
         }
         let desired_limit = match new_mode {
             "street_brawl" => 4,
@@ -2525,8 +2626,7 @@ impl TempVoiceEngine {
             return Some(MODE_NAME_NOT_SAVED.to_string());
         }
         if let Err(err) = self
-            .port
-            .rename_channel(channel_id, &new_name, &format!("Modus → {new_mode}"))
+            .rename_lane(channel_id, &new_name, &format!("Modus → {new_mode}"))
             .await
         {
             tracing::warn!(%err, channel_id, new_mode, "TempVoice: Kanal zum Modus nicht umbenannt");
@@ -2639,11 +2739,13 @@ impl TempVoiceEngine {
                 ?step,
                 "TempVoice: Owner-Banns noch nicht angewendet, nächster Abgleich holt nach"
             );
-            engine.state.lock().await.repairs.insert(Repair::OwnerBans {
-                channel_id,
-                owner_id,
-                step,
-            });
+            engine
+                .queue_repair(Repair::OwnerBans {
+                    channel_id,
+                    owner_id,
+                    step,
+                })
+                .await;
         });
     }
 
@@ -2780,8 +2882,7 @@ impl TempVoiceEngine {
             let desired = logic::compose_name(&base, &lane.min_rank, in_minrank);
             if current.as_deref() != Some(desired.as_str()) {
                 if let Err(err) = self
-                    .port
-                    .rename_channel(channel_id, &desired, "TempVoice: Claim-Name")
+                    .rename_lane(channel_id, &desired, "TempVoice: Claim-Name")
                     .await
                 {
                     tracing::warn!(%err, channel_id, owner_id, "TempVoice: Claim-Name nicht übernommen");
@@ -4288,6 +4389,7 @@ mod tests {
                 category_id: None,
                 prefix_from_rank: false,
                 source_staging_id: None,
+                revision: 0,
             },
         );
     }
@@ -4338,7 +4440,6 @@ mod tests {
         rename_table(&engine, HIDE_RANK_PREF).await;
 
         engine.refresh_name(1, 5_001).await;
-        assert!(engine.status_base_name(1, 5_001).await.is_err());
         assert!(engine
             .set_lane_template(1, 5_001, "Neue Lane", 4)
             .await
@@ -4639,6 +4740,161 @@ mod tests {
             engine.state.lock().await.lanes[&5_001].category_id,
             Some(TEMPVOICE_ONE_CATEGORY_ID)
         );
+        assert_eq!(*port.limits.lock().expect("lock"), vec![(5_001, 8)]);
+        assert_eq!(
+            *port.renamed.lock().expect("lock"),
+            vec![(5_001, "Phantom".to_string())]
+        );
+    }
+
+    const LANES_OFF: &str = "ALTER TABLE voice.tempvoice_lanes RENAME TO lanes_unwritable";
+    const LANES_ON: &str = "ALTER TABLE voice.lanes_unwritable RENAME TO tempvoice_lanes";
+
+    async fn queue_failed_category_change(
+        engine: &Arc<TempVoiceEngine>,
+        port: &MockPort,
+        channel_id: u64,
+    ) {
+        insert_lane(engine, channel_id, 100).await;
+        port.categories
+            .lock()
+            .expect("lock")
+            .insert(channel_id, TEMPVOICE_ONE_CATEGORY_ID);
+        rename_table(engine, LANES_OFF).await;
+        engine
+            .handle_category_changed(1, channel_id, Some(TEMPVOICE_ONE_CATEGORY_ID))
+            .await;
+        rename_table(engine, LANES_ON).await;
+        assert_eq!(engine.state.lock().await.repairs.len(), 1);
+    }
+
+    async fn lane_config(engine: &TempVoiceEngine) -> (Option<u64>, Option<u64>, String) {
+        let state = engine.state.lock().await;
+        let lane = &state.lanes[&5_001];
+        (
+            lane.category_id,
+            lane.source_staging_id,
+            lane.base_name.clone(),
+        )
+    }
+
+    type LaneWrites = (Vec<(u64, i64)>, Vec<(u64, String)>);
+
+    fn lane_writes(port: &MockPort) -> LaneWrites {
+        (
+            port.limits.lock().expect("lock").clone(),
+            port.renamed.lock().expect("lock").clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn category_repair_keeps_a_later_mode_switch() {
+        let (_dir, engine, port, _staging) = setup().await;
+        queue_failed_category_change(&engine, &port, 5_001).await;
+
+        assert_eq!(engine.switch_lane_mode(1, 5_001, 100, "ranked").await, None);
+        let chosen = (lane_config(&engine).await, lane_writes(&port));
+        engine.retry_repairs().await;
+
+        assert_eq!((lane_config(&engine).await, lane_writes(&port)), chosen);
+        assert!(engine.state.lock().await.repairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn category_repair_keeps_a_later_limit_or_name() {
+        for rename in [false, true] {
+            let (_dir, engine, port, _staging) = setup().await;
+            queue_failed_category_change(&engine, &port, 5_001).await;
+
+            if rename {
+                engine
+                    .rename_lane(5_001, "Meine Lane", "test")
+                    .await
+                    .expect("rename");
+                engine
+                    .set_base_name(5_001, "Meine Lane")
+                    .await
+                    .expect("base");
+            } else {
+                engine.set_limit(5_001, 5).await.expect("limit");
+            }
+            let chosen = (lane_config(&engine).await, lane_writes(&port));
+            engine.retry_repairs().await;
+
+            assert_eq!((lane_config(&engine).await, lane_writes(&port)), chosen);
+            assert!(engine.state.lock().await.repairs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn twice_failed_category_repair_still_yields_to_a_later_choice() {
+        let (_dir, engine, port, _staging) = setup().await;
+        queue_failed_category_change(&engine, &port, 5_001).await;
+        rename_table(&engine, LANES_OFF).await;
+        engine.retry_repairs().await;
+        rename_table(&engine, LANES_ON).await;
+        assert_eq!(engine.state.lock().await.repairs.len(), 1);
+
+        engine.set_limit(5_001, 5).await.expect("limit");
+        engine.retry_repairs().await;
+
+        assert_eq!(lane_writes(&port).0, vec![(5_001, 5)]);
+        assert_eq!(lane_config(&engine).await.0, None);
+        assert!(engine.state.lock().await.repairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn category_event_after_a_saved_switch_leaves_the_switch() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        assert_eq!(engine.switch_lane_mode(1, 5_001, 100, "ranked").await, None);
+        let chosen = (lane_config(&engine).await, lane_writes(&port));
+
+        engine
+            .handle_category_changed(1, 5_001, Some(TEMPVOICE_ONE_CATEGORY_ID))
+            .await;
+
+        assert_eq!((lane_config(&engine).await, lane_writes(&port)), chosen);
+    }
+
+    #[tokio::test]
+    async fn removed_lane_keeps_no_repair() {
+        let (_dir, engine, port, _staging) = setup().await;
+        queue_failed_category_change(&engine, &port, 5_001).await;
+
+        assert!(engine.cleanup_lane(5_001, "test").await);
+        engine
+            .queue_repair(Repair::OwnerTransfer {
+                channel_id: 5_001,
+                old_owner: 100,
+            })
+            .await;
+
+        assert!(engine.state.lock().await.repairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn returned_member_keeps_the_tag_deny_despite_a_stale_snapshot() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.names
+            .lock()
+            .expect("lock")
+            .insert(5_001, "Lane".to_string());
+        engine.set_tag_block(5_001, 666, true).await;
+        let guild_id = engine.config.guild_id_hint;
+        port.voice
+            .lock()
+            .expect("lock")
+            .insert((guild_id, 666), 5_001);
+
+        engine.lift_left_tag_blocks().await;
+
+        assert!(engine.is_tag_blocked(5_001, 666).await);
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&Some(false))
+        );
     }
 
     #[tokio::test]
@@ -4913,6 +5169,7 @@ mod tests {
                 category_id: Some(RANKED_CATEGORY),
                 prefix_from_rank: false,
                 source_staging_id: None,
+                revision: 0,
             },
         );
 
@@ -4945,6 +5202,7 @@ mod tests {
                 category_id: Some(CASUAL_CATEGORY),
                 prefix_from_rank: false,
                 source_staging_id: Some(CASUAL_STAGING),
+                revision: 0,
             },
         );
 
@@ -4974,6 +5232,7 @@ mod tests {
                 category_id: Some(CASUAL_CATEGORY),
                 prefix_from_rank: true,
                 source_staging_id: Some(CASUAL_STAGING),
+                revision: 0,
             },
         );
 

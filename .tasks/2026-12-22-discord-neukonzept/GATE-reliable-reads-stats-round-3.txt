@@ -1,0 +1,44 @@
+HIGH (Code): 0 | MEDIUM (Code): 1 | Gefiltert/Hinweise: 0
+[claude-opus-5-6] BLOCK: Both previous findings are fixed at HEAD, but the new category repair replays the category defaults up to 60 seconds later without checking for newer owner choices, so it silently undoes a mode or limit the bot has already confirmed.
+LOW: rust/crates/dl-voice/src/tempvoice/engine.rs:1997 | Code-Kommentar | return true; // wie Original ohne TagService-Cog
+1. rust/crates/dl-voice/src/tempvoice/engine/reconcile.rs:216-220 | BLOCKING | medium | The Category repair replays handle_category_changed up to 60 s later without checking whether the lane was configured in the meantime. A successful switch_lane_mode or set_limit does not remove the queued repair. For TEMPVOICE_ONE_CATEGORY_ID, rules_for_category always returns the casual staging source, so the replay overwrites the stored mode source, sets prefix_from_rank, resets the limit to 8 and renames the lane. | Who: a lane owner. When: they switch an Off Topic lane to Ranked while the database is briefly unavailable. The move fires VoiceCategoryChanged, its write fails and queues Repair::Category, and the owner is told the mode was not saved and to try again. They choose Ranked again and the bot confirms 'Lane auf Ranked umgestellt'. The channel is already in the target category, so this second switch fires no category event. What: the next tick runs the stale repair and turns the lane back into a casual lane with limit 8 and a different name, without telling anyone. A limit set through the panel in that window is reset the same way. Before this fix the failed event was dropped and the later choice stayed.
+FIXED: #30
+FIXED: #31
+GATE: Der Gate-Manager gibt eine weitere Runde frei (Manager-Runde 1 von 1). Einen frischen Fixer mit seiner Begruendung beauftragen, der den genannten Teil neu baut statt ihn zu flicken, dann das Gate erneut starten.
+Begruendung des Gate-Managers:
+Decision: one manager round permitted, for a rebuild of the repair queue in `rust/crates/dl-voice/src/tempvoice/engine/reconcile.rs`. No split.
+
+Basis and limit of this decision: I read the findings and the full ledger. The diff (262 KB) was too large to display in this session, so the instruction below is derived from the finding texts and the round history, not from reading `reconcile.rs` line by line. The fixer must confirm the mechanism in the code before rebuilding.
+
+Reasoning
+
+- The branch is converging, not sprawling: 29 findings in round 1 (one class, "failed read treated as empty", caused by the earlier split leaving the twins in package 2), 2 in round 2, 1 in round 3. A further split would not help; this branch is already package 1 of an ordered split.
+- The findings of rounds 2 and 3 are one chain. Round 2 said "aborted action without retry" (lane creation, tag block lift on leave). The fix added a repair queue. Round 3 says that queue replays an old event up to 60 s later and overwrites a newer user choice.
+- That is a design fault of the retry, not a missing line: a repair is stored as "replay event X" instead of "bring the lane to the state that is valid now". Patching only the Category case would leave the same fault in every other repair kind.
+- Finding #32 is real, not noise. It is a regression against the pre-fix behaviour: a lane silently turns back to casual, limit 8, renamed, after the bot confirmed "Lane auf Ranked umgestellt".
+
+Instruction for the fresh fixer
+
+Rebuild the repair mechanism in `reconcile.rs` so that no repair can ever apply a state older than what is stored or was confirmed to the user. Do not add a special case for the Category repair only.
+
+1. Repairs are validated at execution time, not replayed blindly. Pick one design and apply it to every `Repair` variant:
+   - Preferred: a per-lane change counter (or equivalent marker) that every successful configuration write bumps: `switch_lane_mode`, `set_limit`, rename, owner change, claim, preset apply. A repair records the counter at enqueue and is dropped with a log line when the counter has moved.
+   - Alternative: every successful configuration write for a lane removes queued repairs of the kinds it supersedes for that lane.
+2. `Repair::Category` specifically: it must not call `handle_category_changed` as if the event had just happened. For `TEMPVOICE_ONE_CATEGORY_ID`, `rules_for_category` always returns the casual staging source, so a replay there may only run when the lane has had no successful configuration since the failed write. Otherwise it is dropped.
+3. Go through every other repair kind for the same class and fix it in this round, including the two added for round 2:
+   - Tag block lift on leave: before lifting, re-read the ban state and the current filter; the member may have been banned, rejoined, or the owner may have changed.
+   - Lane creation or naming repair: the lane may be deleted, renamed by the owner, or claimed by someone else in the meantime.
+   - Any repair for a lane or member that no longer exists is dropped, not retried forever.
+4. Guard it with tests of the concrete contract, at minimum the scenario of finding #32:
+   - Category write fails and queues the repair, the owner then switches to Ranked successfully, the tick runs: mode source, limit and name stay as the owner set them.
+   - The same with `set_limit` in that window.
+   - One test that a repair with no intervening change still runs, so the round 2 findings stay fixed.
+5. What must keep working: the read and write honesty of rounds 1 and 2 (a failed read never counts as empty, a failed action is retried or reported), the German user texts, and closeness to package 2 (`reliable-lanes`) so the stacked merge stays simple.
+
+Noise and leftovers
+
+- No open finding is reviewer noise.
+- The LOW findings of round 1 (`status_base_name` dead code, lock held across I/O in `dl-community/src/tags.rs:124`, dropped `delete_anchor` error in `rank.rs:1103`, `apply_rank_gate` partial effect) did not reappear in rounds 2 and 3. The fixer should confirm they are gone and fix them in this round if any remain; they are small and do not justify another round on their own.
+
+This was the only manager round. If the gate blocks again, the branch stops and the repair queue goes to its own task, with the read honesty changes merging without it.
+Alle BLOCKING-Funde (Gewicht high und medium) selbst an der Ursache beheben und die betroffenen Tests erneut ausführen. LOW-Zeilen sind optional und sperren nie: beheben, wenn es billig und sicher ist, sonst stehen lassen; eine LOW-Zeile, deren Text sagt, warum der Hook sie herabgestuft hat, nennt diesen Grund selbst. Jeder BLOCKING-Fund steht für eine Fehlerklasse: die ganze Klasse in den Dateien dieses Branches beheben, alle Zwillinge und alle Aufrufer derselben Stelle dort, nicht nur die genannte Zeile. Keine Dateien außerhalb des Branches anfassen, um Zwillinge zu jagen: was der Hook ins Backlog schreibt, steht als HOOK-BACKLOG im Urteil und ist für ein späteres Repo-Review notiert. Ein Zwilling außerhalb ohne HOOK-BACKLOG-Zeile blockiert (Pfad kein normaler Dateiname im Repo, geänderte Dateien nicht lesbar oder Backlog nicht geschrieben) und wird wie ein normaler Fund behoben. Ein Zwilling in einem anderen Repository ist kein Fund dieses Branches und wird hier nicht behoben; eine Notiz, die ihn nur erwähnt, ist selbst kein Zwilling. Zusammengehörige Funde in einer Fix-Runde lösen, keine weiteren Worker starten. Fixes als neue Commits ergänzen, nicht zwischen den Runden amendieren. Die nächste Runde prüft den vom Fix geänderten Code und dessen Aufrufer und meldet dort neue Funde, deshalb muss jeder Fix seine Invarianten und Eingabeklassen selbst einhalten. Nutzerseiten, Routen, Anmeldung und Seitenaufbau prüft jede Runde für die ganze Änderung neu, auch live im Browser: jeder Fix an einer Seite wird vor der nächsten Runde bei 390 und 1280 px und in jedem Sitzungszustand und Formularzustand, den er berührt, selbst angesehen (Skill `rolle-sicht-pruefer`, `claude-config/tools/sichtpruefung/produkt.mjs`). Erfahrung aus den bisherigen Runden: Je größer der Fix, desto öfter bringt er neue Fehler mit (unter 50 Zeilen in jeder fünften Runde, ab 1000 Zeilen in jeder zweiten). Darum vor dem Fix den Zweck der Änderung und die Geschichte der Stelle lesen (`git log -L`), aufschreiben, was danach weiter funktionieren muss (Aufrufer, gespeicherte Daten, Grenzwerte, Fehlerwege), nur die Ursache beheben, nichts nebenbei umbauen und jeden Punkt dieser Liste am fertigen Fix prüfen. Ein offener Defekt bleibt gesperrt; ein fehlendes Urteil ist keine Freigabe. Vor dem Fix den Skill `gate-learning` laden: Ursache je Befund einordnen, neue Eingabekanten eines Fixes testen und je Befund eine Ledger-Zeile schreiben.

@@ -93,3 +93,40 @@ Question per new path: what does the member lose, who repeats it, and can the re
 | `lifecycle` | `repairs` is memory only, like `tag_blocked`; lost on restart | accepted limit |
 
 Missed members: none.
+
+## Gate round 3: a repair replays an old event over a newer choice
+
+Class: a repair replays an old event instead of bringing the lane to the state that is valid now.
+
+Search: every `Repair` variant and every deferred or repeated write (`repairs`, `lift_left_tag_blocks`, spawned retry), checked against every writer of lane configuration.
+
+### Repair kinds
+
+| Member | Newer choice it could overwrite | Check at execution time | State |
+|---|---|---|---|
+| `Repair::Category` | mode, limit, name, min rank set after the failed write | lane revision equals the one seen before the failed write | fixed: dropped with a log line otherwise; a second failure keeps the first revision |
+| `Repair::Category` / live category event, own move after a saved switch | the switch itself | stored category already equals the event's category | fixed: the event is ignored |
+| `Repair::OwnerTransfer` | new owner, owner back, lane empty or gone | owner still the old one, not in the lane, lane has members | fixed: empty lane keeps the entry, removed lane drops it |
+| `Repair::OwnerBans` | newer ban added or lifted, newer owner | `try_owner_bans` reads current owner and current bans | ok, unchanged; removed lane ends the entry |
+| `lift_left_tag_blocks` | member is back in the lane | presence re-read under the pair lock right before the lift | fixed |
+| every repair of a removed lane | writes to a dead channel | `cleanup_lane` drops repairs and write gate; `queue_repair` refuses unknown lanes | fixed |
+
+### Writers that move the revision
+
+| Writer | Callers | Path |
+|---|---|---|
+| `set_limit` | panel limit, `switch_lane_mode`, router through `switch_lane_mode` | `put_limit` |
+| `set_base_name` | `switch_lane_mode` | `put_base` |
+| `set_lane_template` | category change, panel presets, owner default preset | `put_base`, `put_limit`, `put_name` |
+| `rename_lane` | panel rename, `switch_lane_mode`, claim name | `put_name` |
+| `apply_category_source` | category change, `switch_lane_mode` off-topic | own bump under the gate |
+| mode source write in `switch_lane_mode` | panel and router mode switch | own bump under the gate |
+| `set_min_rank` | panel rank buttons | `committed` |
+| `transfer_ownership`, `claim_owner` | leave, claim | `put_owner` |
+| `change_limit` | lurker join and leave (extra seat) | `put_limit`, so a replay does not undo the seat |
+
+Do not move it: tag filter, region, owner bans, `apply_rank_gate` (the category repair does not write them); `adaptive.rs` renames through its own port; rehydrate and lane creation write new or unknown lanes, which have no pending repair.
+
+### Lock
+
+A per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer above. Lock order is gate, then state. `moderation_operations` was not used: `claim_owner` holds it while calling writers, so covering them with it deadlocks.
