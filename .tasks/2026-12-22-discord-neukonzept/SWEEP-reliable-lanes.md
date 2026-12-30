@@ -107,3 +107,14 @@ Pattern: every new or changed field, parameter and column. Members: 6.
 | lurker rows from before the migration | hold no seat, their limit is left alone |
 | stored panel id that does not parse | treated as absent, as in the LFG twin and on main |
 | `ModeSwitch` variants | all handled |
+
+## Integrator pass before gate round 2
+
+Run over `git diff origin/main -- rust` after merging main (69faac86).
+
+- Class 1: 10 remaining pattern hits in added lines, all read: two unparsable ids (table row above), the bounded router fallback, the default highlighted button, REST timeouts mapped to a repeatable failure, `settle_lane_seats` (logged, tick repeats), one test helper.
+- Class 3: no in-memory pending state is left; every seat record is listed by `seat_lanes` and visited by the tick.
+- Class 4: the only callers of the Discord limit write are `put_limit` (reached through `limit_locked` alone) and `write_seat_limit`, both under the lane write gate.
+- New contract from main: every table needs a registry row and every query on a server table names the server. `voice.tempvoice_lane_seats` now carries `guild_id`, is registered as `guild` / `delete`, and all seven new statements restrict on it, including those on `voice.tempvoice_lurkers`. No baseline or exception line added.
+- Lurker tests seeded guild 1 while the tick reads the configured guild; all lurker tests now use the configured guild. Production has one guild per engine, so no code change followed.
+- The static check then named three unscoped statements added by this branch (`lane_search_conflict`, `set_render_hash`, `park_lurker` with its DELETE). All restrict on `guild_id` now; one baseline line whose query no longer exists is removed, none added.

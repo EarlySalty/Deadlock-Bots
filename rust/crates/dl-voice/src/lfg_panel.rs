@@ -1637,16 +1637,20 @@ pub(crate) fn may_post_lane_search(owner_id: u64, user_id: u64, manages_channels
 
 pub(crate) async fn lane_search_conflict(
     pool: &PgPool,
+    guild_id: u64,
     lane_id: u64,
     owner_id: u64,
 ) -> Result<Option<LaneSearchConflict>, String> {
     let row = sqlx::query(
-        "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts WHERE lane_id = $1) AS lane_used,
+        "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts
+                         WHERE guild_id = $3 AND lane_id = $1) AS lane_used,
                 EXISTS (SELECT 1 FROM voice.lfg_posts
-                         WHERE owner_id = $2 AND status IN ('creating', 'open')) AS owner_busy",
+                         WHERE guild_id = $3 AND owner_id = $2
+                           AND status IN ('creating', 'open')) AS owner_busy",
     )
     .bind(discord_id_i64(lane_id, "lane_id")?)
     .bind(discord_id_i64(owner_id, "owner_id")?)
+    .bind(discord_id_i64(guild_id, "guild_id")?)
     .fetch_one(pool)
     .await
     .map_err(|err| err.to_string())?;
@@ -2722,7 +2726,7 @@ impl LfgPanelInterface {
             Err(refusal) => return BridgeReply::ephemeral_text(refusal),
         };
         if let Some(refusal) = self
-            .lane_search_refusal(&interaction, lane_id, owner_id)
+            .lane_search_refusal(&interaction, guild_id, lane_id, owner_id)
             .await
         {
             return BridgeReply::ephemeral_text(refusal);
@@ -2741,6 +2745,7 @@ impl LfgPanelInterface {
     async fn lane_search_refusal(
         &self,
         interaction: &BridgeInteraction,
+        guild_id: u64,
         lane_id: u64,
         owner_id: u64,
     ) -> Option<&'static str> {
@@ -2751,7 +2756,7 @@ impl LfgPanelInterface {
         ) {
             return Some(LFG_ERR_PUBLISH_LANE_NUR_OWNER);
         }
-        match lane_search_conflict(&self.pool, lane_id, owner_id).await {
+        match lane_search_conflict(&self.pool, guild_id, lane_id, owner_id).await {
             Ok(None) => None,
             Ok(Some(LaneSearchConflict::LaneAlreadyPublished)) => {
                 Some(LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT)
@@ -2987,7 +2992,7 @@ impl LfgPanelInterface {
         };
         let tags = post.forum_tag_ids(post.lane_id.is_some());
         if post.last_render_hash.is_some() {
-            self.set_render_hash(post.id, None)
+            self.set_render_hash(&post, None)
                 .await
                 .map_err(LfgEditError::Other)?;
         }
@@ -2997,7 +3002,7 @@ impl LfgPanelInterface {
         {
             if matches!(err, LfgEditError::NotFound(_)) {
                 if let Err(err) = self
-                    .set_render_hash(post.id, post.last_render_hash.as_deref())
+                    .set_render_hash(&post, post.last_render_hash.as_deref())
                     .await
                 {
                     tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht wiederhergestellt");
@@ -3033,14 +3038,21 @@ impl LfgPanelInterface {
         self.port.edit_forum_post_tags(thread_id, tags).await
     }
 
-    async fn set_render_hash(&self, post_id: i64, hash: Option<&str>) -> Result<(), String> {
-        sqlx::query("UPDATE voice.lfg_posts SET last_render_hash = $2 WHERE id = $1")
-            .bind(post_id)
-            .bind(hash)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+    async fn set_render_hash(
+        &self,
+        post: &LfgPostRecord,
+        hash: Option<&str>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE voice.lfg_posts SET last_render_hash = $2 WHERE id = $1 AND guild_id = $3",
+        )
+        .bind(post.id)
+        .bind(hash)
+        .bind(discord_id_i64(post.guild_id, "guild_id")?)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
 
     pub async fn render_update_once(&self, post_id: i64) -> Result<bool, String> {

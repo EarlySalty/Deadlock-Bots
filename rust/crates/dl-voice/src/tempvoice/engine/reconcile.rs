@@ -134,7 +134,7 @@ impl TempVoiceEngine {
             self.retry_lurker_cleanup(guild_id, row.channel_id, row.user_id)
                 .await;
         }
-        let lanes = match self.store.seat_lanes().await {
+        let lanes = match self.store.seat_lanes(guild_id).await {
             Ok(lanes) => lanes,
             Err(err) => {
                 tracing::warn!(%err, "TempVoice: offene Lurker-Plätze nicht lesbar, nächster Zyklus versucht erneut");
