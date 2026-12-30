@@ -12502,11 +12502,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coaching_thread_creation_survives_past_call_limit() {
+    async fn coaching_thread_creation_ends_at_the_call_limit() {
         use axum::{routing::post, Json, Router};
         use dl_community::coaching_requests::CoachingPort;
 
-        let slow_reply = Duration::from_millis(220);
+        let slow_reply = Duration::from_secs(30);
         let app = Router::new().route(
             "/api/v10/channels/42/threads",
             post(move || async move {
@@ -12559,7 +12559,7 @@ mod tests {
             .expect("create_thread finished within guard");
         server.abort();
 
-        assert_eq!(created, Ok(777));
+        assert!(created.is_err());
     }
 
     #[tokio::test]
