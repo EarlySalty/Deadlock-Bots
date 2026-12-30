@@ -511,13 +511,13 @@ impl CoachingRequests {
             return Ok(Attempt::Done);
         };
         match self.post_reminder_14(request_id, player_raw).await {
-            Ok(ChannelTextOutcome::Sent) => return Ok(Attempt::Done),
+            Ok(ChannelTextOutcome::Sent) => Ok(Attempt::Done),
             Ok(ChannelTextOutcome::Uncertain) => {
                 tracing::warn!(
                     request_id,
                     "Coaching-Erinnerung Tag 14: Zustellung unklar, wird nicht wiederholt"
                 );
-                return Ok(Attempt::Done);
+                Ok(Attempt::Done)
             }
             Err(err) => {
                 sqlx::query(
