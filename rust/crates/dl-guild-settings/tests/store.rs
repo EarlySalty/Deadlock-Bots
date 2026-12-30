@@ -163,6 +163,9 @@ async fn every_table_column_has_a_field_and_every_list_keeps_null_apart_from_emp
         .await
         .expect("columns");
         for column in &columns {
+            if feature == FeatureKey::ActivityStats && column == "recording_started_at" {
+                continue;
+            }
             assert!(fields.contains_key(column), "{feature} misses {column}");
         }
         for name in fields.keys() {
@@ -193,6 +196,26 @@ async fn every_table_column_has_a_field_and_every_list_keeps_null_apart_from_emp
     .await
     .expect("array columns");
     assert_eq!(arrays, expected.into_iter().collect::<BTreeSet<_>>());
+    sqlx::query(
+        "UPDATE guild_config.activity_stats SET recording_started_at = '2026-01-02 03:04:05+00' \
+         WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .execute(&*db)
+    .await
+    .expect("set start");
+    save(&db, FeatureKey::ActivityStats, json!({"min_users": 3}))
+        .await
+        .expect("normal save");
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT recording_started_at = '2026-01-02 03:04:05+00' \
+         FROM guild_config.activity_stats WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .fetch_one(&*db)
+    .await
+    .expect("start");
+    assert!(unchanged);
 }
 
 #[tokio::test]

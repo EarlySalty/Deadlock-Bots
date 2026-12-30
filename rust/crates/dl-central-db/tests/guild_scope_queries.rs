@@ -533,6 +533,8 @@ const UNSCOPED: &[&str] = &[
     "SELECT 1 FROM voice.voice_stats WHERE guild_id <> $1",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id != $1",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id >= $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = origin_guild_id",
+    "SELECT 1 FROM voice.voice_stats v, core.kv t WHERE v.guild_id = t.origin_guild_id",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id IS NOT NULL",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id IS DISTINCT FROM $1",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id NOT IN ($1, $2)",

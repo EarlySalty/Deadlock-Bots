@@ -61,6 +61,20 @@ No service has to restart because of these columns.
 - DB tests through `test-db-run`, `--include-ignored`: `dl-central-db` green after fixing the four findings of the first run, `dl-community` 842 passed, `dl-moderation` 145 passed, `dl-activity` 145 passed, `dl-voice` 527 passed (`testing` features). `dl-activity` and `dl-voice` ran with `--test-threads=4`; with full parallelism the throwaway server ran out of lock slots while migrating.
 - The upgrade test from the previous schema with rows and the rollback-twice test are part of `dl-central-db`.
 
+## Fix-up before the merge of block 1
+
+- The main branch gained a settings store that expects a field for every table column. `guild_config.activity_stats.recording_started_at` is set by the program, not by a settings form, so the store test exempts exactly that pair and asserts that a normal save leaves a set value unchanged. Switching the feature from off to on must set it in a later package.
+- The privacy export of per-server mod tags blanks the other member's id and reason when the requester only set the tag.
+- Two samples cover the guard rule for columns such as `origin_guild_id`.
+- DB tests on the merged state (`dl-central-db`, `dl-guild-settings`, `dl-guild-admin`, `dl-community` with `testing`): 999 passed, 0 failed. Two tests that need the live system were skipped by name.
+- One run of one migration test failed with a full disk on a build host; the rerun was green.
+
+## Left open from the review of block 1
+
+- The registry reason of `bot.kv_store` still says that per-server keys come later, although the helpers exist.
+- Erasure does not know keys of the form `g:<guild_id>:<user_id>`. The first writer of such a key has to add that.
+- Not every new table has its own export and erasure test; lane bans and mod tags have one.
+
 ## Unproven
 
 - No program uses the new tables or columns yet; writers and readers come in a later package.

@@ -4035,6 +4035,17 @@ fn redact_other_id(rows: &mut [Value], uid: i64, redact_field: &str) {
     }
 }
 
+fn redact_tagged_member(rows: &mut [Value], uid: i64) {
+    for row in rows.iter_mut() {
+        if let Value::Object(obj) = row {
+            if field_or(obj, "user_id", uid) != uid {
+                obj.insert("user_id".into(), Value::from("redacted"));
+                obj.insert("reason".into(), Value::from("redacted"));
+            }
+        }
+    }
+}
+
 pub async fn purge_expired_server_sync_rollback_exports(
     pool: &PgPool,
     now: chrono::DateTime<chrono::Utc>,
@@ -4949,10 +4960,14 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         ("tempvoice_bans.banned_id", "owner_id"),
         ("guild_lane_bans.owner_id", "banned_id"),
         ("guild_lane_bans.banned_id", "owner_id"),
+        ("guild_user_mod_tags.user_id", "set_by"),
     ] {
         if let Some(Value::Array(rows)) = tbl.get_mut(key) {
             redact_other_id(rows, user_id, other);
         }
+    }
+    if let Some(Value::Array(rows)) = tbl.get_mut("guild_user_mod_tags.set_by") {
+        redact_tagged_member(rows, user_id);
     }
     if let Some(Value::Array(rows)) = tbl.get_mut("concierge_patenschaften_user.user_id") {
         redact_other_id(rows, user_id, "pate_id");
@@ -5825,6 +5840,61 @@ mod tests {
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    #[tokio::test]
+    async fn per_server_tags_and_lane_bans_redact_the_other_member_and_erase() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO core.guild_user_mod_tags (guild_id, user_id, mod_tag, set_by, reason) VALUES
+                (1, 43, 'a', 42, 'Fremdgrund'), (1, 42, 'b', 43, 'Eigengrund')",
+        )
+        .execute(pool)
+        .await
+        .expect("tags");
+        sqlx::query(
+            "INSERT INTO voice.guild_lane_bans (guild_id, owner_id, banned_id) VALUES (1, 42, 43), (1, 44, 42)",
+        )
+        .execute(pool)
+        .await
+        .expect("bans");
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        let tables = &exported["tables"];
+        let set = &tables["guild_user_mod_tags.set_by"][0];
+        assert_eq!(set["user_id"], "redacted");
+        assert_eq!(set["reason"], "redacted");
+        let own = &tables["guild_user_mod_tags.user_id"][0];
+        assert_eq!(own["set_by"], "redacted");
+        assert_eq!(own["reason"], "Eigengrund");
+        assert_eq!(
+            tables["guild_lane_bans.owner_id"][0]["banned_id"],
+            "redacted"
+        );
+        assert_eq!(
+            tables["guild_lane_bans.banned_id"][0]["owner_id"],
+            "redacted"
+        );
+
+        delete_user_data(pool, 42, "test".to_string(), 1_700_000_000)
+            .await
+            .expect("erase");
+        let tags: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT user_id, set_by FROM core.guild_user_mod_tags WHERE guild_id = 1",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("remaining tags");
+        assert_eq!(tags, vec![(43, None)]);
+        let bans: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM voice.guild_lane_bans WHERE guild_id = 1")
+                .fetch_one(pool)
+                .await
+                .expect("remaining bans");
+        assert_eq!(bans, 0);
     }
 
     #[tokio::test]
