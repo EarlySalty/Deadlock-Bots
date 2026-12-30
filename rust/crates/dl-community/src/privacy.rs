@@ -4432,6 +4432,21 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
         ..ExportPrivacy::NONE
     },
     ExportPrivacy {
+        relation: "scrim.ai_runs",
+        notes: &[("idempotency_key", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.v1_workflows",
+        notes: &[("workflow_key", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.v1_operations",
+        notes: &[("workflow_key", None), ("idempotency_key", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
         relation: "scrim.replacement_needs",
         parties: &[party(
             "created_by_user_id",
@@ -4493,12 +4508,7 @@ fn export_key_source(key: &str) -> Option<ExportSource> {
     {
         return Some(ExportSource::Module);
     }
-    if JSON_USER_COLUMNS
-        .iter()
-        .map(|spec| spec.count_key())
-        .chain(TEXT_USER_REF_COLUMNS.iter().map(|spec| spec.count_key()))
-        .any(|projected| projected == key)
-    {
+    if JSON_USER_COLUMNS.iter().any(|spec| spec.count_key() == key) {
         return Some(ExportSource::Projected);
     }
     if let Some((table, _)) = key.split_once(':') {
@@ -4514,6 +4524,12 @@ fn export_key_source(key: &str) -> Option<ExportSource> {
         .map(|spec| spec.relation)
         .or_else(|| {
             REDACTED_TEXT_USER_COLUMNS
+                .iter()
+                .find(|spec| spec.count_key() == key)
+                .map(|spec| spec.relation)
+        })
+        .or_else(|| {
+            TEXT_USER_REF_COLUMNS
                 .iter()
                 .find(|spec| spec.count_key() == key)
                 .map(|spec| spec.relation)
@@ -6914,7 +6930,7 @@ mod tests {
         ),
         (
             "scrim.ai_runs",
-            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation idempotency_key input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at",
+            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at",
         ),
         (
             "scrim.audit_actor_pseudonyms",
@@ -6926,11 +6942,11 @@ mod tests {
         ),
         (
             "steam.v1_operations",
-            "aggregate_id aggregate_kind attempts contract_version created_at finished_at id idempotency_generation idempotency_key last_error_code last_error_hash lease_owner lease_until legacy_task_id next_attempt_at operation_id operation_type payload payload_hash result_payload started_at state subject_id subject_kind updated_at workflow_generation workflow_key",
+            "aggregate_id aggregate_kind attempts contract_version created_at finished_at id idempotency_generation last_error_code last_error_hash lease_owner lease_until legacy_task_id next_attempt_at operation_id operation_type payload payload_hash result_payload started_at state subject_id subject_kind updated_at workflow_generation",
         ),
         (
             "steam.v1_workflows",
-            "aggregate_id aggregate_kind contract_version created_at finished_at id payload state subject_id subject_kind updated_at workflow_generation workflow_key workflow_type",
+            "aggregate_id aggregate_kind contract_version created_at finished_at id payload state subject_id subject_kind updated_at workflow_generation workflow_type",
         ),
     ];
 
@@ -6955,7 +6971,24 @@ mod tests {
                 | "display_name"
                 | "discord_name"
                 | "co_player_names"
+                | "assignee_id"
+                | "reporter_id"
+                | "reporter_name"
+                | "author"
+                | "author_name"
+                | "owner_name"
         ) || [
+            "_coach_id",
+            "_owner_id",
+            "_by_id",
+            "_mod_id",
+            "_pate_id",
+            "_actor_id",
+            "_author_id",
+            "_admin_id",
+            "_member_id",
+            "_member_ids",
+            "_player_id",
             "_user_id",
             "_user_ids",
             "_by",
@@ -7014,6 +7047,14 @@ mod tests {
         let db = mk_db().await;
         let relations = exported_relations();
         for rule in EXPORT_PRIVACY {
+            for party in rule.parties {
+                assert!(
+                    is_export_person_column(party.owner),
+                    "owner column is not detected as a person column: {}.{}",
+                    rule.relation,
+                    party.owner
+                );
+            }
             assert!(
                 relations.contains_key(rule.relation),
                 "rule for a relation that is not exported: {}",
@@ -7462,6 +7503,26 @@ mod tests {
                 "scrim.replacement_needs",
                 json!({"id": 8002, "participant_id": 5001, "created_by_user_id": me, "created_by_display_name": "Eigen-ersteller", "reason": "Eigen-ausfall"}),
             ),
+            (
+                "scrim.ai_runs",
+                json!({"subject_kind": "discord_user", "subject_id": me, "idempotency_key": format!("ai:{them}"), "correlation_id": format!("corr:{them}"), "request_id": them, "decision_ref_id": THEM}),
+            ),
+            (
+                "steam.v1_workflows",
+                json!({"aggregate_kind": "player", "aggregate_id": MY_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": them, "workflow_key": format!("friend:{them}:{THEIR_STEAM}"), "payload": {"requester_id": them, "name": "Fremd-ablauf"}}),
+            ),
+            (
+                "steam.v1_workflows",
+                json!({"aggregate_kind": "player", "aggregate_id": THEIR_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": me, "workflow_key": format!("link:{them}:{THEIR_STEAM}"), "payload": {"discord_user_id": me, "note": "Eigen-ablauf", "target_id": them}}),
+            ),
+            (
+                "steam.v1_operations",
+                json!({"aggregate_kind": "player", "aggregate_id": MY_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": them, "workflow_key": format!("invite:{them}"), "idempotency_key": format!("invite:{them}:{THEIR_STEAM}"), "payload": {"requester_id": them, "display_name": "Fremd-auftrag"}, "result_payload": {"requester_id": them}}),
+            ),
+            (
+                "steam.v1_operations",
+                json!({"aggregate_kind": "player", "aggregate_id": THEIR_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": me, "workflow_key": format!("invite:{THEIR_STEAM}"), "idempotency_key": format!("invite:{them}"), "payload": {"discord_user_id": me, "note": "Eigen-auftrag", "target_id": them}, "result_payload": {"discord_user_id": me, "inviter_id": them}}),
+            ),
         ];
 
         let mut own = BTreeSet::new();
@@ -7472,6 +7533,13 @@ mod tests {
             seed_row(&mut conn, relation, values).await;
         }
         drop(conn);
+        for spec in TEXT_USER_REF_COLUMNS {
+            assert!(
+                relations.contains(spec.relation),
+                "no second person seeded for {}",
+                spec.relation
+            );
+        }
         for rule in EXPORT_PRIVACY {
             assert!(
                 relations.contains(rule.relation),

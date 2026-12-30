@@ -55,6 +55,9 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | voice.guild_lane_bans | guild_lane_bans.banned_id, guild_lane_bans.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `banned_id`: redact banned_id |
 | voice.tempvoice_bans | tempvoice_bans.banned_id, tempvoice_bans.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `banned_id`: redact banned_id |
 | voice.tempvoice_lanes | tempvoice_lanes.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `initial_owner_id`: redact initial_owner_id |
+| scrim.ai_runs | scrim_ai_runs.subject_id (projected) | mask foreign mentions and ids in text: idempotency_key; subject projection on the row |
+| steam.v1_operations | steam_v1_operations.aggregate_id (projected), steam_v1_operations.payload (projected), steam_v1_operations.result_payload (projected), steam_v1_operations.subject_id (projected) | mask foreign mentions and ids in text: workflow_key, idempotency_key; subject projection on the row and JSON |
+| steam.v1_workflows | steam_v1_workflows.aggregate_id (projected), steam_v1_workflows.payload (projected), steam_v1_workflows.subject_id (projected) | mask foreign mentions and ids in text: workflow_key; subject projection on the row and JSON |
 
 ## Relations without a rule
 
@@ -143,7 +146,6 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | portal.legal_approvals | portal_legal_approvals.approved_by | only the requester: own identity, own content or system data |
 | portal.provision_plans | portal_provision_plans.created_by | only the requester: own identity, own content or system data |
 | portal.sessions | portal_sessions.user_id | only the requester: own identity, own content or system data |
-| scrim.ai_runs | scrim_ai_runs.subject_id (projected) | only the requester: own identity, own content or system data |
 | scrim.announcement_approvals | scrim_announcement_approvals.decided_by_user_id.redacted | only the requester's own decisions; decision_data hashed |
 | scrim.announcement_drafts | scrim_announcement_drafts.approved_by_user_id.redacted, scrim_announcement_drafts.created_by_user_id.redacted | projected SQL already redacts the other actor, title, body and payload |
 | scrim.audit_actor_pseudonyms | scrim_audit_actor_pseudonyms.actor_ref | requester's own pseudonym mapping |
@@ -192,8 +194,6 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | steam.v1_deliveries | steam_v1_deliveries.payload (projected) | only the requester: own identity, own content or system data |
 | steam.v1_operation_events | steam_v1_operation_events.payload (projected) | only the requester: own identity, own content or system data |
 | steam.v1_operation_results | steam_v1_operation_results.result_payload (projected) | only the requester: own identity, own content or system data |
-| steam.v1_operations | steam_v1_operations.aggregate_id (projected), steam_v1_operations.payload (projected), steam_v1_operations.result_payload (projected), steam_v1_operations.subject_id (projected) | only the requester: own identity, own content or system data |
-| steam.v1_workflows | steam_v1_workflows.aggregate_id (projected), steam_v1_workflows.payload (projected), steam_v1_workflows.subject_id (projected) | only the requester: own identity, own content or system data |
 | tierlist.meta_tier_lists | tierlist_meta_tier_lists.owner_id | only the requester: own identity, own content or system data |
 | tierlist.meta_votes | tierlist_meta_votes.user_id | only the requester: own identity, own content or system data |
 | turnier.checkins | turnier_checkins.discord_id | only the requester: own identity, own content or system data |
@@ -239,6 +239,7 @@ Other export sections: `invite_privacy.*` and `clip_studio.*` come from their ow
 - Public streamer channel ids and logins stay.
 - `user_mod_tags.reason` and `guild_user_mod_tags.reason` stay hidden from the setter (existing behaviour and test).
 - `pug_requests.decline_reason` and `team_applications.status_note` stay with their author and are mention-masked for the subject.
+- Masking id runs in `idempotency_key`, `workflow_key` and `anchor` also removes message ids from the requester's own rows (for example `lfg:{message_id}:…`).
 - A new free-text column about others in a relation with only one person column is not detected by the classification check.
 
 ## Gate ledger lines (not written to the ledger: outside the fixer's files)
@@ -267,5 +268,5 @@ Other export sections: `invite_privacy.*` and `clip_studio.*` come from their ow
 {"date":"2026-12-30","repo":"Deadlock-Bots","branch":"feat/multi-server-person-tables","round":1,"cause":"untested","class":"self-service export returns another person's id, name or text: voice_mate_ratings mate (duplicate)","lesson":"declare the redaction per exported relation and fail a test on unclassified person columns"}
 {"date":"2026-12-30","repo":"Deadlock-Bots","branch":"feat/multi-server-person-tables","round":1,"cause":"untested","class":"self-service export returns another person's id, name or text: dev_access_requests target","lesson":"declare the redaction per exported relation and fail a test on unclassified person columns"}
 {"date":"2026-12-30","repo":"Deadlock-Bots","branch":"feat/multi-server-person-tables","round":1,"cause":"untested","class":"self-service export returns another person's id, name or text: dev_access_requests requester","lesson":"declare the redaction per exported relation and fail a test on unclassified person columns"}
-{"date":"2026-12-30","repo":"Deadlock-Bots","branch":"feat/multi-server-person-tables","round":1,"cause":"false","class":"dm_optout sync trigger missing on per-server opt-out tables (LOW)","lesson":"speculative hardening, needs a migration, no writer exists today"}
+{"date":"2026-12-30","repo":"Deadlock-Bots","branch":"feat/multi-server-person-tables","round":1,"cause":"spec","class":"dm_optout sync trigger missing on per-server opt-out tables (LOW)","lesson":"open: needs a migration outside the fixer's files, no writer exists today"}
 ```
