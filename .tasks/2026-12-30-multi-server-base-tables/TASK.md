@@ -14,8 +14,8 @@ All migrations run on an empty database, every rollback script runs twice and th
 
 ## Built
 
-- Migrations `20261230100000` to `20261230100500` and `20261230100900` in `rust/crates/dl-central-db/migrations`, each with `SET LOCAL lock_timeout`.
-- One rollback script per migration in `rust/crates/dl-central-db/rollbacks`. The scripts for `20261230100000` and `20261230100300` only raise a notice: the home server guard, the view, its index and the `llm_usage` CHECKs stay. Before rolling forward again, a new migration must recreate what a script dropped, because sqlx counts the migrations as applied.
+- Migrations `20261230130000` to `20261230130500` and `20261230130900` in `rust/crates/dl-central-db/migrations`, each with `SET LOCAL lock_timeout`.
+- One rollback script per migration in `rust/crates/dl-central-db/rollbacks`. The scripts for `20261230130000` and `20261230130300` only raise a notice: the home server guard, the view, its index and the `llm_usage` CHECKs stay. Before rolling forward again, a new migration must recreate what a script dropped, because sqlx counts the migrations as applied.
 - Test `guild_scope_queries.rs` (rule in `guild_scope_queries/restriction.rs`, exceptions and baseline). It reads the per-server tables from every migration that writes the registry and fails without a database when a table created after `20261229180000` has no registry row.
 - DB tests `fresh_migrations_schema/guild_registry.rs` and `guild_rollbacks.rs`, part of the target `fresh_migrations_schema` that `rust/scripts/central_fresh_schema.sh` runs. The registry test also compares the parsed per-server list with the database.
 - `portal.login_states` stores the code verifier encrypted (`key_version`, `verifier_enc`, rule in `docs/token-storage-db.md`). No code writes this table yet.
@@ -25,9 +25,9 @@ All migrations run on an empty database, every rollback script runs twice and th
 
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
-| 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230100900_guild_table_registry.sql` |
-| 888 baseline lines, 43 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
-| 44 feature keys | `sed -n 8,60p migrations/20261230100100_guild_config.sql \| grep -c "^            '"` |
+| 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230130900_guild_table_registry.sql` |
+| 889 baseline lines, 43 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 44 feature keys | `sed -n 8,60p migrations/20261230130100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
 
@@ -42,8 +42,8 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 ## For the deploy
 
 - Directly before the migration, `patchnotes.guild_settings` holds exactly the two expected servers (`SELECT guild_id FROM patchnotes.guild_settings`). Afterwards, `patchnotes.sender_locks` holds the same two.
-- `20261230100300` adds two CHECKs and a non-concurrent index on `public.llm_usage` (96696 rows, 32 MB on 2026-12-30). The Twitch and patchnotes bots write to that table and wait for the lock during the migration.
-- A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it. Merging `main` on 2026-12-30 added 51 lines and removed 35, all in `coaching_requests` files (P10).
+- `20261230130300` adds two CHECKs and a non-concurrent index on `public.llm_usage` (96696 rows, 32 MB on 2026-12-30). The Twitch and patchnotes bots write to that table and wait for the lock during the migration.
+- A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it. Merging `main` on 2026-12-30 added 51 lines and removed 35, all in `coaching_requests` files (P10). A second merge the same day brought `20261230120000_coaching_cancel_followup_markers.sql`, so the migrations of this package moved above it, and changed 4 added and 3 removed baseline lines in `coaching_requests.rs`.
 
 ## What the query guard counts
 

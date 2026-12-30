@@ -72,7 +72,7 @@ Ablauf des Tokens.
 
 ## 20261230: Tabellen für mehrere Server
 
-Die Migrationen `20261230100000` bis `20261230100900` sind additiv. Das alte
+Die Migrationen `20261230130000` bis `20261230130900` sind additiv. Das alte
 Binary läuft auf dem neuen Schema weiter, deshalb bleiben neue Tabellen und
 Spalten bei einem Rückweg stehen. Ebenfalls stehen bleiben der Schutz der Zeile des
 eigenen Servers (Trigger mit Funktion), die Sicht `core.foreign_ai_usage`, ihr Index
@@ -98,5 +98,5 @@ for datei in $(ls -r 20261230*_rollback.sql); do
 done
 ```
 
-Wichtig vor dem Rückweg zu `20261230100200`: danach verhindert nichts mehr, dass
+Wichtig vor dem Rückweg zu `20261230130200`: danach verhindert nichts mehr, dass
 ein Server mit Patchnotes-Bot auf den Master-Bot als Absender umgestellt wird.
