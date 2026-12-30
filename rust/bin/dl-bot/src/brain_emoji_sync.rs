@@ -11,7 +11,6 @@ use crate::brain_names::{BrainEmojiIndex, BrainName};
 const CATALOG_APPLICATION_NAMESPACE: &str = "patchnotes_rust_v1";
 const EMOJI_CDN: &str = "https://cdn.discordapp.com/emojis";
 const EMOJI_MAX_BYTES: usize = 256 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const UPLOAD_PAUSE: Duration = Duration::from_secs(1);
 const FAILURES_BEFORE_PAUSE: usize = 5;
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(10 * 60);
@@ -296,7 +295,7 @@ async fn refresh(
         adapter: adapter.clone(),
         pool: pool.clone(),
         http: reqwest::Client::builder()
-            .timeout(DOWNLOAD_TIMEOUT)
+            .timeout(adapter.upload_timeout())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| error.to_string())?,

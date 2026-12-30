@@ -298,6 +298,10 @@ impl DiscordAdapter {
         Ok(())
     }
 
+    pub fn upload_timeout(&self) -> Duration {
+        self.upload_timeout
+    }
+
     pub fn application_id(&self) -> Option<u64> {
         self.http.application_id().map(|id| id.get())
     }
