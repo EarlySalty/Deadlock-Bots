@@ -5964,7 +5964,30 @@ pub struct CoachingReqGlue {
 }
 
 const OWN_MESSAGE_PAGE_SIZE: usize = 100;
-const OWN_MESSAGE_PAGES: usize = 10;
+
+impl CoachingReqGlue {
+    async fn channel_page(
+        &self,
+        channel_id: u64,
+        before: Option<u64>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
+        if let Some(before) = before {
+            params.push(("before", before.to_string()));
+        }
+        let request = serenity::http::Request::new(
+            serenity::http::Route::ChannelMessages {
+                channel_id: ChannelId::new(channel_id),
+            },
+            serenity::http::LightMethod::Get,
+        )
+        .params(Some(params));
+        self.adapter
+            .rest(|http| http.fire(request))
+            .await
+            .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+    }
+}
 
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
@@ -6270,51 +6293,62 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn find_own_message(
         &self,
         channel_id: u64,
-        custom_id: &str,
+        marker: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<u64>, String> {
-        let bot_id = self
-            .adapter
-            .bot_user_id_cell()
-            .get()
-            .copied()
-            .ok_or_else(|| "Bot-ID noch unbekannt".to_string())?;
-        let mut before: Option<String> = None;
-        for _ in 0..OWN_MESSAGE_PAGES {
-            let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
-            if let Some(before) = before.take() {
-                params.push(("before", before));
-            }
-            let request = serenity::http::Request::new(
-                serenity::http::Route::ChannelMessages {
-                    channel_id: ChannelId::new(channel_id),
-                },
-                serenity::http::LightMethod::Get,
-            )
-            .params(Some(params));
-            let messages: Vec<serde_json::Value> = self
-                .adapter
-                .rest(|http| http.fire(request))
-                .await
-                .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))?;
+        let bot_id = self.adapter.resolve_bot_user_id().await?;
+        let floor = crate::coaching_seam::snowflake_floor(not_before);
+        let mut before: Option<u64> = None;
+        loop {
+            let messages = self.channel_page(channel_id, before).await?;
             if let Some(found) =
-                crate::coaching_seam::own_message_with_button(&messages, bot_id, custom_id)?
+                crate::coaching_seam::own_message_with_button(&messages, bot_id, marker, floor)?
             {
                 return Ok(Some(found));
             }
+            let Some(last) = messages.last() else {
+                return Ok(None);
+            };
             if messages.len() < OWN_MESSAGE_PAGE_SIZE {
                 return Ok(None);
             }
-            before = Some(
-                messages
-                    .last()
-                    .and_then(|message| message["id"].as_str())
-                    .ok_or_else(|| format!("Channel {channel_id} nicht vollständig lesbar"))?
-                    .to_string(),
-            );
+            let oldest = crate::coaching_seam::snowflake(&last["id"])?;
+            if before.is_some_and(|previous| oldest >= previous) {
+                return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
+            }
+            if oldest < floor {
+                return Ok(None);
+            }
+            before = Some(oldest);
         }
-        Err(format!(
-            "Channel {channel_id} nicht vollständig lesbar: mehr als {OWN_MESSAGE_PAGES} Seiten"
-        ))
+    }
+
+    async fn find_created_threads(
+        &self,
+        guild_id: u64,
+        parent_id: u64,
+        name: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<u64>, String> {
+        let bot_id = self.adapter.resolve_bot_user_id().await?;
+        let request = serenity::http::Request::new(
+            serenity::http::Route::GuildThreadsActive {
+                guild_id: GuildId::new(guild_id),
+            },
+            serenity::http::LightMethod::Get,
+        );
+        let active: serde_json::Value = self
+            .adapter
+            .rest(|http| http.fire(request))
+            .await
+            .map_err(|err| format!("Aktive Threads nicht lesbar: {err}"))?;
+        crate::coaching_seam::own_threads_named(
+            &active,
+            bot_id,
+            parent_id,
+            name,
+            crate::coaching_seam::snowflake_floor(not_before),
+        )
     }
 
     async fn edit_message(

@@ -1311,6 +1311,73 @@ async fn karte_wird_auch_ueber_zwei_prozesse_nur_einmal_gepostet() {
     );
 }
 
+#[tokio::test]
+async fn gefundene_karte_wird_bearbeitet_statt_neu_gepostet() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "card-found").await;
+    let posted = sqlx::query_scalar::<_, String>(
+        "SELECT card_message_id::text FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("card id");
+    sqlx::query(
+        "UPDATE coaching.requests SET card_channel_id = NULL, card_message_id = NULL WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .execute(db.pool())
+    .await
+    .expect("drop card");
+    let cards_before = port.cards.lock().expect("cards lock").len();
+    let edits_before = port.card_edits.lock().expect("card_edits lock").len();
+
+    assert_eq!(coaching.post_card_for(request_id).await, Ok(true));
+
+    assert_eq!(port.cards.lock().expect("cards lock").len(), cards_before);
+    assert_eq!(
+        port.card_edits.lock().expect("card_edits lock").len(),
+        edits_before + 1
+    );
+    let recorded = sqlx::query_scalar::<_, String>(
+        "SELECT card_message_id::text FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("card id");
+    assert_eq!(recorded, posted);
+}
+
+async fn panel_note(db: &TestDb, key: &str) -> Option<String> {
+    kv::get(db.pool(), PANEL_KV_NS, key)
+        .await
+        .expect("panel note")
+}
+
+#[tokio::test]
+async fn verlorene_panel_antwort_wird_beim_naechsten_start_uebernommen() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    port.panel_answer_lost
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    coaching.ensure_panel().await;
+    assert!(panel_note(&db, PANEL_KV_KEY).await.is_none());
+    assert!(panel_note(&db, PANEL_PENDING_KV_KEY).await.is_some());
+
+    port.read_back_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coaching.ensure_panel().await;
+    assert_eq!(port.panel_posts.lock().expect("panel_posts lock").len(), 1);
+
+    port.read_back_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.ensure_panel().await;
+    assert_eq!(port.panel_posts.lock().expect("panel_posts lock").len(), 1);
+    assert!(panel_note(&db, PANEL_KV_KEY).await.is_some());
+    assert!(panel_note(&db, PANEL_PENDING_KV_KEY).await.is_none());
+}
+
 async fn cleanup_markers(db: &TestDb, request_id: i32) -> (bool, bool) {
     sqlx::query_as::<_, (bool, bool)>(
         r#"

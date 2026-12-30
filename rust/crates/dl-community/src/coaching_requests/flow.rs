@@ -222,7 +222,8 @@ impl CoachingRequests {
             SELECT COALESCE(status, '') AS status,
                    claimed_at IS NULL AS unclaimed,
                    card_message_id,
-                   cycle
+                   cycle,
+                   created_at
               FROM coaching.requests
              WHERE bot_request_id = $1
             "#,
@@ -236,6 +237,8 @@ impl CoachingRequests {
         let unclaimed: bool = row.try_get("unclaimed").map_err(db_err)?;
         let card_message: Option<String> = row.try_get("card_message_id").map_err(db_err)?;
         let cycle: i32 = row.try_get("cycle").map_err(db_err)?;
+        let requested_at: Option<chrono::DateTime<chrono::Utc>> =
+            row.try_get("created_at").map_err(db_err)?;
         if card_message.is_some()
             || !unclaimed
             || !matches!(status.as_str(), "pending" | "analyzed")
@@ -247,7 +250,11 @@ impl CoachingRequests {
             .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
         let existing = self
             .port
-            .find_own_message(COACHING_REQUESTS_CHANNEL_ID, &claim_button_id(request_key))
+            .find_own_message(
+                COACHING_REQUESTS_CHANNEL_ID,
+                &claim_button_id(request_key),
+                requested_at,
+            )
             .await?;
         let (channel_id, message_id) = match existing {
             Some(message_id) => {

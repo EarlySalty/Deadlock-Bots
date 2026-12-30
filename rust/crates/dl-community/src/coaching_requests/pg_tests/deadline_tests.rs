@@ -942,3 +942,57 @@ async fn ohne_gelesenen_thread_wird_kein_panel_gepostet() {
     assert_eq!(panels_posted(&port), 1);
     assert!(panel_recorded(&db, request_id).await);
 }
+
+async fn request_thread(db: &TestDb, request_id: i32) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request thread")
+}
+
+#[tokio::test]
+async fn verlorene_thread_antwort_wird_uebernommen() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "thread-lost").await;
+    port.thread_answer_lost
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    claim(&coaching, request_id, COACH_A).await;
+
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+    assert!(request_thread(&db, request_id).await.is_some());
+    assert_eq!(panels_posted(&port), 1);
+}
+
+#[tokio::test]
+async fn thread_einer_anderen_anfrage_desselben_spielers_bleibt_dort() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let first = create_new_flow_request(&coaching, "thread-first").await;
+    let second = create_new_flow_request(&coaching, "thread-second").await;
+
+    claim(&coaching, first, COACH_A).await;
+    claim(&coaching, second, COACH_B).await;
+
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        2
+    );
+    assert_ne!(
+        request_thread(&db, first).await,
+        request_thread(&db, second).await
+    );
+}

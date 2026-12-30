@@ -74,6 +74,7 @@ pub const COACHING_WEBSITE_BUTTON_LABEL: &str = "Coaching-Anfrage starten";
 pub const COACHING_WEBSITE_OPEN_BUTTON_LABEL: &str = "Auf der Website öffnen";
 const PANEL_KV_NS: &str = "coaching";
 const PANEL_KV_KEY: &str = "panel_message_id";
+const PANEL_PENDING_KV_KEY: &str = "panel_post_pending_since";
 const COACHING_REQUESTS_ID_LOCK: i64 = 0x4451_0008_0004_0002;
 
 // ── Pure Bausteine ─────────────────────────────────────────────────────────
@@ -1085,8 +1086,16 @@ pub trait CoachingPort: Send + Sync {
     async fn find_own_message(
         &self,
         channel_id: u64,
-        custom_id: &str,
+        marker: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<u64>, String>;
+    async fn find_created_threads(
+        &self,
+        guild_id: u64,
+        parent_id: u64,
+        name: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<u64>, String>;
     async fn edit_message(
         &self,
         channel_id: u64,
@@ -1339,53 +1348,82 @@ impl CoachingRequests {
     }
 
     pub async fn ensure_panel(&self) {
+        if let Err(err) = self.try_ensure_panel().await {
+            tracing::warn!(%err, "Coaching-Panel nicht sichergestellt, der nächste Start prüft erneut");
+        }
+    }
+
+    async fn try_ensure_panel(&self) -> Result<(), String> {
         let body = panel_body();
-        let existing = match self.panel_message_id().await {
-            Ok(message_id) => message_id,
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    "Coaching-Panel-ID konnte nicht geladen werden, kein neues Panel gepostet"
-                );
-                return;
-            }
-        };
-        if let Some(message_id) = existing {
-            match self
+        if let Some(message_id) = self.panel_message_id().await? {
+            if self
                 .port
                 .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body.clone())
-                .await
+                .await?
             {
-                Ok(true) => return,
-                Ok(false) => {
-                    tracing::info!(message_id, "Coaching-Panel nicht mehr vorhanden, poste neu")
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        %err,
-                        message_id,
-                        "Coaching-Panel konnte nicht editiert werden, kein neues Panel gepostet"
-                    );
-                    return;
-                }
+                return self.clear_panel_pending().await;
             }
+            tracing::info!(message_id, "Coaching-Panel nicht mehr vorhanden");
         }
-
-        match self.port.post_panel(COACHING_PANEL_CHANNEL_ID, body).await {
-            Ok(message_id) => {
-                if let Err(err) = kv::set(
-                    &self.pool,
-                    PANEL_KV_NS,
-                    PANEL_KV_KEY,
-                    &message_id.to_string(),
-                )
-                .await
+        if let Some(since) = self.panel_pending_since().await? {
+            let found = self
+                .port
+                .find_own_message(COACHING_PANEL_CHANNEL_ID, COACHING_WEBSITE_URL, Some(since))
+                .await?;
+            if let Some(message_id) = found {
+                if !self
+                    .port
+                    .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body)
+                    .await?
                 {
-                    tracing::warn!(%err, "Coaching-Panel-ID konnte nicht gespeichert werden");
+                    return Err(format!("Gefundenes Coaching-Panel {message_id} fehlt"));
                 }
+                return self.store_panel_id(message_id).await;
             }
-            Err(err) => tracing::warn!(%err, "Coaching-Panel konnte nicht gepostet werden"),
         }
+        kv::set_if_absent(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_PENDING_KV_KEY,
+            &self.now().to_rfc3339(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let message_id = self
+            .port
+            .post_panel(COACHING_PANEL_CHANNEL_ID, body)
+            .await?;
+        self.store_panel_id(message_id).await
+    }
+
+    async fn store_panel_id(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_KV_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        self.clear_panel_pending().await
+    }
+
+    async fn clear_panel_pending(&self) -> Result<(), String> {
+        kv::delete(&self.pool, PANEL_KV_NS, PANEL_PENDING_KV_KEY)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn panel_pending_since(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        let raw = kv::get(&self.pool, PANEL_KV_NS, PANEL_PENDING_KV_KEY)
+            .await
+            .map_err(|err| err.to_string())?;
+        raw.map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value.trim())
+                .map(|since| since.with_timezone(&chrono::Utc))
+                .map_err(|err| format!("Ungültige Panel-Notiz '{value}': {err}"))
+        })
+        .transpose()
     }
 
     async fn panel_message_id(&self) -> Result<Option<u64>, String> {
@@ -5835,6 +5873,9 @@ mod pg_tests {
         channel_text_unclear: std::sync::atomic::AtomicBool,
         dm_text_fails: std::sync::atomic::AtomicBool,
         panel_posts: Mutex<Vec<u64>>,
+        panel_answer_lost: std::sync::atomic::AtomicBool,
+        active_threads: Mutex<Vec<(u64, u64, String)>>,
+        thread_answer_lost: std::sync::atomic::AtomicBool,
     }
 
     impl MockCoachingPort {
@@ -5893,12 +5934,23 @@ mod pg_tests {
         async fn post_panel(
             &self,
             channel_id: u64,
-            _body: Map<String, Value>,
+            body: Map<String, Value>,
         ) -> Result<u64, String> {
             self.panel_posts
                 .lock()
                 .expect("panel_posts lock")
                 .push(channel_id);
+            if self
+                .panel_answer_lost
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let message_id = self.fresh_id();
+                self.own_messages
+                    .lock()
+                    .expect("own_messages lock")
+                    .push((channel_id, message_id, body));
+                return Err("panel answer lost".to_string());
+            }
             Ok(42)
         }
 
@@ -6224,7 +6276,8 @@ mod pg_tests {
         async fn find_own_message(
             &self,
             channel_id: u64,
-            custom_id: &str,
+            marker: &str,
+            _not_before: Option<chrono::DateTime<chrono::Utc>>,
         ) -> Result<Option<u64>, String> {
             if self
                 .read_back_fails
@@ -6233,7 +6286,10 @@ mod pg_tests {
                 return Err("read back failed".to_string());
             }
             let deleted = self.deleted.lock().expect("deleted lock").clone();
-            let needle = format!("\"custom_id\":\"{custom_id}\"");
+            let needles = [
+                format!("\"custom_id\":\"{marker}\""),
+                format!("\"url\":\"{marker}\""),
+            ];
             Ok(self
                 .own_messages
                 .lock()
@@ -6242,7 +6298,8 @@ mod pg_tests {
                 .find(|(channel, message, body)| {
                     *channel == channel_id
                         && !deleted.contains(&(*channel, *message))
-                        && serde_json::to_string(body).is_ok_and(|raw| raw.contains(&needle))
+                        && serde_json::to_string(body)
+                            .is_ok_and(|raw| needles.iter().any(|needle| raw.contains(needle)))
                 })
                 .map(|(_, message, _)| *message))
         }
@@ -6292,7 +6349,41 @@ mod pg_tests {
                 .lock()
                 .expect("existing_threads lock")
                 .insert(thread_id);
+            self.active_threads
+                .lock()
+                .expect("active_threads lock")
+                .push((thread_id, channel_id, name.to_string()));
+            if self
+                .thread_answer_lost
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("thread answer lost".to_string());
+            }
             Ok(thread_id)
+        }
+
+        async fn find_created_threads(
+            &self,
+            _guild_id: u64,
+            parent_id: u64,
+            name: &str,
+            _not_before: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<Vec<u64>, String> {
+            let existing = self
+                .existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .clone();
+            Ok(self
+                .active_threads
+                .lock()
+                .expect("active_threads lock")
+                .iter()
+                .filter(|(thread, parent, thread_name)| {
+                    existing.contains(thread) && *parent == parent_id && thread_name == name
+                })
+                .map(|(thread, _, _)| *thread)
+                .collect())
         }
 
         async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {

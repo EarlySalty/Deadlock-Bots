@@ -12,6 +12,7 @@ fn db_err(err: impl std::fmt::Display) -> String {
 }
 
 const PANEL_LOCK_NAMESPACE: i64 = 0x7061_6e6c;
+const THREAD_CREATE_LOCK_KEY: i64 = 0x7468_7265_6164;
 
 fn panel_lock_key(request_id: i32) -> i64 {
     (PANEL_LOCK_NAMESPACE << 32) | i64::from(request_id as u32)
@@ -41,6 +42,7 @@ pub(super) struct ActiveSession {
     pub(super) id: String,
     pub(super) coach_id: Option<u64>,
     pub(super) thread_id: Option<u64>,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 struct ThreadFacts {
@@ -100,7 +102,8 @@ impl CoachingRequests {
     ) -> Result<Option<ActiveSession>, String> {
         let row = sqlx::query(&format!(
             r#"
-            SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id, s.discord_thread_id
+            SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id, s.discord_thread_id,
+                   s.created_at
               FROM coaching.sessions s
               LEFT JOIN coaching.coaches c ON c.id = s.coach_id
              WHERE s.bot_request_id = $1 AND s.status = 'active'
@@ -127,6 +130,7 @@ impl CoachingRequests {
             id: row.try_get("id").map_err(db_err)?,
             coach_id: to_u64("coach_discord_id")?,
             thread_id: to_u64("discord_thread_id")?,
+            created_at: row.try_get("created_at").map_err(db_err)?,
         }))
     }
 
@@ -468,7 +472,12 @@ impl CoachingRequests {
         }))
     }
 
-    async fn usable_thread(&self, request_id: i32, facts: &ThreadFacts) -> Result<u64, String> {
+    async fn usable_thread(
+        &self,
+        request_id: i32,
+        facts: &ThreadFacts,
+        claim_began: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<u64, String> {
         if let Some(thread_id) = facts.thread_id {
             if self.port.thread_exists(thread_id).await? {
                 self.port.unarchive_thread(thread_id).await?;
@@ -476,7 +485,20 @@ impl CoachingRequests {
             }
         }
         let name = texts::thread_name(&facts.player, facts.hero.as_deref());
-        let thread_id = self.port.create_thread(REQUEST_CHANNEL_ID, &name).await?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        advisory_lock(&mut tx, THREAD_CREATE_LOCK_KEY)
+            .await
+            .map_err(db_err)?;
+        let thread_id = match self.lost_thread(&mut tx, &name, claim_began).await? {
+            Some(thread_id) => thread_id,
+            None => match self.port.create_thread(REQUEST_CHANNEL_ID, &name).await {
+                Ok(thread_id) => thread_id,
+                Err(err) => self
+                    .lost_thread(&mut tx, &name, claim_began)
+                    .await?
+                    .ok_or(err)?,
+            },
+        };
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -488,10 +510,56 @@ impl CoachingRequests {
         .bind(thread_id.to_string())
         .bind(self.now())
         .bind(request_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(thread_id)
+    }
+
+    async fn lost_thread(
+        &self,
+        conn: &mut PgConnection,
+        name: &str,
+        claim_began: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<u64>, String> {
+        let candidates = self
+            .port
+            .find_created_threads(self.guild_id, REQUEST_CHANNEL_ID, name, claim_began)
+            .await?
+            .into_iter()
+            .map(|thread_id| u64_to_i64(thread_id, "thread_id").map_err(db_err))
+            .collect::<Result<Vec<_>, _>>()?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let unrecorded = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT candidate
+              FROM unnest($1::bigint[]) AS candidate
+             WHERE NOT EXISTS (
+                       SELECT 1 FROM coaching.requests
+                        WHERE btrim(thread_id) = candidate::text
+                   )
+               AND NOT EXISTS (
+                       SELECT 1 FROM coaching.sessions
+                        WHERE discord_thread_id = candidate
+                   )
+            "#,
+        )
+        .bind(&candidates)
+        .fetch_all(conn)
+        .await
+        .map_err(db_err)?;
+        match unrecorded.as_slice() {
+            [] => Ok(None),
+            [thread_id] => pg_i64_to_u64(*thread_id, "thread_id")
+                .map(Some)
+                .map_err(db_err),
+            _ => Err(format!(
+                "Mehrere Coaching-Threads '{name}' ohne Zuordnung, keiner neu angelegt"
+            )),
+        }
     }
 
     pub(crate) async fn ensure_thread_for_claimed(
@@ -508,21 +576,17 @@ impl CoachingRequests {
         let Some(session) = self.active_session(request_id).await? else {
             return Ok(facts.thread_id);
         };
-        let thread_id = self.usable_thread(request_id, &facts).await?;
+        let thread_id = self
+            .usable_thread(request_id, &facts, session.created_at)
+            .await?;
         if session.thread_id == Some(thread_id) {
             return Ok(Some(thread_id));
         }
         let Some(coach_id) = session.coach_id else {
             return Ok(Some(thread_id));
         };
-        self.ensure_thread_panel(
-            request_id,
-            thread_id,
-            coach_id,
-            facts.player_id,
-            &session.id,
-        )
-        .await?;
+        self.ensure_thread_panel(request_id, thread_id, coach_id, facts.player_id, &session)
+            .await?;
         Ok(Some(thread_id))
     }
 
@@ -532,8 +596,9 @@ impl CoachingRequests {
         thread_id: u64,
         coach_id: u64,
         player_id: u64,
-        session_id: &str,
+        session: &ActiveSession,
     ) -> Result<(), String> {
+        let session_id = session.id.as_str();
         let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         advisory_lock(&mut tx, panel_lock_key(request_id))
@@ -552,11 +617,11 @@ impl CoachingRequests {
         let button = panel_cancel_button_id(session_id, player_id);
         if self
             .port
-            .find_own_message(thread_id, &button)
+            .find_own_message(thread_id, &button, session.created_at)
             .await?
             .is_none()
         {
-            self.post_thread_panel(request_id, thread_id, coach_id, player_id, session_id)
+            self.post_thread_panel(request_id, thread_id, coach_id, player_id, session)
                 .await?;
         }
         sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")
@@ -574,8 +639,9 @@ impl CoachingRequests {
         thread_id: u64,
         coach_id: u64,
         player_id: u64,
-        session_id: &str,
+        session: &ActiveSession,
     ) -> Result<(), String> {
+        let session_id = session.id.as_str();
         let body = text_body(
             texts::thread_panel(&format!("<@{coach_id}>"), &format!("<@{player_id}>")),
             Some(thread_panel_components(
@@ -597,7 +663,11 @@ impl CoachingRequests {
             "Coaching-Thread-Panel: Zustellung unklar, Thread wird gelesen"
         );
         let button = panel_cancel_button_id(session_id, player_id);
-        match self.port.find_own_message(thread_id, &button).await? {
+        match self
+            .port
+            .find_own_message(thread_id, &button, session.created_at)
+            .await?
+        {
             Some(_) => Ok(()),
             None => Err("Thread-Panel nach unklarem Versand nicht im Thread".to_string()),
         }
