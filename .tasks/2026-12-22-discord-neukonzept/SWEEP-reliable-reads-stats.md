@@ -37,3 +37,17 @@ Plus every `pub async fn` in `store.rs` without `Result` in its signature: none 
 | `engine.rs` remaining `unwrap_or*` | in-memory lane state, config rules, Discord values |
 | `engine/reconcile.rs` `Err(_)` | timeouts, each logged and retried by the next cycle |
 | `interface.rs` remaining hits | in-memory pending dialog state, input parsing, `owned_lane_of` permission check |
+
+## Integrator sweep before gate round 2
+
+Own run over the whole branch diff (`origin/main...HEAD`), not from the fixer's list: `.ok()`, `if let Ok`, `let Ok(`, `Err(_)`, `let _ =` and `unwrap_or*` on awaited results in every changed Rust file outside test modules, multi-line chains opened by hand, plus every `Err(err) =>` arm in `tempvoice/engine.rs` and the full fix diff of `tracker.rs` and `engine.rs`.
+
+| Members | State |
+|---|---|
+| Awaited database results in `engine.rs`, `interface.rs`, `tracker.rs`, `store.rs`, `stats.rs`, `status.rs`, `tags.rs` | all handled: error returned, or logged with unchanged state and a retry or an honest reply |
+| `rank.rs` `is_enabled(..).ok()` | exempt: logged, shown as "Gerade nicht lesbar" |
+| `stats.rs` leaderboard, `u64_to_i64(..).ok()` | exempt: number conversion, the read error has its own reply |
+| `glue.rs` `get_member(..).ok()`, `open_dm_channel` | exempt: Discord HTTP, no database |
+| `reconcile.rs` `Err(_)` | exempt: timeouts, logged, next cycle repeats |
+
+Missed members: none.
