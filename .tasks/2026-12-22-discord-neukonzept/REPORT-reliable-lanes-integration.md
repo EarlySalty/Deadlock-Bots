@@ -16,7 +16,7 @@
 | Test inventory against base, branch and main | 541 expected, 542 present, none missing |
 | Diff `origin/main...HEAD -- rust config assets` | 127754 bytes, below 150000, so no cut analysis |
 
-The first `dl-voice` run got no test database slot and was started again. The `dl-bot` run on the final state with the coaching merge is recorded at the end of this file.
+The first `dl-voice` run got no test database slot and was started again. `dl-bot` was run again after the coaching merge: 668 passed, 0 failed, 11 ignored.
 
 ## Changes beyond conflict resolution
 
