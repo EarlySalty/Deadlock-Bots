@@ -313,6 +313,10 @@ fn externe_testdateien() {
 
 const GATES: &[(&str, bool)] = &[
     (
+        r#"fn f() { #[cfg(test)] record! { "in" } if a { "out"; } }"#,
+        true,
+    ),
+    (
         r#"fn f() { g('\'','"'); } #[cfg(test)] fn h() { "in" } fn i() { "out"; }"#,
         true,
     ),

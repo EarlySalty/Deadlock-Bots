@@ -290,10 +290,10 @@ fn shape(tokens: &[Token], mut index: usize) -> Shape {
     }
 }
 
-fn block_continues(shape: Shape, after_arrow: bool, next: Option<Token>) -> bool {
+fn block_continues(shape: Shape, pattern_done: bool, next: Option<Token>) -> bool {
     match next {
         Some(Punct(b'.' | b'?' | b'=') | Word("else")) => true,
-        Some(Punct(b'|') | Word("if")) => shape == Shape::Other && !after_arrow,
+        Some(Punct(b'|') | Word("if")) => shape == Shape::Other && !pattern_done,
         _ => false,
     }
 }
@@ -304,6 +304,7 @@ fn gated_end(tokens: &[Token], mut index: usize) -> usize {
     }
     let shape = shape(tokens, index);
     let mut after_arrow = false;
+    let mut macro_body = false;
     while index < tokens.len() {
         match tokens[index] {
             Punct(b'(' | b'[') => index = matching(tokens, index),
@@ -313,7 +314,7 @@ fn gated_end(tokens: &[Token], mut index: usize) -> usize {
                 match shape {
                     Shape::Item => return close + 1,
                     Shape::Statement => {}
-                    _ if block_continues(shape, after_arrow, next) => {}
+                    _ if block_continues(shape, after_arrow || macro_body, next) => {}
                     _ => return close + 1 + usize::from(matches!(next, Some(Punct(b',' | b';')))),
                 }
                 index = close;
@@ -322,6 +323,7 @@ fn gated_end(tokens: &[Token], mut index: usize) -> usize {
             Punct(b',') if matches!(shape, Shape::Other | Shape::Block) => return index + 1,
             Punct(b')' | b']' | b'}') => return index,
             Punct(b'=') if tokens.get(index + 1) == Some(&Punct(b'>')) => after_arrow = true,
+            Punct(b'!') => macro_body = tokens.get(index + 1) == Some(&Punct(b'{')),
             _ => {}
         }
         index += 1;
