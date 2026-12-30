@@ -249,6 +249,7 @@ function assertNoPlaceholders() {
     assert.equal(document.querySelectorAll('.tab-panel.active').length, 0, 'no view is visible before its data');
     assert.doesNotMatch(deferredTags(), PLACEHOLDER, 'the tab scripts write no placeholder sentence');
 }
+const INVALID_INPUT = 'Eine Eingabe ist ungültig. Bitte prüfe das Formular.';
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}, without = [], stalled = false} = {}) {
     const page = {calls:[], requests:[], writes:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
@@ -293,9 +294,9 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                     if (options.signal?.aborted) reject(options.signal.reason);
                     options.signal?.addEventListener('abort', () => reject(options.signal.reason));
                 });
-                const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : 200;
+                const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : uri.searchParams.get('guild_id') === 'invalid' ? 400 : 200;
                 const given = bodies[uri.pathname];
-                const body = status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : (typeof given === 'function' ? given(options) : given) || richPayload(url);
+                const body = status === 400 ? {error:INVALID_INPUT} : status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : (typeof given === 'function' ? given(options) : given) || richPayload(url);
                 const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
                 response.clone = () => response;
                 return response;
@@ -418,6 +419,12 @@ async function checkDeliveredFacts() {
         await settled(page);
         const sent = page.requests.slice(before).filter(url => url.includes('guild_id='));
         assert.ok(sent.length && sent.every(url => url.includes('guild_id=invalid')), 'an id the field rejects gets the invalid input answer: '+sent);
+        assert.ok(visible(page, 'overview'), 'the overview opens with the answer');
+        const {document} = page.dom.window;
+        assert.ok(document.getElementById('facts-week-body').textContent.includes(INVALID_INPUT), 'the week block names the invalid input');
+        for (const [id, text] of Object.entries(factsTexts(document))) assert.ok(text.includes(INVALID_INPUT) || /nicht geladen/.test(text), id+' shows a failure instead of figures: '+text);
+        for (const id of ['server-stats-summary', 'overview-moves']) assert.match(document.getElementById(id).textContent, /nicht geladen/, id);
+        assert.deepEqual(page.errors, []);
         page.dom.window.close();
     }
     const pending = openDelivered({data:partData(), holding:['/api/leave-timing']});
