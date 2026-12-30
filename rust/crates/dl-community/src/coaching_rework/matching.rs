@@ -1,6 +1,18 @@
 use chrono::NaiveDate;
 
-use crate::coaching_requests::RANK_EMOJIS;
+const GAME_RANK_ORDER: [&str; 11] = [
+    "initiate",
+    "seeker",
+    "acolyte",
+    "sentinel",
+    "mystic",
+    "ritualist",
+    "emissary",
+    "oracle",
+    "phantom",
+    "ascendant",
+    "eternus",
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoachProfile {
@@ -75,9 +87,9 @@ fn is_set(value: &Option<String>) -> bool {
 
 pub fn rank_index(rank: &str) -> Option<usize> {
     let rank = rank.trim().to_lowercase();
-    RANK_EMOJIS
+    GAME_RANK_ORDER
         .iter()
-        .position(|(name, _)| rank == *name || rank.starts_with(&format!("{name} ")))
+        .position(|name| rank == *name || rank.starts_with(&format!("{name} ")))
 }
 
 pub fn on_vacation(profile: &CoachProfile, today: NaiveDate) -> bool {
@@ -349,10 +361,29 @@ mod tests {
     }
 
     #[test]
-    fn rank_order_follows_bot_rank_list() {
-        assert!(rank_index("Initiate") < rank_index("Oracle"));
+    fn rank_order_follows_the_game() {
+        let ladder = [
+            "Initiate",
+            "Seeker",
+            "Acolyte",
+            "Sentinel",
+            "Mystic",
+            "Ritualist",
+            "Emissary",
+            "Oracle",
+            "Phantom",
+            "Ascendant",
+            "Eternus",
+        ];
+        for (position, rank) in ladder.iter().enumerate() {
+            assert_eq!(rank_index(rank), Some(position), "{rank}");
+        }
         assert_eq!(rank_index("eternus 6"), Some(10));
         assert_eq!(rank_index("Archon"), None);
+        let coach = filled(1, &[], Some("Seeker"), Some("Acolyte"));
+        assert!(rank_matches(&coach, "Seeker 3"));
+        assert!(rank_matches(&coach, "Acolyte"));
+        assert!(!rank_matches(&coach, "Sentinel"));
     }
 
     #[test]
