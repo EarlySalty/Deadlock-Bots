@@ -5876,6 +5876,9 @@ mod pg_tests {
         panel_answer_lost: std::sync::atomic::AtomicBool,
         active_threads: Mutex<Vec<(u64, u64, String)>>,
         thread_answer_lost: std::sync::atomic::AtomicBool,
+        block_next_thread: std::sync::atomic::AtomicBool,
+        thread_arrived: tokio::sync::Notify,
+        thread_release: tokio::sync::Notify,
     }
 
     impl MockCoachingPort {
@@ -6339,6 +6342,13 @@ mod pg_tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err("thread create failed".to_string());
+            }
+            if self
+                .block_next_thread
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.thread_arrived.notify_one();
+                self.thread_release.notified().await;
             }
             let thread_id = self.fresh_id();
             self.threads_created

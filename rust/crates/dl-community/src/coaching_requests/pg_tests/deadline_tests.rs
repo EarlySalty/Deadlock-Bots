@@ -996,3 +996,61 @@ async fn thread_einer_anderen_anfrage_desselben_spielers_bleibt_dort() {
         request_thread(&db, second).await
     );
 }
+
+#[tokio::test]
+async fn thread_wird_auch_ueber_zwei_prozesse_nur_einmal_angelegt() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "thread-race").await;
+    claim(&coaching, request_id, COACH_A).await;
+    sqlx::query("UPDATE coaching.requests SET thread_id = NULL WHERE bot_request_id = $1")
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("drop request thread");
+    sqlx::query("UPDATE coaching.sessions SET discord_thread_id = NULL WHERE bot_request_id = $1")
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("drop session thread");
+    port.existing_threads
+        .lock()
+        .expect("existing_threads lock")
+        .clear();
+    let created_before = port
+        .threads_created
+        .lock()
+        .expect("threads_created lock")
+        .len();
+    let other = CoachingRequests::new_with_clock(
+        db.pool().clone(),
+        port.clone(),
+        None,
+        1,
+        None,
+        clock.clone(),
+    );
+    port.block_next_thread
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let first = tokio::spawn({
+        let coaching = coaching.clone();
+        async move { coaching.ensure_thread_for_claimed(request_id).await }
+    });
+    port.thread_arrived.notified().await;
+    let second = tokio::spawn(async move { other.ensure_thread_for_claimed(request_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    port.thread_release.notify_one();
+
+    let first = first.await.expect("first task");
+    let second = second.await.expect("second task");
+    assert!(matches!(first, Ok(Some(_))));
+    assert_eq!(first, second);
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        created_before + 1
+    );
+}

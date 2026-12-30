@@ -489,6 +489,22 @@ impl CoachingRequests {
         advisory_lock(&mut tx, THREAD_CREATE_LOCK_KEY)
             .await
             .map_err(db_err)?;
+        let recorded = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .flatten()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+        if let Some(thread_id) = recorded.filter(|id| Some(*id) != facts.thread_id) {
+            if self.port.thread_exists(thread_id).await? {
+                tx.commit().await.map_err(db_err)?;
+                self.port.unarchive_thread(thread_id).await?;
+                return Ok(thread_id);
+            }
+        }
         let thread_id = match self.lost_thread(&mut tx, &name, claim_began).await? {
             Some(thread_id) => thread_id,
             None => match self.port.create_thread(REQUEST_CHANNEL_ID, &name).await {
