@@ -19,6 +19,9 @@ const USER_AGENT: &str = "dl-bot-dev-access";
 
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(timeout)
         .user_agent(USER_AGENT)
         .build()

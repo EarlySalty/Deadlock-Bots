@@ -168,6 +168,9 @@ pub async fn import_csv_dir(
 
 pub async fn sync_insights(pool: &PgPool, cfg: &SyncConfig) -> Result<SyncReport, String> {
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|err| err.to_string())?;

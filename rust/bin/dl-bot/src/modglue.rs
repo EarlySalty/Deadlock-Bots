@@ -4265,13 +4265,32 @@ fn is_discord_cannot_send_messages(err: &serenity::Error) -> bool {
     )
 }
 
-fn failed_survey_dm(
+fn classify_survey_dm_error(
     user_id: u64,
-    err: serenity::Error,
+    err: DmError,
 ) -> dl_community::leave_survey::SurveyDmDelivery {
-    let error = err.to_string();
-    tracing::warn!(user_id, %error, "Leave-Survey-DM fehlgeschlagen");
-    dl_community::leave_survey::SurveyDmDelivery::Failed(error)
+    use dl_community::leave_survey::SurveyDmDelivery;
+    let kind = err.failure_kind();
+    match err {
+        DmError::OptedOut => SurveyDmDelivery::Blocked,
+        DmError::GateUnavailable(msg) => SurveyDmDelivery::Failed(msg),
+        DmError::Discord { ref source, .. } if is_discord_cannot_send_messages(source) => {
+            SurveyDmDelivery::Blocked
+        }
+        other => {
+            let error = other.to_string();
+            match kind {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(user_id, %error, "Leave-Survey-DM-Zustellung unklar");
+                    SurveyDmDelivery::Uncertain(error)
+                }
+                DmFailureKind::NotSent => {
+                    tracing::warn!(user_id, %error, "Leave-Survey-DM fehlgeschlagen");
+                    SurveyDmDelivery::Failed(error)
+                }
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -4290,12 +4309,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
-                return SurveyDmDelivery::Blocked;
-            }
-            Err(DmError::Discord { source, .. }) => return failed_survey_dm(user_id, *source),
-            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
-            Err(err) => return SurveyDmDelivery::Failed(err.to_string()),
+            Err(err) => return classify_survey_dm_error(user_id, err),
         };
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
@@ -4307,8 +4321,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(claim) => claim,
-            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
-            Err(_) => return SurveyDmDelivery::Failed("DM suppression unavailable".into()),
+            Err(err) => return classify_survey_dm_error(user_id, err),
         };
         match self
             .adapter
@@ -4316,18 +4329,17 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(_) => SurveyDmDelivery::Sent,
-            Err(err) if is_discord_cannot_send_messages(&err) => SurveyDmDelivery::Blocked,
-            Err(err) => failed_survey_dm(user_id, *err),
+            Err(err) => classify_survey_dm_error(user_id, DmError::send_message(*err)),
         }
     }
 
-    async fn post_log(&self, text: String) {
+    async fn post_log(&self, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
-            .adapter
+        self.adapter
             .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
-            .await;
+            .await
+            .map(|_| ())
     }
 
     async fn display_name(&self, guild_id: u64, user_id: u64) -> Option<String> {
@@ -13585,5 +13597,100 @@ mod tests {
         assert_eq!(unopened_after, (true, Some("dm".to_string())));
 
         sim.abort();
+    }
+
+    #[tokio::test]
+    async fn survey_glue_classifies_open_503_as_failed_and_send_503_as_uncertain() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::leave_survey::{SurveyDmDelivery, SurveyPort as _};
+
+        let db = setup_dm_gate_db().await;
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::POST && path.ends_with("/users/@me/channels") {
+                    let body_text = String::from_utf8_lossy(&body);
+                    if body_text.contains("\"9251\"") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                        );
+                    }
+                    for uid in ["9252", "9253", "9254"] {
+                        if body_text.contains(&format!("\"{uid}\"")) {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": format!("{uid}0"),
+                                    "type": 1,
+                                    "recipients": [{
+                                        "id": uid,
+                                        "username": format!("user{uid}"),
+                                        "discriminator": "0000"
+                                    }]
+                                })),
+                            );
+                        }
+                    }
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92520/messages")
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92530/messages")
+                {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92540/messages")
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50007, "message": "Cannot send messages to this user" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let survey = SurveyGlue { adapter };
+
+        assert!(matches!(
+            survey.send_survey_dm(9251, json!({}), json!([])).await,
+            SurveyDmDelivery::Failed(_)
+        ));
+        assert!(matches!(
+            survey.send_survey_dm(9252, json!({}), json!([])).await,
+            SurveyDmDelivery::Uncertain(_)
+        ));
+        assert!(matches!(
+            survey.send_survey_dm(9253, json!({}), json!([])).await,
+            SurveyDmDelivery::Failed(_)
+        ));
+        assert_eq!(
+            survey.send_survey_dm(9254, json!({}), json!([])).await,
+            SurveyDmDelivery::Blocked
+        );
+
+        server.abort();
     }
 }

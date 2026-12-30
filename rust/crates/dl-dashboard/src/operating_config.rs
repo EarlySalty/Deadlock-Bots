@@ -87,6 +87,9 @@ fn fingerprint_http() -> Option<&'static reqwest::Client> {
         return Some(http);
     }
     let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
