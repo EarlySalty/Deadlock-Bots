@@ -375,6 +375,33 @@ async function checkDeliveredFacts() {
         assert.equal(factRequests(page).length, Object.keys(FACT_PATHS).length, 'facts for another day or server are each fetched once: '+JSON.stringify(change));
         page.dom.window.close();
     }
+    const serverBound = ['/api/server-stats', '/api/member-events', '/api/insights/overview', '/api/leave-timing', '/api/user-retention', '/api/message-activity?days='];
+    for (const data of [fullPageData(), partData()]) {
+        for (const failing of [[], ['/api/server-stats']]) {
+            const page = openDelivered({hash:'#clips', data});
+            await settled(page);
+            const {window} = page.dom.window;
+            const field = window.document.getElementById('insights-guildId');
+            field.value = GUILD_B;
+            field.dispatchEvent(new window.Event('change'));
+            await settled(page);
+            failing.forEach(path => page.failing.add(path));
+            const before = page.requests.length;
+            clickTab(page, 'overview');
+            assert.equal(visible(page, 'overview'), false, 'the overview waits for the figures of the typed server');
+            await settled(page);
+            const after = page.requests.slice(before);
+            for (const path of serverBound) {
+                const reads = after.filter(url => url.startsWith(path));
+                assert.ok(reads.length && reads.every(url => url.includes('guild_id='+GUILD_B)), path+' follows the typed server: '+reads);
+            }
+            assert.ok(visible(page, 'overview'), 'the overview opens');
+            const allTime = window.document.getElementById('server-stats-summary').textContent;
+            if (failing.length) assert.ok(!/Seit Beginn/.test(allTime), 'figures of the previous server do not stay as last figures: '+allTime);
+            assert.deepEqual(page.errors, []);
+            page.dom.window.close();
+        }
+    }
 }
 async function checkOverviewFacts() {
     const page = openDelivered({data:partData(), bodies:{'/api/leave-timing':payload('/api/leave-timing')}});

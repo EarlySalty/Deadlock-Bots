@@ -11114,6 +11114,15 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let shown = null;
         let switchToken = 0;
         let firstParts = {};
+        document.getElementById('insights-guildId').addEventListener('change', () => {
+            delete firstParts.serverStats;
+            delete firstParts.overview;
+            firstViews.delete('overview');
+            completeViews.delete('overview');
+            for (const key of [...keptStands.keys()]) {
+                if (/^(server-stats|member-events|message-activity|overview-)/.test(key)) keptStands.delete(key);
+            }
+        });
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
             document.addEventListener('DOMContentLoaded', resolve, { once: true });

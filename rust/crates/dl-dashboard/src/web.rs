@@ -4286,6 +4286,29 @@ mod tests {
             assert_eq!(absent, empty, "{path}");
             assert!(other.is_object(), "{path}");
         }
+
+        let listed = [
+            (ranked, "top_users"),
+            ("/api/user-retention", "recently_away"),
+        ];
+        for (path, field) in listed {
+            let (_, body) = api_body(&router, &session_id, path).await;
+            assert!(
+                body[field].to_string().contains("\"501\""),
+                "{path}: {body}"
+            );
+        }
+        sqlx::query("INSERT INTO core.user_privacy(user_id,opted_out) VALUES (501,true)")
+            .execute(db.pool())
+            .await
+            .expect("Privatsphäre");
+        for (path, field) in listed {
+            let (_, body) = api_body(&router, &session_id, path).await;
+            assert!(
+                !body[field].to_string().contains("\"501\""),
+                "{path}: {body}"
+            );
+        }
     }
 
     async fn server_stats_body(router: &Router, session_id: &str) -> Value {
