@@ -8577,6 +8577,7 @@ mod pg_tests {
     #[tokio::test]
     async fn cancel_with_failed_request_update_is_finished_by_the_reconcile() {
         let (db, port, coaching) = test_coaching().await;
+        seed_launch_anchor(db.pool()).await;
         let upsert = coaching
             .upsert_request_created_notification(&notification("cancel-errors", 100))
             .await
@@ -9783,6 +9784,7 @@ mod pg_tests {
     #[tokio::test]
     async fn legacy_cancel_with_lost_reply_is_finished_by_the_reconcile() {
         let db = test_pool().await.expect("test pool");
+        seed_launch_anchor(db.pool()).await;
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
         port.role_ids
