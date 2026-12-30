@@ -107,7 +107,7 @@ pub const AGENT_RULES: &[Rule] = &[
     ("GET", "/api/voice-history", Read),
     ("GET", "/api/repo-activity", Read),
     ("GET", "/api/user-retention", Read),
-    ("GET", "/api/leave-reasons", Read),
+    ("GET", "/api/leave-timing", Read),
     ("GET", "/api/voice-stats", Read),
     ("GET", "/api/audit-log", Read),
     (

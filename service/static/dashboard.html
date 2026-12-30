@@ -1284,7 +1284,7 @@
             font-size: 0.875rem;
             white-space: nowrap;
         }
-        .week-grid, .trend-grid, .rank-grid, .facts-columns {
+        .week-grid, .trend-grid, .rank-grid {
             display: grid;
             gap: 12px;
             align-items: stretch;
@@ -1298,11 +1298,6 @@
         }
         .trend-grid, .rank-grid {
             grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
-        }
-        .facts-columns {
-            grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-            gap: 28px;
-            align-items: start;
         }
         .fact-panel, .week-card {
             min-width: 0;
@@ -3001,23 +2996,20 @@
                 <div class="fact-panel"><h3>Stunden im Voice pro Tag</h3><div id="facts-voice"></div></div>
             </div>
         </section>
-        <div class="facts-columns">
-            <section>
+        <section>
             <div class="section-header">
-                <h2>Herkunft</h2>
-                <div class="section-actions"><a class="detail-link" href="#insights" data-section="insights-growth">Wachstum und Herkunft</a></div>
+                <h2>Kommen, bleiben, gehen</h2>
+                <div class="section-actions">
+                    <a class="detail-link" href="#insights" data-section="insights-growth">Wachstum und Herkunft</a>
+                    <a class="detail-link" href="#insights" data-section="insights-retention">Alles zur Bindung</a>
+                </div>
             </div>
-                <div class="fact-panel" id="facts-sources"></div>
-            </section>
-            <section>
-            <div class="section-header">
-                <h2>Bindung</h2>
-                <div class="section-actions"><a class="detail-link" href="#insights" data-section="insights-retention">Alles zur Bindung</a></div>
+            <div class="rank-grid">
+                <div class="fact-panel"><h3>Woher neue Mitglieder kommen</h3><div id="facts-sources"></div></div>
+                <div class="fact-panel"><h3>Wie viele aktiv werden</h3><div id="facts-retention"></div></div>
+                <div class="fact-panel"><h3>Wann Leute wieder gehen</h3><div id="facts-leaving"></div></div>
             </div>
-                <div class="fact-panel"><h3>Bindung neuer Mitglieder</h3><div id="facts-retention"></div></div>
-                <div class="fact-panel"><h3>Warum Leute gehen</h3><div id="facts-reasons"></div></div>
-            </section>
-        </div>
+        </section>
         <section>
             <div class="section-header">
                 <h2>Wer trägt den Server</h2>
@@ -8636,7 +8628,7 @@ function factChange(value, previous, moreIsGood) {
     const difference = Math.round(value) - Math.round(previous);
     if (!difference) return factText('p', 'fact-change', 'Unverändert');
     const percent = previous > 0
-        ? ` (${difference > 0 ? '+' : '-'}${Math.abs(difference / previous * 100).toLocaleString('de-DE', { maximumFractionDigits: 1 })} %)`
+        ? ` (${difference > 0 ? '+' : '-'}${Math.abs(difference / previous * 100).toLocaleString('de-DE', { maximumFractionDigits: 1 })}\u00a0%)`
         : '';
     const tone = (difference > 0) === moreIsGood ? 'good' : 'bad';
     return factText('p', `fact-change ${tone}`, `${Math.abs(difference).toLocaleString('de-DE')} ${difference > 0 ? 'mehr' : 'weniger'}${percent}`);
@@ -8671,7 +8663,7 @@ function factRequests() {
         dailyVoice: `/api/voice-history?range=${FACT_DAYS + 1}&mode=hour`,
         voiceRanking: `/api/voice-history?range=${FACT_DAYS}&top=${FACT_RANKS}&mode=hour`,
         chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}&guild_id=${encodeURIComponent(guild)}`,
-        reasons: '/api/leave-reasons',
+        leaving: `/api/leave-timing?guild_id=${encodeURIComponent(guild)}`,
         away: '/api/user-retention',
     };
 }
@@ -8884,11 +8876,23 @@ async function factRetention(read, urls) {
         'Anteil der Neuen, die in der Woche nach dem Beitritt geschrieben haben oder im Voice waren.');
 }
 
-async function factReasons(read, urls) {
-    const data = await read(urls.reasons);
-    const rows = data.by_reason.slice(0, FACT_RANKS).map(row => ({ name: leaveReasonLabel(row.reason_code), amount: factNumber(row.count) }));
-    return () => drawFactList('facts-reasons', rows, 'Noch keine Rückmeldungen nach einem Austritt.',
-        'Alle Rückmeldungen seit Beginn der Aufzeichnung.');
+const STAY_GROUPS = [
+    ['under_day', 'Am ersten Tag'],
+    ['under_month', 'Im ersten Monat'],
+    ['under_half_year', 'Nach 1 bis 6 Monaten'],
+    ['under_year', 'Nach 6 bis 12 Monaten'],
+    ['over_year', 'Nach über einem Jahr'],
+    ['unknown', 'Beitritt unbekannt'],
+];
+
+async function factLeaving(read, urls) {
+    const data = await read(urls.leaving);
+    const rows = !data.total ? [] : STAY_GROUPS.filter(([key]) => key !== 'unknown' || data.stayed.unknown).map(([key, name]) => {
+        const share = data.stayed[key] / data.total * 100;
+        return { name, amount: `${factNumber(data.stayed[key])} · ${factNumber(share)} %`, share };
+    });
+    return () => drawFactList('facts-leaving', rows, `In den letzten ${data.days} Tagen ist niemand gegangen.`,
+        `${factNumber(data.total)} Austritte in den letzten ${data.days} Tagen. ${factNumber(data.never_active)} davon haben nie geschrieben und waren nie im Voice.`);
 }
 
 function memberName(user) {
@@ -8922,7 +8926,7 @@ const FACT_PARTS = [
     ['voice', 'facts-voice', factVoice, 'Die Stunden im Voice konnten nicht geladen werden.'],
     ['sources', 'facts-sources', factSources, 'Die Herkunft konnte nicht geladen werden.'],
     ['retention', 'facts-retention', factRetention, 'Die Bindung konnte nicht geladen werden.'],
-    ['reasons', 'facts-reasons', factReasons, 'Die Austrittsgründe konnten nicht geladen werden.'],
+    ['leaving', 'facts-leaving', factLeaving, 'Die Austritte konnten nicht geladen werden.'],
     ['chat', 'facts-chat', factChat, 'Die Chat-Rangliste konnte nicht geladen werden.'],
     ['talk', 'facts-talk', factTalk, 'Die Voice-Rangliste konnte nicht geladen werden.'],
     ['away', 'facts-away', factAway, 'Die Liste konnte nicht geladen werden.'],

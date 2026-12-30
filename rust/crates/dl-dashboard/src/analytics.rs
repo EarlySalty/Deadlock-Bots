@@ -393,32 +393,94 @@ async fn load_windowed_chat(
     Ok((rows, summary))
 }
 
-async fn load_leave_reasons(pool: &PgPool) -> sqlx::Result<Vec<Value>> {
-    let rows = sqlx::query!(
-        r#"
-            SELECT COALESCE(NULLIF(reason_code, ''), 'unknown') AS "reason_code!",
-                   COUNT(*) AS "count!"
-              FROM activity.member_leave_surveys
-             GROUP BY COALESCE(NULLIF(reason_code, ''), 'unknown')
-             ORDER BY COUNT(*) DESC, 1 ASC
-            "#
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
-        .collect())
+const LEAVE_WINDOW_DAYS: i64 = 30;
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct LeaveTiming {
+    total: i64,
+    never_active: i64,
+    under_day: i64,
+    under_month: i64,
+    under_half_year: i64,
+    under_year: i64,
+    over_year: i64,
+    unknown: i64,
 }
 
-pub async fn leave_reasons(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+async fn load_leave_timing(
+    pool: &PgPool,
+    guild: i64,
+    cutoff: DateTime<Utc>,
+) -> sqlx::Result<LeaveTiming> {
+    let sql = format!(
+        "WITH leavers AS ( \
+             SELECT l.occurred_at - COALESCE( \
+                        (SELECT MAX(j.occurred_at) FROM activity.member_events j \
+                          WHERE j.user_id = l.user_id AND j.guild_id = l.guild_id \
+                            AND j.event_type = 'join' AND j.occurred_at <= l.occurred_at), \
+                        (SELECT d.joined_at FROM activity.guild_member_directory d \
+                          WHERE d.guild_id = l.guild_id AND d.user_id = l.user_id \
+                            AND d.joined_at <= l.occurred_at)) AS stayed, \
+                    NOT EXISTS (SELECT 1 FROM activity.message_activity m \
+                                 WHERE m.user_id = l.user_id AND m.guild_id = l.guild_id) \
+                    AND NOT EXISTS (SELECT 1 FROM activity.message_metadata_events e \
+                                     WHERE e.user_id = l.user_id AND e.guild_id = l.guild_id) \
+                    AND NOT EXISTS (SELECT 1 FROM activity.voice_session_log v \
+                                     WHERE v.user_id = l.user_id AND v.guild_id = l.guild_id) AS silent \
+               FROM activity.member_events l \
+              WHERE l.guild_id = $1 AND l.event_type = 'leave' AND l.occurred_at >= $2 \
+                AND NOT EXISTS (SELECT 1 FROM core.user_privacy \
+                                 WHERE user_id = l.user_id AND {PRIVACY_HIDDEN_PREDICATE}) \
+                AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory b \
+                                 WHERE b.guild_id = l.guild_id AND b.user_id = l.user_id AND b.is_bot) \
+         ) \
+         SELECT COUNT(*) AS total, \
+                COUNT(*) FILTER (WHERE silent) AS never_active, \
+                COUNT(*) FILTER (WHERE stayed < interval '1 day') AS under_day, \
+                COUNT(*) FILTER (WHERE stayed >= interval '1 day' AND stayed < interval '30 days') AS under_month, \
+                COUNT(*) FILTER (WHERE stayed >= interval '30 days' AND stayed < interval '180 days') AS under_half_year, \
+                COUNT(*) FILTER (WHERE stayed >= interval '180 days' AND stayed < interval '365 days') AS under_year, \
+                COUNT(*) FILTER (WHERE stayed >= interval '365 days') AS over_year, \
+                COUNT(*) FILTER (WHERE stayed IS NULL) AS unknown \
+           FROM leavers"
+    );
+    sqlx::query_as::<_, LeaveTiming>(&sql)
+        .bind(guild)
+        .bind(cutoff)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn leave_timing(
+    State(app): State<DashboardApp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
-    match load_leave_reasons(app.pool()).await {
-        Ok(by_reason) => ok_json(json!({ "by_reason": by_reason })),
+    let guild = match parse_guild_filter(&params) {
+        Ok(Some(guild)) => guild,
+        Ok(None) => return invalid_input("guild_id is required"),
+        Err(resp) => return resp,
+    };
+    let cutoff = Utc::now() - Duration::days(LEAVE_WINDOW_DAYS);
+    match load_leave_timing(app.pool(), guild, cutoff).await {
+        Ok(timing) => ok_json(json!({
+            "days": LEAVE_WINDOW_DAYS,
+            "total": timing.total,
+            "never_active": timing.never_active,
+            "stayed": {
+                "under_day": timing.under_day,
+                "under_month": timing.under_month,
+                "under_half_year": timing.under_half_year,
+                "under_year": timing.under_year,
+                "over_year": timing.over_year,
+                "unknown": timing.unknown,
+            },
+        })),
         Err(err) => {
-            tracing::error!(%err, "leave_reasons fehlgeschlagen");
+            tracing::error!(%err, "leave_timing fehlgeschlagen");
             err_text(
                 500,
                 "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
@@ -485,7 +547,16 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
             by_dm_status.insert(row.status, json!(row.count));
         }
 
-        let by_reason = load_leave_reasons(app.pool());
+        let by_reason = sqlx::query!(
+            r#"
+            SELECT COALESCE(NULLIF(reason_code, ''), 'unknown') AS "reason_code!",
+                   COUNT(*) AS "count!"
+              FROM activity.member_leave_surveys
+             GROUP BY COALESCE(NULLIF(reason_code, ''), 'unknown')
+             ORDER BY COUNT(*) DESC, 1 ASC
+            "#
+        )
+        .fetch_all(app.pool());
 
         let recent = sqlx::query!(
             r#"
@@ -503,6 +574,10 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
         )
         .fetch_all(app.pool());
         let (by_reason, recent) = tokio::try_join!(by_reason, recent)?;
+        let by_reason = by_reason
+            .into_iter()
+            .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
+            .collect::<Vec<_>>();
         let recent = recent
             .into_iter()
             .map(|row| {
@@ -1752,6 +1827,65 @@ mod tests {
         assert_eq!(ranking, vec![(101, 2), (102, 1)]);
         assert_eq!(summary.total_users, 2);
         assert_eq!(summary.total_messages, Some(3));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn austritte_zaehlen_dauer_seit_letztem_beitritt_und_stille_mitglieder() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at) \
+             SELECT row_number() OVER (), u, g, e, $1 - make_interval(hours => h) \
+               FROM (VALUES (201,1,'join',9600),(201,1,'leave',9500),(201,1,'join',50),(201,1,'leave',40), \
+                            (202,1,'join',480),(202,1,'leave',24),(203,1,'leave',24), \
+                            (204,1,'leave',24),(205,1,'leave',24),(206,2,'leave',24), \
+                            (207,1,'leave',24),(208,1,'join',9600),(208,1,'leave',24)) v(u,g,e,h)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Ereignisse");
+        sqlx::query(
+            "INSERT INTO activity.guild_member_directory(guild_id,user_id,present,is_bot,joined_at,synced_at) \
+             VALUES (1,203,false,false,$1 - interval '100 days',$1),(1,207,false,true,$1 - interval '100 days',$1)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Verzeichnis");
+        sqlx::query("INSERT INTO core.user_privacy(user_id,opted_out) VALUES (204,true)")
+            .execute(db.pool())
+            .await
+            .expect("Opt-out");
+        sqlx::query(
+            "INSERT INTO activity.message_metadata_events \
+             (user_id,guild_id,channel_id,message_id,occurred_at,message_length,has_attachment,is_reply) \
+             VALUES (202,1,5,1,$1 - interval '2 days',1,false,false),(203,2,5,2,$1 - interval '2 days',1,false,false)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Nachrichten");
+
+        let timing = load_leave_timing(db.pool(), 1, now - Duration::days(30))
+            .await
+            .expect("Austritte");
+        assert_eq!(
+            timing,
+            LeaveTiming {
+                total: 5,
+                never_active: 4,
+                under_day: 1,
+                under_month: 1,
+                under_half_year: 1,
+                under_year: 0,
+                over_year: 1,
+                unknown: 1,
+            }
+        );
     }
 
     #[cfg(feature = "testing")]

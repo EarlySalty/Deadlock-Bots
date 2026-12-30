@@ -491,7 +491,7 @@ pub fn router(app: DashboardApp) -> Router {
             post(crate::repo_activity::repo_activity_refresh),
         )
         .route("/api/leave-surveys", get(crate::analytics::leave_surveys))
-        .route("/api/leave-reasons", get(crate::analytics::leave_reasons))
+        .route("/api/leave-timing", get(crate::analytics::leave_timing))
         .route("/api/user-retention", get(crate::analytics::user_retention))
         .route("/api/voice-stats", get(crate::analytics::voice_stats))
         .route("/api/audit-log", get(crate::audit::audit_log))
@@ -2820,7 +2820,7 @@ mod tests {
             "/api/voice-history",
             "/api/voice-stats",
             "/api/user-retention",
-            "/api/leave-reasons",
+            "/api/leave-timing",
             "/api/audit-log",
             "/api/co-player-network",
             "/api/insights/overview",

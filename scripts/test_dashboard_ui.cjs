@@ -141,7 +141,7 @@ function payload(url) {
     if (uri.pathname === '/api/brain/graph') return GRAPH_FIXTURE;
     if (uri.pathname === '/api/brain/knowledge-status') return STATUS_FIXTURE;
     if (uri.pathname === '/api/auth/me') return {authenticated:true,csrf_token:'fixture-csrf-test-only',user:{display_name:'Testadmin'}};
-    if (uri.pathname === '/api/leave-reasons') return {by_reason:[{reason_code:'unknown',count:1}]};
+    if (uri.pathname === '/api/leave-timing') return {days:30,total:4,never_active:1,stayed:{under_day:1,under_month:2,under_half_year:0,under_year:0,over_year:1,unknown:0}};
     if (uri.pathname === '/api/user-retention') return {summary:{},recently_away:[{user_id:ID_B,display_name:'Robin',days_inactive:15}],candidates:[{user_id:ID_A,display_name:'Philipp <img src=x onerror=alert(1)>',days_inactive:14,last_active_at:'2026-09-01T12:00:00Z',membership_status:'left',last_message_status:'failed',last_message_at:'2026-09-02T12:00:00Z'}]};
     if (uri.pathname === '/api/voice-history') {
         if (uri.searchParams.has('search')) return {users:uri.searchParams.get('search') === 'nobody' ? [] : [{user_id:ID_A,display_name:'Alex <img src=x>'},{user_id:ID_B,display_name:'Alex <img src=x>'}]};
@@ -195,7 +195,7 @@ function richPayload(url) {
     case '/api/server-stats': return {growth_30d:{net:n,joins:n,leaves:n},active_users_7d:n,total_messages:n,total_voice_hours:n,member_sources:{tracked_joins:n,known_joins:n,bucket_counts:{website:n},top_website:[{label:'MrkQuelle',count:n}]},member_events:{join:n,leave:n,ban:n}};
     case '/api/member-events': return {events:[{user_id:ID_A,display_name:'MrkBeitritt',event_type:'join',timestamp:when}]};
     case '/api/message-activity': return {summary:{total_users:n,total_messages:n,avg_per_user:n},top_users:[{display_name:'MrkSchreiber',message_count:n}]};
-    case '/api/leave-reasons': return {by_reason:[{reason_code:'unknown',count:n}]};
+    case '/api/leave-timing': return {days:30,total:n,never_active:n,stayed:{under_day:n,under_month:0,under_half_year:0,under_year:0,over_year:0,unknown:0}};
     case '/api/user-retention': return {recently_away:[{user_id:ID_A,display_name:'MrkAbwesend',days_inactive:n}],summary:{tracked_users:n,active_7d:n},candidates:[{user_id:ID_A,display_name:'MrkInaktiv',days_inactive:n,last_active_at:when}]};
     case '/api/leave-surveys': return {totals:{total:n,sent:n,answered:n},by_reason:[{reason_code:'unknown',label:'MrkGrund',count:n}],recent:[{user_id:ID_A,display_name:'MrkAustritt',reason_code:'unknown',free_text:'MrkText',created_at:when,left_at:when}]};
     case '/api/voice-history': return {daily:[{day:dayBefore(1),total_seconds:n}],top_users:[{user_id:ID_A,display_name:'MrkRedner',total_seconds:n}],range_days:14,mode:'hour',buckets:[{label:'19',total_seconds:n,avg_peak:2}],user:null,user_summary:null,recent_sessions:[{user_id:ID_A,display_name:'MrkSprecher',channel_name:'MrkKanal',started_at:when,ended_at:when,duration_seconds:n,peak_users:2}]};
@@ -328,15 +328,18 @@ function assertClipCounts(page, label) {
     assert.ok(document.querySelector('.tab-panel[data-tab="clips"]').classList.contains('ready'), label+': the clips tab is ready');
 }
 const PART_HASHES = {clips:'#clips', scrim_defaults:'#scrims', scrim_runtime:'#scrims'};
-const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-voice','facts-sources','facts-retention','facts-reasons','facts-chat','facts-talk','facts-away'];
+const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-voice','facts-sources','facts-retention','facts-leaving','facts-chat','facts-talk','facts-away'];
 const factsTexts = document => Object.fromEntries(FACT_BLOCKS.map(id => [id, document.getElementById(id).textContent]));
 async function checkOverviewFacts() {
-    const page = openDelivered({bodies:{}});
+    const page = openDelivered({bodies:{'/api/leave-timing':payload('/api/leave-timing')}});
     const {document} = page.dom.window;
     await settled(page);
     for (const [id, text] of Object.entries(factsTexts(document))) assert.ok(text.trim() && !/nicht geladen/.test(text), id+' shows figures: '+text);
     assert.equal(document.querySelectorAll('.tab-panel[data-tab="overview"] canvas').length, 3, 'three curves are drawn');
     assert.doesNotMatch(document.querySelector('.tab-panel[data-tab="overview"]').textContent, /undefined|NaN|null/, 'no raw values');
+    assert.match(factsTexts(document)['facts-leaving'], /Im ersten Monat2 · 50 %/);
+    assert.match(factsTexts(document)['facts-leaving'], /4 Austritte in den letzten 30 Tagen\. 1 davon/);
+    assert.doesNotMatch(factsTexts(document)['facts-leaving'], /Beitritt unbekannt/, 'an empty unknown group is not listed');
     assert.equal(page.dom.window.document.querySelectorAll('.tab-panel[data-tab="overview"] details').length, 0, 'nothing on the start page is collapsed');
     for (const link of [...document.querySelectorAll('.tab-panel[data-tab="overview"] a.detail-link')]) {
         document.querySelector('.tab-btn[data-tab="overview"]').click();
@@ -351,14 +354,14 @@ async function checkOverviewFacts() {
     }
     assert.deepEqual(page.errors, [], 'facts: no script errors');
     page.dom.window.close();
-    const failing = openDelivered({failing:['/api/leave-reasons']});
+    const failing = openDelivered({failing:['/api/leave-timing']});
     await settled(failing);
     const texts = factsTexts(failing.dom.window.document);
-    assert.match(texts['facts-reasons'], /Austrittsgründe konnten nicht geladen werden/);
-    for (const [id, text] of Object.entries(texts)) if (id !== 'facts-reasons') assert.doesNotMatch(text, /nicht geladen/, id+' stays when one source fails');
+    assert.match(texts['facts-leaving'], /Austritte konnten nicht geladen werden/);
+    for (const [id, text] of Object.entries(texts)) if (id !== 'facts-leaving') assert.doesNotMatch(text, /nicht geladen/, id+' stays when one source fails');
     failing.dom.window.close();
     const empty = openDelivered({bodies:{
-        '/api/leave-reasons':{by_reason:[]}, '/api/user-retention':{recently_away:[]}, '/api/message-activity':{top_users:[]},
+        '/api/leave-timing':{days:30,total:0,never_active:0,stayed:{under_day:0,under_month:0,under_half_year:0,under_year:0,over_year:0,unknown:0}}, '/api/user-retention':{recently_away:[]}, '/api/message-activity':{top_users:[]},
         '/api/voice-history':{daily:[],top_users:[]}, '/api/insights/growth':{live:{periods:[]}}, '/api/insights/engagement':{live:{periods:[]}},
         '/api/insights/retention':{live:{cohorts:[]}}, '/api/insights/overview':{live:{period:{start:'2026-12-28',end:'2027-01-04'},cards:[{key:'new_members',value:3,previous:0,change_pct:null},{key:'contributors',value:null,previous:null,change_pct:null}]}},
     }});
