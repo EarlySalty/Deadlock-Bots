@@ -5963,6 +5963,9 @@ pub struct CoachingReqGlue {
     pub future_only_delivery_required: bool,
 }
 
+const OWN_MESSAGE_PAGE_SIZE: usize = 100;
+const OWN_MESSAGE_PAGES: usize = 10;
+
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     fn takeaway_reminder_enabled(&self) -> bool {
@@ -6275,21 +6278,46 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
             .get()
             .copied()
             .ok_or_else(|| "Bot-ID noch unbekannt".to_string())?;
-        let request = serenity::http::Request::new(
-            serenity::http::Route::ChannelMessages {
-                channel_id: ChannelId::new(channel_id),
-            },
-            serenity::http::LightMethod::Get,
-        )
-        .params(Some(vec![("limit", "100".to_string())]));
-        let messages: Vec<serde_json::Value> =
-            self.adapter
+        let mut before: Option<String> = None;
+        for _ in 0..OWN_MESSAGE_PAGES {
+            let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
+            if let Some(before) = before.take() {
+                params.push(("before", before));
+            }
+            let request = serenity::http::Request::new(
+                serenity::http::Route::ChannelMessages {
+                    channel_id: ChannelId::new(channel_id),
+                },
+                serenity::http::LightMethod::Get,
+            )
+            .params(Some(params));
+            let messages: Vec<serde_json::Value> = self
+                .adapter
                 .rest(|http| http.fire(request))
                 .await
                 .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))?;
-        Ok(crate::coaching_seam::own_message_with_button(
-            &messages, bot_id, custom_id,
-        ))
+            if let Some(found) =
+                crate::coaching_seam::own_message_with_button(&messages, bot_id, custom_id)
+            {
+                return Ok(Some(found));
+            }
+            if messages.len() < OWN_MESSAGE_PAGE_SIZE {
+                return Ok(None);
+            }
+            before = Some(
+                messages
+                    .last()
+                    .and_then(|message| message["id"].as_str())
+                    .ok_or_else(|| format!("Channel {channel_id} nicht vollständig lesbar"))?
+                    .to_string(),
+            );
+        }
+        tracing::warn!(
+            channel_id,
+            pages = OWN_MESSAGE_PAGES,
+            "Coaching: eigene Nachricht nur in den neuesten Seiten gesucht"
+        );
+        Ok(None)
     }
 
     async fn edit_message(
