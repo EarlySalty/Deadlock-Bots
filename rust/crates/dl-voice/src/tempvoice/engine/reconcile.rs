@@ -170,6 +170,68 @@ impl TempVoiceEngine {
         }
     }
 
+    pub(super) async fn lift_left_tag_blocks(&self) {
+        let Some(snapshot) = self.cleanup_snapshot().await else {
+            return;
+        };
+        let left: Vec<(u64, u64)> = {
+            let mut state = self.state.lock().await;
+            state.tag_blocked.retain(|channel_id, users| {
+                !users.is_empty() && snapshot.channels.contains_key(channel_id)
+            });
+            state
+                .tag_blocked
+                .iter()
+                .filter(|(channel_id, _)| state.lanes.contains_key(channel_id))
+                .flat_map(|(&channel_id, users)| {
+                    users.iter().map(move |&user_id| (channel_id, user_id))
+                })
+                .filter(|(channel_id, user_id)| snapshot.members.get(user_id) != Some(channel_id))
+                .collect()
+        };
+        for (channel_id, user_id) in left {
+            self.set_tag_block(channel_id, user_id, false).await;
+        }
+    }
+
+    pub(super) async fn retry_repairs(self: &Arc<Self>) {
+        let guild_id = self.config.guild_id_hint;
+        let repairs: Vec<Repair> = self.state.lock().await.repairs.drain().collect();
+        for repair in repairs {
+            match repair {
+                Repair::OwnerTransfer {
+                    channel_id,
+                    old_owner,
+                } => {
+                    let _moderation = self.moderation_operations.lock().await;
+                    if self.lane_owner(channel_id).await != Some(old_owner) {
+                        continue;
+                    }
+                    let members = self.port.channel_members(guild_id, channel_id).await;
+                    if !members.contains(&old_owner) {
+                        self.transfer_ownership(guild_id, channel_id, old_owner, &members)
+                            .await;
+                    }
+                }
+                Repair::Category { channel_id } => {
+                    let category = self.port.channel_category(guild_id, channel_id).await;
+                    self.handle_category_changed(guild_id, channel_id, category)
+                        .await;
+                }
+                Repair::OwnerBans {
+                    channel_id,
+                    owner_id,
+                    step,
+                } => {
+                    if let Err(err) = self.try_owner_bans(channel_id, owner_id, step).await {
+                        tracing::warn!(%err, channel_id, owner_id, ?step, "TempVoice: Owner-Banns noch nicht angewendet, nächster Abgleich holt nach");
+                        self.state.lock().await.repairs.insert(repair);
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn reconcile_lanes(self: &Arc<Self>) {
         self.reconcile_lanes_at(Instant::now()).await;
     }

@@ -51,3 +51,29 @@ Own run over the whole branch diff (`origin/main...HEAD`), not from the fixer's 
 | `reconcile.rs` `Err(_)` | exempt: timeouts, logged, next cycle repeats |
 
 Missed members: none.
+
+# Class sweep: gate round 2
+
+Class: a fix for an honest read now aborts something essential, or leaves a state nobody repeats.
+
+Search: every added `return`, `?` and `Err` arm in `git diff 450410c8..HEAD -- rust`.
+
+| Member | What a member loses on failure | What repeats it | State |
+|---|---|---|---|
+| lane creation: rank, preset, mode name | the lane | nothing | fixed: up to 3 reads inside 3 s, then a lane without rank label and preset; a group lane does not read the preset |
+| tag deny lifted on leave (`set_tag_block`) | stays locked out of the lane | nothing | fixed: 60 s tick lifts denies of members who are not in the channel; entries of vanished channels are dropped |
+| owner transfer on leave | lane without a present owner | nothing | fixed: kept in `repairs`, the tick repeats it while the old owner is still owner and absent |
+| `handle_category_changed` | limit, name and min-rank rules of the new category | nothing | fixed: kept in `repairs`, the tick repeats it with the current category |
+| owner bans after the 3 attempts | new owner's banned people can join, or old owner's bans stay | nothing | fixed: kept in `repairs`, the tick repeats it; `try_owner_bans` drops stale steps |
+| `apply_owner_settings`, region unreadable | English-only filter not updated | panel region button | exempt: no return, bans and tag filter still run |
+| `apply_owner_default_preset` | automatic preset or claim name | panel preset and mode buttons | exempt: `claim_owner` still runs `apply_owner_settings`, so bans are not skipped; `adopt_unknown_lane` ran them in `backfill_owner` |
+| `restore_stored_lane`, `backfill_owner` | owner of an unknown lane not set yet | next join, claim button | exempt |
+| `apply_category_source` from `switch_lane_mode` | mode not stored | honest reply, press again; category event | exempt |
+| `refresh_name` | rank in the lane name stays old | only reached through `set_min_rank`, off while `RANK_GATE_ENABLED` is false | exempt |
+| `status_base_name` | none | no production caller | exempt |
+| `apply_tag_filter`, filter unreadable | filter not applied to a joiner | next join; denies of absent members are lifted by the tick | exempt |
+| `claim_owner`, `toggle_lurker`, `switch_lane_mode`, rename, panel | the action | honest reply, press again | exempt |
+| `route_new_player`, exclusions unreadable | no beginner rerouting | own lane is created instead | exempt |
+| failed `upsert_lane` on creation | the new lane | member joins again | exempt: kept on purpose, an unsaved lane would be orphaned |
+| tracker config and opt-out read | session start delayed | 60 s grace loop | exempt |
+| lurker leave | seat and nickname cleanup | 60 s tick | exempt |

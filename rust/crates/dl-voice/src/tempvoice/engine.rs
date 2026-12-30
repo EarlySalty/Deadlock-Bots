@@ -38,10 +38,30 @@ const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_sec
 #[cfg(test)]
 const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const NAMING_READ_ATTEMPTS: u32 = 3;
+const NAMING_READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+const NAMING_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum OwnerBans {
     Apply,
     Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Repair {
+    OwnerTransfer {
+        channel_id: u64,
+        old_owner: u64,
+    },
+    Category {
+        channel_id: u64,
+    },
+    OwnerBans {
+        channel_id: u64,
+        owner_id: u64,
+        step: OwnerBans,
+    },
 }
 pub const MIN_RANK_DISABLED_REPLY: &str = "Mindest-Rang ist hier deaktiviert.";
 pub const TEMPVOICE_ONE_CATEGORY_ID: u64 = 1289721245281292290;
@@ -381,6 +401,7 @@ struct EngineState {
     /// channel → von Tag-Filtern geblockte User (Schutz vor Bann-Löschung)
     tag_blocked: HashMap<u64, HashSet<u64>>,
     minrank_blocked: HashSet<u64>,
+    repairs: HashSet<Repair>,
 }
 
 pub struct TempVoiceEngine {
@@ -622,15 +643,40 @@ impl TempVoiceEngine {
         user_id: u64,
         mode: &str,
     ) -> crate::db::VoiceDbResult<String> {
+        let rank = match mode {
+            "street_brawl" => None,
+            _ => self.owner_rank_anchor(guild_id, user_id).await?,
+        };
+        Ok(self.mode_lane_name(guild_id, mode, rank).await)
+    }
+
+    async fn new_lane_mode_name(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        mode: &str,
+        deadline: tokio::time::Instant,
+    ) -> String {
+        let rank = match mode {
+            "street_brawl" => None,
+            _ => self
+                .naming_read(user_id, "Rang", deadline, || {
+                    self.owner_rank_anchor(guild_id, user_id)
+                })
+                .await
+                .flatten(),
+        };
+        self.mode_lane_name(guild_id, mode, rank).await
+    }
+
+    async fn mode_lane_name(&self, guild_id: u64, mode: &str, rank: Option<String>) -> String {
         let existing = self
             .port
             .category_voice_channel_names(guild_id, TEMPVOICE_ONE_CATEGORY_ID)
             .await;
-        Ok(match mode {
+        match mode {
             "ranked" => {
-                let prefix = self
-                    .owner_rank_anchor(guild_id, user_id)
-                    .await?
+                let prefix = rank
                     .map(|rank| format!("Ranked {rank}"))
                     .unwrap_or_else(|| "Ranked".to_string());
                 logic::next_name(&existing, &prefix)
@@ -638,12 +684,40 @@ impl TempVoiceEngine {
             "street_brawl" => logic::next_name(&existing, "Street Brawl"),
             _ => {
                 let name = logic::next_name(&existing, "Chill Lane");
-                match self.owner_rank_anchor(guild_id, user_id).await? {
+                match rank {
                     Some(rank) => format!("{name} · {rank}"),
                     None => name,
                 }
             }
-        })
+        }
+    }
+
+    async fn naming_read<T, Fut>(
+        &self,
+        user_id: u64,
+        left_out: &str,
+        deadline: tokio::time::Instant,
+        read: impl Fn() -> Fut,
+    ) -> Option<T>
+    where
+        Fut: std::future::Future<Output = crate::db::VoiceDbResult<T>>,
+    {
+        let mut attempt = 1;
+        loop {
+            let err = match tokio::time::timeout_at(deadline, read()).await {
+                Ok(Ok(value)) => return Some(value),
+                Ok(Err(err)) => err.to_string(),
+                Err(elapsed) => elapsed.to_string(),
+            };
+            if attempt >= NAMING_READ_ATTEMPTS
+                || tokio::time::Instant::now() + NAMING_READ_PAUSE >= deadline
+            {
+                tracing::warn!(%err, user_id, left_out, "TempVoice: Angabe nicht lesbar, neue Lane entsteht ohne sie");
+                return None;
+            }
+            attempt += 1;
+            tokio::time::sleep(NAMING_READ_PAUSE).await;
+        }
     }
 
     async fn restore_stored_lane(&self, channel_id: u64) -> bool {
@@ -956,41 +1030,57 @@ impl TempVoiceEngine {
         }
 
         if was_owner {
-            // Auto-Transfer an das am längsten verbundene Mitglied
-            let new_owner = {
-                let state = self.state.lock().await;
-                let times = state.join_time.get(&channel_id);
-                let mut candidates: Vec<u64> = members.clone();
-                candidates.sort_by_key(|m| {
-                    times
-                        .and_then(|t| t.get(m).copied())
-                        .unwrap_or(NaiveDateTime::MAX)
-                });
-                candidates.first().copied()
-            };
-            if let Some(new_owner) = new_owner {
-                if let Err(err) = self.store.set_owner(channel_id, new_owner).await {
-                    tracing::warn!(%err, channel_id, "TempVoice: Owner-Transfer nicht gespeichert, Lane bleibt unverändert");
-                    return;
-                }
-                {
-                    let mut state = self.state.lock().await;
-                    if let Some(lane) = state.lanes.get_mut(&channel_id) {
-                        lane.owner_id = new_owner;
-                    }
-                }
-                // Bans des alten Owners von der Lane nehmen, neuen Owner-Stand anwenden
-                self.clear_owner_bans(channel_id, user_id).await;
-                self.apply_owner_settings(guild_id, channel_id, new_owner)
-                    .await;
-                tracing::info!(
+            self.transfer_ownership(guild_id, channel_id, user_id, &members)
+                .await;
+        }
+    }
+
+    async fn transfer_ownership(
+        self: &Arc<Self>,
+        guild_id: u64,
+        channel_id: u64,
+        old_owner: u64,
+        members: &[u64],
+    ) {
+        let new_owner = {
+            let state = self.state.lock().await;
+            let times = state.join_time.get(&channel_id);
+            let mut candidates = members.to_vec();
+            candidates.sort_by_key(|m| {
+                times
+                    .and_then(|t| t.get(m).copied())
+                    .unwrap_or(NaiveDateTime::MAX)
+            });
+            candidates.first().copied()
+        };
+        let Some(new_owner) = new_owner else { return };
+        if let Err(err) = self.store.set_owner(channel_id, new_owner).await {
+            tracing::warn!(%err, channel_id, "TempVoice: Owner-Transfer nicht gespeichert, nächster Abgleich holt nach");
+            self.state
+                .lock()
+                .await
+                .repairs
+                .insert(Repair::OwnerTransfer {
                     channel_id,
-                    old = user_id,
-                    new = new_owner,
-                    "TempVoice: Owner-Transfer"
-                );
+                    old_owner,
+                });
+            return;
+        }
+        {
+            let mut state = self.state.lock().await;
+            if let Some(lane) = state.lanes.get_mut(&channel_id) {
+                lane.owner_id = new_owner;
             }
         }
+        self.clear_owner_bans(channel_id, old_owner).await;
+        self.apply_owner_settings(guild_id, channel_id, new_owner)
+            .await;
+        tracing::info!(
+            channel_id,
+            old = old_owner,
+            new = new_owner,
+            "TempVoice: Owner-Transfer"
+        );
     }
 
     pub(crate) async fn is_managed_lane(&self, guild_id: u64, channel_id: u64) -> bool {
@@ -1163,15 +1253,17 @@ impl TempVoiceEngine {
             return Ok(None);
         }
         let category_id = TEMPVOICE_ONE_CATEGORY_ID;
-        let default_preset = self
-            .store
-            .get_default_preset(user_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let matching_default = default_preset
-            .as_ref()
-            .filter(|preset| entry != RouterLaneEntry::Group && preset.mode == mode)
-            .cloned();
+        let deadline = tokio::time::Instant::now() + NAMING_READ_BUDGET;
+        let default_preset = match entry {
+            RouterLaneEntry::Group => None,
+            _ => self
+                .naming_read(user_id, "Voreinstellung", deadline, || {
+                    self.store.get_default_preset(user_id)
+                })
+                .await
+                .flatten(),
+        };
+        let matching_default = default_preset.filter(|preset| preset.mode == mode);
         let preset_base = matching_default
             .as_ref()
             .map(|preset| logic::strip_suffixes(&preset.base_name))
@@ -1179,10 +1271,10 @@ impl TempVoiceEngine {
             .filter(|base| !base.is_empty());
         let base = match preset_base {
             Some(base) => base,
-            None => self
-                .tempvoice_mode_name(guild_id, user_id, mode)
-                .await
-                .map_err(|e| e.to_string())?,
+            None => {
+                self.new_lane_mode_name(guild_id, user_id, mode, deadline)
+                    .await
+            }
         };
         let cap = router_lane_limit(mode, matching_default.as_ref());
         let source_staging_id = crate::router::router_mode(mode).map(|mode| mode.staging_id);
@@ -1282,30 +1374,32 @@ impl TempVoiceEngine {
             .unwrap_or(false);
         let use_rank_name = mode.is_none() && (rules.prefix_from_rank || in_minrank);
 
+        let deadline = tokio::time::Instant::now() + NAMING_READ_BUDGET;
         let base = if let Some(mode) = mode {
-            self.tempvoice_mode_name(guild_id, user_id, mode)
+            self.new_lane_mode_name(guild_id, user_id, mode, deadline)
                 .await
-                .map_err(|e| e.to_string())?
         } else {
             // Basis-Name: Rang (Pref → Rollen) oder "Prefix N"
-            let rank_base = if use_rank_name {
-                let (pref_rank, pref_sub) = self
-                    .store
-                    .rank_pref(user_id)
+            let pref = if use_rank_name {
+                self.naming_read(user_id, "Rang", deadline, || self.store.rank_pref(user_id))
                     .await
-                    .map_err(|e| e.to_string())?;
-                if pref_rank != "unknown" && logic::rank_index(&pref_rank) > 0 {
-                    if pref_sub > 0 {
-                        Some(format!("{} {}", logic::capitalize(&pref_rank), pref_sub))
-                    } else {
-                        Some(logic::capitalize(&pref_rank))
-                    }
-                } else {
-                    let roles = self.port.member_role_names(guild_id, user_id).await;
-                    logic::rank_prefix_for(&roles)
-                }
             } else {
                 None
+            };
+            let rank_base = match pref {
+                Some((pref_rank, pref_sub)) => {
+                    if pref_rank != "unknown" && logic::rank_index(&pref_rank) > 0 {
+                        if pref_sub > 0 {
+                            Some(format!("{} {}", logic::capitalize(&pref_rank), pref_sub))
+                        } else {
+                            Some(logic::capitalize(&pref_rank))
+                        }
+                    } else {
+                        let roles = self.port.member_role_names(guild_id, user_id).await;
+                        logic::rank_prefix_for(&roles)
+                    }
+                }
+                None => None,
             };
             match rank_base {
                 Some(base) => base,
@@ -1772,7 +1866,12 @@ impl TempVoiceEngine {
         let rules = match self.apply_category_source(channel_id, category_id).await {
             Ok(rules) => rules,
             Err(err) => {
-                tracing::warn!(%err, channel_id, category_id, "TempVoice: Kategoriewechsel nicht gespeichert, Lane bleibt unverändert");
+                tracing::warn!(%err, channel_id, category_id, "TempVoice: Kategoriewechsel nicht gespeichert, nächster Abgleich holt nach");
+                self.state
+                    .lock()
+                    .await
+                    .repairs
+                    .insert(Repair::Category { channel_id });
                 return;
             }
         };
@@ -2538,8 +2637,13 @@ impl TempVoiceEngine {
                 channel_id,
                 owner_id,
                 ?step,
-                "TempVoice: Owner-Banns auch nach den Wiederholungen nicht angewendet"
+                "TempVoice: Owner-Banns noch nicht angewendet, nächster Abgleich holt nach"
             );
+            engine.state.lock().await.repairs.insert(Repair::OwnerBans {
+                channel_id,
+                owner_id,
+                step,
+            });
         });
     }
 
@@ -2818,6 +2922,8 @@ pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::ta
                 _ = interval.tick() => {
                     purge_engine.reconcile_lanes().await;
                     purge_engine.retry_lurker_leaves().await;
+                    purge_engine.retry_repairs().await;
+                    purge_engine.lift_left_tag_blocks().await;
                     if !super::RANK_GATE_ENABLED {
                         purge_engine.lift_rank_gates(&mut lifted_rank_gates).await;
                     }
@@ -4412,6 +4518,145 @@ mod tests {
         let batches = port.member_batches.lock().expect("lock").clone();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].cleared, HashSet::from([666]));
+    }
+
+    #[tokio::test]
+    async fn unreadable_rank_and_preset_still_create_a_lane_without_rank_label() {
+        let (_dir, engine, port, staging) = setup().await;
+        rename_table(&engine, HIDE_RANK_PREF).await;
+        rename_table(
+            &engine,
+            "ALTER TABLE voice.tempvoice_presets RENAME TO presets_unreadable",
+        )
+        .await;
+
+        port.voice.lock().expect("lock").insert((1, 100), staging);
+        engine
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 100,
+                channel_id: staging,
+            })
+            .await;
+        let router = crate::router::ROUTER_VC_ID;
+        port.voice.lock().expect("lock").insert((1, 200), router);
+        port.members.lock().expect("lock").insert(router, vec![200]);
+        let lane = engine
+            .create_router_lane_if_alone(1, 200, "ranked", router)
+            .await
+            .expect("router lane");
+
+        assert!(lane.is_some());
+        let created = port.created.lock().expect("lock").clone();
+        assert_eq!(created.len(), 2);
+        assert!(created
+            .iter()
+            .all(|(name, _)| !name.contains("Phantom") && !name.contains('·')));
+        assert_eq!(port.moved.lock().expect("lock").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tick_lifts_a_tag_deny_whose_leave_could_not_read_the_bans() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.names
+            .lock()
+            .expect("lock")
+            .insert(5_001, "Lane".to_string());
+        engine.set_tag_block(5_001, 666, true).await;
+        engine.set_tag_block(5_001, 667, true).await;
+        engine.set_tag_block(5_001, 668, true).await;
+        engine.set_tag_block(9_999, 666, true).await;
+        engine.store.add_ban(100, 667).await.expect("ban");
+        port.members
+            .lock()
+            .expect("lock")
+            .insert(5_001, vec![100, 668]);
+
+        rename_table(&engine, HIDE_BANS).await;
+        engine.cleanup_tag_block_on_leave(5_001, 666).await;
+        assert!(engine.is_tag_blocked(5_001, 666).await);
+        rename_table(&engine, SHOW_BANS).await;
+        engine.lift_left_tag_blocks().await;
+
+        let connect = port.member_connect.lock().expect("lock").clone();
+        assert_eq!(connect.get(&(5_001, 666)), Some(&None));
+        assert_eq!(connect.get(&(5_001, 667)), Some(&Some(false)));
+        assert_eq!(connect.get(&(5_001, 668)), Some(&Some(false)));
+        assert!(engine.is_tag_blocked(5_001, 668).await);
+        assert!(!engine.state.lock().await.tag_blocked.contains_key(&9_999));
+    }
+
+    #[tokio::test]
+    async fn failed_owner_transfer_is_finished_by_a_later_tick() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.members.lock().expect("lock").insert(5_001, vec![200]);
+
+        rename_table(
+            &engine,
+            "ALTER TABLE voice.tempvoice_lanes RENAME TO lanes_unwritable",
+        )
+        .await;
+        engine.transfer_ownership(1, 5_001, 100, &[200]).await;
+        assert_eq!(engine.lane_owner(5_001).await, Some(100));
+        rename_table(
+            &engine,
+            "ALTER TABLE voice.lanes_unwritable RENAME TO tempvoice_lanes",
+        )
+        .await;
+        engine.retry_repairs().await;
+
+        assert_eq!(engine.lane_owner(5_001).await, Some(200));
+        assert!(engine.state.lock().await.repairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_category_change_is_applied_by_a_later_tick() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.categories
+            .lock()
+            .expect("lock")
+            .insert(5_001, TEMPVOICE_ONE_CATEGORY_ID);
+
+        rename_table(
+            &engine,
+            "ALTER TABLE voice.tempvoice_lanes RENAME TO lanes_unwritable",
+        )
+        .await;
+        engine
+            .handle_category_changed(1, 5_001, Some(TEMPVOICE_ONE_CATEGORY_ID))
+            .await;
+        rename_table(
+            &engine,
+            "ALTER TABLE voice.lanes_unwritable RENAME TO tempvoice_lanes",
+        )
+        .await;
+        engine.retry_repairs().await;
+
+        assert_eq!(
+            engine.state.lock().await.lanes[&5_001].category_id,
+            Some(TEMPVOICE_ONE_CATEGORY_ID)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_bans_given_up_by_the_retries_are_applied_by_a_later_tick() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        engine.store.add_ban(100, 666).await.expect("ban");
+        port.fail_member_batch.store(true, Ordering::SeqCst);
+
+        engine.apply_owner_bans(5_001, 100).await;
+        tokio::time::sleep(OWNER_BAN_RETRY_PAUSE * 8).await;
+        port.fail_member_batch.store(false, Ordering::SeqCst);
+        engine.retry_repairs().await;
+
+        assert_eq!(
+            port.member_connect.lock().expect("lock").get(&(5_001, 666)),
+            Some(&Some(false))
+        );
     }
 
     #[tokio::test]
