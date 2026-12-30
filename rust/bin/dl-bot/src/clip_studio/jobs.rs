@@ -111,12 +111,16 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
         kind::PUBLISH_VISIBILITY => {
             publish::visibility_step(studio, job.ref_id, job.first_due_at).await
         }
-        kind::ANNOUNCE => discord::announce(studio, job.ref_id, job.scheduled_at).await,
+        kind::ANNOUNCE => discord::announce(studio, job.id, job.ref_id, job.scheduled_at).await,
         kind::CREATOR_NOTIFY => {
-            discord::notify_creators(studio, job.ref_id, job.scheduled_at).await
+            discord::notify_creators(studio, job.id, job.ref_id, job.scheduled_at).await
         }
-        kind::VOTE_CLOSE => discord::post_result(studio, job.ref_id, job.scheduled_at).await,
-        kind::TEAM_NOTIFY => discord::team_notify(studio, job.ref_id, job.scheduled_at).await,
+        kind::VOTE_CLOSE => {
+            discord::post_result(studio, job.id, job.ref_id, job.scheduled_at).await
+        }
+        kind::TEAM_NOTIFY => {
+            discord::team_notify(studio, job.id, job.ref_id, job.scheduled_at).await
+        }
         kind::SUBMIT_PANEL => discord::submit_panel(studio, job.ref_id).await,
         other => {
             tracing::error!(kind = other, "Clip Studio: unbekannter Auftrag");

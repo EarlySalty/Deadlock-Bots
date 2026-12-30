@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use dl_clip_studio::model::{failure_code, shown_credit_name, ClipState, PublicationState};
 use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
-use dl_discord::dm_gate::DmIntent;
+use dl_community::panel_post;
+use dl_discord::dm_gate::{DmError, DmFailureKind, DmIntent};
 use serde_json::{json, Map, Value};
 use serenity::all::{ChannelId, MessageId};
 
@@ -59,20 +60,63 @@ fn ensure_fresh(studio: &Studio, scheduled_at: DateTime<Utc>) -> Result<(), Stri
     Ok(())
 }
 
+fn job_marker(job_id: i64) -> String {
+    format!("clip_studio:post:{job_id}")
+}
+
+async fn send_once(
+    studio: &Studio,
+    pending_ns: &str,
+    channel_id: u64,
+    body: &Map<String, Value>,
+    marker: &str,
+) -> Result<u64, String> {
+    if let Some(since) = panel_post::pending_since(&studio.pool, pending_ns).await? {
+        let found = crate::modglue::find_own_marked_message(
+            &studio.adapter,
+            channel_id,
+            marker,
+            Some(since),
+        )
+        .await?;
+        if let Some(message_id) = found {
+            return Ok(message_id);
+        }
+    }
+    panel_post::mark_pending(&studio.pool, pending_ns).await?;
+    match studio
+        .adapter
+        .send_raw_bounded_typed(channel_id, body)
+        .await
+    {
+        Ok(message_id) => Ok(message_id),
+        Err(error) => {
+            let error = DmError::send_message(*error);
+            if error.failure_kind() == DmFailureKind::NotSent {
+                panel_post::clear_pending(&studio.pool, pending_ns).await;
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
 async fn post(
     studio: &Studio,
+    job_id: i64,
     channel_id: Option<i64>,
     body: &Map<String, Value>,
+    marker: &str,
 ) -> Result<Outcome, String> {
     let Some(channel_id) = channel(channel_id) else {
         return Ok(Outcome::Retry(CHANNEL_MISSING.into()));
     };
-    studio.adapter.send_raw_public(channel_id, body).await?;
+    send_once(studio, &job_marker(job_id), channel_id, body, marker).await?;
     Ok(Outcome::Done)
 }
 
 pub async fn announce(
     studio: &Studio,
+    job_id: i64,
     publication_id: i64,
     scheduled_at: DateTime<Utc>,
 ) -> Result<Outcome, String> {
@@ -113,23 +157,62 @@ pub async fn announce(
             .map(super::pages::berlin_date)
             .unwrap_or_default()
     );
+    let vote_url = studio
+        .cfg
+        .page_url(&format!("/abstimmung/{publication_id}"));
     let body = message(
         content,
         vec![
             ("Video ansehen", youtube_url(video_id)),
-            (
-                "Jetzt abstimmen",
-                studio
-                    .cfg
-                    .page_url(&format!("/abstimmung/{publication_id}")),
-            ),
+            ("Jetzt abstimmen", vote_url.clone()),
         ],
     );
-    post(studio, settings.announce_channel_id, &body).await
+    let channel_id = settings.announce_channel_id;
+    post(studio, job_id, channel_id, &body, &vote_url).await
+}
+
+async fn notify_once(
+    studio: &Studio,
+    pending_ns: &str,
+    recipient: i64,
+    body: &Map<String, Value>,
+) -> Result<(), String> {
+    if panel_post::pending_since(&studio.pool, pending_ns)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let user_id = u64::try_from(recipient).map_err(|error| error.to_string())?;
+    panel_post::mark_pending(&studio.pool, pending_ns).await?;
+    let Err(error) = studio
+        .adapter
+        .deliver_dm(user_id, DmIntent::Proactive(DM_FEATURE), body)
+        .await
+    else {
+        return Ok(());
+    };
+    tracing::info!(%error, pending_ns, "Clip Studio: Creator-DM nicht zugestellt");
+    if error.failure_kind() == DmFailureKind::Unclear {
+        return Ok(());
+    }
+    panel_post::clear_pending(&studio.pool, pending_ns).await;
+    let refused = matches!(error, DmError::OptedOut)
+        || matches!(
+            error.discord(),
+            Some(serenity::Error::Http(
+                serenity::http::HttpError::UnsuccessfulRequest(response)
+            )) if response.status_code.is_client_error()
+        );
+    if refused {
+        return Ok(());
+    }
+    Err(error.to_string())
 }
 
 pub async fn notify_creators(
     studio: &Studio,
+    job_id: i64,
     publication_id: i64,
     scheduled_at: DateTime<Utc>,
 ) -> Result<Outcome, String> {
@@ -146,31 +229,26 @@ pub async fn notify_creators(
         .iter()
         .filter_map(|item| item.creator_discord_id)
         .collect();
+    let body = message(
+        "Dein Clip ist im neuen Community-Video gelandet. Danke fürs Einreichen.".to_string(),
+        vec![
+            ("Video ansehen", youtube_url(video_id)),
+            ("Meine Clips", studio.cfg.page_url("/meine-clips")),
+        ],
+    );
+    let mut outcome = Ok(Outcome::Done);
     for recipient in recipients {
-        let body = message(
-            "Dein Clip ist im neuen Community-Video gelandet. Danke fürs Einreichen.".to_string(),
-            vec![
-                ("Video ansehen", youtube_url(video_id)),
-                ("Meine Clips", studio.cfg.page_url("/meine-clips")),
-            ],
-        );
-        if let Err(error) = studio
-            .adapter
-            .send_raw_dm_public(
-                &recipient.to_string(),
-                DmIntent::Proactive(DM_FEATURE),
-                &body,
-            )
-            .await
-        {
-            tracing::info!(%error, publication_id, "Clip Studio: Creator-DM nicht zugestellt");
+        let pending_ns = format!("{}:{recipient}", job_marker(job_id));
+        if let Err(error) = notify_once(studio, &pending_ns, recipient, &body).await {
+            outcome = Err(error);
         }
     }
-    Ok(Outcome::Done)
+    outcome
 }
 
 pub async fn post_result(
     studio: &Studio,
+    job_id: i64,
     publication_id: i64,
     scheduled_at: DateTime<Utc>,
 ) -> Result<Outcome, String> {
@@ -220,16 +298,12 @@ pub async fn post_result(
             lines.join("\n")
         )
     };
-    let body = message(
-        content,
-        vec![(
-            "Ergebnis ansehen",
-            studio
-                .cfg
-                .page_url(&format!("/abstimmung/{publication_id}")),
-        )],
-    );
-    let outcome = post(studio, studio.settings().announce_channel_id, &body).await?;
+    let result_url = studio
+        .cfg
+        .page_url(&format!("/abstimmung/{publication_id}"));
+    let body = message(content, vec![("Ergebnis ansehen", result_url.clone())]);
+    let channel_id = studio.settings().announce_channel_id;
+    let outcome = post(studio, job_id, channel_id, &body, &result_url).await?;
     if matches!(outcome, Outcome::Done) {
         voting::mark_result_posted(&studio.pool, publication_id)
             .await
@@ -243,6 +317,7 @@ pub async fn post_result(
 
 pub async fn team_notify(
     studio: &Studio,
+    job_id: i64,
     clip_id: i64,
     scheduled_at: DateTime<Utc>,
 ) -> Result<Outcome, String> {
@@ -265,10 +340,11 @@ pub async fn team_notify(
         _ => return Ok(Outcome::Done),
     };
     let body = message(
-        text,
+        text.clone(),
         vec![("Im Studio öffnen", studio.cfg.page_url("/studio"))],
     );
-    post(studio, studio.settings().team_channel_id, &body).await
+    let channel_id = studio.settings().team_channel_id;
+    post(studio, job_id, channel_id, &body, &text).await
 }
 
 pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, String> {
@@ -284,8 +360,9 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
         format!("{pitch}\n\nEinreichen geht über die Website. Melde dich dort mit Discord an."),
         Vec::new(),
     );
+    let submit_url = studio.cfg.page_url("/einreichen");
     let row = vec![
-        link_button("Clip einreichen", &studio.cfg.page_url("/einreichen")),
+        link_button("Clip einreichen", &submit_url),
         dl_community::streamer_suggest::panel_button(),
     ];
     body.insert(
@@ -295,7 +372,8 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
     let Some(target) = channel(Some(channel_id)) else {
         return Ok(Outcome::Done);
     };
-    let message_id = studio.adapter.send_raw_public(target, &body).await?;
+    let pending_ns = format!("clip_studio:submit_panel:{channel_id}");
+    let message_id = send_once(studio, &pending_ns, target, &body, &submit_url).await?;
     sqlx::query(
         "INSERT INTO bot.persistent_views (message_id, channel_id, guild_id, view_type)
          VALUES ($1, $2, $3, $4) ON CONFLICT (message_id) DO NOTHING",
@@ -307,6 +385,7 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
     .execute(&studio.pool)
     .await
     .map_err(|error| error.to_string())?;
+    panel_post::clear_pending(&studio.pool, &pending_ns).await;
     Ok(Outcome::Done)
 }
 

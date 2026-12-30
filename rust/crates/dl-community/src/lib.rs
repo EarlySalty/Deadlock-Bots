@@ -22,7 +22,7 @@ mod invite_privacy;
 pub mod invites;
 pub mod leave_survey;
 pub mod onboarding;
-mod panel_post;
+pub mod panel_post;
 pub mod passive_help;
 pub mod privacy;
 mod privacy_export_parts;

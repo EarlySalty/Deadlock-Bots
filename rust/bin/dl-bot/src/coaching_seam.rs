@@ -149,7 +149,8 @@ pub fn own_message_with_marker(
     let bot_id = bot_id.to_string();
     for message in messages {
         if message["author"]["id"].as_str() != Some(bot_id.as_str())
-            || !has_marker(&message["components"], marker)
+            || !(message["content"].as_str() == Some(marker)
+                || has_marker(&message["components"], marker))
         {
             continue;
         }

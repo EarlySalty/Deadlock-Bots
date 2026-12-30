@@ -5945,7 +5945,7 @@ async fn channel_page(
         .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
 }
 
-async fn find_own_marked_message(
+pub(crate) async fn find_own_marked_message(
     adapter: &DiscordAdapter,
     channel_id: u64,
     marker: &str,
