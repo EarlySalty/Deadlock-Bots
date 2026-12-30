@@ -1277,6 +1277,7 @@ pub struct CoachingRequests {
     message_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     close_cleanup_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     session_reward_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
+    legacy_followup_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     pub clock: Arc<dyn Clock>,
     handoff_lock: tokio::sync::Mutex<()>,
@@ -1317,6 +1318,7 @@ impl CoachingRequests {
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             close_cleanup_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             session_reward_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            legacy_followup_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             handoff_lock: tokio::sync::Mutex::new(()),
             notime_guard: ActionGuardState::new(),
             unclear_notime: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2197,6 +2199,12 @@ impl CoachingRequests {
         request_id: i64,
     ) -> tokio::sync::MutexGuard<'_, ()> {
         self.close_cleanup_locks[request_message_stripe(request_id)]
+            .lock()
+            .await
+    }
+
+    async fn lock_legacy_followup(&self, request_id: i64) -> tokio::sync::MutexGuard<'_, ()> {
+        self.legacy_followup_locks[request_message_stripe(request_id)]
             .lock()
             .await
     }
@@ -3769,6 +3777,7 @@ impl CoachingRequests {
         {
             failed_notes.push("Coaching-Rolle konnte nicht vergeben werden");
         }
+        let _followup_guard = self.lock_legacy_followup(request.id).await;
         let dm_note = match self
             .claim_legacy_followup(session_id, LegacyFollowupMarker::ClaimPlayerDm)
             .await
@@ -4022,6 +4031,7 @@ impl CoachingRequests {
             }
         }
         let coach_name = self.port.member_display_name(guild_id, actor_id).await;
+        let _followup_guard = self.lock_legacy_followup(request_id).await;
         match self
             .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelPlayerDm)
             .await

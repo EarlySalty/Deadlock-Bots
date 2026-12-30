@@ -1280,6 +1280,7 @@ async fn karte_wird_auch_ueber_zwei_prozesse_nur_einmal_gepostet() {
     .execute(db.pool())
     .await
     .expect("drop card");
+    port.own_messages.lock().expect("own_messages lock").clear();
     let cards_before = port.cards.lock().expect("cards lock").len();
     let other = CoachingRequests::new_with_clock(
         db.pool().clone(),
