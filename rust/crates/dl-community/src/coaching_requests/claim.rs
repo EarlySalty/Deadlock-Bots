@@ -11,6 +11,12 @@ fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+const PANEL_LOCK_NAMESPACE: i64 = 0x7061_6e6c;
+
+fn panel_lock_key(request_id: i32) -> i64 {
+    (PANEL_LOCK_NAMESPACE << 32) | i64::from(request_id as u32)
+}
+
 fn panel_cancel_button_id(session_id: &str, player_id: u64) -> String {
     format!("coach_cancel_{session_id}_{player_id}")
 }
@@ -509,30 +515,57 @@ impl CoachingRequests {
         let Some(coach_id) = session.coach_id else {
             return Ok(Some(thread_id));
         };
-        let button = panel_cancel_button_id(&session.id, facts.player_id);
+        self.ensure_thread_panel(
+            request_id,
+            thread_id,
+            coach_id,
+            facts.player_id,
+            &session.id,
+        )
+        .await?;
+        Ok(Some(thread_id))
+    }
+
+    async fn ensure_thread_panel(
+        &self,
+        request_id: i32,
+        thread_id: u64,
+        coach_id: u64,
+        player_id: u64,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        advisory_lock(&mut tx, panel_lock_key(request_id))
+            .await
+            .map_err(db_err)?;
+        let recorded = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT discord_thread_id FROM coaching.sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if recorded == Some(thread_i64) {
+            return Ok(());
+        }
+        let button = panel_cancel_button_id(session_id, player_id);
         if self
             .port
             .find_own_message(thread_id, &button)
             .await?
             .is_none()
         {
-            self.post_thread_panel(
-                request_id,
-                thread_id,
-                coach_id,
-                facts.player_id,
-                &session.id,
-            )
-            .await?;
+            self.post_thread_panel(request_id, thread_id, coach_id, player_id, session_id)
+                .await?;
         }
-        let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
         sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")
             .bind(thread_i64)
-            .bind(&session.id)
-            .execute(&self.pool)
+            .bind(session_id)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        Ok(Some(thread_id))
+        tx.commit().await.map_err(db_err)
     }
 
     async fn post_thread_panel(

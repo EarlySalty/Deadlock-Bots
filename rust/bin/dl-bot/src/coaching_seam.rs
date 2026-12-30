@@ -115,14 +115,23 @@ fn has_button(node: &Value, custom_id: &str) -> bool {
     }
 }
 
-pub fn own_message_with_button(messages: &[Value], bot_id: u64, custom_id: &str) -> Option<u64> {
+pub fn own_message_with_button(
+    messages: &[Value],
+    bot_id: u64,
+    custom_id: &str,
+) -> Result<Option<u64>, String> {
     let bot_id = bot_id.to_string();
     messages
         .iter()
         .filter(|message| message["author"]["id"].as_str() == Some(bot_id.as_str()))
         .find(|message| has_button(&message["components"], custom_id))
-        .and_then(|message| message["id"].as_str())
-        .and_then(|id| id.parse().ok())
+        .map(|message| {
+            message["id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| "Nachrichten-ID nicht lesbar".to_string())
+        })
+        .transpose()
 }
 
 pub fn card_nonce(request_id: i32, cycle: i32) -> String {

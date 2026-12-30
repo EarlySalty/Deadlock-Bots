@@ -6297,7 +6297,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                 .await
                 .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))?;
             if let Some(found) =
-                crate::coaching_seam::own_message_with_button(&messages, bot_id, custom_id)
+                crate::coaching_seam::own_message_with_button(&messages, bot_id, custom_id)?
             {
                 return Ok(Some(found));
             }
@@ -6312,12 +6312,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
                     .to_string(),
             );
         }
-        tracing::warn!(
-            channel_id,
-            pages = OWN_MESSAGE_PAGES,
-            "Coaching: eigene Nachricht nur in den neuesten Seiten gesucht"
-        );
-        Ok(None)
+        Err(format!(
+            "Channel {channel_id} nicht vollständig lesbar: mehr als {OWN_MESSAGE_PAGES} Seiten"
+        ))
     }
 
     async fn edit_message(
