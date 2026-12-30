@@ -6078,19 +6078,112 @@ mod tests {
         Ok(())
     }
 
-    async fn outbox_states(pool: &PgPool, prefix: &str) -> anyhow::Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT state FROM scrim.outbox_effects WHERE starts_with(idempotency_key, $1) ORDER BY id",
-        )
-        .bind(prefix)
-        .fetch_all(pool)
-        .await?)
+    fn losing_answers(count: usize) -> Arc<FakeDiscord> {
+        let state = Arc::new(FakeDiscord::default());
+        state
+            .lose_answers
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+        state
     }
 
     #[tokio::test]
-    async fn refused_connection_sends_the_match_status_later_once() -> TestResult {
+    async fn lost_answer_does_not_repeat_the_reminder() -> TestResult {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool();
+        reminder_fixture(pool).await?;
+        let state = losing_answers(1);
+        let working = working_adapter(&state).await;
+
+        let claim = claim_next_pending_match_request_reminder(pool)
+            .await?
+            .expect("claim");
+        handle_match_request_reminder(pool, &working, claim).await?;
+        sqlx::query(
+            "UPDATE scrim.match_request_reminders SET updated_at = now() - interval '2 minutes' WHERE id = 80",
+        )
+        .execute(pool)
+        .await?;
+
+        assert!(claim_next_pending_match_request_reminder(pool)
+            .await?
+            .is_none());
+        assert_eq!(state.posts(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_answer_does_not_repeat_the_match_request_batch() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match_request_batch(pool, 30).await?;
+        let state = losing_answers(2);
+        let working = working_adapter(&state).await;
+
+        let batch = claim_next_pending_match_request_batch(pool)
+            .await?
+            .expect("batch");
+        handle_match_request_batch(pool, &working, batch).await?;
+        sqlx::query(
+            "UPDATE scrim.match_request_batches SET updated_at = now() - interval '2 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+
+        assert!(claim_next_pending_match_request_batch(pool)
+            .await?
+            .is_none());
+        assert_eq!(state.posts(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_answer_does_not_repeat_the_match_status() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        released_status_fixture(pool).await?;
+        let state = losing_answers(2);
+        let working = working_adapter(&state).await;
+
+        let claim = claim_next_pending_match_status(pool).await?.expect("claim");
+        handle_match_status(pool, &working, claim).await?;
+        sqlx::query(
+            "UPDATE scrim.match_requests SET updated_at = now() - interval '2 minutes' WHERE id = 31",
+        )
+        .execute(pool)
+        .await?;
+
+        assert!(claim_next_pending_match_status(pool).await?.is_none());
+        assert_eq!(state.posts(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_answer_does_not_queue_the_result_post_again() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let state = losing_answers(1);
+        let working = working_adapter(&state).await;
+
+        post_to_targets_or_log(
+            pool,
+            &working,
+            &[100],
+            "Ergebnis".to_string(),
+            "match_result",
+            7,
+        )
+        .await;
+
+        assert!(outbox_states(pool, "scrimresult:v1:match:7:")
+            .await?
+            .is_empty());
+        assert_eq!(state.posts(), 1);
+        Ok(())
+    }
+
+    async fn released_status_fixture(pool: &PgPool) -> anyhow::Result<()> {
         insert_team(pool, 1, Some(100)).await?;
         insert_team(pool, 2, Some(200)).await?;
         insert_team_member(pool, 1, 501, 555).await?;
@@ -6120,6 +6213,23 @@ mod tests {
         insert_match_request_response(pool, 31, 2, 601, 777, 0, (Some(9002), Some(200))).await?;
         release_match_request_for_test(pool, 31).await?;
         approve_status_publication_for_test(pool, 31).await?;
+        Ok(())
+    }
+
+    async fn outbox_states(pool: &PgPool, prefix: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT state FROM scrim.outbox_effects WHERE starts_with(idempotency_key, $1) ORDER BY id",
+        )
+        .bind(prefix)
+        .fetch_all(pool)
+        .await?)
+    }
+
+    #[tokio::test]
+    async fn refused_connection_sends_the_match_status_later_once() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        released_status_fixture(pool).await?;
 
         let claim = claim_next_pending_match_status(pool).await?.expect("claim");
         handle_match_status(pool, &refused_adapter(), claim).await?;
