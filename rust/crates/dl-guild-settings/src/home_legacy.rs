@@ -9,6 +9,8 @@ use crate::store::assign_lane_kind;
 use crate::{shape, StoreError};
 
 pub const ENABLED: &str = "enabled";
+const INVITE_ALLOWLIST: &str = "moderation.invite_allowlist";
+const SCAN_CHANNELS: &str = "moderation.scan_channel_ids";
 
 pub trait LegacySource: Sync {
     fn value(&self, setting: &str) -> Option<Value>;
@@ -52,9 +54,14 @@ impl<'a> OldWay<'a> {
     pub async fn value(&self, entry: &Entry, target: &Target) -> Result<Option<Value>, StoreError> {
         for source in &entry.sources {
             let found = match source {
-                Legacy::Config(path) => path
-                    .split('.')
-                    .try_fold(&self.config, |value, key| value.get(key))
+                Legacy::Config(path) if entry.setting == INVITE_ALLOWLIST => {
+                    return plain_invite_codes(self.configured(path))
+                        .map(|codes| normalize(target, codes))
+                        .transpose();
+                }
+                Legacy::Config(path) => self
+                    .configured(path)
+                    .filter(|value| entry.setting != SCAN_CHANNELS || !is_empty_list(value))
                     .cloned(),
                 Legacy::VoiceConfig(field) => self.voice_config(field).await?,
                 Legacy::RankRoles => self.rank_roles().await?,
@@ -72,14 +79,18 @@ impl<'a> OldWay<'a> {
         normalize(target, Value::Null).map(Some)
     }
 
+    fn configured(&self, path: &str) -> Option<&Value> {
+        path.split('.')
+            .try_fold(&self.config, |value, key| value.get(key))
+    }
+
     async fn voice_config(&self, field: &str) -> Result<Option<Value>, StoreError> {
         let raw: Option<String> =
             sqlx::query_scalar("SELECT v FROM bot.kv_store WHERE ns = 'voice_cfg' AND k = $1")
                 .bind(self.guild_id.to_string())
                 .fetch_optional(self.pool)
                 .await?;
-        let parsed = raw.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-        Ok(parsed.and_then(|value| value.get(field).cloned()))
+        raw.map_or(Ok(None), |raw| voice_config_field(&raw, field))
     }
 
     async fn rank_roles(&self) -> Result<Option<Value>, StoreError> {
@@ -92,6 +103,44 @@ impl<'a> OldWay<'a> {
         .await?;
         Ok((!rows.is_empty()).then_some(Value::Array(rows)))
     }
+}
+
+fn is_empty_list(value: &Value) -> bool {
+    value.as_array().is_some_and(Vec::is_empty)
+}
+
+fn is_invite_code(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+fn plain_invite_codes(configured: Option<&Value>) -> Option<Value> {
+    let mut codes: Vec<Value> = Vec::new();
+    for entry in configured.and_then(Value::as_array).into_iter().flatten() {
+        if !entry.as_str().is_some_and(is_invite_code) {
+            return None;
+        }
+        if !codes.contains(entry) {
+            codes.push(entry.clone());
+        }
+    }
+    Some(Value::Array(codes))
+}
+
+fn voice_config_field(raw: &str, field: &str) -> Result<Option<Value>, StoreError> {
+    let invalid = || StoreError::invalid(field);
+    let data: Map<String, Value> = serde_json::from_str(raw).map_err(|_| invalid())?;
+    let Some(value) = data.get(field) else {
+        return Ok(None);
+    };
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        .map(|number| Some(Value::from(number)))
+        .ok_or_else(invalid)
 }
 
 pub(crate) fn is_row_list(target: &Target) -> bool {

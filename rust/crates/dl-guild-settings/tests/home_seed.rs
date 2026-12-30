@@ -3,7 +3,7 @@ use dl_core::bot_config::BotConfig;
 use dl_core::runtime_config::BRAIN_DAILY_DEFAULT_USER_LIMIT;
 use dl_guild_settings::home_catalog::Catalog;
 use dl_guild_settings::home_compare::{compare, CompareReport, Outcome};
-use dl_guild_settings::home_legacy::{home_guild_id, LegacySource, OldWay};
+use dl_guild_settings::home_legacy::{home_guild_id, LegacySource, NoConstants, OldWay};
 use dl_guild_settings::home_seed::seed;
 use serde_json::{json, Value};
 
@@ -27,7 +27,11 @@ impl LegacySource for Constants {
 }
 
 fn config() -> BotConfig {
-    BotConfig::parse("schema_version = 1\n").expect("config")
+    parsed("")
+}
+
+fn parsed(tables: &str) -> BotConfig {
+    BotConfig::parse(&format!("schema_version = 1\n{tables}")).expect("config")
 }
 
 async fn database() -> (TestDb, i64) {
@@ -49,7 +53,7 @@ fn names(report: &CompareReport, result: Outcome) -> Vec<&str> {
 async fn a_second_seed_changes_nothing_and_the_comparison_finds_each_change() {
     let (db, home) = database().await;
     let catalog = Catalog::load().expect("catalog");
-    let config = config();
+    let config = parsed("[runtime.moderation]\ninvite_allowlist = [\"abc\"]\n");
     let old = OldWay::new(&db, &config, &Constants)
         .await
         .expect("old way");
@@ -86,7 +90,7 @@ async fn a_second_seed_changes_nothing_and_the_comparison_finds_each_change() {
 
     assert_eq!(seed(&catalog, &old, false).await.expect("seed").changed, 0);
     let refreshed = seed(&catalog, &old, true).await.expect("seed");
-    assert_eq!(refreshed.changed, 1);
+    assert_eq!(refreshed.changed, 2);
 
     let stored: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM guild_config.home_compare_runs \
@@ -168,7 +172,7 @@ impl LegacySource for NoLiveDotSwitch {
 
 #[tokio::test]
 async fn values_without_a_known_switch_are_reported_and_not_written() {
-    let (db, _) = database().await;
+    let (db, home) = database().await;
     let catalog = Catalog::load().expect("catalog");
     let config = config();
     let old = OldWay::new(&db, &config, &NoLiveDotSwitch)
@@ -178,5 +182,45 @@ async fn values_without_a_known_switch_are_reported_and_not_written() {
     let report = seed(&catalog, &old, false).await.expect("seed");
 
     assert_eq!(report.unresolved, ["live_dot.enabled", "live_dot.role_id"]);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM guild_config.live_dot WHERE guild_id = $1) \
+         + (SELECT count(*) FROM guild_config.feature WHERE guild_id = $1 AND feature = 'live_dot')",
+    )
+    .bind(home)
+    .fetch_one(&*db)
+    .await
+    .expect("live dot rows");
+    assert_eq!(rows, 0);
     assert!(compare(&catalog, &old, " ").await.is_err());
+}
+
+#[tokio::test]
+async fn an_unset_config_switch_without_constants_stays_unresolved() {
+    let (db, _) = database().await;
+    let catalog = Catalog::load().expect("catalog");
+    let config = config();
+    let old = OldWay::new(&db, &config, &NoConstants)
+        .await
+        .expect("old way");
+
+    let report = seed(&catalog, &old, false).await.expect("seed");
+
+    assert!(report
+        .unresolved
+        .contains(&"moderation_ai.enabled".to_owned()));
+}
+
+#[tokio::test]
+async fn a_switch_seeded_as_off_is_not_flipped_by_a_later_seed() {
+    let (db, _) = database().await;
+    let catalog = Catalog::load().expect("catalog");
+    let off = parsed("[runtime.moderation]\nai_moderator = false\n");
+    let old = OldWay::new(&db, &off, &Constants).await.expect("old way");
+    seed(&catalog, &old, false).await.expect("seed");
+
+    let on = parsed("[runtime.moderation]\nai_moderator = true\n");
+    let old = OldWay::new(&db, &on, &Constants).await.expect("old way");
+
+    assert_eq!(seed(&catalog, &old, false).await.expect("seed").changed, 0);
+    assert_eq!(seed(&catalog, &old, true).await.expect("seed").changed, 1);
 }

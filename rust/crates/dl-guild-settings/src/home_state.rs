@@ -61,8 +61,8 @@ pub(crate) async fn scope(
     };
     let enabled = Value::Bool(stored.enabled);
     let revision = Some(stored.revision);
-    let mut values = fields(&stored);
-    let mut effective = fields(&store::effective(stored));
+    let mut values = store::as_map(&stored.settings)?;
+    let mut effective = store::as_map(&store::effective(stored).settings)?;
     values.insert(ENABLED.to_owned(), enabled.clone());
     effective.insert(ENABLED.to_owned(), enabled);
     Ok(Scope {
@@ -70,11 +70,4 @@ pub(crate) async fn scope(
         values,
         effective,
     })
-}
-
-fn fields(stored: &store::Stored) -> serde_json::Map<String, Value> {
-    match serde_json::to_value(&stored.settings) {
-        Ok(Value::Object(values)) => values,
-        _ => serde_json::Map::new(),
-    }
 }

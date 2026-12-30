@@ -178,10 +178,11 @@ async fn read_values(
     Ok(values)
 }
 
-fn as_map(settings: &FeatureSettings) -> Map<String, Value> {
+pub(crate) fn as_map(settings: &FeatureSettings) -> Result<Map<String, Value>, StoreError> {
     match serde_json::to_value(settings) {
-        Ok(Value::Object(values)) => values,
-        _ => Map::new(),
+        Ok(Value::Object(values)) => Ok(values),
+        Ok(Value::Null) => Ok(Map::new()),
+        _ => Err(StoreError::invalid("settings")),
     }
 }
 
@@ -374,8 +375,9 @@ async fn write(
 ) -> Result<Stored, StoreError> {
     require_feature_row(feature)?;
     let mut tx = pool.begin().await?;
+    let mut created = false;
     if expected_revision.is_none() {
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO guild_config.feature (guild_id, feature, enabled) VALUES ($1, $2, false) \
              ON CONFLICT (guild_id, feature) DO NOTHING",
         )
@@ -384,6 +386,7 @@ async fn write(
         .execute(&mut *tx)
         .await
         .map_err(|error| invalid_field(error, "feature"))?;
+        created = inserted.rows_affected() > 0;
     }
     let row: Option<(bool, i64)> = sqlx::query_as(
         "SELECT enabled, revision FROM guild_config.feature \
@@ -407,13 +410,13 @@ async fn write(
     let current = as_map(&typed(
         feature,
         read_values(&mut tx, guild_id, feature).await?,
-    )?);
+    )?)?;
     let settings = FeatureSettings::from_json(
         feature,
         Value::Object(apply(feature, &current, patch.fields)?),
     )
     .map_err(|_| StoreError::invalid("fields"))?;
-    let next = as_map(&settings);
+    let next = as_map(&settings)?;
     let mut changes = difference(&current, &next);
     if feature == FeatureKey::Faq {
         known_entry_ids(&current, &next)?;
@@ -423,7 +426,7 @@ async fn write(
     if feature == FeatureKey::ActivityStats && enabled && !was_enabled {
         start_recording(&mut tx, guild_id).await?;
     }
-    if enabled != was_enabled {
+    if created || enabled != was_enabled {
         changes.push(Change {
             setting: "enabled".to_owned(),
             old: Value::Bool(was_enabled),
