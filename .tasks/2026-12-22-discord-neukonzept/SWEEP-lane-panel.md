@@ -104,3 +104,10 @@ unclear post only after the next history read.
 
 No new table and no new database column; the multi-server contract tests
 (`guild_scope_queries`, `jede_tabelle_steht_in_der_registry`) run in the suites below.
+
+## Recheck after merging main (2026-12-30)
+
+Rechecked against main up to b9a2a939 (main side of `serversync.rs`, `lfg_panel.rs`, `tempvoice/engine.rs`):
+the changes move rank names, tiers and rank role ids to the shared ladder in `dl_core::ranks`. Package code
+carries no rank name, rank list or rank role id, so nothing to adapt. The switch-off table still holds.
+`RANK_GATE_ENABLED` and `voice_lane_panel_enabled` are `false` at the 3b head.

@@ -77,8 +77,10 @@ Expected visible changes on deploy: none. This is proven from code and tests, no
 - The thread started in a Deadlock-Brain worktree; the work ran in an own worktree of Deadlock-Bots
   (`.claude/worktrees/lane-panel-integration`).
 - Cut between 3a and 3b as above. 3a carries the literal `false` instead of the configuration value.
-- 3b is one code commit, one heading fix and the task documents on 3a. Both branches need their own
-  gate, 3a first.
+- 3b is one code commit, one heading fix, the task documents and the merge of 3a with current main.
+  Both branches need their own gate, 3a first.
+- Recheck of the merged main changes (2026-12-30): rank ladder only, nothing to adapt in the package
+  (sweep, last section).
 - Retired static router panel writer: removed as on the source branch.
 - Deleted the own local scratch branch `scratch/lane-panel-tree` (fbb5ca91, never pushed); its package
   content is in cd0a65bc.
