@@ -1183,11 +1183,24 @@ async fn own_login_complete(
     let info = app
         .inner
         .lookup
-        .member_access(None, user_id)
-        .await
-        .unwrap_or_default();
-    let outcome = decide_access(app.cfg(), user_id, &info);
+        .member_access(Some(dl_squads::lagebild::MAIN_GUILD_ID), user_id)
+        .await;
+    let role_unknown = info.is_none();
+    let outcome = decide_access(app.cfg(), user_id, &info.unwrap_or_default());
     let Some(level) = outcome.level else {
+        if role_unknown {
+            tracing::warn!(
+                user_id,
+                "dashboard login undecided, role lookup unavailable"
+            );
+            return sign_in_page(
+                app.cfg(),
+                503,
+                "Rolle nicht prüfbar",
+                "Deine Rolle konnte gerade nicht geprüft werden. Bitte melde dich in ein paar \
+                 Minuten erneut an.",
+            );
+        }
         tracing::warn!(
             user_id,
             reason = outcome.reason,
@@ -1419,7 +1432,8 @@ async fn consume_result(
         "discord_id": user_id.to_string(),
         "discord_name": user.delegated_name(),
         "discord_avatar": user.avatar_url().unwrap_or_default(),
-        "discord_roles": discord_roles,
+        "discord_roles_known": discord_roles.is_some(),
+        "discord_roles": discord_roles.unwrap_or_default(),
         "service_metadata": service_metadata,
     });
 
@@ -2025,7 +2039,8 @@ async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
         "discord_id": user_id.to_string(),
         "discord_name": user.delegated_name(),
         "discord_avatar": user.avatar_url().unwrap_or_default(),
-        "discord_roles": discord_roles,
+        "discord_roles_known": discord_roles.is_some(),
+        "discord_roles": discord_roles.unwrap_or_default(),
     }))
 }
 
@@ -2447,13 +2462,13 @@ async fn lookup_role_strings(
     app: &DashboardApp,
     guild_id: Option<u64>,
     user_id: u64,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
+    let guild_id = guild_id.unwrap_or(dl_squads::lagebild::MAIN_GUILD_ID);
     app.inner
         .lookup
-        .member_access(guild_id, user_id)
+        .member_access(Some(guild_id), user_id)
         .await
         .map(|info| info.role_ids.iter().map(u64::to_string).collect())
-        .unwrap_or_default()
 }
 
 // ── kleine Helfer (Antworten, Parsing, Cookies) ─────────────────────────────
@@ -3734,6 +3749,117 @@ mod tests {
                 )),
                 "{user_id}"
             );
+        }
+    }
+
+    struct HomeGuildLookup(Option<Vec<u64>>);
+
+    #[async_trait::async_trait]
+    impl MemberLookup for HomeGuildLookup {
+        async fn member_access(
+            &self,
+            guild_id: Option<u64>,
+            _user_id: u64,
+        ) -> Option<crate::authority::MemberAccessInfo> {
+            let role_ids = self.0.clone()?;
+            if guild_id != Some(dl_squads::lagebild::MAIN_GUILD_ID) {
+                return Some(crate::authority::MemberAccessInfo::default());
+            }
+            Some(crate::authority::MemberAccessInfo {
+                found: true,
+                role_ids,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn login_tells_an_unknown_role_apart_from_a_missing_one() {
+        let api = mock_discord(json!([])).await;
+        let moderator = twitch_link_cfg(&api).moderator_role_id;
+        for (roles, owner, expected) in [
+            (None, false, StatusCode::SERVICE_UNAVAILABLE),
+            (Some(vec![]), false, StatusCode::FORBIDDEN),
+            (Some(vec![moderator]), false, StatusCode::FOUND),
+            (None, true, StatusCode::FOUND),
+        ] {
+            let mut cfg = twitch_link_cfg(&api);
+            if owner {
+                cfg.owner_user_id = 4242;
+            }
+            let lookup = Arc::new(HomeGuildLookup(roles));
+            let (_dir, _db, app) = test_app_with_lookup(cfg, lookup).await;
+            let app = router(app);
+            let login = app
+                .clone()
+                .oneshot(loopback_get("/auth/discord/login"))
+                .await
+                .expect("login");
+            let authorize_url = login
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .expect("authorize url")
+                .to_string();
+            let state = query_param(&authorize_url, "state");
+            let response = app
+                .clone()
+                .oneshot(loopback_get(&format!(
+                    "/auth/discord/callback?state={state}&code=abc"
+                )))
+                .await
+                .expect("callback");
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers().contains_key(header::SET_COOKIE),
+                expected == StatusCode::FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_sessions_say_whether_the_roles_are_known() {
+        let api = mock_discord(json!([])).await;
+        for (roles, known, expected) in [
+            (None, false, json!([])),
+            (Some(vec![7]), true, json!(["7"])),
+        ] {
+            let lookup = Arc::new(HomeGuildLookup(roles));
+            let (_dir, _db, app) = test_app_with_lookup(twitch_link_cfg(&api), lookup).await;
+            let app = router(app);
+            let response = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/initiate",
+                    "brk",
+                    json!({
+                        "scope": "identify",
+                        "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                        "requesting_service": "test",
+                    }),
+                ))
+                .await
+                .expect("initiate");
+            let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
+            let state_id = data["state_id"].as_str().expect("state").to_string();
+            app.clone()
+                .oneshot(loopback_get(&format!(
+                    "/callback/discord?state={state_id}&code=abc"
+                )))
+                .await
+                .expect("callback");
+            let consumed = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/consume-result",
+                    "brk",
+                    json!({"state_id": state_id}),
+                ))
+                .await
+                .expect("consume");
+            let result: Value = serde_json::from_str(&body_string(consumed).await).expect("json");
+            assert_eq!(result["discord_roles_known"], known);
+            assert_eq!(result["discord_roles"], expected);
         }
     }
 
