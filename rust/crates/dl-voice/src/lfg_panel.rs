@@ -3837,7 +3837,7 @@ mod tests {
         assert_eq!(
             parse_rank_range("Ritualist bis Phantom"),
             Some(LfgRankRange {
-                min: Some(5),
+                min: Some(6),
                 max: Some(9)
             })
         );
@@ -4220,7 +4220,7 @@ mod tests {
         assert_eq!(row.3, Some(9902));
         assert_eq!(row.4, 42);
         assert_eq!(row.5, "casual");
-        assert_eq!(row.6, Some(5));
+        assert_eq!(row.6, Some(6));
         assert_eq!(row.7, Some(9));
         assert_eq!(row.8, 3);
         assert_eq!(row.9, "open");

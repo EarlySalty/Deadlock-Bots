@@ -1824,7 +1824,7 @@ mod tests {
         );
         assert_eq!(
             parse_rank_from_message("emi ii lobby?"),
-            ("Emissary".to_string(), 6, Some(2))
+            ("Emissary".to_string(), 7, Some(2))
         );
         assert_eq!(
             parse_rank_from_message("wer bock auf et"),

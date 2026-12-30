@@ -298,29 +298,6 @@ impl RankStore {
         Ok(())
     }
 
-    /// Sub-Rang des primären Steam-Accounts (Fallback 3 = Mitte).
-    pub async fn subrank_from_db(&self, user_id: u64) -> crate::db::VoiceDbResult<i64> {
-        let user_id = u64_to_i64("core.steam_links.discord_id", user_id)?;
-        let subrank = sqlx::query_scalar!(
-            r#"
-            SELECT deadlock_subrank
-              FROM core.steam_links
-             WHERE discord_id = $1
-               AND deadlock_rank IS NOT NULL
-               AND deadlock_rank > 0
-             ORDER BY primary_account DESC, updated_at DESC
-             LIMIT 1
-            "#,
-            user_id,
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(subrank
-            .flatten()
-            .map(|subrank| i64::from(subrank).clamp(1, 6))
-            .unwrap_or(3))
-    }
-
     pub async fn steam_ids_for(
         &self,
         user_ids: Vec<u64>,
@@ -540,7 +517,7 @@ impl RankVoiceManager {
         let existing = self.anchors.lock().await.get(&channel_id).cloned();
 
         let chosen = if let Some((user_id, roles)) = anchor_member {
-            let (name, value, sub) = self.rank_tuple(user_id, &roles).await?;
+            let (name, value, sub) = Self::rank_tuple(&roles);
             if value > 0 {
                 Some((user_id, name, value, sub))
             } else {
@@ -769,17 +746,9 @@ impl RankVoiceManager {
         true
     }
 
-    async fn rank_tuple(
-        &self,
-        user_id: u64,
-        roles: &[(u64, String)],
-    ) -> crate::db::VoiceDbResult<(String, i64, i64)> {
+    fn rank_tuple(roles: &[(u64, String)]) -> (String, i64, i64) {
         let (name, value, sub) = user_rank_from_roles(roles);
-        let sub = match sub {
-            Some(sub) => sub,
-            None => self.store.subrank_from_db(user_id).await?,
-        };
-        Ok((name, value, sub))
+        (name, value, sub.unwrap_or(3))
     }
 
     async fn first_ranked(
@@ -795,7 +764,7 @@ impl RankVoiceManager {
         };
         for user_id in &order {
             if let Some((_, roles)) = members.iter().find(|(id, _)| id == user_id) {
-                let (name, value, sub) = self.rank_tuple(*user_id, roles).await?;
+                let (name, value, sub) = Self::rank_tuple(roles);
                 if value > 0 {
                     return Ok(Some((*user_id, name, value, sub)));
                 }
@@ -805,7 +774,7 @@ impl RankVoiceManager {
         let Some((user_id, roles)) = members.first() else {
             return Ok(None);
         };
-        let (name, value, sub) = self.rank_tuple(*user_id, roles).await?;
+        let (name, value, sub) = Self::rank_tuple(roles);
         Ok(Some((*user_id, name, value, sub)))
     }
 
@@ -1761,7 +1730,7 @@ mod tests {
             target_roles: Vec::new(),
             target_name: Some("Tester".to_string()),
             channel_members: Vec::new(),
-            guild_roles: Vec::new(),
+            guild_roles: vec![(1331458016356208680, "Phantom 1".to_string())],
             current_overwrites: vec![1331458016356208680],
             guild_member_roles: StdHashMap::new(),
             guild_member_role_calls: StdMutex::new(Vec::new()),
@@ -1880,26 +1849,6 @@ mod tests {
             .content
             .unwrap()
             .contains("konnten noch nicht entfernt werden"));
-    }
-
-    #[tokio::test]
-    async fn unreadable_subrank_leaves_anchor_rights_and_name() {
-        let mut port = monitored_port();
-        port.guild_member_roles
-            .insert(9, Some(vec![role(1331458016356208680, "Phantom 3")]));
-        let (db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
-        sqlx::query(
-            "ALTER TABLE core.steam_links RENAME COLUMN deadlock_subrank TO subrank_unreadable",
-        )
-        .execute(db.pool())
-        .await
-        .expect("rename column");
-
-        assert!(manager.reconcile_channel(1, 500).await.is_err());
-
-        assert!(port.apply_calls.lock().expect("lock").is_empty());
-        assert!(port.rename_calls.lock().expect("lock").is_empty());
-        assert!(manager.anchors.lock().await.is_empty());
     }
 
     #[tokio::test]

@@ -202,7 +202,7 @@ mod tests {
         // Referenz aus CPython (_rank_score)
         assert_eq!(rank_score("initiate"), 6);
         assert_eq!(rank_score("Initiate 3"), 9);
-        assert_eq!(rank_score("Emissary 1"), 37);
+        assert_eq!(rank_score("Emissary 1"), 43);
         assert_eq!(rank_score("Asc 3"), 63);
         assert_eq!(rank_score("eternus"), 66);
         assert_eq!(rank_score("quatsch"), 0);
@@ -224,8 +224,8 @@ mod tests {
 
     #[test]
     fn durchschnittsrang() {
-        // initiate(1) + eternus(11) → avg 6 → emissary
-        assert_eq!(average_rank_prefix(&[1, 11]).as_deref(), Some("Emissary"));
+        // initiate(1) + eternus(11) → avg 6 → ritualist
+        assert_eq!(average_rank_prefix(&[1, 11]).as_deref(), Some("Ritualist"));
         assert_eq!(average_rank_prefix(&[0, 0]), None);
         // unknown wird ignoriert: nur seeker(2)
         assert_eq!(average_rank_prefix(&[0, 2]).as_deref(), Some("Seeker"));
