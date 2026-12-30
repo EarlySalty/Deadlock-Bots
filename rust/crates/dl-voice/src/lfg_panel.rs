@@ -105,6 +105,8 @@ pub const LFG_POST_STATUS_OFFEN: &str =
 pub const LFG_POST_STATUS_VOLL: &str =
     "Aktuell voll — schau später nochmal rein oder mach ein eigenes Gesuch auf.";
 pub const LFG_BTN_BEITRETEN: &str = "➡️ Beitreten";
+pub const LFG_ERR_GESUCH_NICHT_LESBAR: &str =
+    "Das Gesuch ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 pub const LFG_ERR_JOIN_LANE_TOT: &str =
     "Die Lane gibt's nicht mehr — das Gesuch wird gerade geschlossen.";
 pub const LFG_ERR_JOIN_LANE_VOLL: &str = "Die Lane ist gerade voll.";
@@ -118,12 +120,21 @@ pub const LFG_ERR_JOIN_MOVE_FEHLGESCHLAGEN: &str =
     "Konnte dich nicht verschieben — probier's nochmal oder join die Lane manuell.";
 pub const LFG_ERR_OPEN_NICHT_DEIN_POST: &str =
     "Nur wer das Gesuch erstellt hat, kann die Lane dazu aufmachen.";
+pub const LFG_ERR_PUBLISH_LANE_KEINE_LANE: &str =
+    "„Mitspieler suchen“ geht nur in einer Casual-, Ranked- oder Street-Brawl-Lane. Mach dir dafür über den Router eine Lane auf.";
+pub const LFG_ERR_PUBLISH_LANE_MODUS_GEAENDERT: &str =
+    "Der Modus deiner Lane hat sich inzwischen geändert. Starte dein Gesuch über „Mitspieler suchen“ neu.";
+pub const LFG_ERR_PUBLISH_LANE_NUR_OWNER: &str =
+    "Ein Gesuch für diesen Kanal kann nur der Lane-Owner oder das Server-Team posten.";
 pub const LFG_ERR_OPEN_NICHT_IN_VOICE: &str =
     "Geh erst in einen Voice-Kanal (z. B. über den Router), dann machen wir deine Lane auf.";
 pub const LFG_ERR_OPEN_LANE_SCHON_VERKNUEPFT: &str = "Zu dem Gesuch läuft schon eine Lane.";
 pub const LFG_BTN_PUBLISH_LANE: &str = "🔎 Mitspieler suchen";
 pub const LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT: &str =
-    "Für diese Lane läuft schon ein Gesuch.";
+    "Für diese Lane gab es schon ein Gesuch. Pro Lane geht nur eins.";
+pub const LFG_ERR_OWN_OPEN_SEARCH: &str = "Du hast schon ein offenes Gesuch.";
+pub const LFG_ERR_OWNER_OPEN_SEARCH: &str = "Der Lane-Owner hat schon ein offenes Gesuch.";
+const LFG_OWNER_ACTIVE_INDEX: &str = "lfg_posts_owner_active_uidx";
 pub const LFG_PRESETS_SUBMENU_TEXT: &str =
     "Speichern merkt sich Name, Plätze und Rang der Lane, in der du sitzt.\nLaden legt genau diesen Stand später wieder drauf.";
 pub const LFG_PRESETS_SUBMENU_TEXT_WITHOUT_RANK: &str =
@@ -302,83 +313,6 @@ impl LfgUserPreset {
         })
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LfgRankSelectOption {
-    label: &'static str,
-    value: &'static str,
-    emoji_name: &'static str,
-    emoji_id: &'static str,
-}
-
-const LFG_RANK_SELECT_OPTIONS: [LfgRankSelectOption; 11] = [
-    LfgRankSelectOption {
-        label: "Initiate",
-        value: "initiate",
-        emoji_name: "initiate",
-        emoji_id: "1316457822518775869",
-    },
-    LfgRankSelectOption {
-        label: "Seeker",
-        value: "seeker",
-        emoji_name: "seeker",
-        emoji_id: "1316458138886475876",
-    },
-    LfgRankSelectOption {
-        label: "Alchemist",
-        value: "alchemist",
-        emoji_name: "alchemist",
-        emoji_id: "1316455291629342750",
-    },
-    LfgRankSelectOption {
-        label: "Arcanist",
-        value: "arcanist",
-        emoji_name: "arcanist",
-        emoji_id: "1316455305315352587",
-    },
-    LfgRankSelectOption {
-        label: "Ritualist",
-        value: "ritualist",
-        emoji_name: "ritualist",
-        emoji_id: "1316458203298660533",
-    },
-    LfgRankSelectOption {
-        label: "Emissary",
-        value: "emissary",
-        emoji_name: "emissary",
-        emoji_id: "1316457650367496306",
-    },
-    LfgRankSelectOption {
-        label: "Archon",
-        value: "archon",
-        emoji_name: "archon",
-        emoji_id: "1397687455313952918",
-    },
-    LfgRankSelectOption {
-        label: "Oracle",
-        value: "oracle",
-        emoji_name: "oracle",
-        emoji_id: "1316457885743579317",
-    },
-    LfgRankSelectOption {
-        label: "Phantom",
-        value: "phantom",
-        emoji_name: "phantom",
-        emoji_id: "1316457982363701278",
-    },
-    LfgRankSelectOption {
-        label: "Ascendant",
-        value: "ascendant",
-        emoji_name: "ascendant",
-        emoji_id: "1316457367818338385",
-    },
-    LfgRankSelectOption {
-        label: "Eternus",
-        value: "eternus",
-        emoji_name: "eternus",
-        emoji_id: "1316457737621868574",
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LfgForumPostDraft {
@@ -717,8 +651,15 @@ impl LfgPanelInterface {
     pub async fn apply_panel(&self, confirm: bool) -> Result<LfgPanelApplyOutput, String> {
         let attachments = lfg_panel_attachments();
         let body = lfg_panel_body_for_attachments(&attachments);
-        let stored_message_id = self.panel_message_id().await;
-        let stored_payload_format = self.panel_payload_format().await;
+        let stored_message_id = self.panel_message_id().await?;
+        let mut warnings = Vec::new();
+        let stored_payload_format = match self.panel_payload_format().await {
+            Ok(format) => format,
+            Err(err) => {
+                warnings.push(err);
+                None
+            }
+        };
         if !self.cutover_active {
             let mut output = LfgPanelApplyOutput {
                 guild_id: LFG_GUILD_ID,
@@ -730,7 +671,7 @@ impl LfgPanelInterface {
                 action: "blocked_cutover_disabled".to_string(),
                 message_id: stored_message_id,
                 blocked_reason: Some("cutover_disabled".to_string()),
-                warnings: Vec::new(),
+                warnings,
                 payload: Value::Object(body),
             };
             output
@@ -749,6 +690,7 @@ impl LfgPanelInterface {
             } else {
                 "blocked_missing_channel"
             };
+            warnings.push(format!("LFG-Panel: {reason}"));
             return Ok(LfgPanelApplyOutput {
                 guild_id: LFG_GUILD_ID,
                 channel_id: self.panel_channel_id,
@@ -759,7 +701,7 @@ impl LfgPanelInterface {
                 action: action.to_string(),
                 message_id: stored_message_id,
                 blocked_reason: Some(reason.clone()),
-                warnings: vec![format!("LFG-Panel: {reason}")],
+                warnings,
                 payload: Value::Object(body),
             });
         }
@@ -795,7 +737,7 @@ impl LfgPanelInterface {
                 .is_none()
                 .then(|| self.missing_panel_channel_reason.clone())
                 .flatten(),
-            warnings: Vec::new(),
+            warnings,
             payload: Value::Object(body.clone()),
         };
         if self.panel_channel_id.is_none() {
@@ -828,14 +770,14 @@ impl LfgPanelInterface {
                 .await
             {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
+                    self.store_panel_metadata(message_id).await?;
                     output.dry_run = false;
                     output.action = "edited".to_string();
                     output.message_id = Some(message_id);
                     return Ok(output);
                 }
                 Err(err) if is_not_found_error(&err) => {
-                    self.delete_panel_message_id().await;
+                    self.delete_panel_message_id().await?;
                     ignored_history_message_id = Some(message_id);
                     output.warnings.push(format!(
                         "LFG-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
@@ -863,7 +805,7 @@ impl LfgPanelInterface {
                         "LfgPanelInterface: adoptiertes Panel {message_id} konnte nicht editiert werden: {err}"
                     )
                 })?;
-            self.store_panel_metadata(message_id).await;
+            self.store_panel_metadata(message_id).await?;
             output.dry_run = false;
             output.action = "adopted_edit".to_string();
             output.message_id = Some(message_id);
@@ -871,7 +813,9 @@ impl LfgPanelInterface {
         }
 
         let message_id = self.port.post_rich(channel_id, body, &attachments).await?;
-        self.store_panel_metadata(message_id).await;
+        self.store_panel_metadata(message_id)
+            .await
+            .map_err(|err| format!("LFG-Panel: gepostet, aber {err}"))?;
         output.dry_run = false;
         output.action = "posted".to_string();
         output.message_id = Some(message_id);
@@ -899,32 +843,28 @@ impl LfgPanelInterface {
         ))
     }
 
-    async fn panel_message_id(&self) -> Option<u64> {
-        kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+    async fn panel_message_id(&self) -> Result<Option<u64>, String> {
+        let stored = kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
             .await
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map_err(|err| format!("LFG-Panel: gespeicherte Nachricht nicht lesbar: {err}"))?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
-    async fn panel_payload_format(&self) -> Option<String> {
+    async fn panel_payload_format(&self) -> Result<Option<String>, String> {
         kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PAYLOAD_FORMAT_KEY)
             .await
-            .ok()
-            .flatten()
+            .map_err(|err| format!("LFG-Panel: Payload-Format nicht lesbar: {err}"))
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
-        if let Err(err) = kv::set(
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
             LFG_PANEL_MESSAGE_KEY,
             &message_id.to_string(),
         )
         .await
-        {
-            tracing::warn!(%err, "LfgPanelInterface: Message-ID konnte nicht gespeichert werden");
-        }
+        .map_err(|err| format!("Message-ID {message_id} nicht gespeichert: {err}"))?;
         if let Err(err) = kv::set(
             &self.pool,
             LFG_PANEL_KV_NS,
@@ -935,12 +875,14 @@ impl LfgPanelInterface {
         {
             tracing::warn!(%err, "LfgPanelInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn delete_panel_message_id(&self) {
-        if let Err(err) = kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY).await {
-            tracing::warn!(%err, "LfgPanelInterface: stale Message-ID konnte nicht geloescht werden");
-        }
+    async fn delete_panel_message_id(&self) -> Result<(), String> {
+        kv::delete(&self.pool, LFG_PANEL_KV_NS, LFG_PANEL_MESSAGE_KEY)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("LFG-Panel: stale Message-ID nicht geloescht: {err}"))
     }
 }
 
@@ -1065,8 +1007,8 @@ fn find_existing_lfg_v2_panel(messages: &[LfgPanelMessage]) -> Option<u64> {
         .map(|message| message.message_id)
 }
 
-fn is_not_found_error(err: &str) -> bool {
-    err.contains("HTTP 404") || err.contains("404")
+pub(crate) fn is_not_found_error(err: &str) -> bool {
+    err.contains("HTTP 404:") || err.contains("Unknown Channel")
 }
 
 fn lfg_mode_selection_components() -> Value {
@@ -1119,7 +1061,7 @@ fn lfg_rank_select_option_json(
 }
 
 fn lfg_rank_select(custom_id: &str, placeholder: &str, current: Option<&str>) -> Value {
-    let mut options = Vec::with_capacity(LFG_RANK_SELECT_OPTIONS.len() + 1);
+    let mut options = Vec::with_capacity(dl_core::ranks::LADDER.len() + 1);
     options.push(lfg_rank_select_option_json(
         LFG_RANK_ANY_LABEL,
         LFG_RANK_ANY_VALUE,
@@ -1127,13 +1069,13 @@ fn lfg_rank_select(custom_id: &str, placeholder: &str, current: Option<&str>) ->
         "1522801043803472064",
         false,
     ));
-    options.extend(LFG_RANK_SELECT_OPTIONS.iter().map(|rank| {
+    options.extend(dl_core::ranks::LADDER.iter().map(|rank| {
         lfg_rank_select_option_json(
-            rank.label,
-            rank.value,
-            rank.emoji_name,
+            rank.name,
+            rank.key,
+            rank.key,
             rank.emoji_id,
-            current == Some(rank.value),
+            current == Some(rank.key),
         )
     }));
     json!({
@@ -1283,13 +1225,8 @@ fn lfg_watch_components(draft: &LfgWatchDraft) -> Value {
 }
 
 fn lfg_rank_label_from_index(index: i32) -> String {
-    LFG_RANK_SELECT_OPTIONS
-        .iter()
-        .find(|rank| {
-            i32::try_from(crate::tempvoice::logic::rank_index(rank.value)).ok() == Some(index)
-        })
-        .map(|rank| rank.label.to_string())
-        .unwrap_or_else(|| rank_name(index))
+    dl_core::ranks::by_tier(i64::from(index))
+        .map_or_else(|| rank_name(index), |rank| rank.name.to_string())
 }
 
 fn lfg_draft_rank_summary(draft: &LfgDraft) -> String {
@@ -1606,6 +1543,54 @@ fn mode_default_capacity(mode: LfgMode) -> i64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneSearchConflict {
+    LaneAlreadyPublished,
+    OwnerHasOpenSearch,
+}
+
+pub(crate) fn may_post_lane_search(owner_id: u64, user_id: u64, manages_channels: bool) -> bool {
+    owner_id == user_id || manages_channels
+}
+
+pub(crate) async fn lane_search_conflict(
+    pool: &PgPool,
+    guild_id: u64,
+    lane_id: u64,
+    owner_id: u64,
+) -> Result<Option<LaneSearchConflict>, String> {
+    let row = sqlx::query(
+        "SELECT EXISTS (SELECT 1 FROM voice.lfg_posts
+                         WHERE guild_id = $3 AND lane_id = $1) AS lane_used,
+                EXISTS (SELECT 1 FROM voice.lfg_posts
+                         WHERE guild_id = $3 AND owner_id = $2
+                           AND status IN ('creating', 'open')) AS owner_busy",
+    )
+    .bind(discord_id_i64(lane_id, "lane_id")?)
+    .bind(discord_id_i64(owner_id, "owner_id")?)
+    .bind(discord_id_i64(guild_id, "guild_id")?)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    let lane_used: bool = row.try_get("lane_used").map_err(|err| err.to_string())?;
+    let owner_busy: bool = row.try_get("owner_busy").map_err(|err| err.to_string())?;
+    Ok(if lane_used {
+        Some(LaneSearchConflict::LaneAlreadyPublished)
+    } else if owner_busy {
+        Some(LaneSearchConflict::OwnerHasOpenSearch)
+    } else {
+        None
+    })
+}
+
+fn owner_busy_text(owner_id: u64, user_id: u64) -> &'static str {
+    if owner_id == user_id {
+        LFG_ERR_OWN_OPEN_SEARCH
+    } else {
+        LFG_ERR_OWNER_OPEN_SEARCH
+    }
+}
+
 fn mode_from_category_id(category_id: u64) -> Option<LfgMode> {
     if category_id == crate::router::ROUTER_CATEGORY_RANKED_LEGACY {
         Some(LfgMode::Ranked)
@@ -1784,12 +1769,14 @@ fn lfg_edit_delay_from_last(now: DateTime<Utc>, last: Option<DateTime<Utc>>) -> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LfgReservationError {
     AlreadyOpen,
+    OwnerBusy,
     Db(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LfgPostCreateError {
     AlreadyOpen,
+    OwnerBusy,
     Failed,
 }
 
@@ -1825,6 +1812,11 @@ impl LfgPostRecord {
     fn forum_tag_ids(&self, lane_attached: bool) -> Vec<u64> {
         derive_lfg_forum_tag_ids(self.mode, self.rank_range, lane_attached)
     }
+}
+
+fn violated_constraint(err: &sqlx::Error) -> Option<&str> {
+    err.as_database_error()
+        .and_then(|db_err| db_err.constraint())
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -1979,24 +1971,24 @@ impl LfgPanelInterface {
         }
     }
 
-    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> LfgDraft {
+    async fn load_user_preset_draft(&self, user_id: u64, mode: LfgMode) -> Option<LfgDraft> {
         let key = user_id.to_string();
         let raw = match kv::get(&self.pool, LFG_USER_PREF_KV_NS, &key).await {
             Ok(Some(raw)) => raw,
-            Ok(None) => return LfgDraft::new(mode, None),
+            Ok(None) => return Some(LfgDraft::new(mode, None)),
             Err(err) => {
                 tracing::warn!(%err, user_id, "LFG-Preset konnte nicht geladen werden");
-                return LfgDraft::new(mode, None);
+                return None;
             }
         };
         match serde_json::from_str::<LfgUserPreset>(&raw)
             .ok()
             .and_then(|preset| preset.into_draft(mode))
         {
-            Some(draft) => draft,
+            Some(draft) => Some(draft),
             None => {
                 tracing::warn!(user_id, "LFG-Preset konnte nicht geparst werden");
-                LfgDraft::new(mode, None)
+                Some(LfgDraft::new(mode, None))
             }
         }
     }
@@ -2031,7 +2023,9 @@ impl LfgPanelInterface {
         if !self.ranked_allowed(&interaction, guild_id, mode).await {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
-        let draft = self.load_user_preset_draft(interaction.user_id, mode).await;
+        let Some(draft) = self.load_user_preset_draft(interaction.user_id, mode).await else {
+            return BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
+        };
         self.pending_drafts
             .lock()
             .await
@@ -2119,14 +2113,19 @@ impl LfgPanelInterface {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
         let owner_id = if let Some(lane_id) = draft.lane_id {
-            let Ok(Some((owner_id, current_mode))) = self.lane_owner_and_mode(lane_id).await else {
-                return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+            let (owner_id, current_mode) = match self.searchable_lane(lane_id).await {
+                Ok(lane) => lane,
+                Err(refusal) => return BridgeReply::ephemeral_text(refusal),
             };
             if current_mode != mode {
-                return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+                return BridgeReply::ephemeral_text(LFG_ERR_PUBLISH_LANE_MODUS_GEAENDERT);
             }
-            if owner_id != interaction.user_id && !interaction.author_can_manage_channels {
-                return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
+            if !may_post_lane_search(
+                owner_id,
+                interaction.user_id,
+                interaction.author_can_manage_channels,
+            ) {
+                return BridgeReply::ephemeral_text(LFG_ERR_PUBLISH_LANE_NUR_OWNER);
             }
             owner_id
         } else {
@@ -2150,6 +2149,12 @@ impl LfgPanelInterface {
             }
             Err(LfgPostCreateError::AlreadyOpen) => {
                 return BridgeReply::ephemeral_text(LFG_ERR_SCHON_AKTIVE_SUCHE);
+            }
+            Err(LfgPostCreateError::OwnerBusy) => {
+                return BridgeReply::ephemeral_text(match draft.lane_id {
+                    None => LFG_ERR_SCHON_AKTIVE_SUCHE,
+                    Some(_) => owner_busy_text(owner_id, interaction.user_id),
+                });
             }
             Err(LfgPostCreateError::Failed) => {
                 return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
@@ -2232,7 +2237,9 @@ impl LfgPanelInterface {
         .fetch_one(&self.pool)
         .await
         .map_err(|err| {
-            if is_unique_violation(&err) {
+            if violated_constraint(&err) == Some(LFG_OWNER_ACTIVE_INDEX) {
+                LfgReservationError::OwnerBusy
+            } else if is_unique_violation(&err) {
                 LfgReservationError::AlreadyOpen
             } else {
                 LfgReservationError::Db(err.to_string())
@@ -2270,6 +2277,7 @@ impl LfgPanelInterface {
         {
             Ok(post_id) => post_id,
             Err(LfgReservationError::AlreadyOpen) => return Err(LfgPostCreateError::AlreadyOpen),
+            Err(LfgReservationError::OwnerBusy) => return Err(LfgPostCreateError::OwnerBusy),
             Err(LfgReservationError::Db(err)) => {
                 tracing::error!(
                     %err,
@@ -2564,34 +2572,6 @@ impl LfgPanelInterface {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn lane_mode(&self, guild_id: u64, lane_id: u64) -> Option<LfgMode> {
-        let row = sqlx::query(
-            "SELECT category_id, base_name, source_staging_id
-               FROM voice.tempvoice_lanes
-              WHERE channel_id = $1",
-        )
-        .bind(discord_id_i64(lane_id, "lane_id").ok()?)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        if let Some(row) = row {
-            let category_id = row
-                .try_get("category_id")
-                .ok()
-                .and_then(|id| db_i64_to_u64(id, "tempvoice_lanes.category_id").ok())?;
-            let base_name: String = row.try_get("base_name").ok()?;
-            let source_staging_id: Option<i64> = row.try_get("source_staging_id").ok()?;
-            let source_staging_id = source_staging_id
-                .and_then(|id| db_i64_to_u64(id, "tempvoice_lanes.source_staging_id").ok());
-            return mode_from_lane_record(category_id, source_staging_id, &base_name);
-        }
-        self.port
-            .channel_category(guild_id, lane_id)
-            .await
-            .and_then(mode_from_category_id)
-    }
-
     async fn lane_owner_and_mode(&self, lane_id: u64) -> Result<Option<(u64, LfgMode)>, String> {
         let Some(row) = sqlx::query(
             "SELECT guild_id, owner_id, category_id, base_name, source_staging_id
@@ -2635,6 +2615,17 @@ impl LfgPanelInterface {
         Ok(mode.map(|mode| (owner_id, mode)))
     }
 
+    async fn searchable_lane(&self, lane_id: u64) -> Result<(u64, LfgMode), &'static str> {
+        match self.lane_owner_and_mode(lane_id).await {
+            Ok(Some(lane)) => Ok(lane),
+            Ok(None) => Err(LFG_ERR_PUBLISH_LANE_KEINE_LANE),
+            Err(err) => {
+                tracing::warn!(%err, lane_id, "Lane für das Gesuch nicht lesbar");
+                Err(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN)
+            }
+        }
+    }
+
     pub async fn handle_publish_lane_start(
         &self,
         interaction: BridgeInteraction,
@@ -2648,9 +2639,16 @@ impl LfgPanelInterface {
         } else {
             interaction.guild_id
         };
-        let Some(mode) = self.lane_mode(guild_id, lane_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+        let (owner_id, mode) = match self.searchable_lane(lane_id).await {
+            Ok(lane) => lane,
+            Err(refusal) => return BridgeReply::ephemeral_text(refusal),
         };
+        if let Some(refusal) = self
+            .lane_search_refusal(&interaction, guild_id, lane_id, owner_id)
+            .await
+        {
+            return BridgeReply::ephemeral_text(refusal);
+        }
         if !self.ranked_allowed(&interaction, guild_id, mode).await {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
@@ -2662,9 +2660,43 @@ impl LfgPanelInterface {
         lfg_draft_reply(&draft, false)
     }
 
+    async fn lane_search_refusal(
+        &self,
+        interaction: &BridgeInteraction,
+        guild_id: u64,
+        lane_id: u64,
+        owner_id: u64,
+    ) -> Option<&'static str> {
+        if !may_post_lane_search(
+            owner_id,
+            interaction.user_id,
+            interaction.author_can_manage_channels,
+        ) {
+            return Some(LFG_ERR_PUBLISH_LANE_NUR_OWNER);
+        }
+        match lane_search_conflict(&self.pool, guild_id, lane_id, owner_id).await {
+            Ok(None) => None,
+            Ok(Some(LaneSearchConflict::LaneAlreadyPublished)) => {
+                Some(LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT)
+            }
+            Ok(Some(LaneSearchConflict::OwnerHasOpenSearch)) => {
+                Some(owner_busy_text(owner_id, interaction.user_id))
+            }
+            Err(err) => {
+                tracing::warn!(%err, lane_id, "Gesuche nicht lesbar");
+                Some(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN)
+            }
+        }
+    }
+
     async fn handle_open_lane(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" || post.owner_id != interaction.user_id {
             return BridgeReply::ephemeral_text(LFG_ERR_OPEN_NICHT_DEIN_POST);
@@ -2746,8 +2778,13 @@ impl LfgPanelInterface {
     }
 
     async fn handle_join(&self, interaction: BridgeInteraction, post_id: i64) -> BridgeReply {
-        let Ok(Some(post)) = self.load_lfg_post(post_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
+        let post = match self.load_lfg_post(post_id).await {
+            Ok(Some(post)) => post,
+            Ok(None) => return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT),
+            Err(err) => {
+                tracing::warn!(%err, post_id, "LFG-Post nicht lesbar");
+                return BridgeReply::ephemeral_text(LFG_ERR_GESUCH_NICHT_LESBAR);
+            }
         };
         if post.status != "open" {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
@@ -2769,7 +2806,9 @@ impl LfgPanelInterface {
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_SCHON_DRIN);
         };
         let Some(occupancy) = self.port.lane_occupancy(post.guild_id, lane_id).await else {
-            let _ = self.close_post(post.id, "closed").await;
+            if let Err(err) = self.close_post(post.id, "closed").await {
+                tracing::warn!(%err, post_id = post.id, "LFG-Post zu toter Lane nicht geschlossen");
+            }
             return BridgeReply::ephemeral_text(LFG_ERR_JOIN_LANE_TOT);
         };
         let capacity = rendered_capacity(post.mode, post.requested_slots, Some(occupancy));
@@ -2869,12 +2908,26 @@ impl LfgPanelInterface {
                 message_id
             }
         };
-        self.port
-            .edit_forum_starter_message(thread_id, starter_message_id, body)
-            .await?;
-        self.port
-            .edit_forum_post_tags(thread_id, post.forum_tag_ids(post.lane_id.is_some()))
-            .await?;
+        let tags = post.forum_tag_ids(post.lane_id.is_some());
+        if post.last_render_hash.is_some() {
+            self.set_render_hash(&post, None)
+                .await
+                .map_err(LfgEditError::Other)?;
+        }
+        if let Err(err) = self
+            .edit_lfg_starter_and_tags(thread_id, starter_message_id, body, tags)
+            .await
+        {
+            if matches!(err, LfgEditError::NotFound(_)) {
+                if let Err(err) = self
+                    .set_render_hash(&post, post.last_render_hash.as_deref())
+                    .await
+                {
+                    tracing::warn!(%err, post_id, "LFG-Anzeigestand nicht wiederhergestellt");
+                }
+            }
+            return Err(err);
+        }
         sqlx::query(
             "UPDATE voice.lfg_posts
                 SET last_render_hash = $2,
@@ -2888,6 +2941,36 @@ impl LfgPanelInterface {
         .await
         .map_err(|err| LfgEditError::Other(err.to_string()))?;
         Ok(true)
+    }
+
+    async fn edit_lfg_starter_and_tags(
+        &self,
+        thread_id: u64,
+        starter_message_id: u64,
+        body: String,
+        tags: Vec<u64>,
+    ) -> Result<(), LfgEditError> {
+        self.port
+            .edit_forum_starter_message(thread_id, starter_message_id, body)
+            .await?;
+        self.port.edit_forum_post_tags(thread_id, tags).await
+    }
+
+    async fn set_render_hash(
+        &self,
+        post: &LfgPostRecord,
+        hash: Option<&str>,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE voice.lfg_posts SET last_render_hash = $2 WHERE id = $1 AND guild_id = $3",
+        )
+        .bind(post.id)
+        .bind(hash)
+        .bind(discord_id_i64(post.guild_id, "guild_id")?)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
 
     pub async fn render_update_once(&self, post_id: i64) -> Result<bool, String> {
@@ -3754,7 +3837,7 @@ mod tests {
         assert_eq!(
             parse_rank_range("Ritualist bis Phantom"),
             Some(LfgRankRange {
-                min: Some(5),
+                min: Some(6),
                 max: Some(9)
             })
         );
@@ -3860,7 +3943,7 @@ mod tests {
     fn lfg_draft_rank_range_tauscht_vertauchte_werte_und_erlaubt_offene_bereiche() {
         let mut draft = LfgDraft::new(LfgMode::Ranked, None);
         draft.rank_from = Some("phantom".to_string());
-        draft.rank_to = Some("archon".to_string());
+        draft.rank_to = Some("emissary".to_string());
         assert_eq!(
             lfg_rank_range_from_draft(&draft),
             Some(LfgRankRange {
@@ -3869,7 +3952,7 @@ mod tests {
             })
         );
 
-        draft.rank_from = Some("archon".to_string());
+        draft.rank_from = Some("emissary".to_string());
         draft.rank_to = None;
         assert_eq!(
             lfg_rank_range_from_draft(&draft),
@@ -3883,19 +3966,19 @@ mod tests {
     #[test]
     fn lfg_draft_content_zeigt_live_zusammenfassung_mit_rangrichtung() {
         let mut draft = LfgDraft::new(LfgMode::Ranked, None);
-        draft.rank_from = Some("archon".to_string());
+        draft.rank_from = Some("emissary".to_string());
         draft.rank_to = Some("phantom".to_string());
         draft.slots = Some(3);
 
         assert_eq!(
             lfg_draft_content(&draft),
-            "**Ranked** · Archon → Phantom · 3 Plätze\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
+            "**Ranked** · Emissary → Phantom · 3 Plätze\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
         );
 
         draft.play_window = Some(LfgPlayWindow::HeuteAbend);
         assert_eq!(
             lfg_draft_content(&draft),
-            "**Ranked** · Archon → Phantom · 3 Plätze · 🌙 Heute Abend\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
+            "**Ranked** · Emissary → Phantom · 3 Plätze · 🌙 Heute Abend\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
         );
     }
 
@@ -4006,13 +4089,13 @@ mod tests {
         assert_eq!(rank_options[0]["label"], LFG_RANK_ANY_LABEL);
         assert_eq!(rank_options[0]["emoji"]["name"], "dl_rang_egal");
         assert_eq!(rank_options[0]["emoji"]["id"], "1522801043803472064");
-        let archon = rank_options
+        let emissary = rank_options
             .iter()
-            .find(|option| option["value"] == "archon")
-            .expect("archon option");
-        assert_eq!(archon["label"], "Archon");
-        assert_eq!(archon["emoji"]["name"], "archon");
-        assert_eq!(archon["emoji"]["id"], "1397687455313952918");
+            .find(|option| option["value"] == "emissary")
+            .expect("emissary option");
+        assert_eq!(emissary["label"], "Emissary");
+        assert_eq!(emissary["emoji"]["name"], "emissary");
+        assert_eq!(emissary["emoji"]["id"], "1546480793961107476");
         assert_eq!(
             rows[4]["components"][0]["custom_id"],
             lfg_post_custom_id(LfgMode::Ranked)
@@ -4137,7 +4220,7 @@ mod tests {
         assert_eq!(row.3, Some(9902));
         assert_eq!(row.4, 42);
         assert_eq!(row.5, "casual");
-        assert_eq!(row.6, Some(5));
+        assert_eq!(row.6, Some(6));
         assert_eq!(row.7, Some(9));
         assert_eq!(row.8, 3);
         assert_eq!(row.9, "open");
@@ -4451,7 +4534,7 @@ mod tests {
                 max: Some(9),
             },
             Some("jetzt".into()),
-            "Archon bis Phantom".into(),
+            "Emissary bis Phantom".into(),
         )
         .await;
         assert!(port.sent_dms().is_empty());
@@ -4472,7 +4555,7 @@ mod tests {
             .handle(lfg_interaction(LfgMode::Casual.mode_custom_id(), user_id))
             .await;
         assert!(draft.update_message);
-        fill_lfg_draft(&interface, user_id, "archon", "phantom", "5").await;
+        fill_lfg_draft(&interface, user_id, "emissary", "phantom", "5").await;
         let reply = post_lfg_draft(&interface, LfgMode::Casual, user_id).await;
         assert!(reply.update_message);
 
@@ -4484,7 +4567,7 @@ mod tests {
         assert_eq!(
             saved,
             json!({
-                "rank_from": "archon",
+                "rank_from": "emissary",
                 "rank_to": "phantom",
                 "slots": 5,
             })
@@ -4500,7 +4583,7 @@ mod tests {
         assert_eq!(
             reopened.content.as_deref(),
             Some(
-                "**Street Brawl** · Archon → Phantom · 4 Plätze\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
+                "**Street Brawl** · Emissary → Phantom · 4 Plätze\nWähl Rang-Bereich und Plätze, dann **Suche veröffentlichen**."
             )
         );
         let rows = reopened
@@ -4509,7 +4592,7 @@ mod tests {
             .expect("components")
             .as_array()
             .expect("component rows");
-        assert_select_default_value(&rows[0], "archon");
+        assert_select_default_value(&rows[0], "emissary");
         assert_select_default_value(&rows[1], "phantom");
         assert_select_default_value(&rows[2], "4");
 
@@ -4520,14 +4603,14 @@ mod tests {
             .get(&user_id)
             .cloned()
             .expect("stored draft");
-        assert_eq!(stored_draft.rank_from.as_deref(), Some("archon"));
+        assert_eq!(stored_draft.rank_from.as_deref(), Some("emissary"));
         assert_eq!(stored_draft.rank_to.as_deref(), Some("phantom"));
         assert_eq!(stored_draft.slots, Some(4));
         assert_eq!(stored_draft.lane_id, None);
     }
 
     #[tokio::test]
-    async fn lfg_select_flow_archon_bis_phantom_slots_3_erstellt_ranked_post_mit_auto_tags() {
+    async fn lfg_select_flow_emissary_bis_phantom_slots_3_erstellt_ranked_post_mit_auto_tags() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
@@ -4541,7 +4624,7 @@ mod tests {
             .handle(lfg_interaction(LfgMode::Ranked.mode_custom_id(), 42))
             .await;
         assert!(draft.update_message);
-        fill_lfg_draft(&interface, 42, "archon", "phantom", "3").await;
+        fill_lfg_draft(&interface, 42, "emissary", "phantom", "3").await;
         let reply = post_lfg_draft(&interface, LfgMode::Ranked, 42).await;
 
         assert!(reply.update_message);
@@ -4558,7 +4641,7 @@ mod tests {
                     LFG_FORUM_TAG_STATUS_LOOKING,
                 ]
             );
-            assert!(posts[0].1.title.contains("Archon bis Phantom"));
+            assert!(posts[0].1.title.contains("Emissary bis Phantom"));
         }
 
         let row: (Option<i32>, Option<i32>, i32) = sqlx::query_as(
@@ -5133,6 +5216,220 @@ mod tests {
             .await
             .expect("second render"));
         assert_eq!(port.starter_edits.lock().expect("starter edits").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn lfg_render_edits_again_after_the_hash_write_failed() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockLfgPanelPort::default());
+        let show_members = |member_count| {
+            port.occupancy.lock().expect("occupancy").insert(
+                6667,
+                LfgLaneOccupancy {
+                    member_count,
+                    user_limit: 4,
+                },
+            );
+        };
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+        let post_id = insert_open_lfg_post(
+            &pool,
+            42,
+            Some(6667),
+            9918,
+            Some(9919),
+            "now() + INTERVAL '24 hours'",
+        )
+        .await;
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION voice.refuse_hash() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+             CREATE TRIGGER refuse_hash BEFORE UPDATE ON voice.lfg_posts FOR EACH ROW
+             WHEN (NEW.last_render_hash IS NOT NULL) EXECUTE FUNCTION voice.refuse_hash();",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        show_members(3);
+        assert!(interface.render_update_once(post_id).await.is_err());
+        sqlx::query("DROP TRIGGER refuse_hash ON voice.lfg_posts")
+            .execute(&pool)
+            .await
+            .expect("drop trigger");
+
+        show_members(2);
+        assert!(interface.render_update_once(post_id).await.expect("render"));
+        let edits = port.starter_edits.lock().expect("starter edits");
+        assert_eq!(edits.len(), 3);
+        assert_eq!(edits[2].2, edits[0].2);
+        assert_ne!(edits[1].2, edits[0].2);
+    }
+
+    #[tokio::test]
+    async fn lane_publish_refusal_names_the_violated_constraint() {
+        for (lane_id, status, expected) in [
+            (None, "open", LFG_ERR_OWN_OPEN_SEARCH),
+            (
+                Some(7777_i64),
+                "closed",
+                LFG_ERR_PUBLISH_LANE_SCHON_VEROEFFENTLICHT,
+            ),
+        ] {
+            let db = dl_central_db::testing::test_pool()
+                .await
+                .expect("test_pool");
+            let pool = db.pool().clone();
+            sqlx::query(
+                "INSERT INTO voice.tempvoice_lanes (
+                     channel_id, guild_id, owner_id, base_name, category_id, source_staging_id, initial_owner_id
+                 )
+                 VALUES (7777, $1, 42, 'Chill Lane 1', $2, NULL, 42)",
+            )
+            .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+            .bind(i64::try_from(crate::router::mode_to_category("casual")).expect("category"))
+            .execute(&pool)
+            .await
+            .expect("lane");
+            let port = Arc::new(MockLfgPanelPort::default());
+            port.categories
+                .lock()
+                .expect("categories")
+                .insert(7777, crate::router::mode_to_category("casual"));
+            port.occupancy.lock().expect("occupancy").insert(
+                7777,
+                LfgLaneOccupancy {
+                    member_count: 1,
+                    user_limit: 4,
+                },
+            );
+            let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+            interface
+                .handle_publish_lane_start(
+                    BridgeInteraction {
+                        guild_id: LFG_GUILD_ID,
+                        user_id: 42,
+                        ..BridgeInteraction::default()
+                    },
+                    7777,
+                )
+                .await;
+            fill_lfg_draft(&interface, 42, LFG_RANK_ANY_VALUE, LFG_RANK_ANY_VALUE, "2").await;
+            sqlx::query(
+                "INSERT INTO voice.lfg_posts (guild_id, forum_channel_id, lane_id, owner_id, mode, requested_slots, status, expires_at)
+                 VALUES ($1, 777, $2, 42, 'casual', 2, $3, now() + INTERVAL '1 day')",
+            )
+            .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+            .bind(lane_id)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("post");
+
+            let reply = post_lfg_draft(&interface, LfgMode::Casual, 42).await;
+            let entry = interface
+                .handle_publish_lane_start(lfg_interaction("start", 42), 7777)
+                .await;
+
+            assert_eq!(reply.content.as_deref(), Some(expected));
+            assert_eq!(entry.content.as_deref(), Some(expected));
+            assert!(entry.components.is_none());
+            assert!(port.forum_posts.lock().expect("forum posts").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn lane_publish_outside_a_lane_asks_for_a_lane_and_only_a_failed_read_says_retry() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockLfgPanelPort::default());
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+
+        let outside = interface
+            .handle_publish_lane_start(lfg_interaction("start", 42), 8888)
+            .await;
+        pool.close().await;
+        let unreadable = interface
+            .handle_publish_lane_start(lfg_interaction("start", 42), 8888)
+            .await;
+
+        assert_eq!(
+            outside.content.as_deref(),
+            Some(LFG_ERR_PUBLISH_LANE_KEINE_LANE)
+        );
+        assert_eq!(
+            unreadable.content.as_deref(),
+            Some(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn lane_publish_refuses_a_guest_at_entry_and_accepts_the_server_team() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lanes (
+                 channel_id, guild_id, owner_id, base_name, category_id, source_staging_id, initial_owner_id
+             )
+             VALUES (7777, $1, 42, 'Chill Lane 1', $2, NULL, 42)",
+        )
+        .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+        .bind(i64::try_from(crate::router::mode_to_category("casual")).expect("category"))
+        .execute(&pool)
+        .await
+        .expect("lane");
+        let port = Arc::new(MockLfgPanelPort::default());
+        port.categories
+            .lock()
+            .expect("categories")
+            .insert(7777, crate::router::mode_to_category("casual"));
+        port.occupancy.lock().expect("occupancy").insert(
+            7777,
+            LfgLaneOccupancy {
+                member_count: 2,
+                user_limit: 4,
+            },
+        );
+        *port.next_thread_id.lock().expect("next thread") = 9910;
+        *port.first_message_id.lock().expect("first message") = Ok(Some(9911));
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+
+        let guest = interface
+            .handle_publish_lane_start(lfg_interaction("start", 43), 7777)
+            .await;
+        assert_eq!(
+            guest.content.as_deref(),
+            Some(LFG_ERR_PUBLISH_LANE_NUR_OWNER)
+        );
+        assert!(guest.components.is_none());
+
+        let team = |custom_id: String, values: Vec<String>| BridgeInteraction {
+            custom_id,
+            guild_id: LFG_GUILD_ID,
+            user_id: 43,
+            values,
+            author_can_manage_channels: true,
+            ..BridgeInteraction::default()
+        };
+        let start = interface
+            .handle_publish_lane_start(team("start".to_string(), Vec::new()), 7777)
+            .await;
+        assert!(start.components.is_some());
+        fill_lfg_draft(&interface, 43, LFG_RANK_ANY_VALUE, LFG_RANK_ANY_VALUE, "2").await;
+        let reply = interface
+            .handle(team(lfg_post_custom_id(LfgMode::Casual), Vec::new()))
+            .await;
+
+        assert!(reply.update_message);
+        assert_eq!(port.forum_posts.lock().expect("forum posts").len(), 1);
     }
 
     #[tokio::test]

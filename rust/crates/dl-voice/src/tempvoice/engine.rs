@@ -14,7 +14,10 @@ use chrono::{NaiveDateTime, Utc};
 use dl_discord::{ChannelEvent, Dispatcher, GatewayEvent, VoiceEvent};
 
 use super::logic;
-use super::store::{DefaultPresetRecord, LaneRecord, TempVoiceStore};
+use super::store::{
+    DefaultPresetRecord, LaneRecord, LaneSeats, LurkerRow, TempVoiceStore, PARKED_LURKER_CHANNEL,
+};
+use crate::db::VoiceDbResult;
 use crate::voice_pair_guard::VoicePairOperationLock;
 
 mod reconcile;
@@ -24,14 +27,18 @@ const LURKER_ADD_FAILED_REPLY: &str =
     "Du konntest gerade nicht als Lurker eingetragen werden. Versuch es bitte gleich nochmal.";
 const LURKER_END_FAILED_REPLY: &str =
     "Dein Lurker-Status konnte gerade nicht beendet werden. Versuch es bitte gleich nochmal.";
+const LURKER_END_DEFERRED_REPLY: &str =
+    "Dein Lurker-Status endet, sobald Discord wieder antwortet. Du musst nichts weiter tun.";
+const LURKER_SEAT_PENDING: &str = "Den Zusatzplatz gebe ich frei, sobald Discord wieder antwortet.";
+const LURKER_NICK_NOT_SET: &str = "Deinen Nicknamen konnte ich nicht ändern.";
+const LURKER_NICK_NOT_RESTORED: &str = "Deinen Nicknamen konnte ich nicht zurücksetzen.";
+const LURKER_NICK: &str = "Lurker";
 const LURKER_UNREADABLE_REPLY: &str =
     "Dein Lurker-Status ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 const MODE_SWITCH_FAILED: &str =
     "Der Modus konnte gerade nicht gewechselt werden. Versuch es bitte gleich nochmal.";
 const MODE_NOT_SAVED: &str =
     "Deine Lane ist schon verschoben, aber der Modus wurde nicht gespeichert. Versuch es bitte gleich nochmal.";
-const MODE_NAME_NOT_SAVED: &str =
-    "Der Modus ist umgestellt, der Name wurde aber nicht übernommen. Versuch es bitte gleich nochmal.";
 const OWNER_BAN_ATTEMPTS: u32 = 3;
 #[cfg(not(test))]
 const OWNER_BAN_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -132,6 +139,21 @@ async fn wait_for_cache_ready(
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LurkerEnd {
+    role: bool,
+    nick: bool,
+    parked: bool,
+    settled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupError {
+    Gone,
+    Forbidden(String),
+    Failed(String),
 }
 
 /// Discord-Seite der Engine (Cache-Reads + REST-Aktionen).
@@ -264,6 +286,32 @@ pub trait LanePort: Send + Sync {
         reason: &str,
     ) -> Result<(), String>;
     async fn member_nick(&self, guild_id: u64, user_id: u64) -> Option<String>;
+    async fn restore_member_nick(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        nick: Option<&str>,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.set_nick(guild_id, user_id, nick, reason)
+            .await
+            .map_err(CleanupError::Failed)
+    }
+    async fn write_user_limit(
+        &self,
+        channel_id: u64,
+        limit: i64,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.set_user_limit(channel_id, limit, reason)
+            .await
+            .map_err(CleanupError::Failed)
+    }
+    async fn fresh_user_limit(&self, guild_id: u64, channel_id: u64) -> Result<i64, CleanupError> {
+        self.channel_user_limit(guild_id, channel_id)
+            .await
+            .ok_or_else(|| CleanupError::Failed("Limit nicht lesbar".to_string()))
+    }
     async fn channel_user_limit(&self, guild_id: u64, channel_id: u64) -> Option<i64>;
     /// Alle Guild-Rollen (id, name) — für den Min-Rang-Rollen-Scan.
     async fn guild_role_names(&self, guild_id: u64) -> Vec<(u64, String)>;
@@ -387,6 +435,32 @@ impl TempVoiceConfig {
 pub const ENGLISH_ONLY_ROLE_ID: u64 = 1309741866098491479;
 pub const LURKER_ROLE_ID: u64 = 1447747896253485127;
 
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitch {
+    Done,
+    Partial { limit: bool, name: bool },
+    Failed(&'static str),
+}
+
+impl ModeSwitch {
+    pub fn error_text(self) -> Option<&'static str> {
+        match self {
+            Self::Done => None,
+            Self::Failed(text) => Some(text),
+            Self::Partial { limit: true, name: true } => Some(
+                "Der Modus ist umgestellt, Limit und Name wurden aber nicht übernommen. Versuch es bitte gleich nochmal.",
+            ),
+            Self::Partial { limit: true, .. } => Some(
+                "Der Modus ist umgestellt, das Limit wurde aber nicht übernommen. Versuch es bitte gleich nochmal.",
+            ),
+            Self::Partial { .. } => Some(
+                "Der Modus ist umgestellt, der Name wurde aber nicht übernommen. Versuch es bitte gleich nochmal.",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LaneState {
     owner_id: u64,
@@ -431,7 +505,6 @@ pub struct TempVoiceEngine {
     /// Serialisiert Panel-Moderation mit Owner-Wechseln derselben Engine.
     pub(super) moderation_operations: tokio::sync::Mutex<()>,
     lurker_operations: tokio::sync::Mutex<()>,
-    pending_lurker_leaves: tokio::sync::Mutex<HashSet<(u64, u64, u64)>>,
     state: tokio::sync::Mutex<EngineState>,
 }
 
@@ -466,7 +539,6 @@ impl TempVoiceEngine {
             voice_pair_operations,
             moderation_operations: tokio::sync::Mutex::new(()),
             lurker_operations: tokio::sync::Mutex::new(()),
-            pending_lurker_leaves: tokio::sync::Mutex::new(HashSet::new()),
             state: tokio::sync::Mutex::new(EngineState::default()),
         })
     }
@@ -650,11 +722,6 @@ impl TempVoiceEngine {
         Ok(())
     }
 
-    async fn change_limit(&self, channel_id: u64, limit: i64, reason: &str) -> Result<(), String> {
-        let _gate = self.write_gate(channel_id).await;
-        self.put_limit(channel_id, limit, reason).await
-    }
-
     pub(super) async fn rename_lane(
         &self,
         channel_id: u64,
@@ -670,7 +737,21 @@ impl TempVoiceEngine {
         channel_id: u64,
         category_id: u64,
     ) -> crate::db::VoiceDbResult<StagingRules> {
-        let (rules, source_staging_id) = self.rules_for_category(Some(category_id));
+        let kept_staging_id = {
+            let state = self.state.lock().await;
+            state
+                .lanes
+                .get(&channel_id)
+                .filter(|lane| lane.category_id == Some(category_id))
+                .and_then(|lane| lane.source_staging_id)
+                .filter(|staging_id| {
+                    self.config.target_category_for_staging(*staging_id) == Some(category_id)
+                })
+        };
+        let (rules, source_staging_id) = match kept_staging_id {
+            Some(staging_id) => (self.config.rules_for_staging(staging_id), Some(staging_id)),
+            None => self.rules_for_category(Some(category_id)),
+        };
         self.store
             .set_lane_category_source(channel_id, category_id, source_staging_id)
             .await?;
@@ -808,6 +889,17 @@ impl TempVoiceEngine {
             attempt += 1;
             tokio::time::sleep(NAMING_READ_PAUSE).await;
         }
+    }
+
+    pub(crate) async fn bounded_default_preset(
+        &self,
+        user_id: u64,
+    ) -> Option<Option<DefaultPresetRecord>> {
+        let deadline = tokio::time::Instant::now() + NAMING_READ_BUDGET;
+        self.naming_read(user_id, "Voreinstellung", deadline, || {
+            self.store.get_default_preset(user_id)
+        })
+        .await
     }
 
     async fn restore_stored_lane(&self, channel_id: u64) -> bool {
@@ -1219,10 +1311,29 @@ impl TempVoiceEngine {
         mode: &str,
         expected_channel_id: u64,
     ) -> Option<u64> {
+        match self
+            .try_create_router_lane(guild_id, user_id, mode, expected_channel_id)
+            .await
+        {
+            Ok(lane_id) => lane_id,
+            Err(err) => {
+                tracing::warn!(%err, user_id, mode, "TempVoice: Router-Lane-Erstellung fehlgeschlagen");
+                None
+            }
+        }
+    }
+
+    pub async fn try_create_router_lane(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+        mode: &str,
+        expected_channel_id: u64,
+    ) -> Result<Option<u64>, String> {
         {
             let mut state = self.state.lock().await;
             if !state.creating.insert(user_id) {
-                return None;
+                return Ok(None);
             }
         }
         let result = self
@@ -1235,13 +1346,7 @@ impl TempVoiceEngine {
             )
             .await;
         self.state.lock().await.creating.remove(&user_id);
-        match result {
-            Ok(lane_id) => lane_id,
-            Err(err) => {
-                tracing::warn!(%err, user_id, mode, "TempVoice: Router-Lane-Erstellung fehlgeschlagen");
-                None
-            }
-        }
+        result
     }
 
     pub async fn create_router_lane_if_alone(
@@ -1720,9 +1825,33 @@ impl TempVoiceEngine {
             Some(max) => requested.clamp(1, max),
             None => requested.clamp(0, 99),
         };
+        self.store
+            .note_set_limit(self.config.guild_id_hint, channel_id, effective)
+            .await
+            .map_err(|err| err.to_string())?;
         self.put_limit(channel_id, effective, "TempVoice: Limit gesetzt")
             .await?;
+        if let Err(err) = self
+            .store
+            .drop_lane_seats(self.config.guild_id_hint, channel_id)
+            .await
+        {
+            tracing::warn!(%err, channel_id, "TempVoice: Lurker-Plätze nach neuem Limit nicht gelöscht");
+        }
         Ok(effective)
+    }
+
+    pub(super) async fn owner_limit(&self, channel_id: u64, current: i64) -> VoiceDbResult<i64> {
+        Ok(
+            match self
+                .store
+                .lane_seats(self.config.guild_id_hint, channel_id)
+                .await?
+            {
+                Some(seats) if !seats.overruled_by(current) => seats.owner_limit,
+                _ => current,
+            },
+        )
     }
 
     /// Region DE = English-Only-Rolle deny; EU = Overwrite weg. Persistiert Pref.
@@ -2216,171 +2345,438 @@ impl TempVoiceEngine {
         user_id: u64,
     ) -> (bool, String) {
         let _lurker = self.lurker_operations.lock().await;
-        if self
-            .pending_lurker_leaves
-            .lock()
-            .await
-            .iter()
-            .any(|(_, _, pending)| *pending == user_id)
-        {
-            return (false, LURKER_UNREADABLE_REPLY.to_string());
-        }
         let display = self
             .port
             .member_display_name(guild_id, user_id)
             .await
             .unwrap_or_else(|| format!("User {user_id}"));
-        let limit = self
-            .port
-            .channel_user_limit(guild_id, channel_id)
-            .await
-            .unwrap_or(0);
+        let limit = self.port.channel_user_limit(guild_id, channel_id).await;
 
-        let stored = match self.store.get_lurker(channel_id, user_id).await {
-            Ok(stored) => stored,
+        let rows = match self.store.guild_lurkers(guild_id).await {
+            Ok(rows) => rows,
             Err(err) => {
                 tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar");
                 return (false, LURKER_UNREADABLE_REPLY.to_string());
             }
         };
-        if let Some(original_nick) = stored {
-            // Lurker entfernen: Rolle weg, Nick zurück, Limit-1
-            if let Err(err) = self
-                .port
-                .remove_role(
-                    guild_id,
-                    user_id,
-                    LURKER_ROLE_ID,
-                    "TempVoice: Remove Lurker",
-                )
-                .await
-            {
-                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht entfernt");
-                return (false, LURKER_END_FAILED_REPLY.to_string());
-            }
-            if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
-                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gelöscht");
-                return (false, LURKER_END_FAILED_REPLY.to_string());
-            }
-            let _ = self
-                .port
-                .set_nick(
-                    guild_id,
-                    user_id,
-                    original_nick.as_deref(),
-                    "TempVoice: Restore Nick",
-                )
-                .await;
-            if limit > 0 {
-                let _ = self
-                    .change_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker removed")
-                    .await;
-            }
-            return (true, format!("{display} ist kein Lurker mehr."));
+        let own: Vec<&LurkerRow> = rows.iter().filter(|row| row.user_id == user_id).collect();
+        let ending = own
+            .iter()
+            .find(|row| row.channel_id == channel_id)
+            .or_else(|| {
+                own.iter()
+                    .find(|row| row.channel_id == PARKED_LURKER_CHANNEL)
+            });
+        if let Some(row) = ending {
+            return self.end_lurker(guild_id, row, &display).await;
         }
-
-        // Lurker hinzufügen: DB zuerst (Rollback bei Rollen-Fehler), Nick, Limit+1
-        let original_nick = self.port.member_nick(guild_id, user_id).await;
-        if let Err(err) = self
-            .store
-            .add_lurker(guild_id, channel_id, user_id, original_nick)
-            .await
-        {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gespeichert");
+        if limit.is_none() {
             return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
+
+        let current_nick = self.port.member_nick(guild_id, user_id).await;
+        let original_nick = match own.first() {
+            Some(leftover) if current_nick.as_deref() == Some(LURKER_NICK) => {
+                leftover.original_nick.clone()
+            }
+            _ => current_nick,
+        };
         if let Err(err) = self
             .port
             .add_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Make Lurker")
             .await
         {
-            if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
-                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Eintrag ohne Rolle nicht gelöscht");
-            }
             tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht vergeben");
             return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
-        let _ = self
-            .port
-            .set_nick(guild_id, user_id, Some("Lurker"), "TempVoice: Make Lurker")
-            .await;
-        if limit > 0 {
-            let _ = self
-                .change_limit(channel_id, (limit + 1).min(99), "TempVoice: Lurker added")
-                .await;
-        }
-        (true, format!("{display} ist jetzt Lurker."))
-    }
-
-    /// Lurker-Aufräumen beim Verlassen (wie der on_voice_state_update-Block).
-    async fn cleanup_lurker_on_leave(&self, guild_id: u64, channel_id: u64, user_id: u64) {
-        let _lurker = self.lurker_operations.lock().await;
-        self.finish_lurker_leave(guild_id, channel_id, user_id)
-            .await;
-    }
-
-    async fn retry_lurker_leaves(&self) {
-        let pending: Vec<(u64, u64, u64)> = self
-            .pending_lurker_leaves
-            .lock()
+        if let Err(err) = self
+            .store
+            .add_lurker(guild_id, channel_id, user_id, original_nick.clone())
             .await
-            .iter()
-            .copied()
-            .collect();
-        for (guild_id, channel_id, user_id) in pending {
-            let _lurker = self.lurker_operations.lock().await;
-            if self.port.member_voice_channel(guild_id, user_id).await == Some(channel_id) {
-                self.pending_lurker_leaves
-                    .lock()
-                    .await
-                    .remove(&(guild_id, channel_id, user_id));
-                continue;
-            }
-            self.finish_lurker_leave(guild_id, channel_id, user_id)
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gespeichert");
+            self.undo_lurker_role(guild_id, channel_id, user_id).await;
+            return (false, LURKER_ADD_FAILED_REPLY.to_string());
+        }
+        if let Err(err) = self.raise_lurker_seat(guild_id, channel_id, user_id).await {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Zusatzplatz für Lurker nicht gesetzt");
+            self.abort_lurker(guild_id, channel_id, user_id, original_nick)
                 .await;
+            return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
-    }
-
-    async fn finish_lurker_leave(&self, guild_id: u64, channel_id: u64, user_id: u64) {
-        let key = (guild_id, channel_id, user_id);
-        let stored = match self.store.get_lurker(channel_id, user_id).await {
-            Ok(stored) => stored,
-            Err(err) => {
-                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar, nächster Abgleich holt nach");
-                self.pending_lurker_leaves.lock().await.insert(key);
-                return;
-            }
-        };
-        let Some(original_nick) = stored else {
-            self.pending_lurker_leaves.lock().await.remove(&key);
-            return;
-        };
-        if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht gelöscht, nächster Abgleich holt nach");
-            self.pending_lurker_leaves.lock().await.insert(key);
-            return;
+        if let Err(err) = self
+            .store
+            .remove_lurker(PARKED_LURKER_CHANNEL, user_id)
+            .await
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: alter Lurker-Rest nicht gelöscht");
         }
-        self.pending_lurker_leaves.lock().await.remove(&key);
-        let _ = self
-            .port
-            .remove_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Lurker left")
-            .await;
-        let _ = self
+        let mut reply = format!("{display} ist jetzt Lurker.");
+        if let Err(err) = self
             .port
             .set_nick(
                 guild_id,
                 user_id,
-                original_nick.as_deref(),
-                "TempVoice: Lurker left",
+                Some(LURKER_NICK),
+                "TempVoice: Make Lurker",
             )
-            .await;
-        if let Some(limit) = self.port.channel_user_limit(guild_id, channel_id).await {
-            if limit > 0 {
-                let _ = self
-                    .change_limit(channel_id, (limit - 1).max(0), "TempVoice: Lurker left")
-                    .await;
+            .await
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Nickname nicht gesetzt");
+            reply = format!("{reply} {LURKER_NICK_NOT_SET}");
+        }
+        (true, reply)
+    }
+
+    async fn raise_lurker_seat(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> Result<(), String> {
+        let _gate = self.write_gate(channel_id).await;
+        let current = self
+            .fresh_limit(guild_id, channel_id)
+            .await
+            .map_err(|err| format!("{err:?}"))?;
+        let owner = self
+            .current_lane_seats(guild_id, channel_id, current)
+            .await
+            .map_err(|err| err.to_string())?
+            .map_or(current, |seats| seats.owner_limit);
+        if owner <= 0 {
+            return Ok(());
+        }
+        let target = self
+            .store
+            .claim_seat(guild_id, channel_id, user_id, owner, current)
+            .await
+            .map_err(|err| err.to_string())?;
+        if target != current {
+            self.write_seat_limit(guild_id, channel_id, target, "TempVoice: Lurker added")
+                .await
+                .map_err(|err| format!("{err:?}"))?;
+        }
+        Ok(())
+    }
+
+    async fn abort_lurker(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+        original_nick: Option<String>,
+    ) {
+        match self.store.park_lurker(guild_id, channel_id, user_id).await {
+            Ok(_) => {
+                let parked = LurkerRow {
+                    channel_id: PARKED_LURKER_CHANNEL,
+                    user_id,
+                    original_nick,
+                };
+                self.finish_lurker(guild_id, &parked, true).await;
+                self.settle_lane_seats(guild_id, channel_id).await;
+            }
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht umgestellt");
+                if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
+                    tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nach Platzfehler nicht gelöscht");
+                }
+                self.undo_lurker_role(guild_id, channel_id, user_id).await;
+                self.settle_lane_seats(guild_id, channel_id).await;
             }
         }
+    }
+
+    async fn undo_lurker_role(&self, guild_id: u64, channel_id: u64, user_id: u64) {
+        if let Err(err) = self
+            .port
+            .remove_role(
+                guild_id,
+                user_id,
+                LURKER_ROLE_ID,
+                "TempVoice: Lurker nicht angelegt",
+            )
+            .await
+        {
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nach Fehler nicht entfernt");
+        }
+    }
+
+    async fn end_lurker(&self, guild_id: u64, row: &LurkerRow, display: &str) -> (bool, String) {
+        let end = self.finish_lurker(guild_id, row, false).await;
+        if !end.parked {
+            return (false, LURKER_END_FAILED_REPLY.to_string());
+        }
+        if !end.role {
+            return (false, LURKER_END_DEFERRED_REPLY.to_string());
+        }
+        let mut reply = format!("{display} ist kein Lurker mehr.");
+        if !end.settled {
+            reply = format!("{reply} {LURKER_SEAT_PENDING}");
+        }
+        if !end.nick
+            && self
+                .port
+                .member_nick(guild_id, row.user_id)
+                .await
+                .as_deref()
+                == Some(LURKER_NICK)
+        {
+            reply = format!("{reply} {LURKER_NICK_NOT_RESTORED}");
+        }
+        (true, reply)
+    }
+
+    async fn finish_lurker(&self, guild_id: u64, row: &LurkerRow, retry: bool) -> LurkerEnd {
+        let (channel_id, user_id) = (row.channel_id, row.user_id);
+        let end = match self.lurks_elsewhere(guild_id, row).await {
+            Ok(elsewhere) => LurkerEnd {
+                role: elsewhere || self.drop_lurker_role(guild_id, user_id).await,
+                nick: elsewhere || self.restore_lurker_nick(guild_id, row, retry).await,
+                ..LurkerEnd::default()
+            },
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: weitere Lurker-Einträge nicht lesbar");
+                LurkerEnd::default()
+            }
+        };
+        let (parked, settled) = if channel_id == PARKED_LURKER_CHANNEL {
+            (true, true)
+        } else {
+            self.release_lurker_seat(guild_id, row).await
+        };
+        let end = LurkerEnd {
+            parked,
+            settled,
+            ..end
+        };
+        if end.role && end.nick && end.parked {
+            if let Err(err) = self
+                .store
+                .remove_lurker(PARKED_LURKER_CHANNEL, user_id)
+                .await
+            {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: erledigter Lurker-Eintrag nicht gelöscht");
+            }
+        }
+        end
+    }
+
+    async fn lurks_elsewhere(&self, guild_id: u64, row: &LurkerRow) -> VoiceDbResult<bool> {
+        for other in self.store.guild_lurkers(guild_id).await? {
+            if other.user_id == row.user_id
+                && other.channel_id != row.channel_id
+                && self.is_active_lurker(guild_id, &other).await
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn is_active_lurker(&self, guild_id: u64, row: &LurkerRow) -> bool {
+        row.channel_id != PARKED_LURKER_CHANNEL
+            && self.port.member_voice_channel(guild_id, row.user_id).await == Some(row.channel_id)
+    }
+
+    async fn drop_lurker_role(&self, guild_id: u64, user_id: u64) -> bool {
+        let removal = self.port.remove_role(
+            guild_id,
+            user_id,
+            LURKER_ROLE_ID,
+            "TempVoice: Remove Lurker",
+        );
+        match tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, removal).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(%err, user_id, "TempVoice: Lurker-Rolle nicht entfernt");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    user_id,
+                    "TempVoice: Lurker-Rolle entfernen hat Zeitlimit erreicht"
+                );
+                false
+            }
+        }
+    }
+
+    async fn restore_lurker_nick(&self, guild_id: u64, row: &LurkerRow, retry: bool) -> bool {
+        let user_id = row.user_id;
+        let cached = self.port.member_display_name(guild_id, user_id).await;
+        if retry
+            && cached.is_some()
+            && self.port.member_nick(guild_id, user_id).await.as_deref() != Some(LURKER_NICK)
+        {
+            return true;
+        }
+        let restore = self.port.restore_member_nick(
+            guild_id,
+            user_id,
+            row.original_nick.as_deref(),
+            "TempVoice: Restore Nick",
+        );
+        match tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, restore).await {
+            Ok(Ok(()) | Err(CleanupError::Gone)) => true,
+            Ok(Err(CleanupError::Forbidden(err))) => {
+                tracing::warn!(%err, user_id, "TempVoice: Nickname nach Lurker nicht änderbar");
+                self.port.member_nick(guild_id, user_id).await.as_deref() != Some(LURKER_NICK)
+            }
+            Ok(Err(CleanupError::Failed(err))) => {
+                tracing::warn!(%err, user_id, "TempVoice: Nickname nach Lurker nicht zurückgesetzt");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    user_id,
+                    "TempVoice: Nickname zurücksetzen hat Zeitlimit erreicht"
+                );
+                false
+            }
+        }
+    }
+
+    async fn release_lurker_seat(&self, guild_id: u64, row: &LurkerRow) -> (bool, bool) {
+        let (channel_id, user_id) = (row.channel_id, row.user_id);
+        match self.store.park_lurker(guild_id, channel_id, user_id).await {
+            Ok(true) => (true, self.settle_lane_seats(guild_id, channel_id).await),
+            Ok(false) => (true, true),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Platz nicht zur Freigabe vorgemerkt");
+                (false, false)
+            }
+        }
+    }
+
+    async fn fresh_limit(&self, guild_id: u64, channel_id: u64) -> Result<i64, CleanupError> {
+        let read = self.port.fresh_user_limit(guild_id, channel_id);
+        tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, read)
+            .await
+            .unwrap_or_else(|_| Err(CleanupError::Failed("Zeitlimit erreicht".to_string())))
+    }
+
+    async fn write_seat_limit(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        limit: i64,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        let write = self.port.write_user_limit(channel_id, limit, reason);
+        tokio::time::timeout(reconcile::CLEANUP_TIMEOUT, write)
+            .await
+            .unwrap_or_else(|_| Err(CleanupError::Failed("Zeitlimit erreicht".to_string())))?;
+        self.committed(channel_id, |_| {}).await;
+        if let Err(err) = self
+            .store
+            .note_seat_limits(guild_id, channel_id, limit, None)
+            .await
+        {
+            tracing::warn!(%err, channel_id, limit, "TempVoice: bestätigtes Lane-Limit nicht vermerkt, nächster Zyklus holt nach");
+        }
+        Ok(())
+    }
+
+    async fn current_lane_seats(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        current: i64,
+    ) -> VoiceDbResult<Option<LaneSeats>> {
+        let Some(seats) = self.store.lane_seats(guild_id, channel_id).await? else {
+            return Ok(None);
+        };
+        if seats.overruled_by(current) {
+            self.store.drop_lane_seats(guild_id, channel_id).await?;
+            return Ok(None);
+        }
+        if seats.unsettled() {
+            self.store
+                .note_seat_limits(guild_id, channel_id, current, None)
+                .await?;
+        }
+        Ok(Some(seats))
+    }
+
+    async fn settle_lane_seats(&self, guild_id: u64, channel_id: u64) -> bool {
+        let _gate = self.write_gate(channel_id).await;
+        self.settle_gated(guild_id, channel_id)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, channel_id, "TempVoice: Lurker-Plätze nicht abgeglichen, nächster Zyklus versucht erneut");
+                false
+            })
+    }
+
+    async fn settle_gated(&self, guild_id: u64, channel_id: u64) -> VoiceDbResult<bool> {
+        if self.store.lane_seats(guild_id, channel_id).await?.is_none() {
+            return Ok(true);
+        }
+        let current = match self.fresh_limit(guild_id, channel_id).await {
+            Ok(current) => current,
+            Err(CleanupError::Gone) => {
+                self.store.drop_lane_seats(guild_id, channel_id).await?;
+                return Ok(true);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    channel_id,
+                    "TempVoice: Lane-Limit nicht lesbar, nächster Zyklus versucht erneut"
+                );
+                return Ok(false);
+            }
+        };
+        let Some(seats) = self
+            .current_lane_seats(guild_id, channel_id, current)
+            .await?
+        else {
+            return Ok(true);
+        };
+        let target = seats.target();
+        if target != current {
+            self.store
+                .note_seat_limits(guild_id, channel_id, current, Some(target))
+                .await?;
+            match self
+                .write_seat_limit(guild_id, channel_id, target, "TempVoice: Lurker removed")
+                .await
+            {
+                Ok(()) => {}
+                Err(CleanupError::Gone) => {
+                    self.store.drop_lane_seats(guild_id, channel_id).await?;
+                    return Ok(true);
+                }
+                Err(err) => {
+                    tracing::warn!(?err, channel_id, target, "TempVoice: Lurker-Platz nicht freigegeben, nächster Zyklus versucht erneut");
+                    return Ok(false);
+                }
+            }
+        }
+        if seats.seats == 0 {
+            self.store.drop_lane_seats(guild_id, channel_id).await?;
+        }
+        Ok(true)
+    }
+
+    async fn cleanup_lurker_on_leave(&self, guild_id: u64, channel_id: u64, user_id: u64) {
+        let _lurker = self.lurker_operations.lock().await;
+        let original_nick = match self.store.get_lurker(channel_id, user_id).await {
+            Ok(Some(original_nick)) => original_nick,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Status nicht lesbar, nächster Abgleich holt nach");
+                return;
+            }
+        };
+        let row = LurkerRow {
+            channel_id,
+            user_id,
+            original_nick,
+        };
+        self.finish_lurker(guild_id, &row, false).await;
     }
 
     async fn cleanup_tag_block_on_leave(&self, channel_id: u64, user_id: u64) {
@@ -2480,11 +2876,10 @@ impl TempVoiceEngine {
             crate::rank::anchor_range_with_tolerance(rank_value, subrank, tolerance);
         let guild_roles = self.port.guild_role_names(guild_id).await;
         let allowed = crate::rank::allowed_subrank_roles(&guild_roles, score_min, score_max);
-        let mut rank_roles: HashSet<u64> = guild_roles
+        let rank_roles: HashSet<u64> = guild_roles
             .iter()
             .filter_map(|(role_id, name)| (logic::rank_score(name) > 0).then_some(*role_id))
             .collect();
-        rank_roles.extend(crate::rank::major_rank_roles().keys().copied());
         let clear: HashSet<u64> = rank_roles.difference(&allowed).copied().collect();
         let denied = HashSet::from([guild_id]);
         self.port
@@ -2518,7 +2913,6 @@ impl TempVoiceEngine {
             .iter()
             .filter_map(|(role_id, name)| (logic::rank_score(name) > 0).then_some(*role_id))
             .collect();
-        clear.extend(crate::rank::major_rank_roles().keys().copied());
         clear.insert(guild_id);
         self.port
             .apply_role_connect_overwrites(
@@ -2539,25 +2933,24 @@ impl TempVoiceEngine {
     }
 
     /// Lane in einen anderen Modus umziehen (wie `switch_lane_mode`).
-    /// Rückgabe: Fehlertext oder None bei Erfolg.
     pub async fn switch_lane_mode(
         self: &Arc<Self>,
         guild_id: u64,
         channel_id: u64,
         owner_id: u64,
         new_mode: &str,
-    ) -> Option<String> {
+    ) -> ModeSwitch {
         let category_id = match new_mode {
             "ranked" | "casual" | "street_brawl" => TEMPVOICE_ONE_CATEGORY_ID,
-            "off_topic" => 1513468298728308757,
-            _ => return Some("Unbekannter Modus.".to_string()),
+            "off_topic" => logic::OFF_TOPIC_CATEGORY_ID,
+            _ => return ModeSwitch::Failed("Unbekannter Modus."),
         };
         let mode_name = if matches!(new_mode, "ranked" | "casual" | "street_brawl") {
             match self.tempvoice_mode_name(guild_id, owner_id, new_mode).await {
                 Ok(name) => Some(name),
                 Err(err) => {
                     tracing::warn!(%err, channel_id, new_mode, "TempVoice: Name für Modus-Wechsel nicht lesbar");
-                    return Some(MODE_SWITCH_FAILED.to_string());
+                    return ModeSwitch::Failed(MODE_SWITCH_FAILED);
                 }
             }
         } else {
@@ -2573,7 +2966,7 @@ impl TempVoiceEngine {
             .await
         {
             tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus-Wechsel fehlgeschlagen");
-            return Some(MODE_SWITCH_FAILED.to_string());
+            return ModeSwitch::Failed(MODE_SWITCH_FAILED);
         }
         if matches!(new_mode, "ranked" | "casual" | "street_brawl") {
             let source_staging_id =
@@ -2585,7 +2978,7 @@ impl TempVoiceEngine {
                 .await
             {
                 tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus nicht gespeichert");
-                return Some(MODE_NOT_SAVED.to_string());
+                return ModeSwitch::Failed(MODE_NOT_SAVED);
             }
             let mut state = self.state.lock().await;
             if let Some(lane) = state.lanes.get_mut(&channel_id) {
@@ -2604,7 +2997,7 @@ impl TempVoiceEngine {
             let _gate = self.write_gate(channel_id).await;
             if let Err(err) = self.apply_category_source(channel_id, category_id).await {
                 tracing::warn!(%err, channel_id, new_mode, "TempVoice: Modus nicht gespeichert");
-                return Some(MODE_NOT_SAVED.to_string());
+                return ModeSwitch::Failed(MODE_NOT_SAVED);
             }
         }
         let desired_limit = match new_mode {
@@ -2612,7 +3005,13 @@ impl TempVoiceEngine {
             "ranked" => logic::DEFAULT_RANKED_CAP,
             _ => self.config.default_cap(Some(category_id)),
         };
-        let _ = self.set_limit(channel_id, desired_limit).await;
+        let limit_failed = match self.set_limit(channel_id, desired_limit).await {
+            Ok(_) => false,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, new_mode, "TempVoice: Limit zum Modus nicht gesetzt");
+                true
+            }
+        };
         let new_name = match mode_name {
             Some(name) => name,
             None => self
@@ -2621,17 +3020,29 @@ impl TempVoiceEngine {
                 .map(|(base, _)| base)
                 .unwrap_or_else(|| "Lane".to_string()),
         };
-        if let Err(err) = self.set_base_name(channel_id, &new_name).await {
-            tracing::warn!(%err, channel_id, new_mode, "TempVoice: Name zum Modus nicht gespeichert");
-            return Some(MODE_NAME_NOT_SAVED.to_string());
+        let name_failed = match self.set_base_name(channel_id, &new_name).await {
+            Err(err) => {
+                tracing::warn!(%err, channel_id, new_mode, "TempVoice: Name zum Modus nicht gespeichert");
+                true
+            }
+            Ok(()) => match self
+                .rename_lane(channel_id, &new_name, &format!("Modus → {new_mode}"))
+                .await
+            {
+                Ok(()) => false,
+                Err(err) => {
+                    tracing::warn!(%err, channel_id, new_mode, "TempVoice: Kanal zum Modus nicht umbenannt");
+                    true
+                }
+            },
+        };
+        if limit_failed || name_failed {
+            return ModeSwitch::Partial {
+                limit: limit_failed,
+                name: name_failed,
+            };
         }
-        if let Err(err) = self
-            .rename_lane(channel_id, &new_name, &format!("Modus → {new_mode}"))
-            .await
-        {
-            tracing::warn!(%err, channel_id, new_mode, "TempVoice: Kanal zum Modus nicht umbenannt");
-        }
-        None
+        ModeSwitch::Done
     }
 
     async fn desired_lane_name(
@@ -2890,7 +3301,7 @@ impl TempVoiceEngine {
             }
             return;
         };
-        if let Some(err) = self
+        if let ModeSwitch::Failed(err) = self
             .switch_lane_mode(guild_id, channel_id, owner_id, &default.mode)
             .await
         {
@@ -3022,7 +3433,7 @@ pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::ta
             tokio::select! {
                 _ = interval.tick() => {
                     purge_engine.reconcile_lanes().await;
-                    purge_engine.retry_lurker_leaves().await;
+                    purge_engine.retry_lurker_cleanups().await;
                     purge_engine.retry_repairs().await;
                     purge_engine.lift_left_tag_blocks().await;
                     if !super::RANK_GATE_ENABLED {
@@ -3111,10 +3522,19 @@ mod tests {
         member_batch_started: tokio::sync::Notify,
         resume_member_batch: tokio::sync::Notify,
         limits: StdMutex<Vec<(u64, i64)>>,
+        fail_limit: AtomicBool,
+        lose_limit_reply: AtomicBool,
+        user_limits: StdMutex<HashMap<u64, i64>>,
+        fail_rename: AtomicBool,
         role_names: StdMutex<Vec<String>>,
         guild_roles: StdMutex<Vec<(u64, String)>>,
         disconnects: StdMutex<Vec<u64>>,
         next_channel_id: StdMutex<u64>,
+        fail_role_remove: AtomicBool,
+        removed_roles: StdMutex<Vec<u64>>,
+        nicks: StdMutex<Vec<Option<String>>>,
+        current_nick: StdMutex<Option<String>>,
+        gone_channels: StdMutex<HashSet<u64>>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3236,6 +3656,9 @@ mod tests {
             name: &str,
             _reason: &str,
         ) -> Result<(), String> {
+            if self.fail_rename.load(Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
             self.renamed
                 .lock()
                 .expect("lock")
@@ -3361,7 +3784,17 @@ mod tests {
             limit: i64,
             _reason: &str,
         ) -> Result<(), String> {
+            if self.fail_limit.load(Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
             self.limits.lock().expect("lock").push((channel_id, limit));
+            self.user_limits
+                .lock()
+                .expect("lock")
+                .insert(channel_id, limit);
+            if self.lose_limit_reply.load(Ordering::SeqCst) {
+                return Err("Antwort verloren".to_string());
+            }
             Ok(())
         }
         async fn disconnect_member(
@@ -3388,26 +3821,45 @@ mod tests {
         async fn remove_role(
             &self,
             _guild_id: u64,
-            _user_id: u64,
+            user_id: u64,
             _role_id: u64,
             _reason: &str,
         ) -> Result<(), String> {
+            if self.fail_role_remove.load(Ordering::SeqCst) {
+                return Err("HTTP 500".to_string());
+            }
+            self.removed_roles.lock().expect("lock").push(user_id);
             Ok(())
         }
         async fn set_nick(
             &self,
             _guild_id: u64,
             _user_id: u64,
-            _nick: Option<&str>,
+            nick: Option<&str>,
             _reason: &str,
         ) -> Result<(), String> {
+            self.nicks
+                .lock()
+                .expect("lock")
+                .push(nick.map(str::to_string));
             Ok(())
         }
         async fn member_nick(&self, _guild_id: u64, _user_id: u64) -> Option<String> {
-            None
+            self.current_nick.lock().expect("lock").clone()
         }
-        async fn channel_user_limit(&self, _guild_id: u64, _channel_id: u64) -> Option<i64> {
-            Some(6)
+        async fn fresh_user_limit(
+            &self,
+            guild_id: u64,
+            channel_id: u64,
+        ) -> Result<i64, CleanupError> {
+            self.channel_user_limit(guild_id, channel_id)
+                .await
+                .ok_or(CleanupError::Gone)
+        }
+        async fn channel_user_limit(&self, _guild_id: u64, channel_id: u64) -> Option<i64> {
+            let gone = self.gone_channels.lock().expect("lock");
+            let limits = self.user_limits.lock().expect("lock");
+            (!gone.contains(&channel_id)).then(|| limits.get(&channel_id).copied().unwrap_or(6))
         }
         async fn guild_role_names(&self, _guild_id: u64) -> Vec<(u64, String)> {
             self.guild_roles.lock().expect("lock").clone()
@@ -3616,7 +4068,7 @@ mod tests {
             engine
                 .switch_lane_mode(guild_id, lane_id, owner_id, "ranked")
                 .await,
-            None
+            ModeSwitch::Done
         );
 
         let lanes = engine.store.all_lanes().await.expect("lanes");
@@ -4375,7 +4827,9 @@ mod tests {
 
     const SHOW_RANK_PREF: &str =
         "ALTER TABLE voice.rank_pref_unreadable RENAME TO tempvoice_rank_pref";
+
     const HIDE_BANS: &str = "ALTER TABLE voice.tempvoice_bans RENAME TO bans_unreadable";
+
     const SHOW_BANS: &str = "ALTER TABLE voice.bans_unreadable RENAME TO tempvoice_bans";
 
     async fn insert_lane(engine: &Arc<TempVoiceEngine>, channel_id: u64, owner_id: u64) {
@@ -4462,7 +4916,9 @@ mod tests {
         )
         .await;
 
-        let (done, reply) = engine.toggle_lurker(1, 5_001, 666).await;
+        let (done, reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
 
         assert!(!done);
         assert_eq!(reply, LURKER_UNREADABLE_REPLY);
@@ -4489,7 +4945,9 @@ mod tests {
         )
         .await;
 
-        let (done, reply) = engine.toggle_lurker(1, 5_001, 666).await;
+        let (done, reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
 
         assert!(!done);
         assert_eq!(reply, LURKER_ADD_FAILED_REPLY);
@@ -4502,9 +4960,10 @@ mod tests {
         insert_lane(&engine, 5_001, 100).await;
         engine
             .store
-            .add_lurker(1, 5_001, 666, None)
+            .add_lurker(engine.config.guild_id_hint, 5_001, 666, None)
             .await
             .expect("lurker");
+        seat_lurker(&engine, &port, engine.config.guild_id_hint).await;
         rename_table(
             &engine,
             "CREATE FUNCTION voice.refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
@@ -4516,7 +4975,9 @@ mod tests {
         )
         .await;
 
-        let (done, _reply) = engine.toggle_lurker(1, 5_001, 666).await;
+        let (done, _reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
 
         assert!(!done);
         assert!(port.limits.lock().expect("lock").is_empty());
@@ -4526,7 +4987,9 @@ mod tests {
             "DROP TRIGGER refuse_delete ON voice.tempvoice_lurkers",
         )
         .await;
-        let (done, _reply) = engine.toggle_lurker(1, 5_001, 666).await;
+        let (done, _reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
 
         assert!(done);
         assert_eq!(port.limits.lock().expect("lock").len(), 1);
@@ -4748,6 +5211,7 @@ mod tests {
     }
 
     const LANES_OFF: &str = "ALTER TABLE voice.tempvoice_lanes RENAME TO lanes_unwritable";
+
     const LANES_ON: &str = "ALTER TABLE voice.lanes_unwritable RENAME TO tempvoice_lanes";
 
     async fn queue_failed_category_change(
@@ -4792,7 +5256,10 @@ mod tests {
         let (_dir, engine, port, _staging) = setup().await;
         queue_failed_category_change(&engine, &port, 5_001).await;
 
-        assert_eq!(engine.switch_lane_mode(1, 5_001, 100, "ranked").await, None);
+        assert_eq!(
+            engine.switch_lane_mode(1, 5_001, 100, "ranked").await,
+            ModeSwitch::Done
+        );
         let chosen = (lane_config(&engine).await, lane_writes(&port));
         engine.retry_repairs().await;
 
@@ -4847,7 +5314,10 @@ mod tests {
     async fn category_event_after_a_saved_switch_leaves_the_switch() {
         let (_dir, engine, port, _staging) = setup().await;
         insert_lane(&engine, 5_001, 100).await;
-        assert_eq!(engine.switch_lane_mode(1, 5_001, 100, "ranked").await, None);
+        assert_eq!(
+            engine.switch_lane_mode(1, 5_001, 100, "ranked").await,
+            ModeSwitch::Done
+        );
         let chosen = (lane_config(&engine).await, lane_writes(&port));
 
         engine
@@ -4943,20 +5413,21 @@ mod tests {
     async fn unfinished_lurker_leave_is_finished_by_a_later_tick() {
         let (_dir, engine, port, _staging) = setup().await;
         insert_lane(&engine, 5_001, 100).await;
+        let guild_id = engine.config.guild_id_hint;
         engine
             .store
-            .add_lurker(1, 5_001, 666, None)
+            .add_lurker(guild_id, 5_001, 666, None)
             .await
             .expect("lurker");
+        seat_lurker(&engine, &port, guild_id).await;
         rename_table(
             &engine,
             "ALTER TABLE voice.tempvoice_lurkers RENAME TO lurkers_unreadable",
         )
         .await;
 
-        engine.cleanup_lurker_on_leave(1, 5_001, 666).await;
-        engine.retry_lurker_leaves().await;
-        assert_eq!(engine.pending_lurker_leaves.lock().await.len(), 1);
+        engine.cleanup_lurker_on_leave(guild_id, 5_001, 666).await;
+        engine.retry_lurker_cleanups().await;
         assert!(port.limits.lock().expect("lock").is_empty());
 
         rename_table(
@@ -4964,14 +5435,436 @@ mod tests {
             "ALTER TABLE voice.lurkers_unreadable RENAME TO tempvoice_lurkers",
         )
         .await;
-        engine.retry_lurker_leaves().await;
+        engine.retry_lurker_cleanups().await;
 
-        assert!(engine.pending_lurker_leaves.lock().await.is_empty());
         assert_eq!(port.limits.lock().expect("lock").len(), 1);
         assert_eq!(
             engine.store.get_lurker(5_001, 666).await.expect("lurker"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn failed_seat_raise_is_not_reported_as_lurker() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.fail_limit.store(true, Ordering::SeqCst);
+
+        let (done, reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+
+        assert!(!done);
+        assert_eq!(reply, LURKER_ADD_FAILED_REPLY);
+        let stored = engine.store.get_lurker(5_001, 666).await.expect("lurker");
+        assert!(stored.is_none());
+    }
+
+    #[tokio::test]
+    async fn lurker_seat_is_lowered_once_across_retries() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        engine
+            .store
+            .add_lurker(engine.config.guild_id_hint, 5_001, 666, None)
+            .await
+            .expect("lurker");
+        seat_lurker(&engine, &port, engine.config.guild_id_hint).await;
+        port.fail_limit.store(true, Ordering::SeqCst);
+
+        let (done, reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+
+        assert!(done);
+        assert!(reply.contains(LURKER_SEAT_PENDING));
+        let stored = engine.store.get_lurker(5_001, 666).await.expect("lurker");
+        assert!(stored.is_none());
+
+        port.fail_limit.store(false, Ordering::SeqCst);
+        engine.retry_lurker_cleanups().await;
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(*port.limits.lock().expect("lock"), vec![(5_001, 5)]);
+    }
+
+    #[tokio::test]
+    async fn applied_seat_release_without_a_reply_is_not_lowered_again() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.lose_limit_reply.store(true, Ordering::SeqCst);
+
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+        engine.retry_lurker_cleanups().await;
+        port.lose_limit_reply.store(false, Ordering::SeqCst);
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(port.user_limits.lock().expect("lock")[&5_001], 5);
+        assert!(engine
+            .store
+            .lane_seats(engine.config.guild_id_hint, 5_001)
+            .await
+            .expect("seats")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn seat_retry_leaves_a_limit_the_owner_changed_alone() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.lose_limit_reply.store(true, Ordering::SeqCst);
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+        port.lose_limit_reply.store(false, Ordering::SeqCst);
+
+        engine.set_limit(5_001, 6).await.expect("limit");
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(port.user_limits.lock().expect("lock")[&5_001], 6);
+    }
+
+    #[tokio::test]
+    async fn new_lurker_during_a_pending_release_gets_exactly_one_seat() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        leftover_lurker(&engine, &port).await;
+        port.fail_limit.store(true, Ordering::SeqCst);
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+        port.fail_limit.store(false, Ordering::SeqCst);
+
+        let (done, _reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, 667)
+            .await;
+
+        assert!(done);
+        assert_eq!(port.user_limits.lock().expect("lock")[&5_001], 6);
+        let record = engine
+            .store
+            .lane_seats(engine.config.guild_id_hint, 5_001)
+            .await
+            .expect("seats")
+            .expect("record");
+        assert_eq!((record.owner_limit, record.seats), (5, 1));
+    }
+
+    async fn lane_with_limit(
+        limit: i64,
+    ) -> (dl_central_db::TestDb, Arc<TempVoiceEngine>, Arc<MockPort>) {
+        let (db, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.user_limits.lock().expect("lock").insert(5_001, limit);
+        (db, engine, port)
+    }
+
+    async fn lurk(engine: &Arc<TempVoiceEngine>, user: u64) -> (bool, String) {
+        engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_001, user)
+            .await
+    }
+
+    async fn leave(engine: &Arc<TempVoiceEngine>, user: u64) {
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, user)
+            .await;
+    }
+
+    fn limit_of(port: &MockPort) -> i64 {
+        port.user_limits.lock().expect("lock")[&5_001]
+    }
+
+    async fn has_seat_record(engine: &Arc<TempVoiceEngine>) -> bool {
+        engine
+            .store
+            .lane_seats(engine.config.guild_id_hint, 5_001)
+            .await
+            .expect("seats")
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn seat_release_survives_a_restart_between_parking_and_lowering() {
+        let (db, engine, port) = lane_with_limit(5).await;
+        assert!(lurk(&engine, 666).await.0);
+        port.fail_limit.store(true, Ordering::SeqCst);
+        leave(&engine, 666).await;
+        port.fail_limit.store(false, Ordering::SeqCst);
+        assert_eq!(limit_of(&port), 6);
+        drop(engine);
+
+        let restarted = TempVoiceEngine::new(
+            TempVoiceConfig::production(),
+            TempVoiceStore::new(db.pool().clone()),
+            port.clone(),
+        );
+        restarted.retry_lurker_cleanups().await;
+
+        assert_eq!(limit_of(&port), 5);
+        assert!(!has_seat_record(&restarted).await);
+    }
+
+    #[tokio::test]
+    async fn a_raise_discord_applied_without_a_reply_is_taken_back() {
+        let (_db, engine, port) = lane_with_limit(5).await;
+        port.lose_limit_reply.store(true, Ordering::SeqCst);
+        let (done, reply) = lurk(&engine, 666).await;
+        port.lose_limit_reply.store(false, Ordering::SeqCst);
+        engine.retry_lurker_cleanups().await;
+
+        assert!(!done);
+        assert_eq!(reply, LURKER_ADD_FAILED_REPLY);
+        assert_eq!(limit_of(&port), 5);
+        assert!(!has_seat_record(&engine).await);
+    }
+
+    #[tokio::test]
+    async fn a_limit_the_owner_sets_while_a_lurker_is_present_stays() {
+        for chosen in [2, 1] {
+            let (_db, engine, port) = lane_with_limit(5).await;
+            assert!(lurk(&engine, 666).await.0);
+            engine.set_limit(5_001, chosen).await.expect("limit");
+            leave(&engine, 666).await;
+            engine.retry_lurker_cleanups().await;
+
+            assert_eq!(limit_of(&port), chosen);
+            assert!(!has_seat_record(&engine).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unlimited_lane_gets_no_seat_and_no_limit_write() {
+        let (_db, engine, port) = lane_with_limit(0).await;
+        assert!(lurk(&engine, 666).await.0);
+        leave(&engine, 666).await;
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(limit_of(&port), 0);
+        assert!(port.limits.lock().expect("lock").is_empty());
+        assert!(!has_seat_record(&engine).await);
+    }
+
+    #[tokio::test]
+    async fn two_lurkers_release_their_seats_in_either_order() {
+        for order in [[666, 667], [667, 666]] {
+            let (_db, engine, port) = lane_with_limit(5).await;
+            assert!(lurk(&engine, 666).await.0);
+            assert!(lurk(&engine, 667).await.0);
+            assert_eq!(limit_of(&port), 7);
+            assert_eq!(engine.owner_limit(5_001, 7).await.expect("limit"), 5);
+
+            leave(&engine, order[0]).await;
+            assert_eq!(limit_of(&port), 6);
+            leave(&engine, order[1]).await;
+
+            assert_eq!(limit_of(&port), 5);
+            assert!(!has_seat_record(&engine).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outside_limit_change_and_a_deleted_lane_end_the_seat_record() {
+        let (_db, engine, port) = lane_with_limit(5).await;
+        assert!(lurk(&engine, 666).await.0);
+        port.user_limits.lock().expect("lock").insert(5_001, 10);
+        leave(&engine, 666).await;
+        assert_eq!(limit_of(&port), 10);
+        assert!(!has_seat_record(&engine).await);
+
+        assert!(lurk(&engine, 667).await.0);
+        port.gone_channels.lock().expect("lock").insert(5_001);
+        engine.retry_lurker_cleanups().await;
+        assert!(!has_seat_record(&engine).await);
+    }
+
+    #[tokio::test]
+    async fn an_outside_limit_between_the_bots_own_values_stays() {
+        for (lurkers, outside) in [(1, 5), (2, 7)] {
+            let (_db, engine, port) = lane_with_limit(5).await;
+            for user in 666..666 + lurkers {
+                port.voice
+                    .lock()
+                    .expect("lock")
+                    .insert((engine.config.guild_id_hint, user), 5_001);
+                assert!(lurk(&engine, user).await.0);
+            }
+            if lurkers == 2 {
+                leave(&engine, 667).await;
+            }
+            assert_eq!(limit_of(&port), 6);
+            engine.retry_lurker_cleanups().await;
+            assert!(has_seat_record(&engine).await);
+
+            port.user_limits
+                .lock()
+                .expect("lock")
+                .insert(5_001, outside);
+            engine.retry_lurker_cleanups().await;
+            engine.retry_lurker_cleanups().await;
+            leave(&engine, 666).await;
+
+            assert_eq!(limit_of(&port), outside);
+            assert!(!has_seat_record(&engine).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_lurker_end_says_it_finishes_alone_and_a_second_click_adds_nothing() {
+        let (_db, engine, port) = lane_with_limit(5).await;
+        assert!(lurk(&engine, 666).await.0);
+        port.fail_role_remove.store(true, Ordering::SeqCst);
+
+        for _ in 0..2 {
+            let (done, reply) = lurk(&engine, 666).await;
+            assert!(!done);
+            assert_eq!(reply, LURKER_END_DEFERRED_REPLY);
+        }
+        let parked: Vec<u64> = lurker_rows(&engine)
+            .await
+            .into_iter()
+            .map(|(channel, _)| channel)
+            .collect();
+        assert_eq!(parked, vec![PARKED_LURKER_CHANNEL]);
+        assert_eq!(limit_of(&port), 5);
+
+        port.fail_role_remove.store(false, Ordering::SeqCst);
+        engine.retry_lurker_cleanups().await;
+        assert!(lurker_rows(&engine).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_limit_and_rename_make_the_mode_switch_partial() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        port.fail_limit.store(true, Ordering::SeqCst);
+        port.fail_rename.store(true, Ordering::SeqCst);
+
+        let switched = engine.switch_lane_mode(1, 5_001, 100, "casual").await;
+
+        assert_eq!(
+            switched,
+            ModeSwitch::Partial {
+                limit: true,
+                name: true
+            }
+        );
+    }
+
+    async fn lurker_rows(engine: &Arc<TempVoiceEngine>) -> Vec<(u64, Option<String>)> {
+        engine
+            .store
+            .guild_lurkers(engine.config.guild_id_hint)
+            .await
+            .expect("lurkers")
+            .into_iter()
+            .map(|row| (row.channel_id, row.original_nick))
+            .collect()
+    }
+
+    async fn seat_lurker(engine: &Arc<TempVoiceEngine>, port: &MockPort, guild: u64) {
+        engine
+            .store
+            .claim_seat(guild, 5_001, 666, 5, 5)
+            .await
+            .expect("seat");
+        port.user_limits.lock().expect("lock").insert(5_001, 6);
+    }
+
+    async fn leftover_lurker(engine: &Arc<TempVoiceEngine>, port: &MockPort) {
+        engine
+            .store
+            .add_lurker(
+                engine.config.guild_id_hint,
+                5_001,
+                666,
+                Some("Anna".to_string()),
+            )
+            .await
+            .expect("lurker");
+        seat_lurker(engine, port, engine.config.guild_id_hint).await;
+        *port.current_nick.lock().expect("lock") = Some(LURKER_NICK.to_string());
+    }
+
+    #[tokio::test]
+    async fn failed_role_removal_still_restores_nick_and_releases_seat_once() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.fail_role_remove.store(true, Ordering::SeqCst);
+
+        engine
+            .cleanup_lurker_on_leave(engine.config.guild_id_hint, 5_001, 666)
+            .await;
+
+        assert_eq!(
+            *port.nicks.lock().expect("lock"),
+            vec![Some("Anna".to_string())]
+        );
+        assert_eq!(*port.limits.lock().expect("lock"), vec![(5_001, 5)]);
+        assert_eq!(
+            lurker_rows(&engine).await,
+            vec![(PARKED_LURKER_CHANNEL, Some("Anna".to_string()))]
+        );
+
+        port.fail_role_remove.store(false, Ordering::SeqCst);
+        *port.current_nick.lock().expect("lock") = Some("Anna".to_string());
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(*port.removed_roles.lock().expect("lock"), vec![666]);
+        assert_eq!(port.limits.lock().expect("lock").len(), 1);
+        assert_eq!(port.nicks.lock().expect("lock").len(), 1);
+        assert!(lurker_rows(&engine).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tick_finishes_a_leftover_lurker_of_a_deleted_lane() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.gone_channels.lock().expect("lock").insert(5_001);
+
+        engine.retry_lurker_cleanups().await;
+
+        assert_eq!(*port.removed_roles.lock().expect("lock"), vec![666]);
+        assert_eq!(
+            *port.nicks.lock().expect("lock"),
+            vec![Some("Anna".to_string())]
+        );
+        assert!(port.limits.lock().expect("lock").is_empty());
+        assert!(lurker_rows(&engine).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tick_leaves_an_active_lurker_alone() {
+        let (_dir, engine, port, _staging) = setup().await;
+        leftover_lurker(&engine, &port).await;
+        port.voice
+            .lock()
+            .expect("lock")
+            .insert((engine.config.guild_id_hint, 666), 5_001);
+
+        engine.retry_lurker_cleanups().await;
+
+        assert!(port.removed_roles.lock().expect("lock").is_empty());
+        assert!(port.nicks.lock().expect("lock").is_empty());
+        assert!(port.limits.lock().expect("lock").is_empty());
+        assert_eq!(lurker_rows(&engine).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn original_nick_survives_a_new_lurk_over_a_leftover() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_002, 100).await;
+        leftover_lurker(&engine, &port).await;
+
+        let (done, _reply) = engine
+            .toggle_lurker(engine.config.guild_id_hint, 5_002, 666)
+            .await;
+
+        assert!(done);
+        let stored = engine.store.get_lurker(5_002, 666).await.expect("lurker");
+        assert_eq!(stored, Some(Some("Anna".to_string())));
     }
 
     #[tokio::test]

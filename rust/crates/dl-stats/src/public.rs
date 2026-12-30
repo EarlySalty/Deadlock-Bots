@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::me::avatar_url;
-use crate::ranks::{detect_lane, load_ranks, LANES, RANK_COLORS, RANK_ORDER};
+use crate::ranks::{detect_lane, load_ranks, LANES, RANK_ORDER};
 use crate::timeutil::{hour, isoformat, now_local, to_iso, utc_naive, weekday_mon0};
 use crate::{internal_error, parse_positive_int, SharedApp};
 
@@ -32,7 +32,10 @@ pub async fn handle_health() -> Response {
 
 pub async fn handle_rank_colors() -> Response {
     let mut colors = Map::new();
-    for (rank, color) in RANK_COLORS {
+    for dl_core::ranks::Rank {
+        key: rank, color, ..
+    } in dl_core::ranks::LADDER
+    {
         colors.insert(rank.to_string(), json!(color));
     }
     Json(json!({ "colors": colors, "generated_at": isoformat(now_local()) })).into_response()
@@ -118,14 +121,14 @@ async fn rank_distribution_payload(
     now: NaiveDateTime,
     now_utc: DateTime<Utc>,
 ) -> Result<Value, sqlx::Error> {
-    let rows = sqlx::query!(
+    let rows = sqlx::query_as::<_, (i32, i64)>(
         r#"
-        SELECT lower(deadlock_rank_name) AS "rank!", COUNT(*) AS "cnt!"
+        SELECT deadlock_rank, COUNT(*)
         FROM core.steam_links
         WHERE verified = TRUE
-          AND deadlock_rank_name IS NOT NULL
-        GROUP BY deadlock_rank_name
-        "#
+          AND deadlock_rank IS NOT NULL
+        GROUP BY deadlock_rank
+        "#,
     )
     .fetch_all(pool)
     .await?;
@@ -134,9 +137,9 @@ async fn rank_distribution_payload(
         .iter()
         .map(|r| (r.to_string(), json!(0)))
         .collect();
-    for row in rows {
-        if distribution.contains_key(&row.rank) {
-            distribution.insert(row.rank, json!(row.cnt));
+    for (tier, count) in rows {
+        if let Some(rank) = dl_core::ranks::by_tier(i64::from(tier)) {
+            distribution.insert(rank.key.to_string(), json!(count));
         }
     }
 
@@ -1051,8 +1054,8 @@ mod tests {
             r#"
             INSERT INTO core.steam_links
                 (discord_id, steam_id, verified, primary_account,
-                 deadlock_rank_name, deadlock_rank_updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                 deadlock_rank_name, deadlock_rank_updated_at, deadlock_rank)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(user_id)
@@ -1061,6 +1064,10 @@ mod tests {
         .bind(primary)
         .bind(rank)
         .bind(updated_at.map(ts))
+        .bind(
+            rank.and_then(dl_core::ranks::by_name)
+                .and_then(|rank| i32::try_from(rank.tier).ok()),
+        )
         .execute(pool)
         .await?;
         Ok(())
@@ -1073,7 +1080,7 @@ mod tests {
         let early = Some("2026-01-01T00:00:00Z");
         let late = Some("2026-05-01T00:00:00Z");
         let links = [
-            (9101, "s01", true, true, Some("Archon"), early),
+            (9101, "s01", true, true, Some("Emissary"), early),
             (9102, "s02", false, true, Some("Oracle"), late),
             (9103, "s03", true, true, None, late),
             (9103, "s04", true, false, Some("Oracle"), None),
@@ -1197,7 +1204,7 @@ mod tests {
         assert_rank_endpoints_match_oracle(db.pool(), ts("2030-01-01T00:00:00Z")).await?;
 
         let trend = rank_distribution_payload(db.pool(), 4, now.naive_utc(), now).await?;
-        for rank in ["archon", "oracle", "phantom", "ascendant", "initiate"] {
+        for rank in ["emissary", "oracle", "phantom", "ascendant", "initiate"] {
             let seen: i64 = trend["weekly_trend"]
                 .as_array()
                 .expect("weekly_trend array")

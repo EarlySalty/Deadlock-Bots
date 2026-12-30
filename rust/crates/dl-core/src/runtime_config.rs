@@ -2,6 +2,8 @@
 //! Projektion sind ausschließlich interne Kompatibilitätsnamen, keine ENV-Map.
 use crate::bot_config::{BotConfig, BotConfigError};
 use serde::{Deserialize, Serialize};
+
+use crate::feature_key::FeatureKey;
 use std::{
     net::IpAddr,
     ops::RangeInclusive,
@@ -437,6 +439,13 @@ section!(ClipStudioOptions {
     post_max_age_seconds: u64 => "CLIP_STUDIO_POST_MAX_AGE_SECONDS",
 });
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuildSettingsOptions {
+    pub stored_features: Vec<FeatureKey>,
+    pub purge_enabled: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PathKind {
     File,
@@ -486,6 +495,7 @@ pub struct RuntimeConfig {
     pub moderation: ModerationOptions,
     pub ai: AiOptions,
     pub clip_studio: ClipStudioOptions,
+    pub guild_settings: GuildSettingsOptions,
 }
 
 impl RuntimeConfig {

@@ -2,7 +2,7 @@
 //! `duo_lanes.py` und `lane_sorting.py` (die letzten Voice-Lücken).
 //!
 //! Drei Subsysteme:
-//! - **Neue-Spieler-Lanes**: Anfänger (Rang ≤ Arcanist, verifiziert oder
+//! - **Neue-Spieler-Lanes**: Anfänger (Rang ≤ Sentinel, verifiziert oder
 //!   Unverifiziert-Rolle) werden beim Staging-Join in die Anfänger-Kategorie
 //!   umgeleitet; Lanes wachsen ab 6 Mitgliedern nach (Anker + „🆕Neue
 //!   Spieler Lane N"), mit 4-Minuten-Rückkehr-Fenster zum normalen Flow.
@@ -28,13 +28,7 @@ pub const DUO_ANCHOR_CHANNEL_ID: u64 = 1411391356278018245;
 pub const DUO_LANE_BASE_NAME: &str = "🗨️Off Topic Voice";
 pub const DUO_EXPAND_THRESHOLD: usize = 2;
 
-/// Unverifizierte Anfänger-Rollen → Rang-Wert.
-pub const UNVERIFIED_RANK_ROLES: [(u64, i64); 4] = [
-    (1492960891619250408, 1), // Initiate (unverifiziert)
-    (1492959966284218611, 2), // Seeker (unverifiziert)
-    (1492960350755225730, 3), // Alchemist (unverifiziert)
-    (1492960274096066831, 4), // Arcanist (unverifiziert)
-];
+const NEW_PLAYER_MAX_TIER: i64 = 4;
 
 /// Stagings, aus denen Anfänger umgeleitet werden (Casual + Comp).
 pub const ELIGIBLE_STAGING_IDS: [u64; 2] = [1501089974093873232, 1412804671432818890];
@@ -75,10 +69,11 @@ pub fn resolve_new_player_rank(roles: &[(u64, String)]) -> Option<i64> {
         return Some(verified);
     }
     let role_ids: HashSet<u64> = roles.iter().map(|(id, _)| *id).collect();
-    UNVERIFIED_RANK_ROLES
-        .iter()
-        .filter(|(role_id, _)| role_ids.contains(role_id))
-        .map(|(_, rank)| *rank)
+    role_ids
+        .into_iter()
+        .filter_map(dl_core::ranks::by_unverified_role)
+        .map(|rank| rank.tier)
+        .filter(|tier| *tier <= NEW_PLAYER_MAX_TIER)
         .max()
 }
 
@@ -901,7 +896,7 @@ pub(crate) mod tests {
         // Unverifiziert-Rolle → max der Treffer
         let roles = vec![
             (1492960891619250408u64, "Unverifiziert Initiate".to_string()),
-            (1492960274096066831u64, "Unverifiziert Arcanist".to_string()),
+            (1492960274096066831u64, "Unverifiziert Sentinel".to_string()),
         ];
         assert_eq!(resolve_new_player_rank(&roles), Some(4));
         // Phantom (9) ist KEIN Anfänger — Wert kommt zurück, Aufrufer filtert >4

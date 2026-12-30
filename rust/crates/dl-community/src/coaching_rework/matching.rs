@@ -1,7 +1,5 @@
 use chrono::NaiveDate;
 
-use crate::coaching_requests::RANK_EMOJIS;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoachProfile {
     pub discord_id: u64,
@@ -74,10 +72,9 @@ fn is_set(value: &Option<String>) -> bool {
 }
 
 pub fn rank_index(rank: &str) -> Option<usize> {
-    let rank = rank.trim().to_lowercase();
-    RANK_EMOJIS
-        .iter()
-        .position(|(name, _)| rank == *name || rank.starts_with(&format!("{name} ")))
+    let word = rank.split_whitespace().next()?;
+    let tier = dl_core::ranks::by_name(word)?.tier;
+    usize::try_from(tier - 1).ok()
 }
 
 pub fn on_vacation(profile: &CoachProfile, today: NaiveDate) -> bool {
@@ -352,7 +349,8 @@ mod tests {
     fn rank_order_follows_bot_rank_list() {
         assert!(rank_index("Initiate") < rank_index("Oracle"));
         assert_eq!(rank_index("eternus 6"), Some(10));
-        assert_eq!(rank_index("Archon"), None);
+        assert_eq!(rank_index("Archon"), rank_index("Emissary"));
+        assert!(rank_index("Seeker") < rank_index("Acolyte"));
     }
 
     #[test]

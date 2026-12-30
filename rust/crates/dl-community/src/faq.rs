@@ -1,3 +1,4 @@
+use crate::panel_post;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -46,6 +47,7 @@ const TICKET_OPENING_MAX_CHARS: usize = 3500;
 /// `_store_panel_msg_id`/`_get_stored_panel_msg_id` entsprechen (`panel_msg_id`),
 /// damit Rust das bestehende Panel übernimmt statt ein Duplikat zu posten.
 pub const PANEL_KV_KEY: &str = "panel_msg_id";
+pub const PANEL_BUTTON_ID: &str = "faq_chat:start";
 
 enum PanelOutcome {
     Ready(u64),
@@ -114,7 +116,7 @@ fn panel_body() -> serde_json::Map<String, serde_json::Value> {
     });
     let components = json!([{ "type": 1, "components": [{
         "type": 2, "style": 1, "label": "Frage stellen",
-        "emoji": { "name": "💬" }, "custom_id": "faq_chat:start"
+        "emoji": { "name": "💬" }, "custom_id": PANEL_BUTTON_ID
     }]}]);
     let mut body = serde_json::Map::new();
     body.insert("embeds".into(), json!([embed]));
@@ -698,6 +700,12 @@ impl FaqStore {
 
 #[async_trait::async_trait]
 pub trait FaqPort: Send + Sync {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String>;
     /// Privaten FAQ-Kanal anlegen (nur User + Bot sichtbar) → channel_id.
     async fn create_faq_channel(
         &self,
@@ -1073,12 +1081,32 @@ impl FaqChat {
                 .edit_rich(PANEL_CHANNEL_ID, message_id, body.clone())
                 .await
             {
-                Ok(true) => return PanelOutcome::Ready(message_id),
+                Ok(true) => {
+                    panel_post::clear_pending(&self.store.pool, PANEL_KV_NS).await;
+                    return PanelOutcome::Ready(message_id);
+                }
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(%err, message_id, "FAQ-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
                     return PanelOutcome::Ready(message_id);
                 }
+            }
+        }
+        match self.unconfirmed_panel().await {
+            Ok(Some(message_id)) => {
+                if let Err(err) = self
+                    .port
+                    .edit_rich(PANEL_CHANNEL_ID, message_id, body)
+                    .await
+                {
+                    tracing::warn!(%err, message_id, "Übernommenes FAQ-Panel konnte nicht aktualisiert werden");
+                }
+                return self.remember_panel(message_id).await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(%err, "FAQ: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");
+                return PanelOutcome::Unknown;
             }
         }
         match self.port.post_rich(PANEL_CHANNEL_ID, body).await {
@@ -1090,6 +1118,21 @@ impl FaqChat {
         }
     }
 
+    async fn unconfirmed_panel(&self) -> Result<Option<u64>, String> {
+        let pool = &self.store.pool;
+        if let Some(since) = panel_post::pending_since(pool, PANEL_KV_NS).await? {
+            let found = self
+                .port
+                .find_own_message(PANEL_CHANNEL_ID, PANEL_BUTTON_ID, since)
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        panel_post::mark_pending(pool, PANEL_KV_NS).await?;
+        Ok(None)
+    }
+
     async fn remember_panel(&self, message_id: u64) -> PanelOutcome {
         let Err(err) = kv::set(
             &self.store.pool,
@@ -1099,6 +1142,7 @@ impl FaqChat {
         )
         .await
         else {
+            panel_post::clear_pending(&self.store.pool, PANEL_KV_NS).await;
             return PanelOutcome::Ready(message_id);
         };
         tracing::warn!(%err, message_id, "FAQ-Panel-ID konnte nicht gespeichert werden");
@@ -1140,16 +1184,16 @@ impl FaqChat {
                 "✅ FAQ Panel wurde erstellt: https://discord.com/channels/{guild_id}/{PANEL_CHANNEL_ID}/{message_id}"
             )),
             PanelOutcome::NotPosted => BridgeReply::ephemeral_text(format!(
-                "❌ Konnte Panel nicht erstellen. Channel {PANEL_CHANNEL_ID} prüfen."
+                "❌ Ich kann nicht bestätigen, dass das Panel gepostet wurde. Prüf den Channel <#{PANEL_CHANNEL_ID}>. Beim nächsten Aufruf schaue ich dort nach, bevor ich neu poste."
             )),
             PanelOutcome::Withdrawn => BridgeReply::ephemeral_text(
                 "❌ Das Panel konnte nicht gespeichert werden und wurde wieder entfernt. Bitte versuch es gleich noch einmal.",
             ),
             PanelOutcome::Unsaved(message_id) => BridgeReply::ephemeral_text(format!(
-                "⚠️ Das Panel steht im Channel, konnte aber nicht gespeichert werden: https://discord.com/channels/{guild_id}/{PANEL_CHANNEL_ID}/{message_id}\nBitte lösch es dort, bevor du den Befehl noch einmal nutzt, sonst gibt es zwei Panels."
+                "⚠️ Das Panel steht im Channel, konnte aber nicht gespeichert werden: https://discord.com/channels/{guild_id}/{PANEL_CHANNEL_ID}/{message_id}\nBeim nächsten Aufruf übernehme ich es, du musst nichts löschen."
             )),
             PanelOutcome::Unknown => BridgeReply::ephemeral_text(
-                "❌ Konnte den Panel-Status gerade nicht aus der Datenbank lesen. Bitte prüf den Kanal direkt.",
+                "❌ Konnte den Panel-Status gerade nicht prüfen und habe nichts neu gepostet. Bitte prüf den Kanal direkt.",
             ),
         }
     }
@@ -3195,10 +3239,20 @@ mod tests {
         send_message_delay: std::sync::Mutex<Option<Duration>>,
         faq_private_channels: std::sync::Mutex<HashSet<(u64, u64, u64)>>,
         category: Option<u64>,
+        post_unclear: std::sync::Mutex<bool>,
+        found: std::sync::Mutex<Option<u64>>,
     }
 
     #[async_trait::async_trait]
     impl FaqPort for MockPanelPort {
+        async fn find_own_message(
+            &self,
+            _channel_id: u64,
+            _marker: &str,
+            _since: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<u64>, String> {
+            Ok(*self.found.lock().unwrap())
+        }
         fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
             guild_id == Some(1) && user_id == 42
         }
@@ -3288,6 +3342,9 @@ mod tests {
             _b: serde_json::Map<String, serde_json::Value>,
         ) -> Result<u64, String> {
             *self.posts.lock().unwrap() += 1;
+            if *self.post_unclear.lock().unwrap() {
+                return Err("Zustellung unklar: Zeitlimit".to_string());
+            }
             Ok(55501)
         }
         async fn edit_rich(
@@ -3308,7 +3365,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "testing")]
     fn panel_port() -> Arc<MockPanelPort> {
         Arc::new(MockPanelPort {
             posts: std::sync::Mutex::new(0),
@@ -3330,6 +3386,8 @@ mod tests {
             send_message_delay: std::sync::Mutex::new(None),
             faq_private_channels: std::sync::Mutex::new(HashSet::from([(1, 100, 42)])),
             category: None,
+            post_unclear: std::sync::Mutex::new(false),
+            found: std::sync::Mutex::new(None),
         })
     }
 
@@ -3354,6 +3412,8 @@ mod tests {
             send_message_delay: std::sync::Mutex::new(None),
             faq_private_channels: std::sync::Mutex::new(HashSet::from([(1, 100, 42)])),
             category: Some(TICKET_AUTO_HELP_CATEGORY_ID),
+            post_unclear: std::sync::Mutex::new(false),
+            found: std::sync::Mutex::new(None),
         })
     }
 
@@ -3379,6 +3439,8 @@ mod tests {
             send_message_delay: std::sync::Mutex::new(None),
             faq_private_channels: std::sync::Mutex::new(HashSet::from([(1, 100, 42)])),
             category: Some(FAQ_CATEGORY_ID),
+            post_unclear: std::sync::Mutex::new(false),
+            found: std::sync::Mutex::new(None),
         })
     }
 
@@ -3393,7 +3455,6 @@ mod tests {
         (started, release)
     }
 
-    #[cfg(feature = "testing")]
     async fn db_with_kv() -> dl_central_db::testing::TestDb {
         dl_central_db::testing::test_pool()
             .await
@@ -3427,6 +3488,21 @@ mod tests {
 
         assert!(reply.content.unwrap().contains("Datenschutz-Opt-out"));
         assert!(port.faq_channels.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn unklarer_panel_post_wird_uebernommen_statt_wiederholt() {
+        let db = db_with_kv().await;
+        let port = panel_port();
+        let faq = FaqChat::new(db.pool().clone(), port.clone());
+        *port.post_unclear.lock().unwrap() = true;
+        faq.ensure_panel().await;
+        *port.found.lock().unwrap() = Some(777);
+        faq.ensure_panel().await;
+        assert_eq!(*port.posts.lock().unwrap(), 1);
+        assert_eq!(*port.edits.lock().unwrap(), 1);
+        assert_eq!(faq.panel_message_id().await.expect("panel id"), Some(777));
     }
 
     #[cfg(feature = "testing")]
@@ -5144,7 +5220,7 @@ mod tests {
             "CREATE FUNCTION bot.refuse_panel_id() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN RAISE EXCEPTION 'write refused'; END $$; \
              CREATE TRIGGER refuse_panel_id BEFORE INSERT OR UPDATE ON bot.kv_store \
-             FOR EACH ROW EXECUTE FUNCTION bot.refuse_panel_id();",
+             FOR EACH ROW WHEN (NEW.k = 'panel_msg_id') EXECUTE FUNCTION bot.refuse_panel_id();",
         )
         .execute(pool)
         .await
