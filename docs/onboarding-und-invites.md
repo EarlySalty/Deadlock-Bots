@@ -4,7 +4,7 @@
 Der Server führt neue Mitglieder gezielt durch Regeln, Rollen und die wichtigsten Bereiche. Der Deadlock-Beta-Invite ist davon unabhängig und bewusst einfach: Du fragst in <#1464736918951432222> nett nach einem Invite, und jemand aus der Community lädt dich ein.
 
 ## Wie nutze ich das?
-**Onboarding:** Starte im <#1315684135175716975> über den Button `Hier starten` — der Bot legt dir einen privaten Onboarding-Thread an. Nach dem Discord-Member-Screening startet das Onboarding auch automatisch (Bots, bereits verifizierte und bereits durchgelaufene User werden übersprungen). Die festen Schritte: Regeln, Voice-Lanes, Mitspieler finden, Coaching, Custom Games, optionale Voice-Präferenzen (Ton/Alter) und die Steam-Verknüpfung. Beim Steam-Schritt prüfst du selbst per Button `Ich hab verknüpft` — der Bot checkt dann live, ob die Verknüpfung da ist.
+**Onboarding:** Starte im <#1315684135175716975> über den Button `Hier starten` — der Bot legt dir einen privaten Onboarding-Thread an. Nach dem Discord-Member-Screening startet das Onboarding auch automatisch (Bots, bereits verifizierte und bereits durchgelaufene User werden übersprungen). Die festen Schritte: Regeln, Voice-Lanes, Mitspieler finden, Coaching, Custom Games, optionale Voice-Präferenzen (Ton/Alter) und das Verknüpfen deines Accounts. Das Verknüpfen ist freiwillig.
 
 Deine Voice-Tags kannst du jederzeit später über `/meine-tags` ändern; die Auswahl wird sofort gespeichert.
 

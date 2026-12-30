@@ -65,7 +65,7 @@ innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
 
 ## 3. Das Steuerungs-Panel
 
-Die Lane steuerst du im Kanal **<#1439564934592729161>**. Das Panel zeigt dir
+Die Lane steuerst du im Kanal **<#1513468476365209670>**. Das Panel zeigt dir
 Knöpfe — welche genau, hängt vom Lane-Typ ab (Ranked hat mehr als Chill).
 
 ### Immer verfügbar
