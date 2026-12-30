@@ -14,10 +14,10 @@ All migrations run on an empty database and on the previous schema with rows in 
 
 ## Block 1
 
-- `20261230160000`: 23 per-server person tables.
-- `20261230160100`: nullable `guild_id` on nine row-id tables, `guild_config.activity_stats.recording_started_at`, `patchnotes.guild_settings.enabled_at` with its trigger.
-- `20261230160200`: `guild_config.panel`, `core.guild_job_runs`, `guild_config.home_compare_runs`, `guild_config.home_compare_items`, `guild_config.owner_change_log`.
-- `20261230160300`: one owner label per table, purge rules for the tables that now carry a server column.
+- `20261230173000`: 23 per-server person tables.
+- `20261230173100`: nullable `guild_id` on nine row-id tables, `guild_config.activity_stats.recording_started_at`, `patchnotes.guild_settings.enabled_at` with its trigger.
+- `20261230173200`: `guild_config.panel`, `core.guild_job_runs`, `guild_config.home_compare_runs`, `guild_config.home_compare_items`, `guild_config.owner_change_log`.
+- `20261230173300`: one owner label per table, purge rules for the tables that now carry a server column.
 - `guild_get_kv`, `guild_set_kv`, `guild_delete_kv` with key `g:<guild_id>:<key>`.
 - Privacy export and erasure cover the new person columns.
 - Left over from the P1a review: owner labels, rows kept although the table has a server column, the upgrade test, and the restriction rule for columns such as `origin_guild_id`.
@@ -66,7 +66,7 @@ No service has to restart because of these columns.
 - The main branch gained a settings store that expects a field for every table column. `guild_config.activity_stats.recording_started_at` is set by the program, not by a settings form, so the store test exempts exactly that pair and asserts that a normal save leaves a set value unchanged. Switching the feature from off to on must set it in a later package.
 - The privacy export of per-server mod tags blanks the other member's id and reason when the requester only set the tag.
 - Two samples cover the guard rule for columns such as `origin_guild_id`.
-- The migration versions moved to `20261230160000` to `20261230160300`, above the newest version on the main branch.
+- The migration versions moved to `20261230173000` to `20261230173300`, above the newest version on the main branch.
 - DB tests on the merged and renumbered state (`dl-central-db`, `dl-guild-settings`, `dl-guild-admin`, `dl-community` with `testing`): 41 targets, 999 passed, 0 failed. Two tests that need the live system were skipped by name.
 - `cargo-slot clippy --workspace --all-targets -- -D warnings` on that state: exit 0 on the GCP builder (rustc 1.100.0, clippy 0.1.100).
 - Red runs before the last merge of the main branch: the same workspace command on the ionos builder (rustc 1.99.0, clippy 0.1.99) fails in `dl-changelog` and `dl-broker`; clippy on the touched crates with `dl-community/testing` on the GCP builder fails only in `dl-community/src/coaching_requests.rs:5865`. This branch changes none of those files.
