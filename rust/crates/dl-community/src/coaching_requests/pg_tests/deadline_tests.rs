@@ -823,3 +823,234 @@ async fn unclear_assignment_dm_counts_as_offered_and_is_not_repeated() {
     assert_eq!(rows[0].1, "assignment");
     assert_eq!(dm_count(&port), 1);
 }
+
+fn panels_posted(port: &MockCoachingPort) -> usize {
+    port.posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| {
+            serde_json::to_string(&call.body).is_ok_and(|raw| raw.contains("coach_cancel_"))
+                && !content(&call.body).contains("seit 14 Tagen angenommen")
+        })
+        .count()
+}
+
+async fn panel_recorded(db: &TestDb, request_id: i32) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT discord_thread_id IS NOT NULL FROM coaching.sessions WHERE bot_request_id = $1 AND status = 'active'",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("session thread")
+}
+
+async fn tick_hourly(coaching: &Arc<CoachingRequests>, clock: &ManualClock, ticks: usize) {
+    for _ in 0..ticks {
+        clock.advance(Duration::hours(1));
+        coaching.run_coaching_tick().await;
+    }
+}
+
+#[tokio::test]
+async fn unklare_erinnerung_tag_14_wird_nicht_wiederholt() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "reminder-unclear").await;
+    claim(&coaching, request_id, COACH_A).await;
+    port.post_unclear_delivered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    clock.advance(Duration::days(14));
+    tick_hourly(&coaching, &clock, 4).await;
+
+    assert_eq!(reminders_posted(&port).len(), 1);
+    assert!(request_state(&db, request_id).await.1.is_some());
+}
+
+#[tokio::test]
+async fn klar_abgelehnte_erinnerung_tag_14_wird_nachgeholt() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "reminder-refused").await;
+    claim(&coaching, request_id, COACH_A).await;
+    port.thread_post_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    clock.advance(Duration::days(14));
+    coaching.run_coaching_tick().await;
+    assert!(reminders_posted(&port).is_empty());
+    assert_eq!(request_state(&db, request_id).await.1, None);
+
+    port.thread_post_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tick_hourly(&coaching, &clock, 2).await;
+    assert_eq!(reminders_posted(&port).len(), 1);
+}
+
+#[tokio::test]
+async fn unklares_thread_panel_das_im_thread_steht_wird_nicht_neu_gepostet() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "panel-found").await;
+    port.post_unclear_delivered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    claim(&coaching, request_id, COACH_A).await;
+    tick_hourly(&coaching, &clock, 2).await;
+
+    assert_eq!(panels_posted(&port), 1);
+    assert!(panel_recorded(&db, request_id).await);
+}
+
+#[tokio::test]
+async fn unklares_thread_panel_das_fehlt_wird_nach_dem_nachlesen_gepostet() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "panel-absent").await;
+    port.post_unclear_lost
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    claim(&coaching, request_id, COACH_A).await;
+    assert_eq!(panels_posted(&port), 0);
+    assert!(!panel_recorded(&db, request_id).await);
+
+    port.post_unclear_lost
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tick_hourly(&coaching, &clock, 3).await;
+    assert_eq!(panels_posted(&port), 1);
+    assert!(panel_recorded(&db, request_id).await);
+}
+
+#[tokio::test]
+async fn ohne_gelesenen_thread_wird_kein_panel_gepostet() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "panel-unread").await;
+    port.read_back_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    claim(&coaching, request_id, COACH_A).await;
+    tick_hourly(&coaching, &clock, 1).await;
+    assert_eq!(panels_posted(&port), 0);
+    assert!(!panel_recorded(&db, request_id).await);
+
+    port.read_back_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tick_hourly(&coaching, &clock, 3).await;
+    assert_eq!(panels_posted(&port), 1);
+    assert!(panel_recorded(&db, request_id).await);
+}
+
+async fn request_thread(db: &TestDb, request_id: i32) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("request thread")
+}
+
+#[tokio::test]
+async fn verlorene_thread_antwort_wird_uebernommen() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "thread-lost").await;
+    port.thread_answer_lost
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    claim(&coaching, request_id, COACH_A).await;
+
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        1
+    );
+    assert!(request_thread(&db, request_id).await.is_some());
+    assert_eq!(panels_posted(&port), 1);
+}
+
+#[tokio::test]
+async fn thread_einer_anderen_anfrage_desselben_spielers_bleibt_dort() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let first = create_new_flow_request(&coaching, "thread-first").await;
+    let second = create_new_flow_request(&coaching, "thread-second").await;
+
+    claim(&coaching, first, COACH_A).await;
+    claim(&coaching, second, COACH_B).await;
+
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        2
+    );
+    assert_ne!(
+        request_thread(&db, first).await,
+        request_thread(&db, second).await
+    );
+}
+
+#[tokio::test]
+async fn thread_wird_auch_ueber_zwei_prozesse_nur_einmal_angelegt() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "thread-race").await;
+    claim(&coaching, request_id, COACH_A).await;
+    sqlx::query("UPDATE coaching.requests SET thread_id = NULL WHERE bot_request_id = $1")
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("drop request thread");
+    sqlx::query("UPDATE coaching.sessions SET discord_thread_id = NULL WHERE bot_request_id = $1")
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("drop session thread");
+    port.existing_threads
+        .lock()
+        .expect("existing_threads lock")
+        .clear();
+    let created_before = port
+        .threads_created
+        .lock()
+        .expect("threads_created lock")
+        .len();
+    let other = CoachingRequests::new_with_clock(
+        db.pool().clone(),
+        port.clone(),
+        None,
+        1,
+        None,
+        clock.clone(),
+    );
+    port.block_next_thread
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let first = tokio::spawn({
+        let coaching = coaching.clone();
+        async move { coaching.ensure_thread_for_claimed(request_id).await }
+    });
+    port.thread_arrived.notified().await;
+    let second = tokio::spawn(async move { other.ensure_thread_for_claimed(request_id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    port.thread_release.notify_one();
+
+    let first = first.await.expect("first task");
+    let second = second.await.expect("second task");
+    assert!(matches!(first, Ok(Some(_))));
+    assert_eq!(first, second);
+    assert_eq!(
+        port.threads_created
+            .lock()
+            .expect("threads_created lock")
+            .len(),
+        created_before + 1
+    );
+}
