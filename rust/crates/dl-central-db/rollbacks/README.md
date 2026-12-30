@@ -69,3 +69,34 @@ Die Sicherungskopien tragen `rollback_expires_at` (180 Tage) und werden vom
 Retention-Job in `dl-community/src/privacy.rs` geräumt. Der Name ist nicht
 `expires_at`: den gibt es in der Tokens-Tabelle schon, und er ist der OAuth-
 Ablauf des Tokens.
+
+## 20261230: Tabellen für mehrere Server
+
+Die Migrationen `20261230130000` bis `20261230130900` sind additiv. Das alte
+Binary läuft auf dem neuen Schema weiter, deshalb bleiben neue Tabellen und
+Spalten bei einem Rückweg stehen. Ebenfalls stehen bleiben der Schutz der Zeile des
+eigenen Servers (Trigger mit Funktion), die Sicht `core.foreign_ai_usage`, ihr Index
+und die Prüfregeln auf `public.llm_usage`: das alte Binary benutzt nichts davon.
+Zurückgenommen werden die Absender-Trigger und Prüfregeln der Patchnotes-Tabellen,
+die neuen Prüfregeln der Moderationstabellen und die Freigabe von `NULL` in
+`moderation.scam_image_hashes.case_id`, solange keine Zeile ohne Fall existiert.
+
+Vor einem erneuten Vorwärtsrollen muss eine neue Migration wieder anlegen, was ein
+Rückweg entfernt hat: sqlx führt die alten Migrationen als angewendet und wendet sie
+nicht noch einmal an.
+
+Zurückgerollt wird der Code per Revert-Commit, nicht durch den Deploy eines alten
+Standes: die neuen Migrationsdateien müssen im Baum bleiben, sonst lehnt
+`dl-central-migrate` das neuere Schema ab.
+
+Jede Datei ist mehrfach ausführbar und lässt die Zeile in `_sqlx_migrations`
+stehen. Gefahren wird in umgekehrter Reihenfolge:
+
+```bash
+for datei in $(ls -r 20261230*_rollback.sql); do
+  psql "$DEADLOCK_CENTRAL_DSN" -v ON_ERROR_STOP=1 -f "$datei"
+done
+```
+
+Wichtig vor dem Rückweg zu `20261230130200`: danach verhindert nichts mehr, dass
+ein Server mit Patchnotes-Bot auf den Master-Bot als Absender umgestellt wird.

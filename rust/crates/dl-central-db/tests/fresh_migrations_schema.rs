@@ -8,6 +8,12 @@ use std::{
 use dl_central_db::connect_pool;
 use sqlx::PgPool;
 
+#[path = "fresh_migrations_schema/guild_registry.rs"]
+mod guild_registry;
+#[path = "fresh_migrations_schema/guild_rollbacks.rs"]
+mod guild_rollbacks;
+mod support;
+
 // DB-Tests sind bewusst #[ignore]: CI Phase D (central_ci.sh) startet eine
 // Wegwerf-Timescale-DB und fuehrt sie mit `cargo test -- --ignored` + echter DSN aus.
 #[derive(Debug, PartialEq, Eq)]
