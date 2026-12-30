@@ -17,6 +17,7 @@ use tracing::Instrument;
 
 pub const SLOT_HEADER: &str = "x-dl-ai-slot";
 pub const TIMEOUT_HEADER: &str = "x-dl-ai-timeout-ms";
+pub const ATTEMPT_TIMEOUT_HEADER: &str = "x-dl-ai-attempt-timeout-ms";
 
 static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -76,8 +77,8 @@ fn slot_of(headers: &HeaderMap, body: Option<&str>) -> Result<String, &'static s
     }
 }
 
-fn budget_of(headers: &HeaderMap) -> Result<Option<Duration>, &'static str> {
-    let Some(value) = headers.get(TIMEOUT_HEADER) else {
+fn budget_of(headers: &HeaderMap, name: &str) -> Result<Option<Duration>, &'static str> {
+    let Some(value) = headers.get(name) else {
         return Ok(None);
     };
     value
@@ -223,8 +224,12 @@ async fn messages(
         Ok(request) => request,
         Err(reason) => return invalid(reason),
     };
-    let budget = match budget_of(&headers) {
+    let budget = match budget_of(&headers, TIMEOUT_HEADER) {
         Ok(budget) => budget,
+        Err(reason) => return invalid(reason),
+    };
+    let attempt_cap = match budget_of(&headers, ATTEMPT_TIMEOUT_HEADER) {
+        Ok(attempt_cap) => attempt_cap,
         Err(reason) => return invalid(reason),
     };
     let started = Instant::now();
@@ -232,7 +237,7 @@ async fn messages(
     let span =
         tracing::info_span!("ai_gateway_call", gateway_observation = %observation_id, slot = %slot);
     let outcome = router
-        .complete_within(&slot, &request, budget)
+        .complete_capped(&slot, &request, budget, attempt_cap)
         .instrument(span)
         .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

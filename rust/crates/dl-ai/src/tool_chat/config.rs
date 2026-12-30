@@ -18,7 +18,46 @@ pub struct GatewayConfig {
     #[serde(default = "longest_shutdown_drain_ms")]
     pub shutdown_drain_ms: u64,
     pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub software: BTreeMap<String, SoftwareConfig>,
+    #[serde(default)]
     pub slots: BTreeMap<String, SlotConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoftwareConfig {
+    pub labels: Vec<String>,
+    pub max_tokens: u32,
+    pub attempts: u32,
+    pub retry_backoff_ms: u64,
+    pub deadline_ms: u64,
+    pub providers: Vec<SoftwareProvider>,
+    #[serde(default)]
+    pub background: BTreeMap<String, BackgroundJob>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoftwareProvider {
+    pub provider: String,
+    pub model: String,
+    pub timeout_ms: u64,
+    pub queue_timeout_ms: Option<u64>,
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub label_models: BTreeMap<String, String>,
+    pub background_provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundJob {
+    pub timeout_ms: u64,
+    pub deadline_ms: u64,
+    pub max_tokens: u32,
+    pub attempts: u32,
+    pub retry_backoff_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -33,6 +72,13 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    pub fn is_paid(self) -> bool {
+        matches!(
+            self,
+            Self::AnthropicApi | Self::Fireworks | Self::OpenaiCompatible
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudePlan => "claude_plan",
@@ -112,6 +158,38 @@ pub struct FallbackConfig {
     pub effort: Option<String>,
 }
 
+impl SoftwareConfig {
+    fn answer_slot(&self, label: &str) -> SlotConfig {
+        let model =
+            |row: &SoftwareProvider| row.label_models.get(label).unwrap_or(&row.model).to_owned();
+        let first = &self.providers[0];
+        SlotConfig {
+            provider: first.provider.clone(),
+            model: model(first),
+            timeout_ms: first.timeout_ms,
+            max_tokens: self.max_tokens,
+            attempts: self.attempts,
+            retry_backoff_ms: self.retry_backoff_ms,
+            deadline_ms: Some(self.deadline_ms),
+            queue_timeout_ms: first.queue_timeout_ms,
+            cancel_on_shutdown: false,
+            fallback: self.providers[1..]
+                .iter()
+                .map(|row| FallbackConfig {
+                    provider: row.provider.clone(),
+                    model: model(row),
+                    timeout_ms: Some(row.timeout_ms),
+                    queue_timeout_ms: row.queue_timeout_ms,
+                    max_tokens: None,
+                    effort: row.effort.clone(),
+                })
+                .collect(),
+            temperature: None,
+            effort: first.effort.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     pub provider: String,
@@ -143,9 +221,102 @@ impl GatewayConfig {
     }
 
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)?;
+        config.expand_software()?;
         config.validate()?;
         Ok(config)
+    }
+
+    fn expand_software(&mut self) -> Result<(), ConfigError> {
+        let invalid = |message: String| Err(ConfigError::Invalid(message));
+        let mut expanded = BTreeMap::new();
+        for (software, block) in &self.software {
+            let prefix = format!("{software}_");
+            if let Some(name) = self.slots.keys().find(|name| name.starts_with(&prefix)) {
+                return invalid(format!(
+                    "slot {name} belongs into the labels of software.{software}"
+                ));
+            }
+            if block.providers.is_empty() {
+                return invalid(format!("software.{software} needs at least one provider"));
+            }
+            let known = |label: &String| {
+                block.labels.contains(label) || block.background.contains_key(label)
+            };
+            if let Some(label) = block
+                .providers
+                .iter()
+                .flat_map(|row| row.label_models.keys())
+                .find(|label| !known(label))
+            {
+                return invalid(format!(
+                    "software.{software} sets a model for unknown label {label}"
+                ));
+            }
+            let answers = block
+                .labels
+                .iter()
+                .map(|label| (label, block.answer_slot(label)));
+            let jobs = block.background.iter().filter_map(|(label, job)| {
+                let slot = self.background_slot(block, label, job);
+                if slot.is_none() {
+                    tracing::warn!(
+                        software = %software,
+                        label = %label,
+                        "AI_GATEWAY_BACKGROUND_JOB_WITHOUT_PROVIDER"
+                    );
+                }
+                slot.map(|slot| (label, slot))
+            });
+            for (label, slot) in answers.chain(jobs) {
+                if self.slots.contains_key(label) || expanded.insert(label.clone(), slot).is_some()
+                {
+                    return invalid(format!("label {label} is defined twice"));
+                }
+            }
+        }
+        self.slots.extend(expanded);
+        Ok(())
+    }
+
+    fn background_slot(
+        &self,
+        block: &SoftwareConfig,
+        label: &str,
+        job: &BackgroundJob,
+    ) -> Option<SlotConfig> {
+        let mut rows = block.providers.iter().filter_map(|row| {
+            let model = row.label_models.get(label)?;
+            let provider = row.background_provider.as_ref().unwrap_or(&row.provider);
+            let free = [&row.provider, provider].iter().all(|name| {
+                self.providers
+                    .get(*name)
+                    .is_some_and(|provider| !provider.kind.is_paid())
+            });
+            free.then(|| FallbackConfig {
+                provider: provider.clone(),
+                model: model.clone(),
+                timeout_ms: Some(job.timeout_ms),
+                queue_timeout_ms: None,
+                max_tokens: None,
+                effort: row.effort.clone(),
+            })
+        });
+        let first = rows.next()?;
+        Some(SlotConfig {
+            provider: first.provider,
+            model: first.model,
+            timeout_ms: job.timeout_ms,
+            max_tokens: job.max_tokens,
+            attempts: job.attempts,
+            retry_backoff_ms: job.retry_backoff_ms,
+            deadline_ms: Some(job.deadline_ms),
+            queue_timeout_ms: first.queue_timeout_ms,
+            cancel_on_shutdown: true,
+            fallback: rows.collect(),
+            temperature: None,
+            effort: first.effort,
+        })
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -591,7 +762,7 @@ refresh_timeout_ms = 10000
             ("brain_bot_task", "claude-haiku-5-5"),
             ("brain_core_v2", "claude-haiku-5-5"),
             ("brain_core_v2_discord", "claude-sonnet-5-6"),
-            ("brain_core_v2_shadow", "claude-haiku-5-5"),
+            ("brain_followup_addressee", "claude-haiku-5-5"),
         ] {
             let slot = &config.slots[name];
             let targets = config.targets(slot);
@@ -653,22 +824,96 @@ refresh_timeout_ms = 10000
         }
     }
 
+    const SHIPPED: &str = include_str!("../../../../../config/dl-ai-gateway.toml");
+
+    fn order(config: &GatewayConfig, label: &str) -> Vec<String> {
+        config
+            .targets(&config.slots[label])
+            .into_iter()
+            .map(|target| target.provider)
+            .collect()
+    }
+
+    fn rows_reversed(text: &str) -> String {
+        let mut config: toml::Table = toml::from_str(text).expect("toml");
+        config["software"]["brain"]["providers"]
+            .as_array_mut()
+            .expect("provider rows")
+            .reverse();
+        toml::to_string(&config).expect("serialised config")
+    }
+
     #[test]
-    fn the_core_v2_slots_mirror_the_brain_answer_slot() {
-        let shipped = include_str!("../../../../../config/dl-ai-gateway.toml");
-        let config = GatewayConfig::parse(shipped).expect("shipped config");
-        let answer = config.targets(&config.slots["brain_answer"]);
-        for name in ["brain_core_v2", "brain_core_v2_shadow"] {
-            assert_eq!(config.targets(&config.slots[name]), answer, "{name}");
+    fn every_brain_label_follows_the_one_provider_order() {
+        for text in [SHIPPED.to_owned(), rows_reversed(SHIPPED)] {
+            let config = GatewayConfig::parse(&text).expect("config");
+            let block = &config.software["brain"];
+            let expected: Vec<String> = block
+                .providers
+                .iter()
+                .map(|row| row.provider.clone())
+                .collect();
+            for label in &block.labels {
+                assert_eq!(order(&config, label), expected, "{label}");
+            }
+            assert!(!config.slots.contains_key("brain_core_v2_shadow"));
         }
-        let mut discord = config.targets(&config.slots["brain_core_v2"]);
-        discord[0].model = "claude-sonnet-5-6".to_owned();
-        assert_eq!(
-            config.targets(&config.slots["brain_core_v2_discord"]),
-            discord
-        );
-        assert!(config.slots.contains_key("brain_core_v2"));
-        assert!(config.slots.contains_key("brain_core_v2_shadow"));
+    }
+
+    #[test]
+    fn a_brain_label_cannot_get_its_own_provider_list() {
+        for name in ["brain_answer", "brain_own_chain"] {
+            let own = format!(
+                "{SHIPPED}\n[slots.{name}]\nprovider = \"anthropic_api\"\nmodel = \"claude-haiku-5-5\"\ntimeout_ms = 1000\nmax_tokens = 1\n"
+            );
+            assert!(
+                matches!(GatewayConfig::parse(&own), Err(ConfigError::Invalid(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_background_job_never_reaches_a_paid_provider() {
+        let mut config: toml::Table = toml::from_str(SHIPPED).expect("toml");
+        let rows = config["software"]["brain"]["providers"]
+            .as_array_mut()
+            .expect("provider rows");
+        for row in rows.iter_mut() {
+            let models = row
+                .as_table_mut()
+                .expect("row")
+                .entry("label_models")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            models
+                .as_table_mut()
+                .expect("models")
+                .entry("brain_forum_extract")
+                .or_insert_with(|| "claude-sonnet-5-6".into());
+        }
+        rows.reverse();
+        let text = toml::to_string(&config).expect("serialised config");
+        let config = GatewayConfig::parse(&text).expect("config");
+        let targets = config.targets(&config.slots["brain_forum_extract"]);
+        assert!(!targets.is_empty());
+        assert!(targets
+            .iter()
+            .all(|target| !config.providers[&target.provider].kind.is_paid()));
+        assert!(order(&config, "brain_answer").contains(&"anthropic_api".to_owned()));
+    }
+
+    #[test]
+    fn a_background_job_without_a_free_provider_is_not_served() {
+        let mut config: toml::Table = toml::from_str(SHIPPED).expect("toml");
+        config["software"]["brain"]["providers"]
+            .as_array_mut()
+            .expect("provider rows")
+            .remove(0);
+        let text = toml::to_string(&config).expect("serialised config");
+        let config = GatewayConfig::parse(&text).expect("config");
+        assert!(!config.slots.contains_key("brain_forum_extract"));
+        assert!(!config.slots.contains_key("brain_forum_synthesis"));
+        assert!(config.slots.contains_key("brain_answer"));
     }
 
     #[test]
