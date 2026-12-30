@@ -12,6 +12,12 @@ use sqlx::PgPool;
 use crate::analytics::server_guild;
 use crate::web::{err_text, ok_json, DashboardApp};
 
+macro_rules! ledger_week {
+    () => {
+        "WITH week AS (SELECT * FROM bot.ai_decision_ledger WHERE decided_at >= $1 AND decided_at < $2 AND (guild_id = $3 OR guild_id IS NULL)) "
+    };
+}
+
 #[derive(Debug, FromRow)]
 struct ReportRow {
     period_start: DateTime<Utc>,
@@ -136,7 +142,8 @@ async fn load_effectiveness(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
+        ledger_week!(),
         "SELECT jsonb_build_object(
             'period_start', $1::timestamptz, 'period_end', $2::timestamptz,
             'decisions', count(*),
@@ -144,9 +151,8 @@ async fn load_effectiveness(
             'snapshots_created', count(*) FILTER (WHERE action_taken = 'snapshot_created'),
             'measured_outcomes', count(*) FILTER (WHERE outcome IN ('met', 'not_met')),
             'successful_outcomes', count(*) FILTER (WHERE outcome = 'met'))
-         FROM bot.ai_decision_ledger
-          WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3",
-    )
+         FROM week"
+    ))
     .bind(start)
     .bind(end)
     .bind(guild)
@@ -160,13 +166,13 @@ async fn load_ledger(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<LedgerAgg>, sqlx::Error> {
-    sqlx::query_as::<_, LedgerAgg>(
+    sqlx::query_as::<_, LedgerAgg>(concat!(
+        ledger_week!(),
         "SELECT source, decision, COUNT(*)::BIGINT AS count
-           FROM bot.ai_decision_ledger
-          WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3
+           FROM week
           GROUP BY source, decision
-          ORDER BY source, decision",
-    )
+          ORDER BY source, decision"
+    ))
     .bind(start)
     .bind(end)
     .bind(guild)
@@ -180,17 +186,17 @@ async fn load_reasons(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<ReasonAgg>, sqlx::Error> {
-    sqlx::query_as::<_, ReasonAgg>(
+    sqlx::query_as::<_, ReasonAgg>(concat!(
+        ledger_week!(),
         "SELECT source, reason, count FROM (
            SELECT source, reason, COUNT(*)::BIGINT AS count,
                   ROW_NUMBER() OVER (PARTITION BY source ORDER BY COUNT(*) DESC, reason) AS rn
-             FROM bot.ai_decision_ledger
-            WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3
+             FROM week
             GROUP BY source, reason
          ) ranked
          WHERE rn <= 5
-         ORDER BY source, count DESC, reason",
-    )
+         ORDER BY source, count DESC, reason"
+    ))
     .bind(start)
     .bind(end)
     .bind(guild)
@@ -214,6 +220,42 @@ mod tests {
     use crate::names::NameResolver;
     use crate::now_unix_f64;
     use crate::web::{router, SESSION_COOKIE};
+
+    #[tokio::test]
+    async fn zeilen_ohne_server_bleiben_unter_jedem_server_sichtbar(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let db = crate::db::test_pool().await?;
+        sqlx::raw_sql(
+            "INSERT INTO bot.ai_decision_ledger
+            (decided_at, guild_id, source, input_summary, decision, reason, action_taken)
+            VALUES
+                (now(), NULL, 'loader', '', 'error', 'lade_t1:fehler', 'shadow'),
+                (now(), 1, 'eins', '', 'yes', 'ok', 'shadow'),
+                (now(), 2, 'zwei', '', 'yes', 'ok', 'shadow');",
+        )
+        .execute(db.pool())
+        .await?;
+
+        for (guild, own) in [(1, "eins"), (2, "zwei")] {
+            let data = load_overview(db.pool(), guild)
+                .await
+                .map_err(|response| format!("Status {}", response.status()))?;
+            for field in ["ledger_week", "top_reasons"] {
+                let mut sources: Vec<&str> = data[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row["source"].as_str())
+                    .collect();
+                sources.sort_unstable();
+                let mut expected = [own, "loader"];
+                expected.sort_unstable();
+                assert_eq!(sources, expected, "{field} für {guild}");
+            }
+            assert_eq!(data["effectiveness_week"]["decisions"], 2, "{guild}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn shadow_und_treffen_sind_keine_ausgefuehrten_aktionen(

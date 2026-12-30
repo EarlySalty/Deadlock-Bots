@@ -234,8 +234,8 @@ function deliver(viewer = 'member', data = {}, without = []) {
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
 const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
-const FACT_PATHS = {overview:'/api/insights/overview', weeklyGrowth:'/api/insights/growth?interval=weekly', dailyGrowth:'/api/insights/growth?interval=daily&to='+dayBefore(1), dailyEngagement:'/api/insights/engagement?interval=daily&to='+dayBefore(1), retention:'/api/insights/retention?interval=weekly', dailyVoice:'/api/voice-history', voiceRanking:'/api/voice-history', chatRanking:'/api/message-activity', leaving:'/api/leave-timing', away:'/api/user-retention'};
-const FACT_REQUEST = /^\/api\/(insights\/|voice-history\?range=(31|30&top=5)&|message-activity\?days=30&limit=5&|leave-timing\?guild_id=|user-retention\?guild_id=)/;
+const FACT_PATHS = {overview:'/api/insights/overview', weeklyGrowth:'/api/insights/growth?interval=weekly', dailyGrowth:'/api/insights/growth?interval=daily&to='+dayBefore(1), dailyEngagement:'/api/insights/engagement?interval=daily&to='+dayBefore(1), retention:'/api/insights/retention?interval=weekly', voice:'/api/voice-history', chatRanking:'/api/message-activity', leaving:'/api/leave-timing', away:'/api/user-retention'};
+const FACT_REQUEST = /^\/api\/(insights\/|voice-history\?range=31&top=5&top_range=30&|message-activity\?days=30&limit=5&|leave-timing\?guild_id=|user-retention\?guild_id=)/;
 const factsData = () => ({today:new Date().toISOString().slice(0,10), guild:'1289721245281292288', bodies:Object.fromEntries(Object.entries(FACT_PATHS).map(([name, url]) => [name, richPayload(url)]))});
 const partData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
 const fullPageData = () => ({...partData(), facts:factsData()});
@@ -466,22 +466,115 @@ const serverBodies = () => Object.fromEntries(SERVER_PATHS.map(path => [path, (o
     const body = JSON.parse(JSON.stringify(richPayload(uri.href)).replaceAll('Mrk', name).replaceAll(String(RICH_NUMBER), figure));
     return uri.searchParams.has('user_id') ? {...body, user:member} : body;
 }]));
+const typeServer = async (page, value) => {
+    const {window} = page.dom.window;
+    const field = window.document.getElementById('insights-guildId');
+    field.value = value;
+    field.dispatchEvent(new window.Event('change'));
+    await settled(page);
+};
+const releaseHeld = async (page, wanted) => {
+    const chosen = page.held.filter(entry => wanted(entry.url));
+    page.held = page.held.filter(entry => !wanted(entry.url));
+    chosen.forEach(entry => entry.resolve());
+    await settled(page);
+};
+const SERVER_BLOCKS = [
+    '#server-stats-summary', '#facts-week-body', '#facts-members', '#facts-voice', '#overview-moves', '#voice-recent-sessions',
+    '#co-network-list', '#message-activity-container', '#member-source-summary', '#member-events-container', '#retention-summary',
+    '#retention-recent', '#leave-surveys-summary', '#leave-surveys-reasons', '#leave-surveys-recent', '#insights-kpiGrid',
+    '#insights-invitesTable tbody', '#insights-activation-counts', '#insights-retention-counts', '#audit-entries',
+    '#brain-effectiveness', '#brain-ledger-body', '#brain-report-text',
+];
+function assertNoEmptyBlock(page, tab, when, byDesign = []) {
+    const blocks = SERVER_BLOCKS.filter(selector => !byDesign.includes(selector)).map(selector => [selector, page.dom.window.document.querySelector(selector)]);
+    for (const [selector, block] of blocks) {
+        if (!panelOf(page, tab).contains(block)) continue;
+        assert.ok(block.textContent.trim() || block.querySelector('canvas,svg,img'), tab+': '+selector+' is not empty '+when);
+    }
+}
+const FAILURE_TEXT = /nicht geladen|fehlgeschlagen|nicht verfügbar|Keine aktuellen Daten|gültige Server-ID|Eingabe ist ungültig/;
+const CHANGES = [
+    {name:'once', ids:[GUILD_B], shows:SERVER_B, hides:SERVER_A},
+    {name:'and back', ids:[GUILD_B, GUILD_A], shows:SERVER_A, hides:SERVER_B},
+    {name:'to an invalid id', ids:['not-an-id'], shows:FAILURE_TEXT, hides:SERVER_A},
+    {name:'twice, from an invalid id', ids:['not-an-id', GUILD_B], shows:SERVER_B, hides:SERVER_A},
+];
+function assertNoSilentBlock(page, tab, when) {
+    for (const selector of SERVER_BLOCKS) {
+        const block = page.dom.window.document.querySelector(selector);
+        if (!panelOf(page, tab).contains(block) || block.textContent.trim() || block.querySelector('canvas,svg,img')) continue;
+        assert.match(block.closest('section').textContent, FAILURE_TEXT, tab+': '+selector+' is empty without a failure text '+when);
+    }
+}
+async function changeWhileLoading(tab, change, firstPageLoad) {
+    const page = openDelivered({hash:firstPageLoad ? '#'+tab : '#clips', data:{}, bodies:serverBodies(), holding:SERVER_PATHS});
+    await settled(page);
+    if (!firstPageLoad) clickTab(page, tab);
+    await settled(page);
+    assert.equal(visible(page, tab), false, 'still loading');
+    const old = page.held.splice(0);
+    for (const id of change.ids) await typeServer(page, id);
+    for (const entry of old) entry.resolve();
+    await settled(page);
+    const newer = page.held.length;
+    if (newer) assert.equal(visible(page, tab), false, 'answers of the previous server do not open the view');
+    page.holding.clear();
+    while (page.held.length) await releaseHeld(page, () => true);
+    await settled(page);
+    assert.ok(visible(page, tab), 'the view opens for the current server');
+    const text = panelOf(page, tab).textContent;
+    assert.match(text, change.shows, 'shows the current server');
+    assert.doesNotMatch(text, change.hides, 'nothing of another server');
+    assert.doesNotMatch(text, LOADING, 'nothing is left loading');
+    if (change.shows === FAILURE_TEXT) assertNoSilentBlock(page, tab, 'after an invalid id');
+    else assertNoEmptyBlock(page, tab, 'after the load', ['#voice-recent-sessions']);
+    assert.deepEqual(page.errors, []);
+    page.dom.window.close();
+}
+async function failAfterChange(tab) {
+    const page = openDelivered({hash:'#'+tab, data:{}, bodies:serverBodies()});
+    await settled(page);
+    SERVER_PATHS.forEach(path => page.failing.add(path));
+    await typeServer(page, GUILD_B);
+    await settled(page);
+    const text = panelOf(page, tab).textContent;
+    assert.doesNotMatch(text, LOADING, 'nothing is left loading');
+    assert.doesNotMatch(text, SERVER_A, 'no figure of the previous server');
+    assert.match(text, FAILURE_TEXT, 'the failure is named');
+    assertNoSilentBlock(page, tab, 'after a failed reload');
+    assert.deepEqual(page.errors, []);
+    page.dom.window.close();
+}
+async function checkChangeWhileLoading() {
+    const failures = [];
+    const run = async (name, task) => {
+        try { await task(); } catch (error) { failures.push(name+': '+error.message.split('\n')[0].slice(0, 200)); }
+    };
+    for (const tab of Object.keys(SERVER_READS)) {
+        for (const change of CHANGES) {
+            await run(tab+', server changed '+change.name+' while the view loads', () => changeWhileLoading(tab, change, false));
+        }
+        await run(tab+', server changed during the first page load', () => changeWhileLoading(tab, CHANGES[0], true));
+        await run(tab+', reload after the change fails', () => failAfterChange(tab));
+    }
+    assert.deepEqual(failures, []);
+}
+async function checkLoaderFailures() {
+    const failed = {source:'agent.verbinder', count:3};
+    const brain = {...richPayload('/api/brain/overview'), ledger_week:[{...failed, decision:'error'}], top_reasons:[{...failed, reason:'lade_t1:pool timed out'}]};
+    const page = openDelivered({hash:'#brain', data:{...partData(), brain}});
+    await settled(page);
+    const {document} = page.dom.window;
+    assert.match(document.getElementById('brain-ledger-body').textContent, /Verbinder-Vorschläge/, 'a row of a failed loader is listed');
+    assert.equal(document.querySelector('#brain-ledger-body td.status-error').textContent, '3', 'it is counted in the error column');
+    assert.match(document.getElementById('brain-reasons').textContent, /Suche nach Alleinsitzenden im Voice fehlgeschlagen/, 'its reason is named');
+    assert.deepEqual(page.errors, []);
+    page.dom.window.close();
+}
 async function checkServerChange() {
     const serverReads = requests => requests.filter(url => url !== '/api/brain/overview' && SERVER_PATHS.includes(url.split('?')[0]));
     const panelText = (page, tab) => panelOf(page, tab).textContent;
-    const typeServer = async (page, value) => {
-        const {window} = page.dom.window;
-        const field = window.document.getElementById('insights-guildId');
-        field.value = value;
-        field.dispatchEvent(new window.Event('change'));
-        await settled(page);
-    };
-    const release = async (page, wanted) => {
-        const chosen = page.held.filter(entry => wanted(entry.url));
-        page.held = page.held.filter(entry => !wanted(entry.url));
-        chosen.forEach(entry => entry.resolve());
-        await settled(page);
-    };
     const selectMember = async page => {
         const {document} = page.dom.window;
         document.getElementById('voice-history-user').value = 'Alex';
@@ -510,9 +603,11 @@ async function checkServerChange() {
         for (const read of reads) assert.ok(sent.some(url => url.startsWith('/api/'+read)), tab+': the change reloads '+read+' at once: '+sent);
         assert.ok(sent.every(url => url.includes('guild_id='+GUILD_B) && !url.includes('user_id=')), tab+': reloads name the new server and no member: '+sent);
         assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': no figure of the previous server stays while loading');
+        assert.match(panelText(page, tab), LOADING, tab+': the reload is named');
+        assertNoEmptyBlock(page, tab, 'while the reload runs');
         page.holding.clear();
-        await release(page, url => url.includes('guild_id='+GUILD_B));
-        await release(page, () => true);
+        await releaseHeld(page, url => url.includes('guild_id='+GUILD_B));
+        await releaseHeld(page, () => true);
         assert.match(panelText(page, tab), SERVER_B, tab+': shows the new server');
         assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': a late answer of the previous server is dropped');
         if (tab === 'activity') {
@@ -1892,6 +1987,7 @@ const $ = id => document.getElementById(id);
 async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]').click();await wait(20);}
 (async()=>{
     if (process.env.UI_CHECK === 'typed') { window.close(); await checkBlurSave(); await checkTypedInput(); await checkLateAnswers(); return; }
+    if (process.env.UI_CHECK === 'server') { window.close(); await checkServerChange(); await checkChangeWhileLoading(); await checkLoaderFailures(); return; }
     if (process.env.UI_CHECK === 'late') { window.close(); await checkLateAnswers(); return; }
     const typedInput = typedInputProcess();
     await wait(60);
@@ -2105,6 +2201,8 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     await checkDeliveredPage();
     await checkDeliveredFacts();
     await checkServerChange();
+    await checkChangeWhileLoading();
+    await checkLoaderFailures();
     await checkOverviewFacts();
     await checkChartLibrary();
     assertNoPlaceholders();

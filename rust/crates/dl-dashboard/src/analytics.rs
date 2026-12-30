@@ -1089,6 +1089,10 @@ pub(crate) async fn voice_history_data(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let top_days = match parse_capped(&params, "top_range", days, 90, "Zeitraum: 1 bis 90 Tage.") {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let top_limit = match parse_capped(&params, "top", 10, 50, "Anzahl der Plätze: 1 bis 50.") {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1115,7 +1119,9 @@ pub(crate) async fn voice_history_data(
         Ok(value) => value,
         Err(resp) => return resp,
     };
-    let cutoff = Utc::now() - Duration::days(days);
+    let now = Utc::now();
+    let cutoff = now - Duration::days(days);
+    let top_cutoff = now - Duration::days(top_days);
     let mode_sql = mode.clone();
 
     let read: DashboardDbResult<VhData> = async {
@@ -1141,7 +1147,7 @@ pub(crate) async fn voice_history_data(
              ORDER BY SUM(duration_seconds) DESC, SUM(points) DESC
              LIMIT $3
             "#,
-            cutoff,
+            top_cutoff,
             user_id,
             top_limit,
             guild,

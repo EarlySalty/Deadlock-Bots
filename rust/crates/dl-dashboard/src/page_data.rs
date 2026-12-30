@@ -107,7 +107,7 @@ fn fact_params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 
 async fn fact(
     name: &'static str,
-    field: Option<&'static str>,
+    fields: &'static [&'static str],
     load: impl Future<Output = Response>,
 ) -> (&'static str, Option<Value>) {
     let body = part(name, true, async {
@@ -119,10 +119,14 @@ async fn fact(
             .await
             .ok()?;
         let mut body: Value = serde_json::from_slice(&bytes).ok()?;
-        match field {
-            Some(field) => Some(json!({ field: body.get_mut(field)?.take() })),
-            None => Some(body),
+        if fields.is_empty() {
+            return Some(body);
         }
+        fields
+            .iter()
+            .map(|field| Some((field.to_string(), body.get_mut(*field)?.take())))
+            .collect::<Option<Map<_, _>>>()
+            .map(Value::Object)
     })
     .await;
     (name, body)
@@ -154,50 +158,38 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
     let bodies = tokio::join!(
         fact(
             "overview",
-            None,
+            &[],
             crate::insights::overview_data(app, weekly.clone())
         ),
         fact(
             "weeklyGrowth",
-            None,
+            &[],
             crate::insights::growth_data(app, weekly.clone())
         ),
         fact(
             "dailyGrowth",
-            None,
+            &[],
             crate::insights::growth_data(app, daily.clone())
         ),
         fact(
             "dailyEngagement",
-            None,
+            &[],
             crate::insights::engagement_data(app, daily)
         ),
         fact(
             "retention",
-            None,
+            &[],
             crate::insights::retention_data(app, weekly)
         ),
         fact(
-            "dailyVoice",
-            Some("daily"),
+            "voice",
+            &["daily", "top_users"],
             crate::analytics::voice_history_data(
                 app,
                 fact_params(&[
                     ("range", &daily_range),
-                    ("mode", "hour"),
-                    ("guild_id", &guild)
-                ]),
-                &names,
-            ),
-        ),
-        fact(
-            "voiceRanking",
-            Some("top_users"),
-            crate::analytics::voice_history_data(
-                app,
-                fact_params(&[
-                    ("range", &days),
                     ("top", &ranks),
+                    ("top_range", &days),
                     ("mode", "hour"),
                     ("guild_id", &guild),
                 ]),
@@ -206,7 +198,7 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
         ),
         fact(
             "chatRanking",
-            Some("top_users"),
+            &["top_users"],
             crate::analytics::message_activity_data(
                 app,
                 fact_params(&[("days", &days), ("limit", &ranks), ("guild_id", &guild)]),
@@ -215,12 +207,12 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
         ),
         fact(
             "leaving",
-            None,
+            &[],
             crate::analytics::leave_timing_data(app, fact_params(&[("guild_id", &guild)])),
         ),
         fact(
             "away",
-            Some("recently_away"),
+            &["recently_away"],
             crate::analytics::user_retention_data(
                 app,
                 fact_params(&[("guild_id", &guild)]),
@@ -230,7 +222,6 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
     );
     let bodies: Map<String, Value> = [
         bodies.0, bodies.1, bodies.2, bodies.3, bodies.4, bodies.5, bodies.6, bodies.7, bodies.8,
-        bodies.9,
     ]
     .into_iter()
     .filter_map(|(name, body)| body.map(|body| (name.to_string(), body)))

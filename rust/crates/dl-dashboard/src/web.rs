@@ -4096,11 +4096,10 @@ mod tests {
                 "chatRanking",
                 "dailyEngagement",
                 "dailyGrowth",
-                "dailyVoice",
                 "leaving",
                 "overview",
                 "retention",
-                "voiceRanking",
+                "voice",
                 "weeklyGrowth"
             ]
         );
@@ -4111,9 +4110,14 @@ mod tests {
                 format!("/api/leave-timing?guild_id={guild}"),
             ),
             (
-                "dailyVoice",
+                "voice",
                 Some("daily"),
                 format!("/api/voice-history?range=31&mode=hour&guild_id={guild}"),
+            ),
+            (
+                "voice",
+                Some("top_users"),
+                format!("/api/voice-history?range=30&top=5&mode=hour&guild_id={guild}"),
             ),
             (
                 "chatRanking",
@@ -4210,6 +4214,29 @@ mod tests {
             ]),
             _ => body["summary"].clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn die_rangliste_behaelt_ihr_eigenes_zeitfenster() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+        sqlx::query(
+            "INSERT INTO activity.voice_session_log \
+             (id,user_id,guild_id,channel_id,started_at,ended_at,duration_seconds,points,display_name) \
+             VALUES (1,501,$1,5,now() - interval '30 days 12 hours',now() - interval '30 days 11 hours',3600,1,'Alt')",
+        )
+        .bind(crate::analytics::main_guild())
+        .execute(db.pool())
+        .await
+        .expect("Sitzung");
+
+        let path = "/api/voice-history?range=31&top=5&top_range=30";
+        let (status, body) = api_body(&router, &session_id, path).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["daily"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["top_users"], json!([]));
     }
 
     #[tokio::test]
@@ -4453,7 +4480,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         let data = page_data_of(&html);
         assert!(data["server_stats"]["member_events"].is_object());
-        assert!(data["facts"]["bodies"]["voiceRanking"].is_object());
+        assert!(data["facts"]["bodies"]["voice"].is_object());
         assert!(data["facts"]["bodies"]["away"].is_object());
         assert!(data["server_stats"]["member_sources_30d"]
             .get("public_links")
@@ -4585,7 +4612,7 @@ mod tests {
             let data = page_data_of(&html);
             assert_eq!(part_names(&data), expected, "{table}");
             if table == "voice_session_log" {
-                assert!(data["facts"]["bodies"].get("dailyVoice").is_none());
+                assert!(data["facts"]["bodies"].get("voice").is_none());
                 assert!(data["facts"]["bodies"].get("away").is_some());
             }
             sqlx::query(&format!("ALTER TABLE {schema}.gone RENAME TO {table}"))

@@ -4346,6 +4346,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             openingSignal = before;
         }
     }
+    const SERVER_ROUTES = /^\/api\/(server-stats|member-events|message-activity|voice-history|co-player-network|user-retention|leave-surveys|leave-timing|audit-log|brain\/overview|insights\/)/;
+
+    function forServer(url) {
+        return SERVER_ROUTES.test(url) ? `${url}${url.includes('?') ? '&' : '?'}${guildParam()}` : url;
+    }
+
     const activePollers = [];
     const agentFailures = new Map();
     const agentRetryTimers = new Map();
@@ -4728,7 +4734,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 }, delayMs);
             },
             async tick(requested = false) {
-                if (stopped) return;
+                if (stopped && !requested) return;
                 if (!requested && activeCheck && !activeCheck()) {
                     poller.schedule();
                     return;
@@ -4836,13 +4842,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return authReady;
     }
 
-    async function fetchJSON(url, { trackAgentFailure = true, ...options } = {}) {
+    async function fetchJSON(url, { trackAgentFailure = true, anyServer = false, ...options } = {}) {
         const method = String(options.method || 'GET').toUpperCase();
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
+        const address = anyServer ? url : forServer(url);
         if (!isRead) await ensureAuth();
         const signal = options.signal || (isRead ? readSignal() : undefined);
-        const response = await fetch(url, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
+        const response = await fetch(address, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
@@ -7443,7 +7450,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         hint.textContent = 'Mitglieder werden gesucht…';
         searchResults.appendChild(hint);
         try {
-            const data = await fetchJSON(`/api/voice-history?search=${encodeURIComponent(query)}&${guildParam()}`, { trackAgentFailure: false });
+            const data = await fetchJSON(`/api/voice-history?search=${encodeURIComponent(query)}`, { trackAgentFailure: false });
             if (sequence !== voiceSearchSequence) return;
             clearAgentRejection('/api/voice-history:search');
             searchResults.replaceChildren();
@@ -7999,8 +8006,9 @@ async function loadVoiceHistoryRun() {
         if (voiceHistoryShown !== params.toString()) {
             keptStands.delete('voice-history');
             resetVoiceHistoryView();
+            showWaiting(voiceRecentSessions);
         }
-        const data = await fetchJSON(`/api/voice-history?${params}&${guildParam()}`);
+        const data = await fetchJSON(`/api/voice-history?${params}`);
         if (sequence !== voiceHistorySequence) return null;
         renderVoiceHistory(data);
         voiceHistoryShown = params.toString();
@@ -8111,7 +8119,7 @@ const ATTENTION_SOURCES = [
     {
         name: 'Zweitgehirn',
         seed: 'brain',
-        load: () => fetchJSON('/api/brain/overview'),
+        load: () => fetchJSON('/api/brain/overview', { anyServer: true }),
         items: data => [
             { count: data?.report_stale ? 1 : 0, one: 'Wochenbericht des Zweitgehirns fehlt', many: '', href: '#brain', target: 'Zum Zweitgehirn' },
         ],
@@ -8257,50 +8265,43 @@ function clearBlock(...nodes) {
     for (const node of nodes) node?.replaceChildren();
 }
 
-function clearServerStats() {
-    serverStatsRuns.drop();
-    seededServerStats = null;
-    seededMemberEvents = null;
-    for (const key of ['server-stats', 'member-events', 'message-activity']) keptStands.delete(key);
-    resetServerStats();
-    clearBlock(serverStatsSummary, serverStatsUpdated, memberSourceSummary, memberEventsContainer, overviewMovesContainer, messageActivityContainer);
-}
-
-function clearOverviewFacts() {
-    overviewFactRuns.drop();
-    for (const [key, id] of FACT_PARTS) {
-        keptStands.delete(`overview-${key}`);
-        dropFactChart(id);
-        clearBlock(document.getElementById(id));
+function showWaiting(node) {
+    const text = 'Wird geladen…';
+    if (node.tagName !== 'TBODY') {
+        node.replaceChildren(overviewNote(text));
+        return;
     }
+    node.replaceChildren();
+    const cell = node.insertRow().insertCell();
+    cell.colSpan = node.closest('table').tHead.rows[0].cells.length;
+    cell.textContent = text;
 }
 
-function clearVoiceHistory() {
+function dropServerData() {
+    for (const runs of [serverStatsRuns, overviewFactRuns, userRetentionRuns, leaveSurveyRuns]) runs.drop();
     ++voiceHistorySequence;
-    voiceHistoryShown = '';
-    keptStands.delete('voice-history');
+    ++coNetworkSequence;
+    voiceHistoryShown = coNetworkShown = '';
+    seededServerStats = seededMemberEvents = seededFacts = null;
+    for (const key of ['server-stats', 'member-events', 'message-activity', 'voice-history', 'co-network', 'user-retention', 'leave-surveys', ...FACT_PARTS.map(([part]) => `overview-${part}`)]) keptStands.delete(key);
+    resetServerStats();
+    for (const [, id] of FACT_PARTS) dropFactChart(id);
     if (currentVoiceUser || voiceHistoryUser.value) forgetVoiceMember();
     resetVoiceHistoryView();
-    clearBlock(voiceHistoryUpdated);
-}
-
-function clearCoNetwork() {
-    ++coNetworkSequence;
-    coNetworkShown = '';
-    keptStands.delete('co-network');
-    clearBlock(coNetworkList, coNetworkMeta, coNetworkGenerated);
-}
-
-function clearUserRetention() {
-    userRetentionRuns.drop();
-    keptStands.delete('user-retention');
-    clearBlock(retentionSummary, retentionRecent, retentionUpdated);
-}
-
-function clearLeaveSurveys() {
-    leaveSurveyRuns.drop();
-    keptStands.delete('leave-surveys');
-    clearBlock(leaveSurveysSummary, leaveSurveysReasons, leaveSurveysRecent, leaveSurveysUpdated);
+    clearBlock(serverStatsUpdated, voiceHistoryUpdated, coNetworkMeta, coNetworkGenerated, retentionUpdated, leaveSurveysUpdated);
+    window.clearInsights?.();
+    window.clearAuditLog?.();
+    window.clearBrain?.();
+    const blocks = [
+        '#server-stats-summary', ...FACT_PARTS.map(([, id]) => `#${id}`), '#overview-moves',
+        '#voice-recent-sessions', '#co-network-list', '#message-activity-container',
+        '#member-source-summary', '#member-events-container', '#retention-summary', '#retention-recent',
+        '#leave-surveys-summary', '#leave-surveys-reasons', '#leave-surveys-recent',
+        '#insights-kpiGrid', '#insights-invitesTable tbody', '#insights-activation-counts', '#insights-activation-values',
+        '#insights-retention-counts', '#insights-retention-values', '#insights-importStatus',
+        '#audit-entries', '#brain-effectiveness', '#brain-ledger-body', '#brain-report-text',
+    ];
+    for (const selector of blocks) showWaiting(document.querySelector(selector));
 }
 
 function resetServerStats() {
@@ -8320,7 +8321,7 @@ async function loadServerStatsRun(isCurrent) {
         'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
             const seeded = seededServerStats;
             seededServerStats = null;
-            const data = seeded || await fetchJSON(`/api/server-stats?${guildParam()}`);
+            const data = seeded || await fetchJSON('/api/server-stats');
             if (!isCurrent()) return;
             memberEventTotals = data.member_events || {};
             renderServerStats(data);
@@ -8331,14 +8332,14 @@ async function loadServerStatsRun(isCurrent) {
             'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
                 const seeded = seededMemberEvents;
                 seededMemberEvents = null;
-                const [data] = await Promise.all([seeded || fetchJSON(`/api/member-events?limit=50&${guildParam()}`), statsLoad]);
+                const [data] = await Promise.all([seeded || fetchJSON('/api/member-events?limit=50'), statsLoad]);
                 if (!isCurrent()) return;
                 renderMemberEvents(data, memberEventTotals);
                 renderOverviewMoves(data);
             }, undefined, isCurrent),
         loadPart('message-activity', [messageActivityContainer],
             'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
-                const data = await fetchJSON(`/api/message-activity?limit=20&${guildParam()}`);
+                const data = await fetchJSON('/api/message-activity?limit=20');
                 if (isCurrent()) renderMessageActivity(data);
             }, undefined, isCurrent),
     ]);
@@ -8402,7 +8403,7 @@ function renderMemberSourceAnalytics(data) {
         { key: 'personal', label: 'Persönlich', color: DASHBOARD_CHART_COLORS.orange },
         { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.crimson },
         { key: 'pretracking', label: 'Vor Tracking', color: '#6c675e' },
-        { key: 'unknown', label: 'Unbekannt', color: DASHBOARD_CHART_COLORS.neutral },
+        { key: 'unknown', label: 'Nicht zugeordnet', color: DASHBOARD_CHART_COLORS.neutral },
     ];
 
     if (memberSourceSummary) {
@@ -8722,7 +8723,7 @@ function guildParam() {
 function factRequests() {
     const today = isoDay(Date.now());
     const window30 = `from=${addDays(today, -FACT_DAYS)}&to=${addDays(today, -1)}`;
-    const insights = (name, interval, range = '') => `/api/insights/${name}?interval=${interval}&${guildParam()}${range && `&${range}`}`;
+    const insights = (name, interval, range = '') => `/api/insights/${name}?interval=${interval}${range && `&${range}`}`;
     return {
         today,
         overview: insights('overview', 'weekly'),
@@ -8730,11 +8731,10 @@ function factRequests() {
         dailyGrowth: insights('growth', 'daily', window30),
         dailyEngagement: insights('engagement', 'daily', window30),
         retention: insights('retention', 'weekly'),
-        dailyVoice: `/api/voice-history?range=${FACT_DAYS + 1}&mode=hour&${guildParam()}`,
-        voiceRanking: `/api/voice-history?range=${FACT_DAYS}&top=${FACT_RANKS}&mode=hour&${guildParam()}`,
-        chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}&${guildParam()}`,
-        leaving: `/api/leave-timing?${guildParam()}`,
-        away: `/api/user-retention?${guildParam()}`,
+        voice: `/api/voice-history?range=${FACT_DAYS + 1}&top=${FACT_RANKS}&top_range=${FACT_DAYS}&mode=hour`,
+        chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}`,
+        leaving: '/api/leave-timing',
+        away: '/api/user-retention',
     };
 }
 
@@ -8767,7 +8767,7 @@ function sumValues(values) {
 
 async function factWeek(read, urls) {
     const compared = read(urls.overview);
-    const beside = Promise.allSettled([read(urls.weeklyGrowth), read(urls.dailyVoice)]);
+    const beside = Promise.allSettled([read(urls.weeklyGrowth), read(urls.voice)]);
     let overview;
     try {
         overview = await compared;
@@ -8864,7 +8864,8 @@ async function factMembers(read, urls) {
     return () => {
         if (!values.some(value => value > 0)) return trendNote('facts-members', 'Noch keine Mitgliederzahlen erfasst.');
         const known = values.filter(value => value !== null);
-        const change = known[known.length - 1] - known[0];
+        const change = data.live.periods.filter(period => days.includes(period.period_start))
+            .reduce((sum, period) => sum + sumValues(period.joins) - sumValues(period.leaves), 0);
         drawTrend('facts-members', days, values, {
             label: 'Mitglieder', color: DASHBOARD_CHART_COLORS.paper, fromZero: false,
             summary: `Zuletzt ${factNumber(known[known.length - 1])}, ${change > 0 ? '+' : ''}${factNumber(change)} in 30 Tagen`,
@@ -8887,7 +8888,7 @@ async function factMessages(read, urls) {
 }
 
 async function factVoice(read, urls) {
-    const data = await read(urls.dailyVoice);
+    const data = await read(urls.voice);
     const days = factDays(urls.today);
     const seconds = voiceSeconds(data);
     const values = days.map(day => Math.round((seconds.get(day) || 0) / 360) / 10);
@@ -8993,7 +8994,7 @@ async function factChat(read, urls) {
 }
 
 async function factTalk(read, urls) {
-    const data = await read(urls.voiceRanking);
+    const data = await read(urls.voice);
     const rows = data.top_users.slice(0, FACT_RANKS).map(user => ({ name: memberName(user), amount: `${voiceHours(user.total_seconds)} Std.` }));
     return () => drawFactList('facts-talk', rows, 'In den letzten 30 Tagen war niemand im Voice.',
         'Letzte 30 Tage. Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.');
@@ -9531,7 +9532,7 @@ function loadUserRetention() {
 
 async function loadUserRetentionRun(isCurrent) {
     try {
-        const data = await fetchJSON(`/api/user-retention?${guildParam()}`);
+        const data = await fetchJSON('/api/user-retention');
         if (!isCurrent()) return null;
         renderUserRetention(data);
         keptStands.set('user-retention', formatClock());
@@ -9560,7 +9561,7 @@ function loadLeaveSurveys() {
 
 async function loadLeaveSurveysRun(isCurrent) {
     try {
-        const data = await fetchJSON(`/api/leave-surveys?${guildParam()}`);
+        const data = await fetchJSON('/api/leave-surveys');
         if (!isCurrent()) return null;
         renderLeaveSurveys(data);
         keptStands.set('leave-surveys', formatClock());
@@ -9627,11 +9628,11 @@ async function loadCoNetworkRun() {
     if (currentVoiceUser) params.set('user_id', currentVoiceUser);
     if (coNetworkShown !== params.toString()) {
         keptStands.delete('co-network');
-        coNetworkList.replaceChildren();
+        showWaiting(coNetworkList);
         coNetworkGenerated.textContent = '';
     }
     try {
-        const data = await fetchJSON(`/api/co-player-network?${params}&${guildParam()}`);
+        const data = await fetchJSON(`/api/co-player-network?${params}`);
         if (sequence !== coNetworkSequence) return null;
         renderCoNetwork(data);
         coNetworkShown = params.toString();
@@ -10149,7 +10150,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }
             more.disabled = true;
             try {
-                const data = await fetchJSON(`/api/audit-log?${auditParams(reset ? 0 : offset)}&${guildParam()}`);
+                const data = await fetchJSON(`/api/audit-log?${auditParams(reset ? 0 : offset)}`);
                 if (sequence !== auditSequence) return;
                 if (reset) {
                     tbody.replaceChildren();
@@ -10368,7 +10369,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             try {
                 const seeded = seededBrain;
                 seededBrain = null;
-                const data = seeded || await fetchJSON(`/api/brain/overview?${guildParam()}`);
+                const data = seeded || await fetchJSON('/api/brain/overview');
                 if (sequence !== overviewSequence) return;
                 renderReport(data.report, data.report_stale);
                 renderEffectiveness(data.effectiveness_week);
@@ -10420,12 +10421,11 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             statusEl.textContent = '';
             document.getElementById('brain-verdict').textContent = '';
             document.getElementById('brain-evaluation-note').textContent = '';
-            for (const id of ['brain-effectiveness', 'brain-ledger-body', 'brain-reasons']) document.getElementById(id).replaceChildren();
+            document.getElementById('brain-reasons').replaceChildren();
             document.getElementById('brain-ledger-empty').classList.add('audit-hidden');
             const period = document.getElementById('brain-report-period');
             period.textContent = '';
             period.classList.remove('status-warn');
-            document.getElementById('brain-report-text').textContent = '';
         };
         window.loadBrain = loadOverview;
     })();
@@ -10448,7 +10448,7 @@ function renderChart(id, config) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { credentials: "same-origin", signal: readSignal() }).catch(rethrowFetchError);
+  const res = await fetch(forServer(url), { credentials: "same-origin", signal: readSignal() }).catch(rethrowFetchError);
   const rejection = await readAgentRejection(res);
   if (rejection) throw rejection;
   if (res.status === 401) {
@@ -10479,7 +10479,8 @@ function qs() {
   const interval = document.getElementById("insights-interval").value;
   const from = document.getElementById("insights-from").value;
   const to = document.getElementById("insights-to").value;
-  const p = new URLSearchParams({ interval, guild_id: insightsGuildId() });
+  insightsGuildId();
+  const p = new URLSearchParams({ interval });
   if (from) p.set("from", from);
   if (to) p.set("to", to);
   return p.toString();
@@ -10945,9 +10946,10 @@ function importFailure(status, text) {
 
 async function uploadCsvs(files) {
   const log = document.getElementById("insights-importLog");
-  let guildId;
+  let target;
   try {
-    guildId = insightsGuildId();
+    insightsGuildId();
+    target = forServer('/api/insights/import');
   } catch (error) {
     log.innerHTML = `<div class="err">${esc(error.message)}</div>`;
     return;
@@ -10962,7 +10964,7 @@ async function uploadCsvs(files) {
   for (const f of csvs) form.append("files", f, f.name);
   try {
     const token = await ensureCsrf();
-    const res = await fetch(`/api/insights/import?guild_id=${encodeURIComponent(guildId)}`, {
+    const res = await fetch(target, {
       method: "POST",
       credentials: "same-origin",
       headers: token ? { "X-CSRF-Token": token } : {},
@@ -11096,12 +11098,6 @@ function resetInsights() {
 function clearInsights() {
   ++insightsSequence;
   resetInsights();
-  for (const selector of ['#insights-kpiGrid', '#insights-invitesTable tbody', '#insights-activation-values', '#insights-retention-values']) {
-    document.querySelector(selector).replaceChildren();
-  }
-  for (const id of ['insights-activation-counts', 'insights-retention-counts', 'insights-importStatus']) {
-    document.getElementById(id).textContent = '';
-  }
   document.getElementById('insights-importedEmpty').hidden = true;
   document.getElementById('insights-stale').hidden = true;
   document.querySelector('.insights-panel').classList.remove("loading");
@@ -11218,30 +11214,21 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let shown = null;
         let switchToken = 0;
         let firstParts = {};
-        let serverChanges = 0;
-        const serverBlocks = [
-            { tabs: ['overview', 'activity', 'insights'], clear: clearServerStats, load: () => serverStatsPoller.runNow() },
-            { tabs: ['overview'], clear: clearOverviewFacts, load: () => overviewFactsPoller.runNow() },
-            { tabs: ['activity'], clear: clearVoiceHistory, load: loadVoiceHistory },
-            { tabs: ['activity'], clear: clearCoNetwork, load: loadCoNetwork },
-            { tabs: ['insights'], clear: () => window.clearInsights?.(), load: () => window.loadInsights?.() },
-            { tabs: ['insights'], clear: clearUserRetention, load: () => userRetentionPoller.runNow() },
-            { tabs: ['insights'], clear: clearLeaveSurveys, load: () => leaveSurveysPoller.runNow() },
-            { tabs: ['audit'], clear: () => window.clearAuditLog?.(), load: () => window.loadAuditLog?.() },
-            { tabs: ['brain'], clear: () => window.clearBrain?.(), load: () => window.loadBrain?.() },
-        ];
-        const serverTabs = new Set(serverBlocks.flatMap(block => block.tabs));
+        let generation = 0;
+        let pending = null;
+        const serverTabs = new Set(['overview', 'activity', 'insights', 'audit', 'brain']);
         const serverField = document.getElementById('insights-guildId');
         serverField.addEventListener('change', () => {
             committedGuild = serverField.value.trim();
-            serverChanges++;
-            for (const name of ['serverStats', 'overview', 'userRetention', 'leaveSurveys', 'brain']) delete firstParts[name];
+            generation++;
+            firstParts = {};
             for (const tab of serverTabs) {
                 firstViews.delete(tab);
                 completeViews.delete(tab);
             }
-            for (const block of serverBlocks) block.clear();
-            for (const block of serverBlocks) if (block.tabs.includes(shown)) block.load();
+            dropServerData();
+            if (serverTabs.has(shown)) firstView(shown);
+            if (pending) openWhenLoaded(pending);
         });
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
@@ -11286,7 +11273,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         function startLoads(target, signal) {
             const part = (name, again) => firstParts[name]?.() || again();
-            const serverStats = () => signal ? part('serverStats', () => serverStatsPoller.runNow()) : serverStatsFirst;
+            const serverStats = () => part('serverStats', () => serverStatsPoller.runNow());
             const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
             if (target === 'overview') return [...part('overview', () => [attentionPoller.runNow(), serverStats()]), overviewFactsPoller.runNow()];
             if (target === 'clips') return [clipsPoller.runNow()];
@@ -11344,12 +11331,12 @@ insightsRefreshButton.addEventListener("click", loadAll);
         async function loadFirstView(target) {
             const signal = AbortSignal.timeout(PART_LIMIT_MS);
             const panel = panelFor(target);
-            const server = serverChanges;
+            const made = generation;
             if (panel.querySelector('canvas')) loadChartLibrary().catch(() => {});
             const loads = withSignal(signal, () => startLoads(target, signal));
             const results = await Promise.allSettled(loads);
             await drawCharts(panel);
-            if (serverTabs.has(target) && server !== serverChanges) return;
+            if (serverTabs.has(target) && made !== generation) return;
             const late = signal.aborted || loads.some(run => lateRuns.has(run)) || results.some(result => result.status === 'rejected');
             if (late) firstViews.delete(target);
             else completeViews.add(target);
@@ -11357,6 +11344,22 @@ insightsRefreshButton.addEventListener("click", loadAll);
         function firstView(target) {
             if (!firstViews.has(target)) firstViews.set(target, loadFirstView(target));
             return firstViews.get(target);
+        }
+        function whenLoaded(target, then) {
+            const made = generation;
+            firstView(target).then(() => {
+                if (made === generation) then();
+            });
+        }
+        function openWhenLoaded(target) {
+            const token = ++switchToken;
+            pending = target;
+            announce(target);
+            whenLoaded(target, () => {
+                if (token !== switchToken) return;
+                announce(null);
+                show(target, false);
+            });
         }
         function announce(target) {
             for (const item of buttons) item.removeAttribute('aria-busy');
@@ -11375,6 +11378,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             if (mobileCurrent) mobileCurrent.textContent = button.textContent;
             document.title = button.textContent + ' · Discord-Verwaltung';
             shown = target;
+            if (pending === target) pending = null;
             openedViews.add(target);
             if (draw) drawCharts(panel);
             if (target === 'brain') window.drawVisualBrain?.();
@@ -11386,7 +11390,8 @@ insightsRefreshButton.addEventListener("click", loadAll);
             setMobileMenuOpen(false);
             if (menuHadFocus) mobileToggle?.focus();
             if (updateHash && location.hash !== '#' + target) history.pushState(null,'','#'+target);
-            const token = ++switchToken;
+            ++switchToken;
+            pending = null;
             if (target === shown) {
                 announce(null);
                 if (updateHash && openedViews.has(target)) refresh(target);
@@ -11400,18 +11405,13 @@ insightsRefreshButton.addEventListener("click", loadAll);
                 if (fresh) refresh(target);
                 return;
             }
-            announce(target);
-            firstView(target).then(() => {
-                if (token !== switchToken) return;
-                announce(null);
-                show(target, false);
-            });
+            openWhenLoaded(target);
         }
         function boot(target, delivered) {
             for (const name of delivered.complete) completeViews.add(name);
             firstParts = delivered.parts;
             for (const name of delivered.preload) firstView(name);
-            if (delivered.overview) firstView('overview').then(() => { if (!shown) show('overview'); });
+            if (delivered.overview) whenLoaded('overview', () => { if (!shown) show('overview'); });
             document.title = buttonFor('overview').textContent + ' · Discord-Verwaltung';
             activate(target, false, false);
         }
@@ -11524,7 +11524,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
     const delivered = renderPageData();
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     bootParts.serverStats = bootPart(() => serverStatsPoller.runNow());
-    const serverStatsFirst = bootParts.serverStats();
+    bootParts.serverStats();
     if (seededBrain) bootParts.brain = bootPart(() => window.loadBrain());
     if (delivered.figures) bootParts.overview = () => [];
     delivered.parts = bootParts;
