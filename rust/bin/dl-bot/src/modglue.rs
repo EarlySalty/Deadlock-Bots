@@ -6402,8 +6402,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         self.recipients.posts_allowed()?;
         let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
         self.adapter
-            .http
-            .create_thread(ChannelId::new(channel_id), &body, None)
+            .rest(|http| http.create_thread(ChannelId::new(channel_id), &body, None))
             .await
             .map(|thread| thread.id.get())
             .map_err(|err| err.to_string())
