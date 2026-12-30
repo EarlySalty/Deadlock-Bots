@@ -120,7 +120,7 @@ impl dl_activity::lfg_freetext::FreetextLfgPort for LfgFreetextGlue {
         text: &'static str,
     ) -> Result<(), String> {
         self.adapter
-            .send_raw_public(channel_id, &lfg_freetext_question_body(message_id, text))
+            .send_raw_bounded(channel_id, &lfg_freetext_question_body(message_id, text))
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -2795,7 +2795,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("components".into(), components);
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2817,7 +2817,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("content".into(), json!(text));
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(_) => Ok(()),
@@ -2845,7 +2845,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("embeds".into(), json!([embed]));
         let log_result = match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2871,7 +2871,7 @@ impl dl_moderation::ModPort for ModGlue {
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         if let Err(err) = self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
             .await
         {
             let classified = classify_discord_error(err.as_ref());
@@ -4325,7 +4325,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(_) => SurveyDmDelivery::Sent,
@@ -4337,7 +4337,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         self.adapter
-            .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
             .await
             .map(|_| ())
     }
@@ -4418,7 +4418,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         components: Option<serde_json::Value>,
     ) -> Result<u64, String> {
         let body = faq_message_body(content, components);
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn channel_category(&self, guild_id: u64, channel_id: u64) -> Option<u64> {
@@ -4518,7 +4518,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4793,7 +4793,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(message_id) => ConciergeDmDelivery::Sent {
@@ -4948,7 +4948,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn set_channel_read_only(
@@ -5265,7 +5265,7 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -5814,7 +5814,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5823,7 +5823,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5851,7 +5851,7 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -5887,7 +5887,7 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_moderator_application(
@@ -6093,7 +6093,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
         self.recipients.posts_allowed()?;
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -6739,7 +6739,7 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         body.insert("content".into(), json!(text));
         if let Err(err) = self
             .adapter
-            .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::retention::LOG_CHANNEL_ID, &body)
             .await
         {
             tracing::warn!(

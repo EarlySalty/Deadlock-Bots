@@ -642,7 +642,9 @@ impl DiscordAdapter {
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw_bounded(channel_id, body).await
+        self.send_raw(channel_id, body)
+            .await
+            .map_err(|err| err.to_string())
     }
 
     pub async fn send_raw_dm_public(
@@ -669,7 +671,7 @@ impl DiscordAdapter {
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, Box<serenity::Error>> {
-        self.send_raw_bounded_typed(channel_id, body).await
+        self.send_raw(channel_id, body).await
     }
 
     /// Sendet eine lokale Datei als Attachment und liefert die Discord-Message-ID.
@@ -1712,7 +1714,6 @@ impl ChangelogDiscord for DiscordAdapter {
     }
 }
 
-/// Serialisierung im Format von ChangelogPublisher._serialize_message.
 fn describe_send_error(err: serenity::Error) -> String {
     let err = DmError::send_message(err);
     match err.failure_kind() {
@@ -1721,6 +1722,7 @@ fn describe_send_error(err: serenity::Error) -> String {
     }
 }
 
+/// Serialisierung im Format von ChangelogPublisher._serialize_message.
 fn serialize_message_py(message: &serenity::all::Message) -> Value {
     let author_name = match message.author.discriminator {
         Some(d) => format!("{}#{:04}", message.author.name, d),
