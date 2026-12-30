@@ -84,6 +84,7 @@ Only the privacy export and erasure reads the new tables today (`grep -rlE "guil
 
 - Install flow package: the privacy export of `core.guild_installs` returns the whole row, including the ids of other people (`owner_id`, `installed_by`, `deletion_requested_by`).
 - `community.team_application_discord_erasure_queue` counts as a per-server table without a server column until the applications package adds one; its statements sit in the baseline.
+- Registry rows with scope `person` whose table shows no person column in the live catalog, left as they are: `core.dm_suppression_policy`, `steam.steam_lobbies`, `tierlist.tierlist_build_votes`; with only a key or JSON column that may hold a person: `bot.oauth_states`, `bot.streamer_link_state`, `steam.plus_billing_events`, `steam.steam_flow_throttle`.
 - Whether a server purge also clears `public.llm_usage.question_id` is not decided; the registry reason names the server reference and the request id.
 - `dl-verbinder` queries on activity tables stay in the baseline: outside the files of this package.
 - `bin/dl-bot/src/twitch_invite_sync.rs` reads join events across all servers: home filter belongs to its own package.
