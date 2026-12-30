@@ -73,7 +73,7 @@ Ablauf des Tokens.
 ## 20261230: Tabellen für mehrere Server
 
 Die Migrationen `20261230130000` bis `20261230130900` und `20261230173000` bis
-`20261230173500` sind additiv. Das alte
+`20261230173600` sind additiv. Das alte
 Binary läuft auf dem neuen Schema weiter, deshalb bleiben neue Tabellen und
 Spalten bei einem Rückweg stehen. Ebenfalls stehen bleiben der Schutz der Zeile des
 eigenen Servers (Trigger mit Funktion), die Sicht `core.foreign_ai_usage`, ihr Index

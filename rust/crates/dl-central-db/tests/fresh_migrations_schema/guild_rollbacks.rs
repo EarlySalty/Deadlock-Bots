@@ -7,7 +7,8 @@ const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 13] = [
+const ROLLBACKS: [&str; 14] = [
+    include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
     include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
     include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
     include_str!("../../rollbacks/20261230173300_guild_registry_owners_rollback.sql"),

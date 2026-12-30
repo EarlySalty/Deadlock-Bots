@@ -82,3 +82,33 @@ No service has to restart because of these columns.
 
 - No program uses the new tables or columns yet; writers and readers come in a later package.
 - Nothing ran against the live database.
+
+## Block 2: opt-out
+
+- `20261230173400`: trigger `dm_optout_sync` on `activity.guild_retention_tracking`, `bot.guild_concierge_profiles` and `steam.guild_nudge_state`, one partial index each, `core.dm_optout_active_source` extended by the three tables.
+- `core.dm_optout_row_user` is unchanged: its fallback branch already reads `user_id`. The test shows that an opt-out in each of the three tables reaches `core.dm_optout`.
+
+| Value | Cases | Reader |
+|---|---|---|
+| `opted_out`, `opt_out` | false = no entry; true = entry; row deleted = entry stays | direct message block |
+| `core.dm_optout.source` | three new table names, 33 characters at most (limit 64) | SQL functions compare only with `dm_optout_button`; Rust reads `user_id`; no reader found in Website or Turniere |
+
+For the package that moves the writers: the old tables keep `opted_out = true` afterwards, so lifting a block has to clear both sides.
+
+## Block 3: second unique indexes
+
+- `20261230173500`: per-server unique index on `voice.lfg_posts` and on `bot.concierge_pate_requests`.
+- **Left out:** the one on `bot.concierge_patenschaften`. With both indexes, two sessions running today's `ON CONFLICT (user_id) WHERE released_at IS NULL DO NOTHING` at once raise a unique violation on the new index. It has to come together with the new conflict target.
+- The test `alte_schreibwege_treffen_den_zweiten_index_nicht` forces that window with a slow index and two sessions. The two kept indexes leave today's statements as they are: a plain insert still fails on the old index name.
+
+## Block 4: member sessions
+
+- `20261230173600`: `portal.member_sessions` with the token hash, the person and three times. A person table, deleted on erasure and part of the export like `portal.sessions`.
+- There is no column for a request forgery token. The package that writes sessions derives it from the cookie token or adds a column.
+
+| Value | Cases |
+|---|---|
+| `session_hash` | 32 bytes, anything else refused |
+| `user_id` | not null, zero and negative refused |
+| `expires_at` | not null |
+
