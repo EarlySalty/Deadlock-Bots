@@ -6284,22 +6284,19 @@ impl Concierge {
     }
 
     async fn send_patenschaft_text(&self, channel_id: u64, text: &str) -> Result<(), String> {
-        match tokio::time::timeout(
-            CONCIERGE_DISCORD_IO_TIMEOUT,
-            self.port
-                .send_channel_once(channel_id, v2_body(text, Vec::new())),
-        )
-        .await
+        match self
+            .port
+            .send_channel_once(channel_id, v2_body(text, Vec::new()))
+            .await?
         {
-            Ok(Ok(ChannelDelivery::Sent)) => Ok(()),
-            Ok(Ok(ChannelDelivery::Unclear)) | Err(_) => {
+            ChannelDelivery::Sent => Ok(()),
+            ChannelDelivery::Unclear => {
                 tracing::warn!(
                     channel_id,
                     "Concierge: Patenschaft-Nachricht unklar zugestellt, wird nicht wiederholt"
                 );
                 Ok(())
             }
-            Ok(Err(err)) => Err(err),
         }
     }
 
@@ -15697,6 +15694,45 @@ mod tests {
                 PATE_INACTIVITY_NOTICE_TEXT.to_string(),
                 PATE_END_INACTIVE_TEXT.to_string()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn langsam_gescheiterter_patenschaft_hinweis_wird_nachgeholt() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockConciergePort::default());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *port.port_release.lock().unwrap() = Some(release.clone());
+        port.channel_send_failures_remaining
+            .store(1, Ordering::SeqCst);
+        let concierge = Concierge::new(pool.clone(), port.clone(), test_config(true, &[]));
+        let now = Utc::now();
+        seed_patenschaft(
+            &pool,
+            780142,
+            780177,
+            9101,
+            now - Duration::days(15),
+            Some(now - Duration::days(14)),
+        )
+        .await;
+
+        let opener = tokio::spawn(async move {
+            tokio::time::sleep(CONCIERGE_DISCORD_IO_TIMEOUT + StdDuration::from_millis(500)).await;
+            release.notify_one();
+        });
+        concierge.run_patenschaft_lifecycle(now).await;
+        opener.await.expect("opener");
+        assert!(sent_texts(&port).is_empty());
+        concierge
+            .run_patenschaft_lifecycle(now + Duration::minutes(5))
+            .await;
+        assert_eq!(
+            sent_texts(&port),
+            vec![PATE_INACTIVITY_NOTICE_TEXT.to_string()]
         );
     }
 
