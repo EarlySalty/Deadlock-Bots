@@ -59,6 +59,8 @@ const MATCH_STATUS_MESSAGE_STATE_PENDING: &str = "pending";
 const MATCH_STATUS_MESSAGE_STATE_POSTING: &str = "posting";
 const MATCH_STATUS_MESSAGE_STATE_POSTED: &str = "posted";
 const MATCH_STATUS_MESSAGE_STATE_POST_FAILED: &str = "post_failed";
+const INTERRUPTED_POSTING_ERROR: &str =
+    "Versand unterbrochen, Ergebnis unbekannt. Bitte im Teamkanal prüfen.";
 const MATCH_REQUEST_RESPONSE_PREFIX: &str = "scrimreq:v1:";
 const LOG_CHANNEL_ID: u64 = dl_moderation::LOG_CHANNEL_ID;
 const MAIN_GUILD_ID: u64 = 1289721245281292288;
@@ -627,6 +629,7 @@ async fn process_one_pending(
         None => return Ok(()),
     };
     recover_stale_scrim_lobbies(pool, timeouts).await?;
+    fail_stale_follow_up_posting(pool, timeouts.card_post_stale_seconds).await?;
     let work = claim_tick_work(pool).await?;
     tick_guard.commit().await?;
 
@@ -649,6 +652,76 @@ struct TickContext<'a> {
     voice_config: ScrimVoiceConfig,
     timeouts: &'a ScrimLobbyTimeouts,
     lagebild: LagebildMode<'a>,
+}
+
+async fn fail_stale_follow_up_posting(pool: &PgPool, stale_seconds: u64) -> anyhow::Result<()> {
+    let stale_seconds = i64::try_from(stale_seconds)?;
+    let batches = sqlx::query(
+        r#"
+        WITH stale AS (
+            UPDATE scrim.match_request_batches
+               SET status = $1,
+                   updated_at = now()
+             WHERE status = $2
+               AND updated_at <= now() - make_interval(secs => $3::bigint)
+            RETURNING id
+        )
+        UPDATE scrim.match_requests mr
+           SET status = $1,
+               updated_at = now()
+          FROM stale
+         WHERE mr.batch_id = stale.id
+        "#,
+    )
+    .bind(MATCH_REQUEST_STATUS_POST_FAILED)
+    .bind(MATCH_REQUEST_STATUS_POSTING)
+    .bind(stale_seconds)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let reminders = sqlx::query(
+        r#"
+        UPDATE scrim.match_request_reminders
+           SET status = $1,
+               last_error = $4,
+               updated_at = now()
+         WHERE status = $2
+           AND updated_at <= now() - make_interval(secs => $3::bigint)
+        "#,
+    )
+    .bind(MATCH_REQUEST_REMINDER_STATUS_FAILED)
+    .bind(MATCH_REQUEST_REMINDER_STATUS_POSTING)
+    .bind(stale_seconds)
+    .bind(INTERRUPTED_POSTING_ERROR)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let status_messages = sqlx::query(
+        r#"
+        UPDATE scrim.match_requests
+           SET status_message_state = $1,
+               status_message_last_error = $4,
+               updated_at = now()
+         WHERE status_message_state = $2
+           AND updated_at <= now() - make_interval(secs => $3::bigint)
+        "#,
+    )
+    .bind(MATCH_STATUS_MESSAGE_STATE_POST_FAILED)
+    .bind(MATCH_STATUS_MESSAGE_STATE_POSTING)
+    .bind(stale_seconds)
+    .bind(INTERRUPTED_POSTING_ERROR)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if batches + reminders + status_messages > 0 {
+        tracing::warn!(
+            batches,
+            reminders,
+            status_messages,
+            "Hängende Scrim-Versände als fehlgeschlagen markiert"
+        );
+    }
+    Ok(())
 }
 
 async fn claim_tick_work(pool: &PgPool) -> anyhow::Result<TickWork> {
@@ -8005,6 +8078,84 @@ mod tests {
         .fetch_one(pool)
         .await?;
         assert_eq!(state, "uncertain");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn haengende_versaende_werden_nach_ablauf_als_fehlgeschlagen_markiert() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_team_member(pool, 1, 501, 555).await?;
+        insert_team_member(pool, 1, 502, 666).await?;
+        insert_team_member(pool, 2, 601, 777).await?;
+        insert_match_request_batch(pool, 30).await?;
+
+        claim_next_pending_match_request_batch(pool)
+            .await?
+            .expect("claim");
+        fail_stale_follow_up_posting(pool, 600).await?;
+        assert_eq!(match_request_batch_status(pool, 30).await?, "posting");
+        age_row(pool, "scrim.match_request_batches", 30).await?;
+        fail_stale_follow_up_posting(pool, 600).await?;
+        assert_eq!(match_request_batch_status(pool, 30).await?, "post_failed");
+
+        save_match_request_posts(
+            pool,
+            30,
+            &[
+                MatchRequestPost {
+                    request_id: 31,
+                    team_id: 1,
+                    channel_id: 100,
+                    message_id: 9001,
+                },
+                MatchRequestPost {
+                    request_id: 31,
+                    team_id: 2,
+                    channel_id: 200,
+                    message_id: 9002,
+                },
+            ],
+            MATCH_REQUEST_STATUS_OPEN,
+        )
+        .await?;
+        insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
+        insert_match_request_reminder(pool, 80, 31, 1, "frist_bald", &[502], &[666]).await?;
+        claim_next_pending_match_request_reminder(pool)
+            .await?
+            .expect("claim");
+        age_row(pool, "scrim.match_request_reminders", 80).await?;
+        fail_stale_follow_up_posting(pool, 600).await?;
+        let reminder_state: String =
+            sqlx::query_scalar("SELECT status FROM scrim.match_request_reminders WHERE id = 80")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(reminder_state, "failed");
+
+        insert_match_request_response(pool, 31, 2, 601, 777, 0, (Some(9002), Some(200))).await?;
+        release_match_request_for_test(pool, 31).await?;
+        approve_status_publication_for_test(pool, 31).await?;
+        claim_next_pending_match_status(pool).await?.expect("claim");
+        fail_stale_follow_up_posting(pool, 600).await?;
+        assert_eq!(
+            match_request_status_message_state(pool, 31).await?,
+            "posting"
+        );
+        age_row(pool, "scrim.match_requests", 31).await?;
+        fail_stale_follow_up_posting(pool, 600).await?;
+        assert_eq!(
+            match_request_status_message_state(pool, 31).await?,
+            "post_failed"
+        );
+        Ok(())
+    }
+
+    async fn age_row(pool: &PgPool, table: &str, id: i32) -> TestResult {
+        let sql =
+            format!("UPDATE {table} SET updated_at = now() - interval '1 hour' WHERE id = $1");
+        sqlx::query(&sql).bind(id).execute(pool).await?;
         Ok(())
     }
 
