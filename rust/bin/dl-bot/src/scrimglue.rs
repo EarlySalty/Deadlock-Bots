@@ -2940,6 +2940,13 @@ async fn handle_result(
                 generate_lagebilder_after_result(pool, adapter, lagebild, claim.match_id).await;
             }
         }
+        Err(ScrimMatchErr::ResultNotFinal { status, .. }) => {
+            tracing::info!(
+                match_id = claim.match_id,
+                %status,
+                "Scrim-Ergebnis noch nicht final, neuer Versuch folgt"
+            );
+        }
         Err(err) => {
             tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Ergebnis fehlgeschlagen");
             if let Some(result_ref) = claimed_ref.as_ref() {
