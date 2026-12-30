@@ -427,6 +427,29 @@ impl Handler {
         };
         self.core_user_sync.record(kind, profile);
     }
+
+    fn allows(&self, guild_id: u64) -> bool {
+        self.dispatcher.scope().allows(guild_id)
+    }
+
+    fn allows_context(&self, guild_id: Option<GuildId>) -> bool {
+        self.dispatcher
+            .scope()
+            .allows_optional(guild_id.map(GuildId::get))
+    }
+
+    fn scoped(&self, guild_ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        self.dispatcher.scope().filter(guild_ids)
+    }
+}
+
+fn interaction_guild_id(interaction: &Interaction) -> Option<GuildId> {
+    match interaction {
+        Interaction::Command(command) | Interaction::Autocomplete(command) => command.guild_id,
+        Interaction::Component(component) => component.guild_id,
+        Interaction::Modal(modal) => modal.guild_id,
+        _ => None,
+    }
 }
 
 fn request_member_chunks(ctx: &Context, adapter: &DiscordAdapter, guild_id: u64) {
@@ -447,7 +470,7 @@ impl EventHandler for Handler {
         self.adapter.invite_snapshot_health().invalidate_all().await;
         self.adapter.voice_cache_health.ready(
             ctx.shard_id.0,
-            ready.guilds.iter().map(|guild| guild.id.get()),
+            self.scoped(ready.guilds.iter().map(|guild| guild.id.get())),
         );
         self.adapter.member_chunks.invalidate_all();
         let fresh_guilds: Vec<u64> = ready
@@ -460,6 +483,7 @@ impl EventHandler for Handler {
             })
             .map(|guild| guild.id.get())
             .collect();
+        let fresh_guilds = self.scoped(fresh_guilds);
         for &guild_id in &fresh_guilds {
             self.adapter
                 .voice_cache_health
@@ -523,6 +547,13 @@ impl EventHandler for Handler {
     }
 
     async fn guild_create(&self, ctx: Context, guild: serenity::all::Guild, _is_new: Option<bool>) {
+        if !self.allows(guild.id.get()) {
+            tracing::warn!(
+                guild_id = guild.id.get(),
+                "Fremder Server verbunden: seine Ereignisse werden ignoriert"
+            );
+            return;
+        }
         if !guild.unavailable {
             self.adapter
                 .voice_cache_health
@@ -557,6 +588,9 @@ impl EventHandler for Handler {
         guild: serenity::all::UnavailableGuild,
         _full: Option<serenity::all::Guild>,
     ) {
+        if !self.allows(guild.id.get()) {
+            return;
+        }
         self.adapter.member_chunks.forget(guild.id.get());
         self.adapter.invite_snapshot_health().invalidate_all().await;
         self.adapter
@@ -565,6 +599,10 @@ impl EventHandler for Handler {
     }
 
     async fn cache_ready(&self, ctx: Context, guilds: Vec<GuildId>) {
+        let guilds: Vec<GuildId> = guilds
+            .into_iter()
+            .filter(|guild_id| self.allows(guild_id.get()))
+            .collect();
         for guild_id in &guilds {
             self.adapter
                 .voice_cache_health
@@ -598,6 +636,9 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, _ctx: Context, interaction: serenity::all::Interaction) {
+        if !self.allows_context(interaction_guild_id(&interaction)) {
+            return;
+        }
         self.record_core_user(
             CoreUserEventKind::InteractionCreate,
             profile_from_interaction(&interaction),
@@ -609,6 +650,9 @@ impl EventHandler for Handler {
     }
 
     async fn reaction_add(&self, ctx: Context, add: Reaction) {
+        if !self.allows_context(add.guild_id) {
+            return;
+        }
         let Some(port) = &self.reaction_roles else {
             return;
         };
@@ -635,6 +679,9 @@ impl EventHandler for Handler {
     }
 
     async fn reaction_remove(&self, ctx: Context, removed: Reaction) {
+        if !self.allows_context(removed.guild_id) {
+            return;
+        }
         let Some(port) = &self.reaction_roles else {
             return;
         };
@@ -655,7 +702,7 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, message: Message) {
-        if !is_user_message(&message) {
+        if !is_user_message(&message) || !self.allows_context(message.guild_id) {
             return;
         }
         self.record_core_user(
@@ -674,6 +721,9 @@ impl EventHandler for Handler {
         _new: Option<Message>,
         event: MessageUpdateEvent,
     ) {
+        if !self.allows_context(event.guild_id) {
+            return;
+        }
         if let Some(revision) = message_revision_event(&event) {
             self.dispatcher.publish_message_revision(revision);
         }
@@ -712,6 +762,9 @@ impl EventHandler for Handler {
     }
 
     async fn guild_member_addition(&self, ctx: Context, member: Member) {
+        if !self.allows(member.guild_id.get()) {
+            return;
+        }
         self.record_core_user(
             CoreUserEventKind::GuildMemberAdd,
             profile_from_user(&member.user),
@@ -764,6 +817,9 @@ impl EventHandler for Handler {
         new: Option<Member>,
         event: GuildMemberUpdateEvent,
     ) {
+        if !self.allows(event.guild_id.get()) {
+            return;
+        }
         self.record_core_user(
             CoreUserEventKind::GuildMemberUpdate,
             profile_from_user(&event.user),
@@ -838,12 +894,18 @@ impl EventHandler for Handler {
     }
 
     async fn invite_create(&self, _ctx: Context, data: InviteCreateEvent) {
+        if !self.allows_context(data.guild_id) {
+            return;
+        }
         if let Err(error) = self.invite_tracker.on_invite_create(&data).await {
             tracing::debug!(%error, "Invite-Änderung nicht gespeichert");
         }
     }
 
     async fn invite_delete(&self, _ctx: Context, data: InviteDeleteEvent) {
+        if !self.allows_context(data.guild_id) {
+            return;
+        }
         if let Some(guild_id) = data.guild_id {
             if let Err(error) = self
                 .invite_tracker
@@ -860,6 +922,9 @@ impl EventHandler for Handler {
         let Some(guild_id) = new.guild_id.map(|g| g.get()) else {
             return;
         };
+        if !self.allows(guild_id) {
+            return;
+        }
         let user_id = new.user_id.get();
         let old_channel = old.as_ref().and_then(|v| v.channel_id).map(|c| c.get());
         let new_channel = new.channel_id.map(|c| c.get());
@@ -1044,7 +1109,7 @@ pub async fn build_loopback_gateway(
     .application_id(serenity::all::ApplicationId::new(7))
     .event_handler(Handler {
         adapter: adapter.clone(),
-        dispatcher: Arc::new(Dispatcher::new()),
+        dispatcher: Arc::new(Dispatcher::new(adapter.guild_scope().clone())),
         router,
         invite_tracker,
         core_user_sync: Arc::new(CoreUserSync::new(pool)),

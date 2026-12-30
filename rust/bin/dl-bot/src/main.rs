@@ -587,11 +587,7 @@ impl dl_broker::ChannelInfoPort for BrokerChannelInfoGlue {
         let cache = self.adapter.cache();
         let preferred_guild_id = match guild_id {
             Some(id) => serenity::all::GuildId::new(id),
-            None => cache
-                .guilds()
-                .first()
-                .copied()
-                .ok_or(dl_broker::PortError::GuildNotFound)?,
+            None => self.adapter.home_guild(),
         };
         {
             let Some(guild) = cache.guild(preferred_guild_id) else {
@@ -604,7 +600,7 @@ impl dl_broker::ChannelInfoPort for BrokerChannelInfoGlue {
                 return Ok(cached_channel_info(channel));
             }
         }
-        for candidate_guild_id in cache.guilds() {
+        for candidate_guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = cache.guild(candidate_guild_id) else {
                 continue;
             };
@@ -760,7 +756,14 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let Some(discord_token) = env("DISCORD_TOKEN") else {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
     };
-    let adapter = dl_discord::DiscordAdapter::new(&discord_token);
+    let our_guild_id = env("OUR_GUILD_ID")
+        .or_else(|| env("MAIN_GUILD_ID"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(onboardglue::MAIN_GUILD_ID);
+    let adapter = dl_discord::DiscordAdapter::scoped(
+        &discord_token,
+        dl_discord::GuildScope::new(our_guild_id, []),
+    );
     match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
         Some(value) => {
             if let Err(error) =
@@ -840,7 +843,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     )
     .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
-    let dispatcher = Arc::new(dl_discord::Dispatcher::new());
+    let dispatcher = Arc::new(dl_discord::Dispatcher::new(adapter.guild_scope().clone()));
     let reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort> =
         Arc::new(modglue::ReactionRoleGlue {
             adapter: adapter.clone(),
@@ -908,10 +911,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         scrim_runtime_gate.clone(),
         scrim_relay_handler,
     );
-    let our_guild_id = env("OUR_GUILD_ID")
-        .or_else(|| env("MAIN_GUILD_ID"))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(onboardglue::MAIN_GUILD_ID);
     let twitch_registry = dl_bridges::twitch::TrackingRegistry::new();
     let twitch_client = dl_bridges::twitch::TwitchApiClient::from_env(operating_value);
     dl_bridges::scam_revoke::register(
