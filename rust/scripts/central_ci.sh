@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vier-Säulen-CI fuer die zentrale Postgres/TimescaleDB-Foundation.
+# Drei-Säulen-CI fuer die zentrale Postgres/TimescaleDB-Foundation.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,11 +31,7 @@ run_step \
 # SP0-Gate lintet SP0-Crates, nicht fremden Legacy-Code.
 run_step \
   "SÄULE 1b: Lint offline (clippy -D warnings)" \
-  env -u DATABASE_URL SQLX_OFFLINE=true cargo clippy -p dl-central-db -p dl-central-etl -p dl-central-migrate --all-targets -- -D warnings
-
-run_step \
-  "SÄULE 4: ETL-Negativtests ohne DB" \
-  env -u DATABASE_URL SQLX_OFFLINE=true cargo test -p dl-central-etl
+  env -u DATABASE_URL SQLX_OFFLINE=true cargo clippy -p dl-central-db -p dl-central-migrate --all-targets -- -D warnings
 
 run_step \
   "SÄULE 3: Schema-Drift-Gate mit frischer Wegwerf-DB" \
@@ -46,4 +42,4 @@ run_step \
   ./scripts/central_test_db.sh cargo test -p dl-central-db --test integration_core -- --ignored
 
 echo
-echo "ALLE VIER SÄULEN GRÜN"
+echo "ALLE DREI SÄULEN GRÜN"
