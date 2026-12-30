@@ -14,6 +14,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::db::{utc_from_unix, CommunityDbError, CommunityDbResult};
 
+mod foreign_fields;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnType {
     I64,
@@ -4787,17 +4789,6 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         );
     }
 
-    if let Some(Value::Array(rows)) =
-        tbl.get_mut("scrim_match_request_reminders.approved_by_user_id")
-    {
-        for row in rows.iter_mut() {
-            if let Value::Object(obj) = row {
-                obj.remove("target_participant_ids");
-                obj.remove("target_discord_user_ids");
-            }
-        }
-    }
-
     for (key, value) in
         select_scrim_replacement_rows_for_user(pool, &relations, user_id, &user_key).await?
     {
@@ -4964,6 +4955,8 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     if let Some(Value::Array(rows)) = tbl.get_mut("concierge_patenschaften_pate.pate_id") {
         redact_other_id(rows, user_id, "user_id");
     }
+
+    foreign_fields::redact(&mut tbl, &target_refs);
 
     let mut kv_out = serde_json::Map::new();
     if relations.contains(KV_REL) {
