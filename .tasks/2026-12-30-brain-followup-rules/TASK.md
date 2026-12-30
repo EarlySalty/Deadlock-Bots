@@ -32,6 +32,8 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 - Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
 - An adjacent question meant for a friend without any room word is answered by the rules.
 - Without `?`, short follow-ups such as "Und ab Minute 10" or "Kannst du mir das Build erklären" depend on the classifier and stay silent while the provider is down.
+- Also classifier-only without `?`: questions about oneself ("Wie counter ich Haze", "Was soll ich bauen") and question words with no verb right after them ("Welche Items passen dazu").
+- Still answered by rule without `?` although they can be rhetorical or meant for a friend: "wie kann man nur so schlecht sein", "was ist das denn für ein Müll", "Sag mir Bescheid", "zeig mir mal".
 
 ## Proof
 
