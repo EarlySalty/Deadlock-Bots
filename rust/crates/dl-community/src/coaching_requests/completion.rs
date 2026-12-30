@@ -324,7 +324,6 @@ impl CoachingRequests {
                  WHERE discord_user_id = $1
                    AND bot_request_id IS DISTINCT FROM $2
                    AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
-                   AND NOT COALESCE(deadline_start_at IS NULL AND role_expires_at < $3, FALSE)
             ) OR EXISTS (
                 SELECT 1
                   FROM coaching.sessions
@@ -336,7 +335,6 @@ impl CoachingRequests {
         )
         .bind(user_id)
         .bind(request_id)
-        .bind(self.now())
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)
