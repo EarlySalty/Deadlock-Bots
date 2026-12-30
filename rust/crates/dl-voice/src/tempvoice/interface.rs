@@ -17,7 +17,7 @@ use dl_discord::{
 };
 use serde_json::{json, Map, Value};
 
-use super::engine::{TempVoiceEngine, VERIFIED_ROLE_ID};
+use super::engine::{ModeSwitch, TempVoiceEngine, VERIFIED_ROLE_ID};
 use super::store::{DefaultPresetRecord, InterfaceRecord, PresetRecord};
 
 const NOT_IN_LANE: &str = "Du musst dafür in einem Sprachkanal sein.";
@@ -47,24 +47,30 @@ const TV_RANK_GATE_ON: &str = "🔒 Rang-Gate ist an — nur verifizierte Ränge
 const TV_RANK_GATE_OFF: &str = "🔓 Rang-Gate ist aus — deine Lane ist wieder für alle offen.";
 const TV_RANK_GATE_ONLY_RANKED: &str = "Das Rang-Gate gibt es nur in Ranked-Lanes.";
 const TV_RANK_GATE_INVALID: &str = "Rang-Gate hat nicht geklappt";
-const TV_PRESET_UNREADABLE: &str =
+pub(crate) const TV_PRESET_UNREADABLE: &str =
     "Deine Voreinstellung ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 const TV_TAG_FILTER_UNREADABLE: &str =
     "Dein Tag-Filter ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
 const TV_RANK_PREF_UNREADABLE: &str =
     "Deine Rang-Auswahl ist gerade nicht erreichbar. Versuch es gleich noch einmal.";
-const TV_CLAIM_NOT_LOADED: &str =
-    "Die Lane war gerade nicht geladen, du bist noch nicht Owner. Versuch es bitte gleich nochmal.";
-const TV_RENAME_NOT_SAVED: &str =
-    "Der Name wird geändert, konnte aber nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_FAILED: &str =
     "Das Rang-Gate konnte gerade nicht umgestellt werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_DISABLED: &str =
     "Das Rang-Gate ist zurzeit abgeschaltet. An deiner Lane hat sich nichts geändert.";
 const TV_RANK_PREF_DISABLED: &str =
     "Einen Mindest-Rang gibt es zurzeit nicht, in deinen Sprachkanal kommen alle Ränge.";
-const TV_SAVE_FAILED: &str =
+pub(crate) const TV_SAVE_FAILED: &str =
     "Das konnte gerade nicht gespeichert werden. Versuch es bitte gleich nochmal.";
+const TV_LANE_NOT_CREATED: &str =
+    "Deine Lane konnte aber gerade nicht erstellt werden. Versuch es bitte gleich nochmal.";
+const TV_LANE_SET_DEFAULT_NOT_SAVED: &str =
+    "Deine Lane hat den neuen Modus, aber deine Voreinstellung konnte nicht gespeichert werden. Versuch es bitte gleich nochmal.";
+const TV_CLAIM_NOT_LOADED: &str =
+    "Die Lane war gerade nicht geladen, du bist noch nicht Owner. Versuch es bitte gleich nochmal.";
+const TV_APPLY_NOT_COMPLETE: &str =
+    "Der Modus ist umgestellt, aber Name und Limit wurden nicht vollständig übernommen. Versuch es bitte gleich nochmal.";
+pub(crate) const TV_RENAME_NOT_SAVED: &str =
+    "Der Name wird geändert, konnte aber nicht gespeichert werden. Versuch es bitte gleich nochmal.";
 const TV_RANK_GATE_SELECT_RANK: &str = "Mindestrang wählen";
 const TV_RANK_GATE_SELECT_TOLERANCE: &str = "Toleranz wählen (± Subränge)";
 const TV_GUIDE_INTRO: &str = "## 📖 So funktionieren die Sprachkanäle\n\
@@ -760,11 +766,8 @@ fn find_existing_tempvoice_global_panel(messages: &[TempVoicePanelMessage]) -> O
         .map(|message| message.message_id)
 }
 
-fn looks_missing_message(err: &str) -> bool {
-    err.contains("10008")
-        || err.contains("Unknown Message")
-        || err.contains("NotFound")
-        || err.contains("404")
+pub(crate) fn looks_missing_message(err: &str) -> bool {
+    err.contains("Unknown Message") || err.contains("HTTP 404:")
 }
 
 /// Bindet mehrstufige Moderationsaktionen an den ursprünglichen Call und Owner.
@@ -842,7 +845,11 @@ impl PanelHandler {
     /// Die Moduswahl auf die Lane anwenden, in der der User gerade sitzt:
     /// eigene Lane umstellen, im Router-Einstieg eine neue bauen. Wer nirgends
     /// sitzt oder fremd zu Gast ist, ändert nur seinen Standard.
-    async fn apply_mode_to_current_lane(&self, interaction: &BridgeInteraction, mode: &str) {
+    async fn apply_mode_to_current_lane(
+        &self,
+        interaction: &BridgeInteraction,
+        mode: &str,
+    ) -> LaneApply {
         let guild_id = Self::guild_or_main(interaction);
         let Some(channel_id) = self
             .engine
@@ -850,34 +857,38 @@ impl PanelHandler {
             .member_voice_channel(guild_id, interaction.user_id)
             .await
         else {
-            return;
+            return LaneApply::Untouched;
         };
         if channel_id == crate::router::ROUTER_VC_ID
             || self.engine.config.staging_channels.contains(&channel_id)
         {
-            self.engine
-                .create_router_lane(guild_id, interaction.user_id, mode, channel_id)
-                .await;
-            return;
+            return match self
+                .engine
+                .try_create_router_lane(guild_id, interaction.user_id, mode, channel_id)
+                .await
+            {
+                Ok(Some(_)) => LaneApply::Applied,
+                Ok(None) => LaneApply::Untouched,
+                Err(err) => {
+                    tracing::warn!(%err, user_id = interaction.user_id, mode, "TempVoice: Moduswahl konnte keine Lane erstellen");
+                    LaneApply::Failed(TV_LANE_NOT_CREATED)
+                }
+            };
         }
         if self.engine.config.fixed_lane_ids.contains(&channel_id) {
-            return;
+            return LaneApply::Untouched;
         }
         if self.engine.lane_owner(channel_id).await != Some(interaction.user_id) {
-            return;
+            return LaneApply::Untouched;
         }
-        if let Some(error) = self
+        match self
             .engine
             .switch_lane_mode(guild_id, channel_id, interaction.user_id, mode)
             .await
+            .error_text()
         {
-            tracing::warn!(
-                %error,
-                user_id = interaction.user_id,
-                channel_id,
-                mode,
-                "TempVoice: Moduswahl konnte die Lane nicht umstellen"
-            );
+            None => LaneApply::Applied,
+            Some(text) => LaneApply::Failed(text),
         }
     }
 
@@ -1226,6 +1237,14 @@ impl PanelHandler {
     }
 
     async fn prefs_open_reply(&self, interaction: &BridgeInteraction) -> BridgeReply {
+        self.prefs_reply_with_note(interaction, None).await
+    }
+
+    async fn prefs_reply_with_note(
+        &self,
+        interaction: &BridgeInteraction,
+        lane_failure: Option<&str>,
+    ) -> BridgeReply {
         let default = match self
             .engine
             .store
@@ -1237,8 +1256,15 @@ impl PanelHandler {
         };
         let can_apply_lane = self.owned_lane_of(interaction).await.is_ok();
         let is_dm = interaction.guild_id == 0;
+        let text = match lane_failure {
+            None => Self::prefs_text(default.as_ref(), is_dm, self.rank_gate_enabled),
+            Some(failure) => format!(
+                "{}\n\n-# Dein Standard ist gespeichert. {failure}",
+                Self::prefs_text(default.as_ref(), false, self.rank_gate_enabled)
+            ),
+        };
         Self::prefs_reply(
-            Self::prefs_text(default.as_ref(), is_dm, self.rank_gate_enabled),
+            text,
             Self::prefs_components(
                 default.is_some(),
                 can_apply_lane,
@@ -1278,11 +1304,48 @@ impl PanelHandler {
         interaction: &BridgeInteraction,
         record: DefaultPresetRecord,
     ) -> BridgeReply {
+        self.save_default_after_lane(interaction, record, LaneApply::Untouched)
+            .await
+    }
+
+    async fn save_default_after_lane(
+        &self,
+        interaction: &BridgeInteraction,
+        record: DefaultPresetRecord,
+        lane: LaneApply,
+    ) -> BridgeReply {
         match self.engine.store.save_default_preset(record).await {
-            Ok(()) => self.prefs_open_reply(interaction).await,
-            Err(err) => failed_reply(err, interaction, TV_SAVE_FAILED),
+            Ok(()) => {
+                let failure = match lane {
+                    LaneApply::Failed(text) => Some(text),
+                    LaneApply::Untouched | LaneApply::Applied => None,
+                };
+                self.prefs_reply_with_note(interaction, failure).await
+            }
+            Err(err) => match lane {
+                LaneApply::Untouched => failed_reply(err, interaction, TV_SAVE_FAILED),
+                LaneApply::Applied => failed_reply(err, interaction, TV_LANE_SET_DEFAULT_NOT_SAVED),
+                LaneApply::Failed(text) => failed_reply(
+                    err,
+                    interaction,
+                    &format!("{text} Auch deine Voreinstellung konnte nicht gespeichert werden."),
+                ),
+            },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneApply {
+    Untouched,
+    Applied,
+    Failed(&'static str),
+}
+
+fn rename_queued_text(shown_name: &str) -> String {
+    format!(
+        "### Name wird geändert\nDein Kanal heißt gleich **{shown_name}**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."
+    )
 }
 
 fn failed_reply(
@@ -1460,8 +1523,9 @@ impl InteractionHandler for PanelHandler {
                 };
                 // Ohne Bestätigen-Knopf: die Wahl gilt sofort, auch für die
                 // Lane, in der der User gerade sitzt.
-                self.apply_mode_to_current_lane(&interaction, &mode).await;
-                self.save_default_and_show(&interaction, record).await
+                let lane = self.apply_mode_to_current_lane(&interaction, &mode).await;
+                self.save_default_after_lane(&interaction, record, lane)
+                    .await
             }
             "tv_prefs_name_limit" => BridgeReply {
                 modal: Some(ModalSpec {
@@ -1663,7 +1727,7 @@ impl InteractionHandler for PanelHandler {
                         );
                     }
                 };
-                if let Some(err) = self
+                if let ModeSwitch::Failed(err) = self
                     .engine
                     .switch_lane_mode(
                         interaction.guild_id,
@@ -1674,7 +1738,7 @@ impl InteractionHandler for PanelHandler {
                     .await
                 {
                     return BridgeReply {
-                        content: Some(err),
+                        content: Some(err.to_string()),
                         ephemeral: true,
                         allowed_mentions: Some(json!({ "parse": Vec::<String>::new() })),
                         ..BridgeReply::default()
@@ -1690,11 +1754,7 @@ impl InteractionHandler for PanelHandler {
                     )
                     .await
                 {
-                    return failed_reply(
-                        err,
-                        &interaction,
-                        "Name und Limit konnten gerade nicht auf deine Lane übertragen werden. Versuch es bitte gleich nochmal.",
-                    );
+                    return failed_reply(err, &interaction, TV_APPLY_NOT_COMPLETE);
                 }
                 if default.min_rank != "unknown" && self.lane_takes_min_rank(lane).await {
                     if let Err(err) = self
@@ -1703,7 +1763,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Name und Limit sind übernommen, der Mindest-Rang nicht. {err}"
+                            "Das Limit ist gesetzt, der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2123,7 +2183,10 @@ impl InteractionHandler for PanelHandler {
                     .channel_user_limit(interaction.guild_id, lane)
                     .await
                 {
-                    Some(limit) => limit,
+                    Some(limit) => match engine.owner_limit(lane, limit).await {
+                        Ok(limit) => limit,
+                        Err(err) => return failed_reply(err, &interaction, TV_SAVE_FAILED),
+                    },
                     None => engine.default_limit_for_lane(lane).await,
                 };
                 let region = match engine.port.channel_region(lane).await {
@@ -2237,7 +2300,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         return BridgeReply::ephemeral_text(format!(
-                            "Name und Limit aus dem Preset sind übernommen, der Mindest-Rang nicht. {err}"
+                            "Das Limit aus dem Preset ist gesetzt, der Mindest-Rang wurde nicht übernommen. {err}"
                         ));
                     }
                 }
@@ -2248,7 +2311,7 @@ impl InteractionHandler for PanelHandler {
                 };
                 if let Err(err) = result {
                     return BridgeReply::ephemeral_text(format!(
-                        "Name und Limit aus dem Preset sind übernommen. {err}"
+                        "Das Limit aus dem Preset ist gesetzt. {err}"
                     ));
                 }
                 BridgeReply::ephemeral_text(format!(
@@ -2338,9 +2401,7 @@ impl InteractionHandler for PanelHandler {
                         .await
                     {
                         Ok(()) => match engine.set_base_name(lane, &name).await {
-                            Ok(()) => BridgeReply::ephemeral_text(format!(
-                                "Lane heißt jetzt **{name}**."
-                            )),
+                            Ok(()) => BridgeReply::ephemeral_text(rename_queued_text(&name)),
                             Err(err) => failed_reply(err, &interaction, TV_RENAME_NOT_SAVED),
                         },
                         Err(err) => {
@@ -2385,8 +2446,8 @@ impl InteractionHandler for PanelHandler {
 
             // ── Modus wechseln ────────────────────────────────────────
             "tv_mode_switch_btn" => {
-                if self.lane_of(&interaction).await.is_none() {
-                    return BridgeReply::ephemeral_text(NOT_IN_LANE);
+                if let Err(reply) = self.owned_lane_of(&interaction).await {
+                    return *reply;
                 }
                 BridgeReply {
                     content: Some("Wähle den neuen Modus:".to_string()),
@@ -2422,6 +2483,7 @@ impl InteractionHandler for PanelHandler {
                         &mode,
                     )
                     .await
+                    .error_text()
                 {
                     None => {
                         let label = match mode.as_str() {
@@ -2438,9 +2500,8 @@ impl InteractionHandler for PanelHandler {
             }
 
             crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID => {
-                let lane = match self.owned_lane_of(&interaction).await {
-                    Ok(lane) => lane,
-                    Err(reply) => return *reply,
+                let Some(lane) = self.lane_of(&interaction).await else {
+                    return BridgeReply::ephemeral_text(NOT_IN_LANE);
                 };
                 let Some(lfg) = &self.lfg else {
                     return BridgeReply::ephemeral_text(
