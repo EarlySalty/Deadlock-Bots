@@ -112,3 +112,9 @@ For the package that moves the writers: the old tables keep `opted_out = true` a
 | `user_id` | not null, zero and negative refused |
 | `expires_at` | not null |
 
+## Review of blocks 2 to 4, round 1
+
+Two findings, one cause: the opt-out index for `steam.guild_nudge_state` reused a name that block 1 had given to another index, so it was skipped and the rollback dropped the older one.
+
+Sweep: every index name of `20261230173400` to `20261230173600` searched over all migrations; one reused name before the fix, none after. Table names created by this branch: none reused. The new indexes now fail loudly on a taken name, and the rollback test compares the index catalog.
+
