@@ -3755,8 +3755,17 @@ async fn select_rows_lookup(
     spec: TableSpec,
     value: LookupValue<'_>,
 ) -> Result<Vec<Value>, CommunityDbError> {
+    select_columns_lookup(pool, spec, "*", value).await
+}
+
+async fn select_columns_lookup(
+    pool: &PgPool,
+    spec: TableSpec,
+    columns: &str,
+    value: LookupValue<'_>,
+) -> Result<Vec<Value>, CommunityDbError> {
     let sql = format!(
-        "SELECT row_to_json(t)::text AS row_json FROM (SELECT * FROM {} WHERE {}) t",
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT {columns} FROM {} WHERE {}) t",
         spec.relation,
         spec.lookup_predicate()
     );
@@ -3786,6 +3795,69 @@ async fn select_rows_user(
         }
         ColumnType::Text => select_rows_lookup(pool, spec, LookupValue::Text(user_key)).await,
     }
+}
+
+fn actor_export_columns(spec: TableSpec) -> &'static [&'static str] {
+    match (spec.relation, spec.col) {
+        ("core.dev_access_requests", "requested_by") => &[
+            "id",
+            "action",
+            "status",
+            "created_at",
+            "confirmed_at",
+            "finished_at",
+        ],
+        ("turnier.pug_requests", "decided_by") => &["id", "state", "decided_at", "start_at"],
+        ("turnier.captain_pick_pool", "picked_by") => &[
+            "tournament_id",
+            "picked_turn",
+            "picked_team_id",
+            "picked_at",
+        ],
+        ("community.team_applications", "reviewer_user_id") => {
+            &["id", "kind", "status", "created_at", "updated_at"]
+        }
+        ("coaching.requests", "assigned_coach_id") => &[
+            "bot_request_id",
+            "status",
+            "created_at",
+            "claimed_at",
+            "assigned_coach_username",
+        ],
+        ("coaching.requests", "preferred_coach_id") => &["bot_request_id", "status", "created_at"],
+        ("coaching.sessions", "coach_id") => &[
+            "id",
+            "bot_request_id",
+            "status",
+            "created_at",
+            "started_at",
+            "completed_at",
+        ],
+        ("scrim.teams", "coach_discord_id") => &["id", "name", "coach", "created_at"],
+        ("scrim.matches", "coach_spectator_discord_id") => {
+            &["id", "status", "scheduled_at", "created_at"]
+        }
+        _ => &[],
+    }
+}
+
+async fn select_actor_rows(
+    pool: &PgPool,
+    spec: TableSpec,
+    user_id: i64,
+    user_key: &str,
+) -> Result<Vec<Value>, CommunityDbError> {
+    let columns = std::iter::once(spec.col)
+        .chain(actor_export_columns(spec).iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value = match spec.col_type {
+        ColumnType::I64 | ColumnType::TwitchUser | ColumnType::TwitchHash => {
+            LookupValue::I64(user_id)
+        }
+        ColumnType::Text => LookupValue::Text(user_key),
+    };
+    select_columns_lookup(pool, spec, &columns, value).await
 }
 
 async fn kv_value(pool: &PgPool, ns: &str, key: &str) -> CommunityDbResult<Option<Value>> {
@@ -4601,8 +4673,19 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         }
         tbl.insert(
             spec.count_key(),
-            Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
+            Value::Array(select_actor_rows(pool, spec, user_id, &user_key).await?),
         );
+    }
+
+    if let Some(Value::Array(rows)) =
+        tbl.get_mut("scrim_match_request_reminders.approved_by_user_id")
+    {
+        for row in rows.iter_mut() {
+            if let Value::Object(obj) = row {
+                obj.remove("target_participant_ids");
+                obj.remove("target_discord_user_ids");
+            }
+        }
     }
 
     for (key, value) in
@@ -5912,6 +5995,60 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn coach_export_leaves_the_players_data_out() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (990000111)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, ai_summary, status,
+                assigned_coach_id, assigned_coach_username, preferred_coach_id,
+                created_at, updated_at
+            ) VALUES (
+                'coach-export', 79, 'coach-export-web', 990000111,
+                'PlayerName', 'Phantom', 'III', 'private problem', 'private summary', 'matched',
+                '42', 'Coach', '42', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, request_uid, bot_request_id, coach_id, discord_user_id,
+                                           discord_username, status, created_at)
+             VALUES ('coach-export-session', 'coach-export', 79, '42', 990000111, 'PlayerName', 'active', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("session");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_requests.assigned_coach_id",
+            "coaching_requests.preferred_coach_id",
+            "coaching_sessions.coach_id",
+        ] {
+            let rows = exported["tables"][key].to_string();
+            assert!(rows.contains("42"), "{key}: {rows}");
+            for foreign in [
+                "990000111",
+                "PlayerName",
+                "private problem",
+                "private summary",
+            ] {
+                assert!(!rows.contains(foreign), "{key}: {rows}");
+            }
+        }
     }
 
     #[tokio::test]
