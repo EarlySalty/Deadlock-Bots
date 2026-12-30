@@ -827,6 +827,8 @@ mod tests {
         ]);
         let mut first = target("plan", "m1");
         first.timeout = Duration::from_secs(30);
+        first.attempts = 2;
+        first.retry_backoff = Duration::from_secs(1);
         let router = SlotRouter::new(
             BTreeMap::from([("slot_a".to_owned(), vec![first, target("fake", "m2")])]),
             providers,

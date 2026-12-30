@@ -12,7 +12,7 @@ Branch `earlysalty/brain-followup-gateway`. Not merged, not deployed, nothing po
 
 ## How to change the provider order
 Edit the `[[software.brain.providers]]` rows in `config/dl-ai-gateway.toml` (block at line 54, rows at 61, 69, 75).
-There is no live reload. The Discord release installer copies the file to
+There is no live reload: the gateway loads the file once at start (`rust/bin/dl-ai-gateway/src/main.rs:44`). The Discord release installer copies the file to
 `~/.config/deadlock-bots/dl-ai-gateway.toml` and restarts the gateway. A hand edit of the live file takes effect after
 `systemctl --user restart dl-ai-gateway`, but the next Discord release overwrites it.
 Removing the claude_plan row also stops the forum jobs: they are logged, not sent to a paid API.
@@ -36,6 +36,10 @@ The 34 test calls are recorded in `llm_usage` under `moderation_text` and `brain
 - Wording of the privacy text.
 
 Ordered by the orchestrator: forum jobs inside the Brain block, other use cases not moved, no Discord bot block.
+
+## Where the brief is narrower than the user's words
+- "alles über unser zentrales AI Gateway" and "erstmal kein fireworks": only the follow-up check moved. The use cases in the table below stay on Fireworks and outside the gateway.
+- "ohne @ direkt antworten": this branch restores the provider call only. The decision rules are in the parallel branch `earlysalty/brain-followup-rules`.
 
 ## Limits
 - Gemini cannot answer the check within the budget. In practice it is Claude plan, then Anthropic API; a message can still be sent to Google when both fail.
@@ -64,7 +68,7 @@ Live wiring from the dl-bot startup journal and the code. List only, nothing mov
 ## Proof
 Checks on `dl-ai`, `dl-core`, `dl-ai-gateway`, `dl-bot`, after merging `origin/main`:
 - `cargo fmt --all -- --check`: pass.
-- `cargo-slot clippy --all-targets -- -D warnings`: pass.
+- `cargo-slot clippy --workspace --exclude dl-community --all-targets -- -D warnings`: pass. `dl-community` is untouched and already fails on `origin/main` with two unused test functions (`crates/dl-community/src/faq.rs:3368` and `:3458`).
 - `test-db-run ... cargo-slot test --no-fail-fast -- --test-threads=4`: dl-ai 244, dl-ai-gateway 17, dl-bot 678, dl-core 70 passed, 0 failed.
 - With full test parallelism 77 dl-bot tests fail with Postgres "out of shared memory" (already listed in `OFFENE-URSACHEN.md`, 2026-12-30).
 
