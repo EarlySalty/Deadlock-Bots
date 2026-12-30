@@ -44,6 +44,8 @@ Ordered by the orchestrator: forum jobs inside the Brain block, other use cases 
 ## Limits
 - Gemini cannot answer the check within the budget. In practice it is Claude plan, then Anthropic API; a message can still be sent to Google when both fail.
 - The check now uses claude_plan places (3, shared with Brain answers).
+- The bot's 12 s starts before the privacy check and the history read, the gateway's limits start when the request arrives. The second provider gets 4.8 s minus that earlier time.
+- The 7.2 s limit also holds for the last usable provider.
 
 ## Deploy notes
 - Use the release installer: binaries and config change together. An old gateway binary does not start with the new config (`deny_unknown_fields`).
@@ -68,8 +70,8 @@ Live wiring from the dl-bot startup journal and the code. List only, nothing mov
 ## Proof
 Checks on `dl-ai`, `dl-core`, `dl-ai-gateway`, `dl-bot`, after merging `origin/main`:
 - `cargo fmt --all -- --check`: pass.
-- `cargo-slot clippy --workspace --exclude dl-community --all-targets -- -D warnings`: pass. `dl-community` is untouched and already fails on `origin/main` with two unused test functions (`crates/dl-community/src/faq.rs:3368` and `:3458`).
-- `test-db-run ... cargo-slot test --no-fail-fast -- --test-threads=4`: dl-ai 244, dl-ai-gateway 17, dl-bot 678, dl-core 70 passed, 0 failed.
+- `cargo-slot clippy --workspace --all-targets -- -D warnings`: pass.
+- `test-db-run ... cargo-slot test --no-fail-fast -- --test-threads=4`: dl-ai 246, dl-ai-gateway 17, dl-bot 681, dl-core 70 passed, 0 failed.
 - With full test parallelism 77 dl-bot tests fail with Postgres "out of shared memory" (already listed in `OFFENE-URSACHEN.md`, 2026-12-30).
 
 Fault evidence: 15 journal warnings with HTTP 412, 15 recorded calls, last 2026-12-30T20:37Z.
