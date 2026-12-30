@@ -250,12 +250,16 @@ fn spam_correction_button(payload: &SpamLearningV2) -> Option<Value> {
             payload.safe_feedback_pattern.as_ref()?
         ),
     };
-    Some(json!({
+    Some(harmless_button(custom_id))
+}
+
+fn harmless_button(custom_id: String) -> Value {
+    json!({
         "type": 2,
         "style": 3,
         "label": "Als harmlos korrigieren",
         "custom_id": custom_id,
-    }))
+    })
 }
 
 fn spam_learn_button(payload: &SpamLearningV2) -> Option<Value> {
@@ -285,14 +289,19 @@ fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
             "spam_learning: mehrere gelernte Muster gemeldet — nur das erste bekommt einen Button"
         );
     }
-    let button = if payload.verdict == "spam" {
-        spam_correction_button(&payload)?
+    let buttons: Vec<Value> = if payload.verdict == "spam" {
+        spam_correction_button(&payload).into_iter().collect()
     } else {
-        // AI harmlos/Review nicht verfügbar: menschlicher Gegen-Override als
-        // Spam lernen.
-        spam_learn_button(&payload)?
+        let lift = payload
+            .learned
+            .first()
+            .map(|learned| harmless_button(correct_custom_id(learned.id, payload.review_id)));
+        spam_learn_button(&payload)
+            .into_iter()
+            .chain(lift)
+            .collect()
     };
-    Some(json!([{ "type": 1, "components": [button] }]))
+    (!buttons.is_empty()).then(|| json!([{ "type": 1, "components": buttons }]))
 }
 
 pub fn router(state: SharedChangelog) -> Router {
@@ -1236,6 +1245,56 @@ mod tests {
             .await;
             assert_eq!(custom_id.as_deref(), expected, "{verdict} {review_id:?}");
         }
+    }
+
+    #[test]
+    fn spam_learning_harmlos_mit_gelerntem_muster_bietet_beide_richtungen() {
+        for (review_id, expected) in [
+            (
+                Some(456),
+                [
+                    "spam-learning:learn-review:456",
+                    "spam-learning:correct:spam:123:456",
+                ],
+            ),
+            (
+                None,
+                [
+                    "spam-learning:learn:aha, so sammelt man",
+                    "spam-learning:correct:spam:123",
+                ],
+            ),
+        ] {
+            for verdict in ["safe", "error", "skipped"] {
+                let data = json!({"spam_learning": {
+                    "v": 2,
+                    "verdict": verdict,
+                    "learned": [{"table": "spam", "id": 123, "pattern": "x"}],
+                    "review_id": review_id,
+                    "learn_pattern": "aha, so sammelt man",
+                }});
+                let components =
+                    spam_learning_components(data.as_object().expect("data")).expect("row");
+                let ids = [0, 1].map(|index| {
+                    components[0]["components"][index]["custom_id"]
+                        .as_str()
+                        .expect("custom_id")
+                        .to_string()
+                });
+                assert_eq!(ids, expected, "{verdict}");
+            }
+        }
+        let data = json!({"spam_learning": {
+            "v": 2,
+            "verdict": "safe",
+            "learned": [{"table": "spam", "id": 123, "pattern": "x"}],
+        }});
+        let components = spam_learning_components(data.as_object().expect("data")).expect("row");
+        assert_eq!(
+            components[0]["components"][0]["custom_id"],
+            "spam-learning:correct:spam:123"
+        );
+        assert!(components[0]["components"][1].is_null());
     }
 
     #[tokio::test]

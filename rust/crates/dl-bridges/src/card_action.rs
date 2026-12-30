@@ -293,6 +293,27 @@ impl<K: Eq + Hash + Clone, C: Clone> ActionGuardState<K, C> {
         })
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn try_claim_over_completed(
+        self: &Arc<Self>,
+        key: K,
+    ) -> Option<(ActionInFlightGuard<K, C>, Option<CompletedAction<C>>)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !inner.in_flight.insert(key.clone()) {
+            return None;
+        }
+        let previous = inner.completed.get(&key).cloned();
+        let guard = ActionInFlightGuard {
+            state: Arc::clone(self),
+            key,
+            disarmed: false,
+        };
+        Some((guard, previous))
+    }
+
     pub fn mark_card_updated(&self, key: &K, message_id: Option<u64>) {
         let mut inner = self
             .inner
