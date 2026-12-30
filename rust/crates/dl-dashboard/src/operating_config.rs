@@ -422,6 +422,8 @@ mod steam_token_tests {
         process::{Command, Stdio},
     };
 
+    const CHILD_TEST: &str = "operating_config::steam_token_tests::child_steam_token_contract";
+
     #[test]
     fn steam_token_comes_from_the_snapshot_not_the_environment() {
         let directory = tempfile::tempdir().expect("fixture directory");
@@ -435,11 +437,8 @@ mod steam_token_tests {
         command
             .args(["-c", "exec 3<&0; exec \"$@\"", "private-fifo-test"])
             .arg(std::env::current_exe().expect("test binary"))
-            .args([
-                "--ignored",
-                "--exact",
-                "operating_config::steam_token_tests::child_steam_token_contract",
-            ])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .env("TWITCH_INTERNAL_API_TOKEN", "environment-token")
             .stdin(Stdio::piped())
@@ -460,6 +459,14 @@ mod steam_token_tests {
     #[tokio::test]
     #[ignore = "isolated child process with a private snapshot"]
     async fn child_steam_token_contract() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: child_steam_token_contract läuft als Kindprozess von steam_token_comes_from_the_snapshot_not_the_environment"
+            );
+            return;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("test port");

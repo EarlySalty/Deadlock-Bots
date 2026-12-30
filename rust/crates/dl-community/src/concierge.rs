@@ -8811,19 +8811,30 @@ mod tests {
             .expect("Concierge-Testdatenbank");
         let hanging = ScriptedBrain::always("Zu spät");
         let _gate = hanging.gate_first_call();
+        let answered = StdDuration::from_secs(60);
+        let abandoned = StdDuration::from_secs(5);
         let cases = [
-            (ScriptedBrain::always("Brain-Antwort"), "Brain-Antwort"),
+            (
+                ScriptedBrain::always("Brain-Antwort"),
+                "Brain-Antwort",
+                answered,
+            ),
             (
                 ScriptedBrain::replying(Vec::new()),
                 dl_brain::BRAIN_NO_ANSWER_TEXT,
+                answered,
             ),
-            (ScriptedBrain::failing(), dl_brain::BRAIN_UNAVAILABLE_TEXT),
-            (hanging, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                ScriptedBrain::failing(),
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
+                answered,
+            ),
+            (hanging, dl_brain::BRAIN_TIMEOUT_TEXT, abandoned),
         ];
-        for (brain, expected) in cases {
+        for (brain, expected, answer_timeout) in cases {
             let port = mock_port();
             let mut config = test_config(true, &[]);
-            config.answer_timeout = StdDuration::from_millis(200);
+            config.answer_timeout = answer_timeout;
             let concierge = Concierge::brain_only(db.pool().clone(), port.clone(), config, brain);
             assert!(
                 concierge
