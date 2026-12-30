@@ -227,12 +227,6 @@ impl TempVoiceStore {
 
     // ── Lane-Tag-Filter (tempvoice_lane_tag_filter) ─────────────────────────
 
-    pub async fn lane_tag_filter(&self, channel_id: u64) -> LaneTagFilter {
-        self.try_lane_tag_filter(channel_id)
-            .await
-            .unwrap_or_default()
-    }
-
     pub async fn try_lane_tag_filter(&self, channel_id: u64) -> VoiceDbResult<LaneTagFilter> {
         let channel_id = u64_to_i64("tempvoice_lane_tag_filter.channel_id", channel_id)?;
         let row = sqlx::query!(
@@ -389,10 +383,14 @@ impl TempVoiceStore {
     }
 
     /// Some(original_nick) wenn der User Lurker in diesem Kanal ist.
-    pub async fn get_lurker(&self, channel_id: u64, user_id: u64) -> Option<Option<String>> {
-        let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id).ok()?;
-        let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id).ok()?;
-        sqlx::query!(
+    pub async fn get_lurker(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+    ) -> VoiceDbResult<Option<Option<String>>> {
+        let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
+        let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT original_nick
               FROM voice.tempvoice_lurkers
@@ -403,10 +401,8 @@ impl TempVoiceStore {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| row.original_nick)
+        .await?;
+        Ok(row.map(|row| row.original_nick))
     }
 
     pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<()> {
