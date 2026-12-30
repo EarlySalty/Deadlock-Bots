@@ -1100,7 +1100,12 @@ impl RankCommands {
                 }
                 match self.manager.disable_channel(guild_id, channel_id).await {
                     Ok((Ok(()), true)) => RankReply::text(format!("❌ Deaktiviert: **{name}**")),
-                    Ok((_, false)) => RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Die Rang-Rechte konnten noch nicht entfernt werden. Zum Wiederholen erst `!rrang toggle ein` und danach `!rrang toggle aus` ausführen.")),
+                    Ok((removed, false)) => {
+                        if let Err(err) = removed {
+                            tracing::warn!(%err, channel_id, "RankVoice: Anker nach dem Deaktivieren nicht gelöscht");
+                        }
+                        RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Die Rang-Rechte konnten noch nicht entfernt werden. Zum Wiederholen erst `!rrang toggle ein` und danach `!rrang toggle aus` ausführen."))
+                    }
                     Ok((Err(err), true)) => {
                         tracing::warn!(%err, channel_id, "RankVoice: Anker nach dem Deaktivieren nicht gelöscht");
                         RankReply::text(format!("⚠️ Deaktiviert: **{name}**. Der alte Anker konnte noch nicht entfernt werden, bitte später `!rrang aktualisieren` ausführen."))

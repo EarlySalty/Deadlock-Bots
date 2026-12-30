@@ -403,6 +403,9 @@ pub type ApiResult<T> = Result<T, Fail>;
 
 fn http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(timeout)
         .build()
         .context("HTTP-Client für Clip Studio")

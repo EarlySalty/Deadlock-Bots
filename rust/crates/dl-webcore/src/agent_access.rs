@@ -340,6 +340,9 @@ impl AgentIssuer {
             };
         }
         let target = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

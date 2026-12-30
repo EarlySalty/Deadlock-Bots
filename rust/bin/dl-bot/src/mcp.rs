@@ -57,6 +57,9 @@ impl McpState {
         config: &StartOptions,
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(Duration::from_secs(60))
             .build()
             .context("MCP: reqwest-Client")?;
@@ -88,6 +91,8 @@ impl McpState {
         pool: sqlx::PgPool,
         guild_id: u64,
     ) -> Self {
+        self.default_guild
+            .get_or_insert_with(|| guild_id.to_string());
         self.public_source = Some((adapter, pool, guild_id));
         self
     }

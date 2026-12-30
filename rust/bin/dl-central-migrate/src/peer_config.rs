@@ -138,6 +138,8 @@ mod tests {
         }
     }
 
+    const CHILD_TEST: &str = "peer_config::tests::fd3_start_child";
+
     #[test]
     fn normaler_migrationsstart_laedt_echte_private_fifo_neben_bot_toml() {
         let directory = tempfile::tempdir().expect("Isolierter Starttest");
@@ -153,11 +155,8 @@ mod tests {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exec 3<&0; exec \"$@\"", "migrations-fifo-test"])
             .arg(std::env::current_exe().expect("Testbinary"))
-            .args([
-                "--ignored",
-                "--exact",
-                "peer_config::tests::fd3_start_child",
-            ])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .stdin(Stdio::piped())
             .spawn()
@@ -174,6 +173,14 @@ mod tests {
     #[test]
     #[ignore = "isolierter Kindprozess mit privater FIFO"]
     fn fd3_start_child() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: fd3_start_child läuft als Kindprozess von normaler_migrationsstart_laedt_echte_private_fifo_neben_bot_toml"
+            );
+            return;
+        }
         assert_eq!(
             central_dsn_from_process().expect("Vorhandener TOML-/FD3-Lader"),
             "synthetic-dsn"

@@ -147,8 +147,28 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
             .await?;
-        if matches!(outcome, DmOutcome::Suppressed | DmOutcome::OptedOut) {
-            return Ok(Attempt::Permanent);
+        match outcome {
+            DmOutcome::Suppressed | DmOutcome::OptedOut => return Ok(Attempt::Permanent),
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id = %effects.session_id,
+                    coach_id,
+                    "Coaching-Takeaway-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                if let Err(err) = self
+                    .mark_session(&effects.session_id, "takeaway_link_sent_at")
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        session_id = %effects.session_id,
+                        coach_id,
+                        "Coaching-Takeaway-DM: Marker nach unklarem Versand konnte nicht gespeichert werden"
+                    );
+                }
+                return Ok(Attempt::Permanent);
+            }
+            DmOutcome::Sent | DmOutcome::Closed => {}
         }
         self.mark_session(&effects.session_id, "takeaway_link_sent_at")
             .await?;
@@ -167,15 +187,26 @@ impl CoachingRequests {
             .port
             .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
             .await?;
-        if outcome != DmOutcome::Sent {
-            return Ok(Attempt::Permanent);
+        match outcome {
+            DmOutcome::Sent => {}
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id = %effects.session_id,
+                    player_id,
+                    "Coaching-Spieler-Dashboard-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(Attempt::Permanent);
+            }
+            DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed => {
+                return Ok(Attempt::Permanent);
+            }
         }
         self.mark_session(&effects.session_id, "player_dashboard_dm_at")
             .await?;
         Ok(Attempt::Done)
     }
 
-    async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
+    pub(super) async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
         let Some(effects) = self.completed_session_effects(request_id).await? else {
             return Ok(());
         };
@@ -368,6 +399,17 @@ impl CoachingRequests {
         request_id: i32,
         user_id: i64,
     ) -> Result<(), String> {
+        let _cleanup_guard = self.lock_close_cleanup(i64::from(request_id)).await;
+        let already_done = sqlx::query_scalar::<_, bool>(
+            "SELECT close_cleanup_done_at IS NOT NULL FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if already_done != Some(false) {
+            return Ok(());
+        }
         let effects = self.deliver_completion_effects(request_id).await;
         let card = self
             .close_effect(EFFECT_CLOSE_CARD, request_id, async {

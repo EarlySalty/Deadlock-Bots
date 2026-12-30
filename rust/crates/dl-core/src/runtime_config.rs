@@ -271,6 +271,7 @@ section!(DashboardOptions {
     discord_redirect_uri: String => "MASTER_DASHBOARD_DISCORD_REDIRECT_URI",
     discord_api_base: String => "DISCORD_API_BASE",
     data_dir: PathBuf => "DEADLOCK_DB_DIR",
+    mod_audit_dir: PathBuf => "MOD_AUDIT_DIR",
     repostats_base: PathBuf => "REPOSTATS_BASE",
     repostats_out: PathBuf => "REPOSTATS_OUT",
     repostats_bin: PathBuf => "REPOSTATS_BIN",
@@ -457,6 +458,7 @@ macro_rules! path_settings {
             ($($borrow)+ $config.start.pid_file, PathKind::File),
             ($($borrow)+ $config.start.mcp_export_dir, PathKind::Directory),
             ($($borrow)+ $config.dashboard.data_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.mod_audit_dir, PathKind::Directory),
             ($($borrow)+ $config.dashboard.repostats_base, PathKind::Directory),
             ($($borrow)+ $config.dashboard.repostats_out, PathKind::File),
             ($($borrow)+ $config.dashboard.repostats_bin, PathKind::File),
@@ -1233,6 +1235,9 @@ mod discord_brain_secret_tests {
         }
     }
 
+    const CHILD_TEST: &str =
+        "runtime_config::discord_brain_secret_tests::privater_discord_snapshot_im_kindprozess";
+
     #[test]
     fn beide_discord_zugaenge_stammen_getrennt_aus_dem_privaten_snapshot() {
         let directory = tempfile::tempdir().expect("Privater Testordner");
@@ -1242,10 +1247,12 @@ mod discord_brain_secret_tests {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exec 3<&0; exec \"$@\"", "private-fifo-test"])
             .arg(std::env::current_exe().expect("Testbinary"))
-            .args(["--ignored", "--exact", "runtime_config::discord_brain_secret_tests::privater_discord_snapshot_im_kindprozess"])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .stdin(Stdio::piped())
-            .spawn().expect("Isolierter Testprozess");
+            .spawn()
+            .expect("Isolierter Testprozess");
         child.stdin.take().expect("Testpipe").write_all(
             br#"{"DEADLOCK_CENTRAL_DSN":"synthetic-dsn","DISCORD_BRAIN_CLIENT_TOKEN":"fixture-consumer","DISCORD_PUBLIC_FACTS_TOKEN":"fixture-public-facts","TWITCH_INTERNAL_API_TOKEN":"fixture-general"}"#
         ).expect("Privater Testsnapshot");
@@ -1255,6 +1262,14 @@ mod discord_brain_secret_tests {
     #[test]
     #[ignore = "isolierter Kindprozess mit privater Testpipe"]
     fn privater_discord_snapshot_im_kindprozess() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: privater_discord_snapshot_im_kindprozess läuft als Kindprozess von beide_discord_zugaenge_stammen_getrennt_aus_dem_privaten_snapshot"
+            );
+            return;
+        }
         for key in ["DISCORD_BRAIN_CLIENT_TOKEN", "DISCORD_PUBLIC_FACTS_TOKEN"] {
             assert!(super::secret_value(key).is_none());
         }

@@ -39,7 +39,10 @@ async fn ready_clip(pool: &PgPool, creator: i64, name: &str, media_path: &str) -
             guild_id: GUILD,
             source_kind: SourceKind::File,
             source_url: None,
-            external_id: Some(format!("{creator}-{name}")),
+            external_id: Some(format!(
+                "{creator}-{}",
+                name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+            )),
             creator_discord_id: Some(creator),
             broadcaster_id: None,
             credit_name: name.into(),
@@ -98,8 +101,8 @@ async fn public_video(pool: &PgPool, clip_ids: &[i64], public_at: DateTime<Utc>)
 async fn voting_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 101, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "2.mp4").await;
     let public_at = Utc::now() - Duration::days(1);
     let video = public_video(pool, &[a, b], public_at).await;
     let now = Utc::now();
@@ -169,7 +172,7 @@ async fn cas_conflict_contract() {
         settings::update(pool, GUILD, current.revision, &patch, OWNER).await,
         Err(Error::Conflict)
     ));
-    let clip = ready_clip(pool, 201, "cara", "c.mp4").await;
+    let clip = ready_clip(pool, 201, "cara", "3.mp4").await;
     assert!(matches!(
         clips::update_notes(pool, clip, 1, Some("stale"), &[]).await,
         Err(Error::Conflict)
@@ -185,8 +188,8 @@ async fn cas_conflict_contract() {
 async fn completion_refuses_a_blocked_clip_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 101, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "2.mp4").await;
     let project = projects::create(pool, GUILD, "Woche 2", None, OWNER)
         .await
         .expect("project");
@@ -209,11 +212,11 @@ async fn completion_refuses_a_blocked_clip_contract() {
 async fn blocked_clips_can_be_moved_and_removed_one_by_one_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
-    let c = ready_clip(pool, 103, "cara", "c.mp4").await;
-    let d = ready_clip(pool, 104, "dora", "d.mp4").await;
-    let e = ready_clip(pool, 105, "emil", "e.mp4").await;
+    let a = ready_clip(pool, 101, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "2.mp4").await;
+    let c = ready_clip(pool, 103, "cara", "3.mp4").await;
+    let d = ready_clip(pool, 104, "dora", "4.mp4").await;
+    let e = ready_clip(pool, 105, "emil", "5.mp4").await;
     let project = projects::create(pool, GUILD, "Woche 3", None, OWNER)
         .await
         .expect("project");
@@ -263,8 +266,8 @@ async fn blocked_clips_can_be_moved_and_removed_one_by_one_contract() {
 async fn a_completed_project_with_two_blocked_clips_can_be_cleared_after_reopening_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 101, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 102, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 101, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 102, "ben", "2.mp4").await;
     let project = projects::create(pool, GUILD, "Woche 4", None, OWNER)
         .await
         .expect("project");
@@ -302,12 +305,12 @@ async fn export_layout_contract() {
     let db = db().await;
     let pool = db.pool();
     let media = tempfile::tempdir().expect("tempdir");
-    std::fs::write(media.path().join("one.mp4"), b"first-clip").expect("write");
-    std::fs::write(media.path().join("two.MOV"), b"second-clip").expect("write");
+    std::fs::write(media.path().join("3011.mp4"), b"first-clip").expect("write");
+    std::fs::write(media.path().join("3021.MOV"), b"second-clip").expect("write");
     let logo = media.path().join("logo.png");
     std::fs::write(&logo, b"png").expect("write");
-    let one = ready_clip(pool, 301, "Jörg Müller", "one.mp4").await;
-    let two = ready_clip(pool, 302, "x", "two.MOV").await;
+    let one = ready_clip(pool, 301, "Jörg Müller", "3011.mp4").await;
+    let two = ready_clip(pool, 302, "x", "3021.MOV").await;
     let project = projects::create(pool, GUILD, "Export", None, OWNER)
         .await
         .expect("project");
@@ -363,7 +366,7 @@ async fn export_layout_contract() {
 async fn erasure_contract() {
     let db = db().await;
     let pool = db.pool();
-    let clip = ready_clip(pool, 401, "dora", "d.mp4").await;
+    let clip = ready_clip(pool, 401, "dora", "4.mp4").await;
     let mut tx = pool.begin().await.expect("tx");
     let counts = privacy::erase(&mut tx, 401).await.expect("erase");
     tx.commit().await.expect("commit");
@@ -634,7 +637,7 @@ async fn replayed_erasure_removes_a_restored_reason_contract() {
     let pool = db.pool();
     ready_clip(pool, 632, "vorher", "632.mp4").await;
     erase(pool, 632).await;
-    let restored = ready_clip(pool, 632, "backup", "632-backup.mp4").await;
+    let restored = ready_clip(pool, 632, "backup", "6322.mp4").await;
     reject(pool, restored, "Absage 632").await;
     sqlx::query(
         "UPDATE clip_studio.clips SET submitted_at = now() - interval '1 day' WHERE id = $1",
@@ -730,9 +733,9 @@ async fn publication_of(pool: &PgPool, id: i64) -> (String, i64) {
 async fn a_publication_with_blocked_clips_can_only_be_discarded_and_uploaded_again_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 111, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 112, "ben", "b.mp4").await;
-    let c = ready_clip(pool, 113, "cleo", "c.mp4").await;
+    let a = ready_clip(pool, 111, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 112, "ben", "2.mp4").await;
+    let c = ready_clip(pool, 113, "cleo", "3.mp4").await;
     let (project, id, rev) = private_publication(pool, "blocked", &[a, b, c]).await;
     let at = Utc::now() + Duration::days(1);
 
@@ -822,7 +825,7 @@ async fn a_publication_with_blocked_clips_can_only_be_discarded_and_uploaded_aga
 async fn a_publication_with_changed_details_is_discarded_and_uploaded_again_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 121, "anna", "a.mp4").await;
+    let a = ready_clip(pool, 121, "anna", "1.mp4").await;
     let (project, id, rev) = private_publication(pool, "changed", &[a]).await;
     sqlx::query("UPDATE clip_studio.clips SET credit_hidden = true WHERE id = $1")
         .bind(a)
@@ -849,8 +852,8 @@ async fn a_publication_with_changed_details_is_discarded_and_uploaded_again_cont
 async fn a_publication_of_a_deleted_clip_can_be_discarded_and_rebuilt_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 131, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 132, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 131, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 132, "ben", "2.mp4").await;
     let (project, id, rev) = private_publication(pool, "deleted", &[a, b]).await;
     sqlx::query("DELETE FROM clip_studio.clips WHERE id = $1")
         .bind(a)
@@ -915,8 +918,8 @@ async fn purge_clip(pool: &PgPool, clip_id: i64) -> Vec<(i64, i64)> {
 async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 141, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 142, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 141, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 142, "ben", "2.mp4").await;
     let (cut, cut_rev) = completed_project(pool, "cut", &[a, b]).await;
     let (untouched, untouched_rev) = completed_project(pool, "untouched", &[b]).await;
     let (live, live_publication, _) = private_publication(pool, "live", &[a, b]).await;
@@ -990,8 +993,8 @@ async fn deleting_a_clip_reopens_completed_projects_without_a_video_contract() {
 async fn deleting_a_clip_of_an_open_project_requires_a_new_package_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 151, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 152, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 151, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 152, "ben", "2.mp4").await;
     let project = projects::create(pool, GUILD, "open", None, OWNER)
         .await
         .expect("project");
@@ -1037,8 +1040,8 @@ async fn deleting_a_clip_of_an_open_project_requires_a_new_package_contract() {
 async fn a_clip_deleted_under_a_private_video_requires_a_recut_after_reopening_contract() {
     let db = db().await;
     let pool = db.pool();
-    let a = ready_clip(pool, 161, "anna", "a.mp4").await;
-    let b = ready_clip(pool, 162, "ben", "b.mp4").await;
+    let a = ready_clip(pool, 161, "anna", "1.mp4").await;
+    let b = ready_clip(pool, 162, "ben", "2.mp4").await;
     let (project, publication, revision) = private_publication(pool, "live", &[a, b]).await;
     clips::withdraw(pool, a, 161).await.expect("withdraw");
     purge_clip(pool, a).await;

@@ -1188,8 +1188,8 @@ impl LaneRouter {
         let default = match self.default_preset(user_id).await {
             Ok(default) => default,
             Err(err) => {
-                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, keine Lane angelegt");
-                return;
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, neutrale Lane");
+                Some(default_preset_for_mode(user_id, ROUTER_FALLBACK_MODE))
             }
         };
         let target_mode = default
@@ -1739,15 +1739,13 @@ impl LaneRouter {
                 .active_lane(user_id, Instant::now())
                 .is_some();
         let target_mode = match self.default_preset(user_id).await {
-            Ok(preset) => preset
-                .map(|preset| preset.mode)
-                .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string()),
+            Ok(preset) => preset.map(|preset| preset.mode),
             Err(err) => {
-                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, keine Aktion");
-                log_auto_move_decision(guild_id, user_id, None, "skipped", "preset_unreadable");
-                return;
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, neutrale Lane");
+                None
             }
-        };
+        }
+        .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string());
 
         let choice = if !self.auto_move.lobby_fill_enabled || breakout_active {
             LobbyFillChoice::CreateNew
@@ -4049,6 +4047,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_join_mit_unlesbarer_voreinstellung_baut_trotzdem_eine_lane() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        let port = Arc::new(StaticRouterPort::default());
+        let router = LaneRouter::new(pool.clone(), port.clone(), engine.clone(), None);
+        sqlx::query("ALTER TABLE voice.tempvoice_presets RENAME TO tempvoice_presets_unreadable")
+            .execute(&pool)
+            .await
+            .expect("rename");
+
+        router
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: ROUTER_VC_ID,
+            })
+            .await;
+
+        let lanes = engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].category_id, mode_to_category(ROUTER_FALLBACK_MODE));
+        assert!(port.dm_components.lock().expect("dm").is_empty());
+    }
+
+    #[tokio::test]
     async fn router_intro_dm_transportfehler_setzt_unsicheren_marker() {
         let db = dl_central_db::testing::test_pool()
             .await
@@ -5366,7 +5392,7 @@ mod tests {
     #[tokio::test]
     async fn every_guild_reload_recovers_but_cache_ready_alone_does_not() {
         let setup = recovery_setup(&[11, 12], Duration::from_millis(20)).await;
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, [2]));
         let listener = setup.router.spawn_outage_recovery(&dispatcher, 1);
 
         dispatcher.publish_gateway(GatewayEvent::CacheReady { guild_ids: vec![1] });

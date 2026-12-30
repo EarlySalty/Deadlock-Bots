@@ -127,6 +127,9 @@ impl WebsiteClient {
             .unwrap_or_else(|| "https://deutsche-deadlock-community.de/api".to_string());
         Some(Arc::new(Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(
+                    dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+                ))
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
@@ -362,6 +365,13 @@ impl CoachingPlatformClient for WebsiteClient {
 
 // ── Discord-Seite ──────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoachingDmOutcome {
+    Sent,
+    Blocked,
+    Uncertain(String),
+}
+
 #[async_trait::async_trait]
 pub trait CoachingPort: Send + Sync {
     /// Mitglieder mit der Coach-Rolle: (user_id, username, display_name, avatar_url).
@@ -373,8 +383,7 @@ pub trait CoachingPort: Send + Sync {
     ) -> Vec<(u64, String, String, String)> {
         Vec::new()
     }
-    /// DM senden — Ok(false) = DMs deaktiviert (ackbar), Err = später erneut.
-    async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String>;
+    async fn send_dm(&self, user_id: u64, text: String) -> Result<CoachingDmOutcome, String>;
 }
 
 #[async_trait::async_trait]
@@ -441,9 +450,17 @@ impl CoachingSync {
                 continue;
             };
             match self.port.send_dm(user_id, text).await {
-                Ok(true) => item_acks.push(item),
-                Ok(false) => {
+                Ok(CoachingDmOutcome::Sent) => item_acks.push(item),
+                Ok(CoachingDmOutcome::Blocked) => {
                     tracing::warn!(user_id, "DMs deaktiviert – wird geackt ohne Zustellung");
+                    item_acks.push(item);
+                }
+                Ok(CoachingDmOutcome::Uncertain(err)) => {
+                    tracing::warn!(
+                        %err,
+                        user_id,
+                        "DM-Zustellung unklar – Notification wird geackt, kein Neuversuch"
+                    );
                     item_acks.push(item);
                 }
                 Err(err) => {
@@ -603,6 +620,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestCoachingPort {
+        dm_unclear: bool,
         cached: Vec<(u64, String, String, String)>,
         fetched: Vec<(u64, String, String, String)>,
         fetch_calls: Mutex<usize>,
@@ -675,9 +693,12 @@ mod tests {
             self.fetched.clone()
         }
 
-        async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+        async fn send_dm(&self, user_id: u64, text: String) -> Result<CoachingDmOutcome, String> {
             self.dm_calls.lock().await.push((user_id, text));
-            Ok(true)
+            if self.dm_unclear {
+                return Ok(CoachingDmOutcome::Uncertain("timeout".to_string()));
+            }
+            Ok(CoachingDmOutcome::Sent)
         }
     }
 
@@ -841,6 +862,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unklare_termin_dm_wird_geackt_und_nicht_wiederholt() {
+        let item = json!({
+            "type": "created",
+            "discord_user_id": 42,
+            "coach_display": "Nani",
+            "scheduled_at": "2026-06-10T17:00:00Z",
+        });
+        let client = Arc::new(TestPlatformClient::default());
+        client.due.lock().await.push(item.clone());
+        let port = Arc::new(TestCoachingPort {
+            dm_unclear: true,
+            ..TestCoachingPort::default()
+        });
+        let sync = CoachingSync {
+            client: client.clone(),
+            port: port.clone(),
+            request_sink: None,
+        };
+
+        sync.process_notifications().await;
+
+        assert_eq!(port.dm_calls.lock().await.len(), 1);
+        assert_eq!(
+            client.acked.lock().await.as_slice(),
+            std::slice::from_ref(&item)
+        );
+    }
+
+    #[tokio::test]
     async fn nudge_weckt_notification_loop_sofort() {
         let client = Arc::new(TestPlatformClient::default());
         let sync = Arc::new(CoachingSync {
@@ -849,7 +899,7 @@ mod tests {
             request_sink: None,
         });
         let wake = Arc::new(tokio::sync::Notify::new());
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, []));
         spawn(sync, &dispatcher, wake.clone());
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

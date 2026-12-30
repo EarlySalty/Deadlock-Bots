@@ -449,6 +449,14 @@ impl CoachingRequests {
         };
         match self.send_coach_duty_dm(coach_id, body).await {
             Ok(DmOutcome::Sent) => Ok(Offer::Delivered),
+            Ok(DmOutcome::Uncertain) => {
+                tracing::warn!(
+                    request_id,
+                    coach_id,
+                    "Coaching-Zuweisung: Zustellung unklar, Frist läuft ohne Neuversuch"
+                );
+                Ok(Offer::Delivered)
+            }
             Ok(DmOutcome::Closed) => {
                 suggestion_log::mark_mention(&self.pool, request_id, coach_id, kind, cycle)
                     .await
@@ -740,38 +748,40 @@ impl CoachingRequests {
         let _guard = self.handoff_lock.lock().await;
         let taken = match self.open_handoff_row(request_id, coach_id).await {
             Ok(true) => {
-                self.transfer_to_coach(request_id, coach_id, LogKind::Handoff)
+                self.transfer_to_coach_checked(request_id, coach_id, LogKind::Handoff)
                     .await
             }
-            Ok(false) => Ok(false),
-            Err(err) => Err(err),
+            Ok(false) => Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Weitergabe konnte nicht geladen werden");
+                return BridgeReply::ephemeral_text(
+                    "❌ Die Weitergabe konnte gerade nicht geladen werden. Bitte versuch es gleich nochmal.",
+                );
+            }
         };
         match taken {
-            Ok(true) => {
-                let thread = self.request_thread(request_id).await;
-                BridgeReply::ephemeral_text(texts::claim_success(thread))
-            }
-            Ok(false) => BridgeReply::ephemeral_text(texts::already_claimed()),
-            Err(err) => {
+            Ok(Some(thread)) => BridgeReply::ephemeral_text(texts::claim_success(thread)),
+            Ok(None) => BridgeReply::ephemeral_text(texts::already_claimed()),
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe konnte nicht übernommen werden");
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
                 )
             }
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Weitergabe-Übernahme blieb ohne Bestätigung");
+                self.mirror_request_from_db(i64::from(request_id)).await;
+                if self.ensure_thread_for_claimed(request_id).await.is_ok() {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Übernahme gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
+            }
         }
-    }
-
-    async fn request_thread(&self, request_id: i32) -> Option<u64> {
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT thread_id FROM coaching.requests WHERE bot_request_id = $1",
-        )
-        .bind(request_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
     }
 
     pub(super) async fn decline_handoff(&self, request_id: i64, coach_id: u64) -> BridgeReply {
@@ -782,7 +792,13 @@ impl CoachingRequests {
         match self.record_handoff_decline(request_id, coach_id).await {
             Ok(true) => BridgeReply::ephemeral_text(texts::handoff_declined()),
             Ok(false) => BridgeReply::ephemeral_text(texts::already_claimed()),
-            Err(err) => {
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Keine Zeit bei Weitergabe blieb ohne Bestätigung");
+                BridgeReply::ephemeral_text(
+                    "⚠️ Ich konnte nicht sicher prüfen, ob deine Absage gespeichert wurde. Klick in einem Moment nochmal auf den Button, dann siehst du den aktuellen Stand.",
+                )
+            }
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Keine Zeit bei Weitergabe fehlgeschlagen");
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
@@ -791,17 +807,25 @@ impl CoachingRequests {
         }
     }
 
-    async fn record_handoff_decline(&self, request_id: i32, coach_id: u64) -> Result<bool, String> {
-        if !self.open_handoff_row(request_id, coach_id).await? {
-            return Ok(false);
+    async fn record_handoff_decline(
+        &self,
+        request_id: i32,
+        coach_id: u64,
+    ) -> Result<bool, DbWriteError> {
+        if !self
+            .open_handoff_row(request_id, coach_id)
+            .await
+            .map_err(DbWriteError::Refused)?
+        {
+            return self
+                .handoff_already_declined(request_id, coach_id)
+                .await
+                .map_err(DbWriteError::Refused);
         }
         let now = self.now();
         let cycle = cycle::current_cycle(&self.pool, request_id)
             .await
-            .map_err(db_err)?;
-        cycle::set_no_time(&self.pool, request_id, coach_id, cycle, true, now)
-            .await
-            .map_err(db_err)?;
+            .map_err(|err| DbWriteError::Refused(db_err(err)))?;
         sqlx::query(
             r#"
             INSERT INTO coaching.request_opt_outs(bot_request_id, coach_discord_id, created_at)
@@ -810,11 +834,51 @@ impl CoachingRequests {
             "#,
         )
         .bind(request_id)
-        .bind(u64_to_i64(coach_id, "coach_id").map_err(db_err)?)
+        .bind(u64_to_i64(coach_id, "coach_id").map_err(|err| DbWriteError::Refused(db_err(err)))?)
         .bind(now)
         .execute(&self.pool)
         .await
-        .map_err(db_err)?;
-        Ok(true)
+        .map_err(|err| DbWriteError::Refused(db_err(err)))?;
+        let Err(err) = cycle::set_no_time(&self.pool, request_id, coach_id, cycle, true, now).await
+        else {
+            return Ok(true);
+        };
+        match self.handoff_already_declined(request_id, coach_id).await {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(DbWriteError::Refused(db_err(err))),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, request_id, "Absage der Weitergabe nicht prüfbar");
+                Err(DbWriteError::Unknown(db_err(err)))
+            }
+        }
+    }
+
+    async fn handoff_already_declined(
+        &self,
+        request_id: i32,
+        coach_id: u64,
+    ) -> Result<bool, String> {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                  FROM coaching.suggestion_log l
+                  JOIN coaching.requests r ON r.bot_request_id = l.bot_request_id
+                 WHERE l.bot_request_id = $1
+                   AND l.coach_discord_id = $2
+                   AND l.kind = 'handoff'
+                   AND l.cycle = r.cycle
+                   AND l.reaction = 'no_time'
+                   AND r.status = 'matched'
+                   AND r.handoff_21_at IS NOT NULL
+                   AND (r.claimed_at IS NULL OR r.claimed_at < r.handoff_21_at)
+            )
+            "#,
+        )
+        .bind(request_id)
+        .bind(coach_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
     }
 }

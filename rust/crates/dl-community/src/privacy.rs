@@ -1757,6 +1757,7 @@ const PRIVACY_RETENTION_JOB_INTERVAL: StdDuration = StdDuration::from_secs(24 * 
 pub struct DeleteSummary {
     pub counts: BTreeMap<String, i64>,
     pub steam_ids: Vec<String>,
+    pub already_erased: bool,
 }
 
 impl DeleteSummary {
@@ -3939,8 +3940,8 @@ pub fn spawn_moderation_content_retention(pool: PgPool) -> tokio::task::JoinHand
     })
 }
 
-pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
-    match sqlx::query!(
+pub async fn read_opted_out(pool: &PgPool, user_id: i64) -> CommunityDbResult<bool> {
+    let row = sqlx::query!(
         r#"
         SELECT opted_out
           FROM core.user_privacy
@@ -3949,13 +3950,15 @@ pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
         user_id,
     )
     .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => {
-            let opted_out = row.is_some_and(|row| row.opted_out);
-            tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
-            opted_out
-        }
+    .await?;
+    let opted_out = row.is_some_and(|row| row.opted_out);
+    tracing::debug!(user_id, opted_out, "Datenschutz-Opt-out-Entscheidung");
+    Ok(opted_out)
+}
+
+pub async fn is_opted_out(pool: &PgPool, user_id: i64) -> bool {
+    match read_opted_out(pool, user_id).await {
+        Ok(opted_out) => opted_out,
         Err(err) => {
             tracing::error!(user_id, %err, opted_out = true, "Datenschutz-Opt-out-Status nicht lesbar; fail-closed");
             true
@@ -4121,6 +4124,8 @@ pub async fn delete_user_data(
     };
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
 
+    let already_erased = relations.contains(USER_PRIVACY_REL)
+        && erasure_completed_under_lock(&mut tx, user_id).await?;
     if relations.contains(USER_PRIVACY_REL) {
         sqlx::query!(
             r#"
@@ -4408,6 +4413,7 @@ pub async fn delete_user_data(
     Ok(DeleteSummary {
         counts,
         steam_ids: steam_ids.into_iter().map(|sid| sid.text).collect(),
+        already_erased,
     })
 }
 

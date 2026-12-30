@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use dl_discord::dm_gate::{attach_optout_button, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmFailureKind, DmIntent};
 use dl_discord::DiscordAdapter;
 use serde_json::{json, Map, Value};
 use serenity::all::{
@@ -262,7 +262,7 @@ fn build_connect_batch_payload(
         ));
     }
 
-    for guild_id in adapter.cache().guilds() {
+    for guild_id in adapter.scoped_guild_ids() {
         let Some(guild) = adapter.cache().guild(guild_id) else {
             continue;
         };
@@ -678,8 +678,7 @@ impl CacheSnapshot {
     fn channel_guild_id(&self, channel_id: u64) -> Option<u64> {
         let channel_id = ChannelId::new(channel_id);
         self.adapter
-            .cache()
-            .guilds()
+            .scoped_guild_ids()
             .into_iter()
             .find_map(|guild_id| {
                 self.adapter.cache().guild(guild_id).and_then(|guild| {
@@ -1694,7 +1693,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
 impl crate::stats::StatsPort for CacheSnapshot {
     async fn resolve_names(&self, user_ids: &[u64]) -> std::collections::HashMap<u64, String> {
         let mut out = std::collections::HashMap::new();
-        let guilds = self.adapter.cache().guilds();
+        let guilds = self.adapter.scoped_guild_ids();
         for &user_id in user_ids {
             let target = UserId::new(user_id);
             for gid in &guilds {
@@ -1756,16 +1755,26 @@ impl crate::nudge::NudgePort for NudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<crate::nudge::NudgeDmOutcome, String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!(embeds));
         body.insert("components".into(), components.clone());
-        let delivery = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("steam_link_nudge"), &body)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok((delivery.channel_id, delivery.message_id))
+        {
+            Ok(delivery) => Ok(crate::nudge::NudgeDmOutcome::Sent {
+                channel_id: delivery.channel_id,
+                message_id: delivery.message_id,
+            }),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    Ok(crate::nudge::NudgeDmOutcome::Uncertain(err.to_string()))
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
+        }
     }
 
     async fn send_log(&self, text: String) {
@@ -1841,7 +1850,7 @@ pub struct StatusGlue {
 impl crate::status::StatusPort for StatusGlue {
     async fn monitored_channels(&self) -> Vec<(u64, u64, String, Vec<u64>)> {
         let mut result = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1884,7 +1893,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_info(&self, channel_id: u64) -> Option<(u64, String, Vec<u64>)> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1906,7 +1915,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_status(&self, channel_id: u64) -> Option<String> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -3007,7 +3016,7 @@ pub struct RenameExecGlue {
 impl crate::rename_queue::RenameExec for RenameExecGlue {
     async fn current_name(&self, channel_id: u64) -> Option<String> {
         let cid = ChannelId::new(channel_id);
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };

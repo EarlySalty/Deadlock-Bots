@@ -17,15 +17,13 @@ use serenity::all::{
 
 use crate::adapter::DiscordAdapter;
 use crate::interactions::{
-    BridgeInteraction, BridgeReply, ImmediateDefer, InteractionRouter, CREW_BAN_PREFIX,
-    SCAM_REVOKE_PREFIX, SLM_LINK_PREFIX, SLM_MANUAL_SUBMIT_PREFIX, SLM_REJECT_PREFIX,
-    SPAM_LEARNING_PREFIX, STEAM_DEFERRED_COMPONENT_IDS, STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
-    STEAM_PLUS_PREFIX, TWITCH_LIVE_TRACKING_PREFIX,
+    component_immediate_defer, BridgeInteraction, BridgeReply, ImmediateDefer, InteractionRouter,
 };
 
 /// Discord-Antwort-Typen (Interaction-Callback).
 const CB_MESSAGE: u8 = 4;
 const CB_DEFER: u8 = 5;
+const CB_DEFER_UPDATE: u8 = 6;
 /// `UPDATE_MESSAGE` — editiert die Nachricht, an der die Komponente hängt
 /// (nur für Button/Select-Interaktionen gültig).
 const CB_UPDATE_MESSAGE: u8 = 7;
@@ -35,42 +33,18 @@ const EPHEMERAL_FLAG: u64 = 64;
 const DEFER_THRESHOLD: Duration = Duration::from_secs(2);
 const DEFER_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn needs_immediate_defer(custom_id: &str) -> bool {
-    const DEFERRED_PREFIXES: [&str; 15] = [
-        "aimod:accept:",
-        "aimod:ban:",
-        "aimod:denysubmit:",
-        "aimod:untimeout:",
-        "aimod:unban:",
-        "coach_claim_",
-        "devzugang:ok:",
-        SCAM_REVOKE_PREFIX,
-        TWITCH_LIVE_TRACKING_PREFIX,
-        SPAM_LEARNING_PREFIX,
-        CREW_BAN_PREFIX,
-        SLM_LINK_PREFIX,
-        SLM_REJECT_PREFIX,
-        SLM_MANUAL_SUBMIT_PREFIX,
-        STEAM_PLUS_PREFIX,
-    ];
-    DEFERRED_PREFIXES
-        .iter()
-        .any(|prefix| custom_id.starts_with(prefix))
-        || custom_id == STEAM_FRIEND_CODE_MODAL_CUSTOM_ID
-        || STEAM_DEFERRED_COMPONENT_IDS.contains(&custom_id)
-}
-
-fn component_immediate_defer(custom_id: &str) -> ImmediateDefer {
-    if needs_immediate_defer(custom_id) {
-        ImmediateDefer::Ephemeral
-    } else {
-        ImmediateDefer::None
+fn modal_immediate_defer(custom_id: &str, in_dm: bool) -> ImmediateDefer {
+    match component_immediate_defer(custom_id) {
+        _ if in_dm && custom_id == "tv_prefs_name_limit_modal" => ImmediateDefer::Public,
+        ImmediateDefer::Update => ImmediateDefer::Ephemeral,
+        other => other,
     }
 }
 
 fn defer_callback_payload(immediate_defer: ImmediateDefer) -> Value {
     match immediate_defer {
         ImmediateDefer::Public => json!({ "type": CB_DEFER }),
+        ImmediateDefer::Update => json!({ "type": CB_DEFER_UPDATE }),
         ImmediateDefer::None | ImmediateDefer::Ephemeral => {
             json!({ "type": CB_DEFER, "data": { "flags": EPHEMERAL_FLAG } })
         }
@@ -272,7 +246,7 @@ async fn dispatch_modal(
         tracing::debug!(%custom_id, "Kein Handler für Modal");
         return;
     };
-    let immediate_defer = component_immediate_defer(&custom_id);
+    let immediate_defer = modal_immediate_defer(&custom_id, modal.guild_id.is_none());
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
         for component in &row.components {
@@ -619,6 +593,10 @@ async fn respond(
         tracing::warn!("Modal nach Defer nicht möglich — Handler-Design prüfen");
         return;
     }
+    if immediate_defer == ImmediateDefer::Update && reply.update_message {
+        finish_deferred_update(adapter, token, &reply).await;
+        return;
+    }
     match create_followup(adapter, token, &reply).await {
         Ok(message) => {
             run_response_hook(&reply, message.id.get()).await;
@@ -642,6 +620,57 @@ async fn respond(
                 }
             }
         }
+    }
+}
+
+const MESSAGE_UPDATE_FAILED_TEXT: &str = "Die Nachricht konnte gerade nicht aktualisiert werden. Bitte prüfe den aktuellen Stand, bevor du es noch einmal versuchst.";
+
+async fn finish_deferred_update(adapter: &DiscordAdapter, token: &str, reply: &BridgeReply) {
+    let mut result = edit_original(adapter, token, reply).await;
+    if let (Err(err), Some(fallback)) = (&result, &reply.fallback) {
+        tracing::warn!(%err, "Aufgeschobene Aktualisierung fehlgeschlagen");
+        if !is_call_timeout(err) {
+            result = edit_original(adapter, token, fallback).await;
+        }
+    }
+    match result {
+        Ok(message) => {
+            run_response_hook(reply, message.id.get()).await;
+            send_followups(adapter, token, &reply.followups).await;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Nachricht nach dem Aufschub nicht aktualisiert");
+            let notice = BridgeReply::ephemeral_text(MESSAGE_UPDATE_FAILED_TEXT);
+            if let Err(err) = create_followup(adapter, token, &notice).await {
+                tracing::warn!(%err, "Hinweis auf fehlgeschlagene Aktualisierung fehlgeschlagen");
+            }
+        }
+    }
+}
+
+#[allow(clippy::result_large_err)]
+async fn edit_original(
+    adapter: &DiscordAdapter,
+    token: &str,
+    reply: &BridgeReply,
+) -> Result<serenity::all::Message, serenity::Error> {
+    let payload = message_data(&BridgeReply {
+        ephemeral: false,
+        message_flags: reply
+            .message_flags
+            .map(|flags| flags & !EPHEMERAL_FLAG)
+            .filter(|flags| *flags != 0),
+        ..reply.clone()
+    });
+    let files = build_files(reply);
+    if files.is_empty() {
+        adapter
+            .rest(|http| http.edit_original_interaction_response(token, &payload, files))
+            .await
+    } else {
+        adapter
+            .rest_upload(|http| http.edit_original_interaction_response(token, &payload, files))
+            .await
     }
 }
 
@@ -1126,6 +1155,7 @@ pub async fn register_missing_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::STEAM_FRIEND_CODE_MODAL_CUSTOM_ID;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -1240,6 +1270,7 @@ mod tests {
             "aimod:unban:case-1",
             "coach_claim_42",
             "devzugang:ok:42",
+            "devzugang:no:42",
             "scam-revoke:42",
             "twitch-live:streamer:tok123",
             "spam-learning:correct:spam:123",
@@ -1257,7 +1288,11 @@ mod tests {
             "steam_plus:slot_add:76561198000000001",
             "steam_bridge:friend_code_modal",
         ] {
-            assert!(needs_immediate_defer(custom_id), "{custom_id}");
+            assert_eq!(
+                component_immediate_defer(custom_id),
+                ImmediateDefer::Ephemeral,
+                "{custom_id}"
+            );
         }
         for custom_id in [
             "aimod:deny:case-1",
@@ -1265,9 +1300,12 @@ mod tests {
             "slm:manual:streamer",
             "steam_link_panel:friend_code",
             "linkpanel_friend_code",
-            "devzugang:no:42",
         ] {
-            assert!(!needs_immediate_defer(custom_id), "{custom_id}");
+            assert_eq!(
+                component_immediate_defer(custom_id),
+                ImmediateDefer::None,
+                "{custom_id}"
+            );
         }
     }
 
@@ -1891,6 +1929,182 @@ mod tests {
             PRIVATE_REPLY_UNAVAILABLE_TEXT
         );
         assert!(calls.iter().all(|(_, body)| body["content"] != "Geheim"));
+    }
+
+    async fn gated_component_calls(
+        custom_id: &str,
+        reply: BridgeReply,
+    ) -> Vec<RecordedDiscordRequest> {
+        let (addr, recorded, notify, server) = spawn_recording_discord_server().await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut router = InteractionRouter::new();
+        router.on_custom_id(
+            custom_id,
+            Arc::new(GatedReplyHandler {
+                release: release.clone(),
+                reply,
+            }),
+        );
+        let router = Arc::new(router);
+        let interaction = test_component_interaction(custom_id);
+        let task = tokio::spawn(async move { dispatch(&adapter, &router, &interaction).await });
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            while recorded.lock().expect("lock").is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
+            }
+        })
+        .await
+        .expect("defer must arrive before the handler finishes");
+        assert_eq!(recorded.lock().expect("lock").len(), 1);
+        release.notify_one();
+        task.await.expect("dispatch task");
+        server.abort();
+        let calls = std::mem::take(&mut *recorded.lock().expect("lock"));
+        calls
+    }
+
+    #[tokio::test]
+    async fn slow_private_components_are_acknowledged_first_and_stay_private() {
+        for custom_id in [
+            "turnier-lobby:create:7",
+            "turnier-proposal:y:7",
+            "turnier-proposal:n-modal:7",
+            "turnier-proposal:change-modal:7",
+            "scrimreq:v1:x",
+            "scrimrepl:v1:x",
+            "scrimlobby:v1:create:x",
+            "pug:time:x",
+            "pug:req:approve:7",
+            "pug:req:reason:7",
+            "pug:t:signup:7",
+            "pug:pick:7",
+            "pug:pickmenu:7",
+            "support:tier:x",
+            "support:tip",
+            "support:manage",
+            "support:twitch",
+            "twitch_link_panel:open",
+            "welcome:team",
+            "steam:openid",
+            "privacy:confirm",
+            "privacy:export",
+            "streamer_suggest_modal_v1",
+            "devzugang:no:7",
+            "faq_chat:start",
+            "faq_chat:close",
+            "coach_handoff_claim_7",
+            "coach_handoff_notime_7",
+            "coach_notime_7",
+            "coach_release_7_1",
+            "coach_cancel_7_1",
+            "coaching_complete_7",
+            "lfg:open_lane:7",
+            "lfg:join:7",
+            "lfg:publish_lane",
+            "router_spawn_ranked",
+            "router_mode_ranked",
+            "router_autojoin_toggle",
+            "tv_minrank",
+            "tv_kick_sel",
+            "tv_region_e",
+            "tv_moderation:x",
+        ] {
+            let calls =
+                gated_component_calls(custom_id, BridgeReply::ephemeral_text("Geheim")).await;
+            assert_eq!(calls.len(), 2, "{custom_id}");
+            assert_eq!(calls[0].body["type"], CB_DEFER, "{custom_id}");
+            assert_eq!(calls[0].body["data"]["flags"], EPHEMERAL_FLAG);
+            assert_eq!(calls[1].method, "POST");
+            assert_eq!(calls[1].body["flags"], EPHEMERAL_FLAG, "{custom_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_update_edits_the_same_message() {
+        for custom_id in [
+            "pug:pickpage:7:1",
+            "lfg:create:mode:ranked",
+            "lfg:watch:activate",
+            "lfg:post:x",
+            "router_dm_done",
+            "router_automove_feedback:dm_optout:global",
+            "tv_prefs_open",
+            "tv_prefs_mode_ranked",
+            "tv_prefs_rank_sub",
+        ] {
+            let reply = BridgeReply {
+                components: Some(json!([])),
+                message_flags: Some(EPHEMERAL_FLAG | (1 << 15)),
+                update_message: true,
+                ..BridgeReply::default()
+            };
+            let calls = gated_component_calls(custom_id, reply).await;
+            assert_eq!(calls.len(), 2, "{custom_id}");
+            assert_eq!(calls[0].body, json!({ "type": CB_DEFER_UPDATE }));
+            assert_eq!(calls[1].method, "PATCH", "{custom_id}");
+            assert!(calls[1].path.contains("/messages/@original"));
+            assert_eq!(calls[1].body["flags"], 1 << 15);
+            assert_eq!(calls[1].body["components"], json!([]));
+        }
+    }
+
+    #[tokio::test]
+    async fn private_reply_after_deferred_update_leaves_the_message_alone() {
+        let calls =
+            gated_component_calls("tv_prefs_open", BridgeReply::ephemeral_text("Geheim")).await;
+        assert_eq!(calls[0].body["type"], CB_DEFER_UPDATE);
+        assert_eq!(calls[1].method, "POST");
+        assert_eq!(calls[1].body["content"], "Geheim");
+        assert_eq!(calls[1].body["flags"], EPHEMERAL_FLAG);
+    }
+
+    #[test]
+    fn modal_openers_and_neighbour_ids_are_not_deferred() {
+        for custom_id in [
+            "turnier-proposal:n:7",
+            "turnier-proposal:change:7",
+            "pug:preset",
+            "pug:req:decline:7",
+            "support:become",
+            "streamer_suggest_btn_v1",
+            "lfg:create:start",
+            "lfg:watch:start",
+            "lfg:watch:mode:ranked",
+            "router_automove_feedback:start",
+            "tv_prefs_name_limit",
+            "tv_limit_btn",
+            "tv_preset_save",
+            "tv_presets",
+            "tv_rename_btn",
+            "tv_minrank_sel",
+            "tv_mode_switch_btn",
+            "coaching_panel_start",
+            "coaching_request_modal",
+            "faq:show",
+            "voice_feedback:start",
+        ] {
+            assert_eq!(
+                component_immediate_defer(custom_id),
+                ImmediateDefer::None,
+                "{custom_id}"
+            );
+        }
+        assert_eq!(
+            modal_immediate_defer("tv_prefs_open", false),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            modal_immediate_defer("tv_prefs_name_limit_modal", false),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            modal_immediate_defer("tv_prefs_name_limit_modal", true),
+            ImmediateDefer::Public
+        );
     }
 
     #[tokio::test]

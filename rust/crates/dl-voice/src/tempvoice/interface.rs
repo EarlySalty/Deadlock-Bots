@@ -2394,8 +2394,7 @@ impl InteractionHandler for PanelHandler {
 
                 if let Ok(lane) = self.owned_lane_of(&interaction).await {
                     return match engine
-                        .port
-                        .rename_channel(lane, &name, "TempVoice: Owner-Rename")
+                        .rename_lane(lane, &name, "TempVoice: Owner-Rename")
                         .await
                     {
                         Ok(()) => match engine.set_base_name(lane, &name).await {

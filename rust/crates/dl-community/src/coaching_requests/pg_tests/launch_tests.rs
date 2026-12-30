@@ -769,7 +769,10 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
         coaching: coaching.clone(),
     };
 
-    assert!(coaching.uses_new_flow(i64::from(HANGING_REQUEST)).await);
+    assert_eq!(
+        coaching.uses_new_flow(i64::from(HANGING_REQUEST)).await,
+        Ok(true)
+    );
     coaching.expire_roles().await;
     assert!(port
         .removed_roles
@@ -782,7 +785,10 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
         .handle(launch_click(format!("coach_claim_{OPEN_REQUEST}"), COACH_A))
         .await;
     assert_eq!(request_status(&db, OPEN_REQUEST).await, "matched");
-    assert!(coaching.uses_new_flow(i64::from(OPEN_REQUEST)).await);
+    assert_eq!(
+        coaching.uses_new_flow(i64::from(OPEN_REQUEST)).await,
+        Ok(true)
+    );
     handler
         .handle(launch_click(
             format!("coach_release_{OPEN_REQUEST}_{OPEN_PLAYER}"),
@@ -820,13 +826,13 @@ async fn migrated_legacy_requests_stay_on_the_new_flow_after_claim_release_and_v
     assert!(!dm_texts_to(&port, HANGING_PLAYER).is_empty());
 
     seed_request(&db, 40, 940, "matched", Some(7040)).await;
-    assert!(!coaching.uses_new_flow(40).await);
+    assert_eq!(coaching.uses_new_flow(40).await, Ok(false));
     assert!(matches!(
         coaching.card_location(40).await,
-        Some(CardLocation::Legacy {
+        Ok(Some(CardLocation::Legacy {
             message_id: 7040,
             ..
-        })
+        }))
     ));
 }
 
@@ -849,4 +855,31 @@ async fn out_of_range_numeric_coach_id_resolves_to_no_coach_instead_of_an_error(
         .expect("active session");
     assert_eq!(session.id, "s41");
     assert_eq!(session.coach_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_collected_dm_keeps_its_step_and_is_not_repeated() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_legacy_world(&db).await;
+    for step in ["close_76", "legacy_cards", "legacy_threads"] {
+        coaching.run_launch_step(step).await.expect(step);
+    }
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(COACH_B, DmOutcome::Uncertain);
+
+    let first = coaching
+        .run_launch_step("collected_dm")
+        .await
+        .expect("collected_dm");
+    assert!(matches!(first, LaunchStepOutcome::Done { .. }), "{first:?}");
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+    assert_eq!(
+        coaching.run_launch_step("collected_dm").await,
+        Ok(LaunchStepOutcome::AlreadyDone)
+    );
+
+    assert_eq!(dm_texts_to(&port, COACH_B), vec![collected(COACH_B, 1)]);
 }

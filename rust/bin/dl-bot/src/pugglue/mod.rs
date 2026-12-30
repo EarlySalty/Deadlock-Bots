@@ -8,7 +8,7 @@ mod tests;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::{CommandSpec, DiscordAdapter, InteractionRouter};
+use dl_discord::{CommandSpec, DiscordAdapter, ImmediateDefer, InteractionRouter};
 use serde_json::{json, Map, Value};
 use serenity::all::{ChannelId, MessageId};
 use serenity::http::{HttpError, LightMethod, Request, Route};
@@ -45,7 +45,7 @@ impl PugService {
             wake: self.wake.clone(),
         });
         router.on_prefix(PREFIX, handler.clone());
-        router.on_command(COMMAND, command_spec(), handler);
+        router.on_command_with_defer(COMMAND, command_spec(), ImmediateDefer::Ephemeral, handler);
     }
 
     pub fn spawn_sync(&self, adapter: Arc<DiscordAdapter>) -> Option<tokio::task::JoinHandle<()>> {
