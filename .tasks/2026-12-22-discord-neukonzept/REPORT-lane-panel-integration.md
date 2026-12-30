@@ -1,15 +1,17 @@
 # Report: package 3 integrated on main (router open panel, lane panel)
 
 Brief: `BRIEF-lane-panel-integration.md`. Sweep: `SWEEP-lane-panel.md`.
-Base: origin/main 02deff8a (main moved from 979ff9a2 during the work; the new commits touch no file of
-this package).
+Base: main moved during the work (979ff9a2, then 02deff8a). The later main commits touched
+`serversync.rs`, `lfg_panel.rs` and `engine.rs`; origin/main was merged into 3a and 3a into 3b without
+conflicts and both branches were checked again. After those checks main moved to fecf6e44 (3 commits,
+only `dl-activity/src/lfg.rs` and `dl-core/src/ranks.rs`, dry-run merge clean, not merged here).
 
 ## Result
 
 | Branch | Content | Diff (`rust config assets`) |
 |---|---|---|
-| `discord-neukonzept/router-open-panel` (3a, f814a48f) | open panel in the manage channel, voice surfaces, serversync and MCP parts | 106,586 bytes |
-| `discord-neukonzept/lane-panel-main` (3b, on 3a) | lane panel, lane clicks, "Mein Kanal", switch, configuration | 99,020 bytes |
+| `discord-neukonzept/router-open-panel` (3a, b680f321) | open panel in the manage channel, voice surfaces, serversync and MCP parts | 106,586 bytes |
+| `discord-neukonzept/lane-panel-main` (3b, on 3a) | lane panel, lane clicks, "Mein Kanal", switch, configuration | 99,012 bytes |
 
 Not done by design: no gate run, no merge, no deploy, no Discord call. `lane-panel` was not touched.
 The switch `runtime.community.voice_lane_panel_enabled` is `false` in `config/bot.toml`. In 3a the
@@ -19,13 +21,17 @@ value does not exist yet; 3a passes a literal `false`, so 3a alone cannot turn t
 
 | Check | 3a | 3b |
 |---|---|---|
-| clippy `-D warnings` (dl-voice, dl-bot, dl-core, dl-central-db, all targets) | exit 0 | CLIPPY3B |
-| dl-voice tests | 556 passed, 0 failed, 2 ignored | VOICE3B |
-| dl-bot tests | 678 passed, 0 failed, 11 ignored | BOT3B |
-| dl-core tests | 92 passed, 0 failed, 2 ignored | CORE3B |
-| dl-central-db tests (`--include-ignored`, contains the guild scope and registry tests) | 118 passed, 0 failed | DB3B |
-| rustfmt per touched file, `git diff --check` (rust, config) | clean | clean |
+| clippy `-D warnings` (dl-voice, dl-bot, dl-core, dl-central-db, all targets) | exit 0 | exit 0 |
+| dl-voice tests | 557 passed, 0 failed, 2 ignored | 583 passed, 0 failed, 2 ignored |
+| dl-bot tests | 678 passed, 0 failed, 11 ignored | 678 passed, 0 failed, 11 ignored |
+| dl-core tests | 95 passed, 0 failed, 2 ignored | 95 passed, 0 failed, 2 ignored |
+| dl-central-db tests (`--include-ignored`, contains the guild scope and registry tests) | 119 passed, 0 failed | 119 passed, 0 failed |
+| rustfmt, `git diff --check` | clean | clean |
 | gitleaks | no leaks | no leaks |
+
+dl-bot ran with `--test-threads=4`. With the default thread count the shared test database ran out of
+locks ("out of shared memory", `max_locks_per_transaction`): 29 (3a) and 43 (3b) tests failed for that
+reason only and passed in the rerun.
 
 ## Main's rules applied to package 3 code
 
@@ -77,7 +83,7 @@ Expected visible changes on deploy: none. This is proven from code and tests, no
 
 ## Removed tests
 
-4048 tests on main, 4080 on the integrated tree. 11 tests of this package were removed:
+4048 tests on main 02deff8a, 4080 on the integrated tree at that base. 11 tests of this package were removed:
 
 | Removed | Reason or replacement |
 |---|---|
