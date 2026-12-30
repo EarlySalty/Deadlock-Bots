@@ -1373,6 +1373,7 @@ dependencies = [
  "http-body-util",
  "lettre",
  "maud",
+ "regex",
  "reqwest",
  "ring",
  "serde",
