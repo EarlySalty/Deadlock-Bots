@@ -25,6 +25,7 @@ Code commit `e689e86e`, pushed to `discord-neukonzept/reliable-lanes` (PR #497).
 | DB tests `dl-voice` | 551 passed, 0 failed, 2 ignored |
 | DB tests `dl-bot` | 668 passed, 0 failed, 11 ignored |
 | DB tests `dl-central-db` | 77 passed, 0 failed, 34 ignored |
+| DB tests `dl-central-db` with `--ignored` on a throwaway database | 34 passed, 0 failed |
 | clippy `dl-voice`, `dl-bot`, `dl-central-db`, `--all-targets --no-deps -D warnings` | pass |
 | rustfmt on touched files, `git diff --check`, gitleaks on the staged diff | pass |
 
@@ -32,7 +33,7 @@ Notes on the runs:
 
 - The `dl-bot` run predates a one-line test setup change in `dl-voice` and the migration rename; neither touches `dl-bot` code.
 - The full three-crate clippy run predates that test setup line; clippy for `dl-voice` was rerun after it.
-- The ignored `dl-central-db` tests need `CENTRAL_TEST_DSN` and were not run.
+- Self-review of `router.rs` and `lfg_panel.rs`: the only caller of the router's `apply_panel` outside tests is startup `ensure_panel`, which logs the error and does not abort. A temporary Discord error at startup leaves the existing panel unchanged until the next start, as in the LFG twin. `serversync` does not call it.
 - One earlier test run was stopped at the two hour background limit while waiting for a test database slot; the numbers above come from completed runs.
 
 ## Changed test expectations
@@ -55,7 +56,7 @@ New tests: restart between parking and lowering, raise applied without a reply, 
 
 ## Open points
 
-- **For the integrator, before merging:** `origin/main` requires a row in `core.guild_table_registry` for every table (`jede_tabelle_steht_in_der_registry`, an ignored test that needs `CENTRAL_TEST_DSN`). The new table `voice.tempvoice_lane_seats` has none, because the registry does not exist on this branch. It has no `guild_id` column, so it needs either a registry row with a fitting `guild_path` or a `guild_id` column, in a migration added after `main` is merged in.
+- **For the integrator, before merging:** `origin/main` requires a row in `core.guild_table_registry` for every table (`jede_tabelle_steht_in_der_registry`, an ignored test that needs `CENTRAL_TEST_DSN`). The new table `voice.tempvoice_lane_seats` has none, because the registry does not exist on this branch. After merging `main`, add a plain `INSERT INTO core.guild_table_registry (schema_name, table_name, scope, ...) VALUES (...)` to `20261230150000` itself (it is applied nowhere yet; `guild_tables()` parses this form). Precedent for a table without `guild_id`: `voice.tempvoice_lane_tag_filter` is `guild` / `keep` with a reason.
 - The migration was renumbered from `20261230130000` to `20261230150000`: `origin/main` meanwhile has `20261230130000_guild_lifecycle.sql`, and `fix/n5a-review` uses `20261230140000`. `origin/main` changed nothing in `dl-voice` since the merge base.
 - A change from outside the bot (Discord's own channel settings, the streamer invite in `dl-discord`) that lands between the owner limit and the highest value the bot set cannot be told apart from a bot write.
 - Lurkers that exist before the migration hold no seat; a limit already raised for them stays as it is.
