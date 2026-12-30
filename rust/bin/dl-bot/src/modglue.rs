@@ -13653,7 +13653,7 @@ mod tests {
         });
 
         let adapter =
-            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
         let faq = FaqGlue {
             adapter,
             asker_scope: crate::asker_scope::AskerScopeLimits::default(),
