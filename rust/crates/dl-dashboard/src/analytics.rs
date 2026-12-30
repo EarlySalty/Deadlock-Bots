@@ -230,7 +230,12 @@ pub async fn message_activity(
     let read: DashboardDbResult<(Vec<MaRow>, MaSummary)> = async {
         if days > 0 {
             let cutoff = Utc::now() - Duration::days(days);
-            return Ok(load_windowed_chat(app.pool(), guild, cutoff, limit).await?);
+            return Ok(load_windowed_chat(
+                app.pool(),
+                guild.unwrap_or(dl_squads::lagebild::MAIN_GUILD_ID as i64),
+                cutoff,
+                limit,
+            ).await?);
         }
         let rows = sqlx::query!(
             r#"
@@ -334,7 +339,7 @@ const CHAT_WINDOW_MAX_DAYS: i64 = 90;
 
 async fn load_windowed_chat(
     pool: &PgPool,
-    guild: Option<i64>,
+    guild: i64,
     cutoff: DateTime<Utc>,
     limit: i64,
 ) -> sqlx::Result<(Vec<MaRow>, MaSummary)> {
@@ -343,7 +348,7 @@ async fn load_windowed_chat(
              SELECT m.user_id, m.guild_id, COUNT(*) AS message_count, \
                     MIN(m.occurred_at) AS first_at, MAX(m.occurred_at) AS last_at \
                FROM activity.message_metadata_events m \
-              WHERE m.occurred_at >= $1 AND ($2::BIGINT IS NULL OR m.guild_id = $2) \
+              WHERE m.occurred_at >= $1 AND m.guild_id = $2 \
                 AND NOT EXISTS (SELECT 1 FROM core.user_privacy \
                                  WHERE user_id = m.user_id AND {PRIVACY_HIDDEN_PREDICATE}) \
                 AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory d \
@@ -1737,7 +1742,7 @@ mod tests {
         .await
         .expect("Bot");
 
-        let (rows, summary) = load_windowed_chat(db.pool(), Some(1), now - Duration::days(30), 5)
+        let (rows, summary) = load_windowed_chat(db.pool(), 1, now - Duration::days(30), 5)
             .await
             .expect("Fenster");
         let ranking: Vec<(i64, i64)> = rows
