@@ -97,6 +97,7 @@ impl InstallService {
             == 1;
         if created {
             create_feature_rows(&mut tx, guild_id).await?;
+            let install = finish(tx, guild_id).await?;
             tracing::info!(
                 guild_id,
                 from = "none",
@@ -104,13 +105,13 @@ impl InstallService {
                 cause,
                 "guild_lifecycle"
             );
-            return finish(tx, guild_id).await;
+            return Ok(install);
         }
         let restored = sqlx::query(
             "UPDATE core.guild_installs SET status = previous_status, previous_status = NULL, \
              removed_at = NULL, delete_after = NULL, deletion_requested_by = NULL, \
              deletion_requested_at = NULL, installed_by = $2, last_joined_at = now() \
-             WHERE guild_id = $1 AND NOT is_home AND status = 'removed' AND delete_after > now()",
+             WHERE guild_id = $1 AND NOT is_home AND status = 'removed'",
         )
         .bind(guild_id)
         .bind(installer)
@@ -130,21 +131,17 @@ impl InstallService {
         .bind(present)
         .execute(&mut *tx)
         .await?;
-        if restored {
-            let status: String =
-                sqlx::query_scalar("SELECT status FROM core.guild_installs WHERE guild_id = $1")
-                    .bind(guild_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
+        let install = finish(tx, guild_id).await?;
+        if let Some(row) = install.as_ref().filter(|_| restored) {
             tracing::info!(
                 guild_id,
                 from = "removed",
-                to = status,
+                to = row.status,
                 cause,
                 "guild_lifecycle"
             );
         }
-        finish(tx, guild_id).await
+        Ok(install)
     }
 
     pub async fn setup_complete(&self, guild_id: i64, user_id: i64) -> Result<Install, StoreError> {
@@ -170,6 +167,9 @@ impl InstallService {
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        }
+        let install = finish(tx, guild_id).await?.ok_or(StoreError::NotFound)?;
+        if activated {
             tracing::info!(
                 guild_id,
                 from = "pending_setup",
@@ -178,7 +178,7 @@ impl InstallService {
                 "guild_lifecycle"
             );
         }
-        finish(tx, guild_id).await?.ok_or(StoreError::NotFound)
+        Ok(install)
     }
 
     pub async fn request_deletion(
@@ -277,6 +277,7 @@ impl InstallService {
         .bind(guild_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let install = finish(tx, guild_id).await?;
         if let Some(from) = from {
             tracing::info!(
                 guild_id,
@@ -286,7 +287,7 @@ impl InstallService {
                 "guild_lifecycle"
             );
         }
-        finish(tx, guild_id).await
+        Ok(install)
     }
 }
 

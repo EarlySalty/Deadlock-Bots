@@ -126,6 +126,13 @@ async fn multi_server_reads_as_off_when_missing_or_unreadable() {
     assert!(on.allows(Stoppable::Feature(FeatureKey::Brain)));
     assert!(!on.allows(Stoppable::ClipStudioPublish));
     assert!(multi_server::update(&db, 0, &change, None).await.is_err());
+    let typo = Change {
+        resume: vec!["brian".to_owned()],
+        ..Change::default()
+    };
+    assert!(multi_server::update(&db, saved.revision, &typo, None)
+        .await
+        .is_err());
     sqlx::query("UPDATE guild_config.multi_server SET stopped_features = '{nope}'")
         .execute(&*db)
         .await

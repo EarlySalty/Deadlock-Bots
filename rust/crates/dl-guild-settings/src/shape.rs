@@ -5,7 +5,7 @@ use crate::table::List;
 const STAGING_INSERT: &str = "INSERT INTO guild_config.voice_staging \
      (guild_id, channel_id, lane_kind, target_category_id, max_members, min_rank, position) \
      SELECT $1, r.channel_id, r.lane_kind, r.target_category_id, r.max_members, r.min_rank, r.position \
-     FROM jsonb_populate_recordset(NULL::guild_config.voice_staging, $2) AS r";
+     FROM jsonb_to_recordset($2) AS r(channel_id bigint, lane_kind text, target_category_id bigint, max_members integer, min_rank integer, position integer)";
 
 const VOICE_STAGING: List = List {
     field: "staging",
@@ -50,7 +50,7 @@ const MODERATION_RULES: List = List {
     delete: "DELETE FROM guild_config.moderation_rule WHERE guild_id = $1",
     insert: "INSERT INTO guild_config.moderation_rule (guild_id, violation, action) \
              SELECT $1, r.violation, r.action \
-             FROM jsonb_populate_recordset(NULL::guild_config.moderation_rule, $2) AS r",
+             FROM jsonb_to_recordset($2) AS r(violation text, action text)",
     lane_kind: None,
 };
 
@@ -61,7 +61,7 @@ const LFG_FORUM_TAGS: List = List {
     delete: "DELETE FROM guild_config.lfg_forum_tag WHERE guild_id = $1",
     insert: "INSERT INTO guild_config.lfg_forum_tag (guild_id, purpose, tag_id) \
              SELECT $1, r.purpose, r.tag_id \
-             FROM jsonb_populate_recordset(NULL::guild_config.lfg_forum_tag, $2) AS r",
+             FROM jsonb_to_recordset($2) AS r(purpose text, tag_id bigint)",
     lane_kind: None,
 };
 
@@ -74,7 +74,7 @@ const FAQ_ENTRIES: List = List {
              SELECT $1, COALESCE(r.entry_id, \
              nextval(pg_get_serial_sequence('guild_config.faq_entry', 'entry_id'))), \
              r.position, r.language, r.question, r.answer \
-             FROM jsonb_populate_recordset(NULL::guild_config.faq_entry, $2) AS r",
+             FROM jsonb_to_recordset($2) AS r(entry_id bigint, position integer, language text, question text, answer text)",
     lane_kind: None,
 };
 
@@ -86,7 +86,7 @@ const RANK_ROLES: List = List {
     delete: "DELETE FROM guild_config.rank_role WHERE guild_id = $1",
     insert: "INSERT INTO guild_config.rank_role (guild_id, rank_value, subrank, role_id) \
              SELECT $1, r.rank_value, r.subrank, r.role_id \
-             FROM jsonb_populate_recordset(NULL::guild_config.rank_role, $2) AS r",
+             FROM jsonb_to_recordset($2) AS r(rank_value integer, subrank integer, role_id bigint)",
     lane_kind: None,
 };
 

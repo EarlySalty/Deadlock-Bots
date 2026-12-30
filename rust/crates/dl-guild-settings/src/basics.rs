@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 
 use crate::change_log::{self, Change};
 use crate::error::invalid_field;
@@ -99,6 +99,17 @@ pub async fn load(pool: &PgPool, guild_id: i64) -> Result<Option<Basics>, StoreE
     .await?)
 }
 
+async fn require_install(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+    let installed: Option<i64> = sqlx::query_scalar(
+        "SELECT guild_id FROM core.guild_installs \
+         WHERE guild_id = $1 AND status <> 'deleting' FOR SHARE",
+    )
+    .bind(guild_id)
+    .fetch_optional(conn)
+    .await?;
+    installed.map(|_| ()).ok_or(StoreError::NotFound)
+}
+
 pub async fn update(
     pool: &PgPool,
     guild_id: i64,
@@ -107,6 +118,7 @@ pub async fn update(
     editor: Editor,
 ) -> Result<Basics, StoreError> {
     let mut tx = pool.begin().await?;
+    require_install(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO core.guild_settings (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
     )

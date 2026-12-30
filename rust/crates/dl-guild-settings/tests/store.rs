@@ -264,6 +264,9 @@ async fn invalid_input_names_the_field_and_changes_nothing() {
             "{feature} {field}: {result:?}"
         );
     }
+    let orphan = basics::update(&db, 999, 0, &BasicsPatch::default(), EDITOR).await;
+    assert!(matches!(orphan, Err(StoreError::NotFound)));
+    assert!(basics::load(&db, 999).await.expect("load").is_none());
     assert!(log_rows(&db).await.is_empty());
     let missing = store::update(&db, 999, FeatureKey::Brain, 0, Patch::default(), EDITOR).await;
     assert!(matches!(missing, Err(StoreError::NotFound)));

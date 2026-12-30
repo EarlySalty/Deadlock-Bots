@@ -35,7 +35,7 @@ struct State {
     listening: bool,
     generation: u64,
     fresh: HashMap<Key, Entry>,
-    last_read: HashMap<Key, Entry>,
+    last_read: HashMap<Key, (u64, Entry)>,
 }
 
 #[derive(Clone)]
@@ -198,7 +198,13 @@ impl SettingsCache {
             Key::Switch(_, feature) if !feature.has_feature_row()
         );
         self.write_state(|state| {
-            state.last_read.insert(key, entry.clone());
+            if state
+                .last_read
+                .get(&key)
+                .is_none_or(|(seen, _)| *seen <= generation)
+            {
+                state.last_read.insert(key, (generation, entry.clone()));
+            }
             if notified && state.listening && state.generation == generation {
                 state.fresh.insert(key, entry);
             }
@@ -206,7 +212,7 @@ impl SettingsCache {
     }
 
     fn last_read(&self, key: Key) -> Option<Entry> {
-        self.read_state(|state| state.last_read.get(&key).cloned())
+        self.read_state(|state| state.last_read.get(&key).map(|(_, entry)| entry.clone()))
     }
 
     fn read_state<T>(&self, read: impl FnOnce(&State) -> T) -> T {

@@ -133,6 +133,13 @@ pub async fn update(
     if revision != expected_revision {
         return Err(StoreError::Conflict { current: revision });
     }
+    if change
+        .resume
+        .iter()
+        .any(|value| value.parse::<Stoppable>().is_err() && !stopped.contains(value))
+    {
+        return Err(StoreError::invalid("resume"));
+    }
     stopped.retain(|value| !change.resume.contains(value));
     for what in &change.stop {
         if !stopped.iter().any(|value| value == what.as_str()) {

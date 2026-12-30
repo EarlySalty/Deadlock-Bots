@@ -144,20 +144,75 @@ async fn removal_keeps_thirty_days_and_a_repeat_changes_nothing() {
         .await
         .expect("new installer");
     assert_eq!(row(&service, GUILD).await.installed_by, Some(9));
+}
+
+#[tokio::test]
+async fn a_return_after_the_period_restores_as_long_as_no_deletion_started() {
+    let (db, service) = service().await;
+    service.complete_oauth(GUILD, 5).await.expect("callback");
+    service.setup_complete(GUILD, 5).await.expect("setup");
+    store::update(
+        &db,
+        GUILD,
+        FeatureKey::Tickets,
+        0,
+        Patch {
+            enabled: Some(true),
+            ..Patch::default()
+        },
+        Editor {
+            actor_id: Some(5),
+            source: Source::Dashboard,
+        },
+    )
+    .await
+    .expect("setting");
+    let rows = feature_rows(&db, GUILD).await;
+    service.request_deletion(GUILD, 5).await.expect("request");
     service.observe_removed(GUILD).await.expect("removed");
     age_removal(&db, 721).await;
-    let due = row(&service, GUILD).await;
     service
         .observe_present(GUILD, Some(1))
         .await
-        .expect("late join");
-    service
-        .complete_oauth(GUILD, 5)
+        .expect("return");
+    let returned = row(&service, GUILD).await;
+    assert_eq!(returned.status, "active");
+    assert!(returned.removed_at.is_none() && returned.delete_after.is_none());
+    assert!(returned.deletion_requested_at.is_none() && returned.deletion_requested_by.is_none());
+    assert_eq!(feature_rows(&db, GUILD).await, rows);
+}
+
+#[tokio::test]
+async fn a_running_deletion_is_never_undone_and_a_fresh_start_follows_it() {
+    let (db, service) = service().await;
+    service.complete_oauth(GUILD, 5).await.expect("callback");
+    service.observe_removed(GUILD).await.expect("removed");
+    sqlx::query("UPDATE core.guild_installs SET status = 'deleting' WHERE guild_id = $1")
+        .bind(GUILD)
+        .execute(&*db)
         .await
-        .expect("late callback");
-    let late = row(&service, GUILD).await;
-    assert_eq!(late.status, "removed");
-    assert_eq!(late.delete_after, due.delete_after);
+        .expect("deleting");
+    let deleting = row(&service, GUILD).await;
+    service.observe_present(GUILD, Some(2)).await.expect("join");
+    service.complete_oauth(GUILD, 6).await.expect("callback");
+    assert_eq!(row(&service, GUILD).await, deleting);
+    for statement in [
+        "DELETE FROM guild_config.feature WHERE guild_id = $1",
+        "DELETE FROM core.guild_installs WHERE guild_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(GUILD)
+            .execute(&*db)
+            .await
+            .expect("purge");
+    }
+    service.observe_present(GUILD, Some(2)).await.expect("join");
+    assert_eq!(row(&service, GUILD).await.status, "pending_setup");
+    let expected = FeatureKey::ALL
+        .iter()
+        .filter(|f| f.has_feature_row())
+        .count();
+    assert_eq!(feature_rows(&db, GUILD).await.len(), expected);
 }
 
 #[tokio::test]
