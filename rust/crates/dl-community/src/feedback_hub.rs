@@ -7,6 +7,7 @@
 //! den Empfänger; statt eines Embeds (das `send_dm` nicht kann) als
 //! formatierter Text — der Inhalt ist identisch, die Anonymität bleibt.
 
+use crate::panel_post;
 use std::sync::Arc;
 
 use dl_central_db::kv;
@@ -25,11 +26,18 @@ pub const FEEDBACK_CHANNEL_ID: u64 = 1289721245281292291;
 /// damit `!fhub` ein bestehendes Panel editiert statt zu duplizieren.
 const PANEL_KV_NS: &str = "feedback_hub";
 const PANEL_KV_KEY: &str = "interface_message_id";
+const PANEL_BUTTON_ID: &str = "feedback_hub:open_modal";
 
 /// Minimaler Port: DM (Text) senden sowie eine Panel-Nachricht
 /// (Embed + Button-Komponenten) posten bzw. editieren.
 #[async_trait::async_trait]
 pub trait FeedbackPort: Send + Sync {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String>;
     async fn send_dm_text(&self, user_id: u64, text: String) -> Result<(), String>;
     /// Postet eine Nachricht mit `embeds`/`components` und gibt die ID zurück.
     async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String>;
@@ -53,7 +61,7 @@ struct FeedbackHandler {
 #[async_trait::async_trait]
 impl InteractionHandler for FeedbackHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
-        if interaction.custom_id == "feedback_hub:open_modal" {
+        if interaction.custom_id == PANEL_BUTTON_ID {
             let field = |id: &str, label: &str, placeholder: &str, required: bool| ModalField {
                 custom_id: id.to_string(),
                 label: label.to_string(),
@@ -141,7 +149,7 @@ impl InteractionHandler for FeedbackHandler {
 /// Registriert den Feedback-Button und den Modal-Submit.
 pub fn register(router: &mut InteractionRouter, hub: Arc<FeedbackHub>) {
     let handler = Arc::new(FeedbackHandler { hub });
-    router.on_custom_id("feedback_hub:open_modal", handler.clone());
+    router.on_custom_id(PANEL_BUTTON_ID, handler.clone());
     router.on_custom_id("feedback_hub:submit", handler);
 }
 
@@ -168,7 +176,7 @@ fn panel_body() -> Map<String, Value> {
             "type": 2,        // Button
             "style": 1,       // Primary
             "label": "Anonymes Feedback senden",
-            "custom_id": "feedback_hub:open_modal",
+            "custom_id": PANEL_BUTTON_ID,
         }],
     }]);
     let mut body = Map::new();
@@ -183,18 +191,20 @@ impl FeedbackHub {
     /// wenn das fehlschlägt (z. B. gelöscht), wird eine neue gepostet.
     async fn post_panel(&self) {
         let body = panel_body();
-        let stored = kv::get(&self.pool, PANEL_KV_NS, PANEL_KV_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u64>().ok());
+        let stored = match kv::get(&self.pool, PANEL_KV_NS, PANEL_KV_KEY).await {
+            Ok(raw) => raw.and_then(|s| s.parse::<u64>().ok()),
+            Err(err) => {
+                tracing::warn!(%err, "Feedback-Panel-ID nicht lesbar, kein neues Panel gepostet");
+                return;
+            }
+        };
         if let Some(message_id) = stored {
             match self
                 .port
                 .edit_rich(FEEDBACK_CHANNEL_ID, message_id, body.clone())
                 .await
             {
-                Ok(true) => return,
+                Ok(true) => return panel_post::clear_pending(&self.pool, PANEL_KV_NS).await,
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(%err, message_id, "Feedback-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
@@ -202,20 +212,45 @@ impl FeedbackHub {
                 }
             }
         }
-        match self.port.post_rich(FEEDBACK_CHANNEL_ID, body).await {
-            Ok(message_id) => {
-                if let Err(err) = kv::set(
-                    &self.pool,
-                    PANEL_KV_NS,
-                    PANEL_KV_KEY,
-                    &message_id.to_string(),
-                )
-                .await
-                {
-                    tracing::warn!(%err, "Feedback-Panel-ID konnte nicht gespeichert werden");
-                }
+        match self.unconfirmed_panel().await {
+            Ok(Some(message_id)) => return self.remember_panel(message_id).await,
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(%err, "Feedback: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");
+                return;
             }
+        }
+        match self.port.post_rich(FEEDBACK_CHANNEL_ID, body).await {
+            Ok(message_id) => self.remember_panel(message_id).await,
             Err(err) => tracing::warn!(%err, "Feedback-Panel konnte nicht gepostet werden"),
+        }
+    }
+
+    async fn unconfirmed_panel(&self) -> Result<Option<u64>, String> {
+        if let Some(since) = panel_post::pending_since(&self.pool, PANEL_KV_NS).await? {
+            let found = self
+                .port
+                .find_own_message(FEEDBACK_CHANNEL_ID, PANEL_BUTTON_ID, since)
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        panel_post::mark_pending(&self.pool, PANEL_KV_NS).await?;
+        Ok(None)
+    }
+
+    async fn remember_panel(&self, message_id: u64) {
+        match kv::set(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_KV_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        {
+            Ok(()) => panel_post::clear_pending(&self.pool, PANEL_KV_NS).await,
+            Err(err) => tracing::warn!(%err, "Feedback-Panel-ID konnte nicht gespeichert werden"),
         }
     }
 }

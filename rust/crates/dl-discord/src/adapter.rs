@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::dm_gate::{DmError, DmIntent};
+use crate::dm_gate::{DmError, DmFailureKind, DmIntent};
 use crate::guild_scope::GuildScope;
 use crate::invite_tracker::{InviteSnapshotHealth, InviteTracker};
 use dl_broker::port::{
@@ -609,8 +609,7 @@ impl DiscordAdapter {
         body: &Map<String, Value>,
     ) -> Result<u64, Box<serenity::Error>> {
         let message = self
-            .http
-            .send_message(ChannelId::new(channel_id), Vec::new(), body)
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), body))
             .await?;
         Ok(message.id.get())
     }
@@ -622,7 +621,7 @@ impl DiscordAdapter {
     ) -> Result<u64, String> {
         self.send_raw_bounded_typed(channel_id, body)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| describe_send_error(*err))
     }
 
     pub async fn send_raw_bounded_typed(
@@ -644,7 +643,7 @@ impl DiscordAdapter {
     ) -> Result<u64, String> {
         self.send_raw(channel_id, body)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| describe_send_error(*err))
     }
 
     pub async fn send_raw_dm_public(
@@ -1715,6 +1714,14 @@ impl ChangelogDiscord for DiscordAdapter {
 }
 
 /// Serialisierung im Format von ChangelogPublisher._serialize_message.
+fn describe_send_error(err: serenity::Error) -> String {
+    let err = DmError::send_message(err);
+    match err.failure_kind() {
+        DmFailureKind::NotSent => err.to_string(),
+        DmFailureKind::Unclear => format!("Zustellung unklar: {err}"),
+    }
+}
+
 fn serialize_message_py(message: &serenity::all::Message) -> Value {
     let author_name = match message.author.discriminator {
         Some(d) => format!("{}#{:04}", message.author.name, d),

@@ -1,5 +1,6 @@
 //! Team-Bewerbungen über ein öffentliches Components-V2-Panel und den internen Mod-Chat.
 
+use crate::panel_post;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -529,6 +530,12 @@ impl std::fmt::Display for ModeratorEditError {
 
 #[async_trait::async_trait]
 pub trait TeamApplicationPort: Send + Sync {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String>;
     async fn post_panel(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String>;
     async fn edit_panel(
         &self,
@@ -596,18 +603,20 @@ impl TeamApplications {
         }
         let channel_id = TEAM_PANEL_CHANNEL_ID;
         let body = panel_body(&self.panel_text);
-        let stored = kv::get(&self.pool, PANEL_KV_NS, PANEL_KV_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|id| id.parse().ok());
+        let stored = match kv::get(&self.pool, PANEL_KV_NS, PANEL_KV_KEY).await {
+            Ok(raw) => raw.and_then(|id| id.parse().ok()),
+            Err(error) => {
+                tracing::warn!(%error, "Team-Bewerbungs-Panel-ID nicht lesbar, kein neues Panel gepostet");
+                return;
+            }
+        };
         if let Some(message_id) = stored {
             match self
                 .port
                 .edit_panel(channel_id, message_id, body.clone())
                 .await
             {
-                Ok(()) => return,
+                Ok(()) => return panel_post::clear_pending(&self.pool, PANEL_KV_NS).await,
                 Err(ModeratorEditError::NotFound) => {}
                 Err(ModeratorEditError::Other(error)) => {
                     tracing::warn!(%error, message_id, "Team-Bewerbungs-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
@@ -615,21 +624,49 @@ impl TeamApplications {
                 }
             }
         }
-        match self.port.post_panel(channel_id, body).await {
-            Ok(message_id) => {
-                if let Err(error) = kv::set(
-                    &self.pool,
-                    PANEL_KV_NS,
-                    PANEL_KV_KEY,
-                    &message_id.to_string(),
-                )
-                .await
-                {
-                    tracing::warn!(%error, "Team-Bewerbungs-Panel-ID konnte nicht gespeichert werden");
-                }
+        match self.unconfirmed_panel(channel_id).await {
+            Ok(Some(message_id)) => return self.remember_panel(message_id).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Team-Bewerbungs: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");
+                return;
             }
+        }
+        match self.port.post_panel(channel_id, body).await {
+            Ok(message_id) => self.remember_panel(message_id).await,
             Err(error) => {
                 tracing::warn!(%error, "Team-Bewerbungs-Panel konnte nicht veröffentlicht werden")
+            }
+        }
+    }
+
+    async fn unconfirmed_panel(&self, channel_id: u64) -> Result<Option<u64>, String> {
+        if let Some(since) = panel_post::pending_since(&self.pool, PANEL_KV_NS).await? {
+            let marker = format!("team_apply:open:{}", ApplicationKind::Moderation.slug());
+            let found = self
+                .port
+                .find_own_message(channel_id, &marker, since)
+                .await?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        panel_post::mark_pending(&self.pool, PANEL_KV_NS).await?;
+        Ok(None)
+    }
+
+    async fn remember_panel(&self, message_id: u64) {
+        match kv::set(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_KV_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        {
+            Ok(()) => panel_post::clear_pending(&self.pool, PANEL_KV_NS).await,
+            Err(error) => {
+                tracing::warn!(%error, "Team-Bewerbungs-Panel-ID konnte nicht gespeichert werden")
             }
         }
     }
@@ -1956,6 +1993,14 @@ mod tests {
     #[cfg(feature = "testing")]
     #[async_trait::async_trait]
     impl TeamApplicationPort for RecordingTeamPort {
+        async fn find_own_message(
+            &self,
+            _channel_id: u64,
+            _marker: &str,
+            _since: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
         async fn post_panel(
             &self,
             _channel_id: u64,
