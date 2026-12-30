@@ -399,6 +399,17 @@ impl CoachingRequests {
         request_id: i32,
         user_id: i64,
     ) -> Result<(), String> {
+        let _cleanup_guard = self.lock_close_cleanup(i64::from(request_id)).await;
+        let already_done = sqlx::query_scalar::<_, bool>(
+            "SELECT close_cleanup_done_at IS NOT NULL FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if already_done != Some(false) {
+            return Ok(());
+        }
         let effects = self.deliver_completion_effects(request_id).await;
         let card = self
             .close_effect(EFFECT_CLOSE_CARD, request_id, async {

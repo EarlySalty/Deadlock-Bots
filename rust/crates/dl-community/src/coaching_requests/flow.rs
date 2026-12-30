@@ -76,9 +76,14 @@ pub(super) struct SuggestionFacts {
 }
 
 impl CoachingRequests {
-    pub(crate) async fn card_location(&self, request_id: i64) -> Option<CardLocation> {
-        let request_id_i32 = i64_to_i32(request_id, "request_id").ok()?;
-        let row = sqlx::query(
+    pub(crate) async fn card_location(
+        &self,
+        request_id: i64,
+    ) -> Result<Option<CardLocation>, String> {
+        let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
+            return Ok(None);
+        };
+        let Some(row) = sqlx::query(
             r#"
             SELECT card_channel_id, card_message_id, channel_id, message_id,
                    deadline_start_at IS NOT NULL AS "new_flow"
@@ -89,48 +94,54 @@ impl CoachingRequests {
         .bind(request_id_i32)
         .fetch_optional(&self.pool)
         .await
-        .ok()??;
-        let card_channel = parse_text_id(row.try_get("card_channel_id").ok().flatten());
-        let card_message = parse_text_id(row.try_get("card_message_id").ok().flatten());
+        .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        let card_channel = parse_text_id(row.try_get("card_channel_id").map_err(db_err)?);
+        let card_message = parse_text_id(row.try_get("card_message_id").map_err(db_err)?);
         if let (Some(channel_id), Some(message_id)) = (card_channel, card_message) {
-            return Some(CardLocation::Card {
+            return Ok(Some(CardLocation::Card {
                 channel_id,
                 message_id,
-            });
+            }));
         }
-        if row.try_get::<bool, _>("new_flow").unwrap_or(false) {
-            return None;
+        if row.try_get::<bool, _>("new_flow").map_err(db_err)? {
+            return Ok(None);
         }
-        let legacy_message = row
+        let Some(legacy_message_raw) = row
             .try_get::<Option<i64>, _>("message_id")
-            .ok()
-            .flatten()
-            .and_then(|value| pg_i64_to_u64(value, "message_id").ok())?;
-        let legacy_channel = row
+            .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        let legacy_message = pg_i64_to_u64(legacy_message_raw, "message_id").map_err(db_err)?;
+        let legacy_channel = match row
             .try_get::<Option<i64>, _>("channel_id")
-            .ok()
-            .flatten()
-            .and_then(|value| pg_i64_to_u64(value, "channel_id").ok())
-            .unwrap_or(REQUEST_CHANNEL_ID);
-        Some(CardLocation::Legacy {
+            .map_err(db_err)?
+        {
+            Some(value) => pg_i64_to_u64(value, "channel_id").map_err(db_err)?,
+            None => REQUEST_CHANNEL_ID,
+        };
+        Ok(Some(CardLocation::Legacy {
             channel_id: legacy_channel,
             message_id: legacy_message,
-        })
+        }))
     }
 
-    pub(super) async fn write_card(&self, location: CardLocation, body: Map<String, Value>) {
+    pub(super) async fn write_card(
+        &self,
+        location: CardLocation,
+        body: Map<String, Value>,
+    ) -> Result<(), String> {
         match location {
             CardLocation::Card {
                 channel_id,
                 message_id,
             } => {
-                if let Err(err) = self
-                    .port
+                self.port
                     .edit_card(channel_id, message_id, body, request_banner_attachments())
                     .await
-                {
-                    tracing::warn!(%err, message_id, "Coaching-Karte konnte nicht bearbeitet werden");
-                }
             }
             CardLocation::Legacy {
                 channel_id,
@@ -143,7 +154,7 @@ impl CoachingRequests {
                         body,
                         request_banner_attachments(),
                     )
-                    .await;
+                    .await
             }
         }
     }
@@ -152,7 +163,7 @@ impl CoachingRequests {
         let Some(CardLocation::Card {
             channel_id,
             message_id,
-        }) = self.card_location(request_id).await
+        }) = self.card_location(request_id).await?
         else {
             return Ok(());
         };
@@ -180,14 +191,12 @@ impl CoachingRequests {
     async fn open_card_body(
         conn: &mut PgConnection,
         request_id: i64,
-    ) -> Result<Map<String, Value>, String> {
-        let (request, _, _, _, _, _) = Self::load_request_on(conn, request_id)
-            .await
-            .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
-        let unavailable = Self::unavailable_coaches_on(conn, request_id)
-            .await
-            .map_err(db_err)?;
-        Ok(request_body_v2(
+    ) -> Result<Option<Map<String, Value>>, String> {
+        let Some((request, _, _, _, _, _)) = Self::load_request_on(conn, request_id).await? else {
+            return Ok(None);
+        };
+        let unavailable = Self::unavailable_coaches_on(conn, request_id).await?;
+        Ok(Some(request_body_v2(
             &request,
             &RequestView {
                 headline: "🎮 Neue Coaching-Anfrage",
@@ -198,7 +207,7 @@ impl CoachingRequests {
                 unavailable: &unavailable,
                 components: card_components(request.id),
             },
-        ))
+        )))
     }
 
     pub(crate) async fn post_card_for(&self, request_id: i32) -> Result<bool, String> {
@@ -233,7 +242,9 @@ impl CoachingRequests {
         {
             return Ok(false);
         }
-        let body = Self::open_card_body(&mut tx, request_key).await?;
+        let body = Self::open_card_body(&mut tx, request_key)
+            .await?
+            .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
         let (channel_id, message_id) = self
             .port
             .post_card(

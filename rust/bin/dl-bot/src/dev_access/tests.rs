@@ -64,7 +64,10 @@ impl DiscordAccessPort for FakeDiscord {
     }
     async fn remove_role(&self, _guild: u64, user: u64, role: u64) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.remove_role {user} {role}"));
-        Ok(())
+        match self.role_error.lock().ok().and_then(|error| *error) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
     async fn send_dm(&self, user: u64, text: &str) -> Result<(), DiscordError> {
         push(&self.log, format!("discord.send_dm {user}"));
@@ -177,6 +180,7 @@ struct FakeTailscale {
     invites: Mutex<HashMap<String, TailscaleInvite>>,
     expiry: Result<Option<i64>, ApiError>,
     fail_device: Mutex<Option<String>>,
+    invite_unknown: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -202,6 +206,9 @@ impl TailscalePort for FakeTailscale {
         };
         if let Ok(mut invites) = self.invites.lock() {
             invites.insert(invite.id.clone(), invite.clone());
+        }
+        if self.invite_unknown.load(Ordering::SeqCst) {
+            return Err(ApiError::InviteUnknown);
         }
         Ok(invite)
     }
@@ -278,6 +285,12 @@ struct StoreState {
     reminders: Vec<String>,
     holds_left: Option<u32>,
     fail_writes: bool,
+    cancel_answer_lost: bool,
+    claim_answer_lost: bool,
+    revoke_answer_lost: bool,
+    mark_answers_lost: u32,
+    fail_clear: bool,
+    fail_sent: bool,
 }
 
 #[derive(Default)]
@@ -333,6 +346,7 @@ impl DevAccessStore for FakeStore {
                 github_login: new.github_login.clone(),
                 github_user_id: new.github_user_id,
                 claim: 0,
+                cancelled: false,
             };
             state.requests.insert(
                 state.next_id,
@@ -401,15 +415,32 @@ impl DevAccessStore for FakeStore {
             entry.request.claim += 1;
             Claim::Claimed(entry.request.clone())
         })
+        .and_then(|claim| {
+            let lost = self.with(|state| std::mem::take(&mut state.claim_answer_lost))?;
+            if lost {
+                Err("Verbindung weg".to_owned())
+            } else {
+                Ok(claim)
+            }
+        })
     }
     async fn cancel(&self, id: i64, clicker: u64) -> Result<bool, String> {
-        self.with(|state| match state.requests.get_mut(&id) {
-            Some(entry) if entry.request.requested_by == clicker && entry.status == "pending" => {
-                entry.status = "cancelled".into();
-                true
+        self.with(|state| {
+            let cancelled = match state.requests.get_mut(&id) {
+                Some(entry)
+                    if entry.request.requested_by == clicker && entry.status == "pending" =>
+                {
+                    entry.status = "cancelled".into();
+                    entry.request.cancelled = true;
+                    true
+                }
+                _ => false,
+            };
+            if std::mem::take(&mut state.cancel_answer_lost) {
+                return Err("Verbindung weg".to_owned());
             }
-            _ => false,
-        })
+            Ok(cancelled)
+        })?
     }
     async fn steps(&self, id: i64) -> Result<Vec<StepRecord>, String> {
         self.with(|state| state.steps.get(&id).cloned().unwrap_or_default())
@@ -417,8 +448,15 @@ impl DevAccessStore for FakeStore {
     async fn record_step(&self, id: i64, step: &StepRecord) -> Result<(), String> {
         self.with(|state| {
             let steps = state.steps.entry(id).or_default();
+            let kept = steps
+                .iter()
+                .find(|existing| existing.key == step.key)
+                .and_then(|existing| existing.external_id.clone());
             steps.retain(|existing| existing.key != step.key);
-            steps.push(step.clone());
+            steps.push(StepRecord {
+                external_id: step.external_id.clone().or(kept),
+                ..step.clone()
+            });
         })
     }
     async fn hold(&self, id: i64, claim: i64) -> Result<bool, String> {
@@ -479,12 +517,16 @@ impl DevAccessStore for FakeStore {
         external_id: &str,
     ) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_sent {
+                return Err("write failed".to_owned());
+            }
             if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
                 if grant.external_id.as_deref() == Some(external_id) {
                     grant.link_delivery = LinkDelivery::Sent;
                 }
             }
-        })
+            Ok(())
+        })?
     }
     async fn mark_link_uncertain(
         &self,
@@ -501,7 +543,12 @@ impl DevAccessStore for FakeStore {
                     grant.link_delivery = LinkDelivery::Uncertain { request_id };
                 }
             }
-        })
+            if state.mark_answers_lost > 0 {
+                state.mark_answers_lost -= 1;
+                return Err("answer lost".to_owned());
+            }
+            Ok(())
+        })?
     }
     async fn clear_link_uncertain(
         &self,
@@ -511,6 +558,9 @@ impl DevAccessStore for FakeStore {
         request_id: i64,
     ) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_clear {
+                return Err("write failed".to_owned());
+            }
             if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
                 if grant.external_id.as_deref() == Some(external_id)
                     && grant.link_delivery == (LinkDelivery::Uncertain { request_id })
@@ -518,7 +568,8 @@ impl DevAccessStore for FakeStore {
                     grant.link_delivery = LinkDelivery::Pending;
                 }
             }
-        })
+            Ok(())
+        })?
     }
     async fn active_grants(&self, target: u64) -> Result<Vec<Grant>, String> {
         self.with(|state| {
@@ -547,6 +598,9 @@ impl DevAccessStore for FakeStore {
                 return Err("Datenbank weg".to_owned());
             }
             state.grants.remove(&(target, resource.to_owned()));
+            if state.revoke_answer_lost {
+                return Err("Verbindung weg".to_owned());
+            }
             Ok(())
         })?
     }
@@ -649,6 +703,7 @@ fn harness(answer: ExtractedIntent, dm_fails: bool) -> Harness {
         invites: Mutex::default(),
         expiry: Ok(None),
         fail_device: Mutex::new(None),
+        invite_unknown: AtomicBool::new(false),
     });
     let gate = Arc::new(FakeGate {
         log: log.clone(),
@@ -879,12 +934,16 @@ fn latest(h: &Harness) -> i64 {
 }
 
 fn intent_service(h: &Harness, answer: ExtractedIntent) -> Arc<DevAccess> {
+    let discord = discord_with(&h.log, &h.bodies, vec![DEV_ROLE], false);
+    if let (Ok(source), Ok(mut copy)) = (h.discord.role_error.lock(), discord.role_error.lock()) {
+        *copy = *source;
+    }
     let target_has_role = Harness {
         service: h.service.clone(),
         log: h.log.clone(),
         bodies: h.bodies.clone(),
         store: h.store.clone(),
-        discord: discord_with(&h.log, &h.bodies, vec![DEV_ROLE], false),
+        discord,
         github: h.github.clone(),
         tailscale: h.tailscale.clone(),
         gate: h.gate.clone(),
@@ -1094,6 +1153,85 @@ async fn failed_dm_keeps_links_out_of_channel() {
         .unwrap_or_default();
     assert!(channel_text.iter().all(|body| !body.contains(SECRET_URL)));
     assert!(!content.contains(SECRET_URL));
+}
+
+#[tokio::test]
+async fn an_unknown_invite_outcome_is_named_and_never_repeated() {
+    let h = harness(grant_intent(), false);
+    h.tailscale.invite_unknown.store(true, Ordering::SeqCst);
+    if let Ok(mut fail) = h.github.fail_repo.lock() {
+        *fail = Some("uplink".into());
+    }
+    let id = open_grant(&h, OWNER).await;
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("unklar, ob die Einladung erstellt wurde"));
+    assert_eq!(calls(&h, "tailscale.create_invite").len(), 2);
+    assert_eq!(h.store.status(id), "partial");
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("unklar, ob die Einladung erstellt wurde"));
+    assert!(calls(&h, "tailscale.create_invite").is_empty());
+}
+
+#[tokio::test]
+async fn the_tailscale_client_separates_refused_from_unknown_invites() {
+    for (status, body, unknown) in [
+        (502, "", true),
+        (200, "kaputt", true),
+        (200, "[]", true),
+        (403, "", false),
+    ] {
+        let app = axum::Router::new().fallback(move || async move {
+            let status = axum::http::StatusCode::from_u16(status).expect("status");
+            (status, body)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tailscale mock");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = super::adapters::TailscaleHttp::new(
+            &base,
+            "-",
+            "fixture".into(),
+            Duration::from_secs(5),
+        )
+        .expect("client");
+        let outcome = client.create_invite("dev").await;
+        assert_eq!(outcome == Err(ApiError::InviteUnknown), unknown, "{status}");
+        assert!(outcome.is_err());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_dm_outcome_is_not_reported_as_unsent() {
+    let h = harness(grant_intent(), false);
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Uncertain);
+    }
+    let id = open_grant(&h, OWNER).await;
+    let reply = press(&h, &h.service, id).await;
+    assert!(reply.contains("DM-Zustellung"));
+    assert!(reply.contains("ist unklar"));
+    assert!(!reply.contains("ging nicht raus"));
+    assert!(!reply.contains(SECRET_URL));
+    assert_eq!(h.store.status(id), "done");
+    assert_eq!(calls(&h, "discord.send_dm").len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_with_a_lost_answer_is_confirmed_on_the_next_click() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    let _ = h.store.with(|state| state.cancel_answer_lost = true);
+    let cancel = click(OWNER, vec![], &format!("devzugang:no:{id}"));
+    let reply = h.service.handle_click(&cancel).await;
+    assert!(reply.content.unwrap_or_default().contains("unklar"));
+    let reply = h.service.handle_click(&cancel).await;
+    assert_eq!(reply.content.as_deref(), Some("Abgebrochen."));
+    assert!(last_body(&h).contains("abgebrochen"));
 }
 
 #[tokio::test]
@@ -1410,7 +1548,7 @@ async fn role_errors_name_their_real_cause() {
         (DiscordError::Forbidden, "Rollen verwalten", "partial"),
         (
             DiscordError::Temporary,
-            "gerade nicht erreichbar",
+            "unklar, ob die Rolle vergeben wurde",
             "partial",
         ),
     ] {
@@ -1423,6 +1561,36 @@ async fn role_errors_name_their_real_cause() {
         assert!(reply.contains(text), "{reply}");
         assert_eq!(h.store.status(id), status);
     }
+}
+
+#[tokio::test]
+async fn an_unanswered_role_removal_is_reported_as_unknown() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    press(&h, &h.service, id).await;
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Temporary);
+    }
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(
+        reply.contains("unklar, ob die Rolle entfernt wurde"),
+        "{reply}"
+    );
+    assert!(!reply.contains("Rolle nicht entfernt"), "{reply}");
+}
+
+#[tokio::test]
+async fn a_claim_with_a_lost_answer_is_not_reported_as_a_read_error() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    let _ = h.store.with(|state| state.claim_answer_lost = true);
+    let reply = press(&h, &h.service, id).await;
+    assert!(
+        reply.contains("unklar, ob die Anfrage gestartet wurde"),
+        "{reply}"
+    );
+    assert_eq!(h.store.status(id), "running");
 }
 
 #[tokio::test]
@@ -1525,7 +1693,7 @@ async fn failed_database_writes_are_not_reported_as_success() {
     let id = open_grant(&h, OWNER).await;
     h.store.fail_writes(true);
     let reply = press(&h, &h.service, id).await;
-    assert!(reply.contains("nicht gespeichert"));
+    assert!(reply.contains("nicht bestätigt"));
     assert_eq!(calls(&h, "tailscale.delete_invite").len(), 2);
     assert!(calls(&h, "discord.send_dm").is_empty());
     assert_eq!(h.store.status(id), "partial");
@@ -1541,8 +1709,23 @@ async fn failed_database_writes_are_not_reported_as_success() {
     );
     let revoke = latest(&h);
     let reply = press(&h, &service, revoke).await;
-    assert!(reply.contains("nicht gespeichert"));
+    assert!(reply.contains("nicht bestätigt"));
     assert_eq!(h.store.status(revoke), "partial");
+}
+
+#[tokio::test]
+async fn a_stored_revocation_with_a_lost_answer_is_complete() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    confirm(&h, id).await;
+    let _ = h.store.with(|state| state.revoke_answer_lost = true);
+    let (service, revoke) = open_revoke(&h).await;
+    let reply = press(&h, &service, revoke).await;
+    assert!(!reply.contains("nicht bestätigt"), "{reply}");
+    assert!(
+        !reply.contains("keine vom Bot erstellte Freigabe"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
@@ -1703,6 +1886,7 @@ fn reminder(expiry: Result<Option<i64>, ApiError>) -> (Arc<TokenReminder>, Arc<F
         invites: Mutex::default(),
         expiry,
         fail_device: Mutex::new(None),
+        invite_unknown: AtomicBool::new(false),
     });
     let reminder = TokenReminder::new(
         config().reminder,
@@ -1888,6 +2072,10 @@ async fn postgres_store_claims_once_expires_and_tracks_grants(
     let cancelled = store.create(&new_request(3)).await?;
     assert!(!store.cancel(cancelled, OWNER).await?);
     assert!(store.cancel(cancelled, MODERATOR).await?);
+    assert!(store
+        .get(cancelled)
+        .await?
+        .is_some_and(|request| request.cancelled));
     assert_eq!(store.claim(cancelled, MODERATOR).await?, Claim::Busy);
 
     let grant = Grant {
@@ -2105,13 +2293,14 @@ async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
     dl_discord::dispatch::dispatch(&adapter, &router, &make_click("devzugang:no:42")).await;
     {
         let recorded = calls.lock().expect("lock");
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].1["type"], 4);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].1["type"], 5);
+        assert_eq!(recorded[0].1["data"]["flags"], 64);
         assert_eq!(
-            recorded[0].1["data"]["content"],
+            recorded[1].1["content"],
             super::MSG_DEV_ACCESS_NOT_CONFIGURED
         );
-        assert_eq!(recorded[0].1["data"]["flags"], 64);
+        assert_eq!(recorded[1].1["flags"], 64);
     }
 
     calls.lock().expect("lock").clear();
@@ -2363,4 +2552,73 @@ async fn retry_clears_unclear_warning_once_tailscale_invite_is_accepted() {
             .expect("machine grant");
         assert_eq!(grant.link_delivery, LinkDelivery::Sent);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reservation_answer_still_delivers_the_links_on_retry() {
+    for clear_fails in [false, true] {
+        let h = harness(grant_intent(), false);
+        let id = open_grant(&h, OWNER).await;
+        let _ = h.store.with(|state| {
+            state.mark_answers_lost = 1;
+            state.fail_clear = clear_fails;
+        });
+        let first = press(&h, &h.service, id).await;
+        assert!(first.contains("bitte erneut versuchen"), "{first}");
+        assert!(dms(&h).is_empty());
+        assert_eq!(h.store.status(id), "partial");
+        if clear_fails {
+            let blocked = press(&h, &h.service, id).await;
+            assert!(blocked.contains("bitte erneut versuchen"), "{blocked}");
+            assert!(!blocked.contains("unklar"), "{blocked}");
+            assert!(dms(&h).is_empty());
+            let _ = h.store.with(|state| state.fail_clear = false);
+        }
+        let retry = press(&h, &h.service, id).await;
+        assert!(retry.contains("Links per DM geschickt"), "{retry}");
+        let sent = dms(&h);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("geheim-dev-v50671-kde"));
+        assert!(sent[0].contains("geheim-dev-ionos-linux-rdp"));
+        assert_eq!(h.store.status(id), "done");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_dm_is_sent_on_retry_even_when_its_marker_could_not_be_cleared() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Temporary);
+    }
+    let _ = h.store.with(|state| state.fail_clear = true);
+    let first = press(&h, &h.service, id).await;
+    assert!(first.contains("ging nicht raus"), "{first}");
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = None;
+    }
+    let _ = h.store.with(|state| state.fail_clear = false);
+    let retry = press(&h, &h.service, id).await;
+    assert!(retry.contains("Links per DM geschickt"), "{retry}");
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivered_dm_with_an_unsaved_marker_is_neither_repeated_nor_called_unclear() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Temporary);
+    }
+    let _ = h.store.with(|state| state.fail_sent = true);
+    press(&h, &h.service, id).await;
+    assert_eq!(dms(&h).len(), 1);
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = None;
+    }
+    let _ = h.store.with(|state| state.fail_sent = false);
+    let retry = press(&h, &h.service, id).await;
+    assert!(!retry.contains("unklar"), "{retry}");
+    assert_eq!(dms(&h).len(), 1);
+    assert_eq!(h.store.status(id), "done");
 }

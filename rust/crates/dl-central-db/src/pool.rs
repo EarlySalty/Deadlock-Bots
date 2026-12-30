@@ -124,16 +124,6 @@ impl PoolProfile {
         ..Self::JOB
     };
 
-    pub const CENTRAL_SYNC: Self = Self {
-        application_name: "dl-central-sync",
-        ..Self::JOB
-    };
-
-    pub const RECONCILIATION: Self = Self {
-        application_name: "dl-reconciliation",
-        ..Self::JOB
-    };
-
     pub const CENTRAL_MIGRATE: Self = Self {
         application_name: "dl-central-migrate",
         ..Self::ADMIN_TOOL

@@ -332,6 +332,10 @@ async fn keine_zeit_bei_weitergabe_fragt_den_naechsten_und_am_ende_den_owner() {
         .handle(click(format!("coach_handoff_notime_{request_id}"), COACH_B))
         .await;
     assert_eq!(reply.content.as_deref(), Some(texts::handoff_declined()));
+    let again = handler(&coaching)
+        .handle(click(format!("coach_handoff_notime_{request_id}"), COACH_B))
+        .await;
+    assert_eq!(again.content.as_deref(), Some(texts::handoff_declined()));
     coaching.run_coaching_tick().await;
     assert_eq!(
         chain_rows(&db, request_id).await,
@@ -782,4 +786,26 @@ async fn alte_session_mit_voice_vor_dem_anker_schliesst_erst_nach_gemeinsamem_vo
     );
     assert_eq!(survey_embeds_for(&port, 9100), 0);
     assert_eq!(legacy_due_markers(&db).await, (0, 0, 0));
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_assignment_dm_counts_as_offered_and_is_not_repeated() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_two_coaches(&db).await;
+    let request_id = create_new_flow_request(&coaching, "assign-unclear").await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+    port.dm_outcomes.lock().expect("dm_outcomes lock").extend([
+        (COACH_A, DmOutcome::Uncertain),
+        (COACH_B, DmOutcome::Uncertain),
+    ]);
+
+    clock.advance(Duration::days(7));
+    coaching.run_coaching_tick().await;
+    coaching.run_coaching_tick().await;
+
+    let rows = chain_rows(&db, request_id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "assignment");
+    assert_eq!(dm_count(&port), 1);
 }

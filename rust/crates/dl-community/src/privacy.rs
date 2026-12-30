@@ -1869,6 +1869,7 @@ const PRIVACY_RETENTION_JOB_INTERVAL: StdDuration = StdDuration::from_secs(24 * 
 pub struct DeleteSummary {
     pub counts: BTreeMap<String, i64>,
     pub steam_ids: Vec<String>,
+    pub already_erased: bool,
 }
 
 impl DeleteSummary {
@@ -4235,6 +4236,8 @@ pub async fn delete_user_data(
     };
     let target_refs = privacy_target_refs(&user_key, &steam_ids);
 
+    let already_erased = relations.contains(USER_PRIVACY_REL)
+        && erasure_completed_under_lock(&mut tx, user_id).await?;
     if relations.contains(USER_PRIVACY_REL) {
         sqlx::query!(
             r#"
@@ -4522,6 +4525,7 @@ pub async fn delete_user_data(
     Ok(DeleteSummary {
         counts,
         steam_ids: steam_ids.into_iter().map(|sid| sid.text).collect(),
+        already_erased,
     })
 }
 

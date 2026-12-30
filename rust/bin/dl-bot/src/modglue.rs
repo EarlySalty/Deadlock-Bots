@@ -4470,7 +4470,8 @@ impl dl_community::faq::FaqPort for FaqGlue {
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_channel(
                     ChannelId::new(channel_id),
@@ -4478,12 +4479,16 @@ impl dl_community::faq::FaqPort for FaqGlue {
                 )
             })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
-        self.adapter
+        match self
+            .adapter
             .rest(|http| {
                 http.delete_message(
                     ChannelId::new(channel_id),
@@ -4492,7 +4497,11 @@ impl dl_community::faq::FaqPort for FaqGlue {
                 )
             })
             .await
-            .map_err(|err| err.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn post_rich(
@@ -4527,8 +4536,8 @@ impl dl_community::faq::FaqPort for FaqGlue {
         }
     }
 
-    async fn delete_panel(&self, channel_id: u64, message_id: u64) {
-        let _ = self
+    async fn delete_panel(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+        match self
             .adapter
             .rest(|http| {
                 http.delete_message(
@@ -4537,7 +4546,12 @@ impl dl_community::faq::FaqPort for FaqGlue {
                     Some("FAQ: Duplikat-Panel aufräumen"),
                 )
             })
-            .await;
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -6057,32 +6071,37 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         message_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
-    ) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht nicht aktualisiert");
-            return;
-        }
+    ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.restrict_legacy(&mut body);
-        if let Err(err) = self
-            .uploader
+        self.uploader
             .edit(channel_id, message_id, &body, files)
             .await
-        {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden");
-        }
     }
 
-    async fn send_channel_text(&self, channel_id: u64, content: &str) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, "Coaching: Kanaltext nicht gesendet");
-            return;
-        }
+    async fn send_channel_text(
+        &self,
+        channel_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
+        use dl_community::coaching_requests::ChannelTextOutcome;
+        self.recipients.posts_allowed()?;
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        if let Err(err) = self.adapter.send_raw_public(channel_id, &body).await {
-            tracing::warn!(%err, channel_id, "Coaching: Kanaltext konnte nicht gesendet werden");
+        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelTextOutcome::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Coaching: Channel-Hinweis unklar zugestellt");
+                        Ok(ChannelTextOutcome::Uncertain)
+                    }
+                }
+            }
         }
     }
 
@@ -13597,6 +13616,62 @@ mod tests {
         assert_eq!(unopened_after, (true, Some("dm".to_string())));
 
         sim.abort();
+    }
+
+    #[tokio::test]
+    async fn faq_glue_treats_not_found_deletes_as_ok_and_propagates_forbidden() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::faq::FaqPort as _;
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1002") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/channels/7001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10003, "message": "Unknown Channel" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        let faq = FaqGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+
+        assert_eq!(faq.delete_panel(10, 1001).await, Ok(()));
+        assert!(faq.delete_panel(10, 1002).await.is_err());
+        assert_eq!(faq.delete_message(10, 1001).await, Ok(()));
+        assert!(faq.delete_message(10, 1002).await.is_err());
+        assert_eq!(faq.delete_channel(7001).await, Ok(()));
+
+        server.abort();
     }
 
     #[tokio::test]
