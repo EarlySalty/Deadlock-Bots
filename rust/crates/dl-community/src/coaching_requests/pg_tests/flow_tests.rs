@@ -805,17 +805,17 @@ async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_anna
         .await;
     clock.advance(chrono::Duration::days(21));
 
+    assert!(matches!(
+        coaching
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
+            .await,
+        Ok(Some(_))
+    ));
     assert_eq!(
         coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
             .await,
-        Ok(true)
-    );
-    assert_eq!(
-        coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
-            .await,
-        Ok(false)
+        Ok(None)
     );
     assert_eq!(
         sessions_of(&db, request_id).await,
@@ -882,9 +882,9 @@ async fn weitergabe_bricht_keine_session_ab_die_im_voice_laeuft() {
 
     assert_eq!(
         coaching
-            .transfer_to_coach(request_id, WISH_COACH, LogKind::Handoff)
+            .transfer_to_coach_checked(request_id, WISH_COACH, LogKind::Handoff)
             .await,
-        Ok(false)
+        Ok(None)
     );
     assert_eq!(
         sessions_of(&db, request_id).await,
@@ -1897,4 +1897,54 @@ async fn undelivered_completion_effects_leave_their_markers_empty_and_give_up() 
         .filter(|(_, text)| text.contains("/coaching/coach/coachings/"))
         .count();
     assert_eq!(takeaway_dms, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_suggestion_dm_stays_logged_as_dm_and_is_not_repeated() {
+    let (db, port, coaching, _clock) = flow_coaching().await;
+    seed_coaches(&db).await;
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(MATCH_COACH, DmOutcome::Uncertain);
+
+    let request_id = create_new_flow_request(&coaching, "suggest-unclear").await;
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+    create_new_flow_request(&coaching, "suggest-unclear").await;
+
+    assert_eq!(dm_contents_for(&port, MATCH_COACH).len(), 1);
+    assert!(log_channels(&db, request_id)
+        .await
+        .contains(&(MATCH_COACH.to_string(), "dm".to_string())));
+    assert!(port.posted.lock().expect("posted lock").is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn unclear_survey_and_player_dm_are_given_up_and_not_marked_delivered() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, _thread_id) = claimed_thread(&db, &coaching, "player-unclear").await;
+    let session_id = session_id_of(&db, request_id).await;
+    port.dm_outcomes
+        .lock()
+        .expect("dm_outcomes lock")
+        .insert(PLAYER, DmOutcome::Uncertain);
+    complete_voice_session(&port, &coaching, &clock).await;
+    let player_dms = dm_contents_for(&port, PLAYER).len();
+    let surveys = survey_attempts(&port);
+    port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
+
+    for _ in 0..3 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+
+    assert_eq!(surveys, 1);
+    assert_eq!(survey_attempts(&port), 1);
+    assert!(survey_given_up(&db).await);
+    assert!(effect_given_up(&db, "player_dm").await);
+    assert!(!completion_markers(&db, &session_id).await.2);
+    assert_eq!(dm_contents_for(&port, PLAYER).len(), player_dms);
 }
