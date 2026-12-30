@@ -3158,9 +3158,6 @@ impl CoachingRequests {
         coach_id: u64,
         role_needed: Result<bool, String>,
     ) {
-        let guild = self.guild_id;
-        let coach_name = self.port.member_display_name(guild, coach_id).await;
-
         let role_removed = matches!(
             self.drop_active_role_after_check(
                 role_needed,
@@ -3170,6 +3167,7 @@ impl CoachingRequests {
             .await,
             ActiveRoleRemoval::Removed
         );
+        let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
         match self.completion_rewards_open(&session.id).await {
             Ok(true) => self.deliver_completion_rewards(&session, &coach_name).await,
             Ok(false) => {}
@@ -3855,39 +3853,31 @@ impl CoachingRequests {
         ))
     }
 
-    async fn commit_legacy_cancel(
-        &self,
-        session_id: &str,
-        request_id_i32: i32,
-    ) -> Result<LegacyCancelCommit, DbWriteError> {
-        let now_dt = self.now();
-        let outcome = self.cancel_legacy_session(session_id, now_dt).await?;
-        if matches!(outcome, LegacyCancelCommit::Cancelled) {
-            self.mark_request_cancelled(request_id_i32, now_dt).await;
-        }
-        Ok(outcome)
-    }
-
-    async fn mark_request_cancelled(
-        &self,
-        request_id_i32: i32,
-        now_dt: chrono::DateTime<chrono::Utc>,
-    ) {
-        if let Err(err) = sqlx::query!(
+    async fn mark_request_cancelled(&self, request_id_i32: i32) -> bool {
+        let updated = sqlx::query(
             r#"
-                    UPDATE coaching.requests
-                       SET status = 'cancelled',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                    "#,
-            now_dt,
-            request_id_i32,
+            UPDATE coaching.requests
+               SET status = 'cancelled',
+                   updated_at = $1
+             WHERE bot_request_id = $2
+               AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM coaching.sessions
+                    WHERE bot_request_id = $2
+                      AND status = 'active'
+               )
+            "#,
         )
+        .bind(self.now())
+        .bind(request_id_i32)
         .execute(&self.pool)
-        .await
-        {
+        .await;
+        if let Err(err) = updated {
             tracing::warn!(%err, request_id = request_id_i32, "Anfrage-Status nach Abbruch nicht gespeichert, der Abgleich holt ihn nach");
+            return false;
         }
+        true
     }
 
     async fn cancel_legacy_session(
@@ -3999,6 +3989,10 @@ impl CoachingRequests {
         let mut did_catchup = committed_now;
         let mut unclear_note = "";
         let mut role_note = "";
+        let request_marked = self.mark_request_cancelled(request_id_i32).await;
+        if !request_marked {
+            failed_notes.push("Status der Anfrage konnte nicht gespeichert werden");
+        }
         match self
             .drop_active_role_if_unused(author_id, request_id, "Coaching abgebrochen")
             .await
@@ -4095,13 +4089,15 @@ impl CoachingRequests {
             tracing::warn!(%err, request_id, "Coaching-Karte bei Abbruch nicht aktualisiert");
             failed_notes.push("Coaching-Karte konnte nicht aktualisiert werden");
         }
-        self.mirror_to_website(MirrorOpts {
-            request_id,
-            coach_discord_id: Some(actor_id),
-            coach_username: Some(coach_name),
-            session_status: Some("cancelled".to_string()),
-            ..MirrorOpts::default()
-        });
+        if request_marked {
+            self.mirror_to_website(MirrorOpts {
+                request_id,
+                coach_discord_id: Some(actor_id),
+                coach_username: Some(coach_name),
+                session_status: Some("cancelled".to_string()),
+                ..MirrorOpts::default()
+            });
+        }
         match self.uses_new_flow(request_id).await {
             Ok(true) => self.clean_up_terminal(request_id, author_id).await,
             Ok(false) => self.close_request_thread(request_id_i32).await,
@@ -4112,7 +4108,7 @@ impl CoachingRequests {
         }
         if !failed_notes.is_empty() {
             return BridgeReply::ephemeral_text(format!(
-                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.{unclear_note}{role_note}",
+                "✅ Coaching abgebrochen, aber nicht alles hat geklappt: {}.{unclear_note}{role_note}",
                 failed_notes.join(", ")
             ));
         }
@@ -4966,9 +4962,9 @@ impl InteractionHandler for CoachingHandler {
                         "ℹ️ Dieses Coaching ist bereits für alle offen.{role_note}"
                     ));
                 }
-                return BridgeReply::ephemeral_text(
-                    "ℹ️ Dieses Coaching ist bereits für alle offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
-                );
+                return BridgeReply::ephemeral_text(format!(
+                    "ℹ️ Dieses Coaching ist bereits für alle offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.{role_note}"
+                ));
             };
             let guild_id = c.interaction_guild(&interaction);
             let is_owner = interaction.user_id == OWNER_EXCLUDE_ID
@@ -5108,7 +5104,7 @@ impl InteractionHandler for CoachingHandler {
                     crate::coaching_rework::texts::session_not_active(),
                 );
             }
-            match c.commit_legacy_cancel(&session_id, request_id_i32).await {
+            match c.cancel_legacy_session(&session_id, c.now()).await {
                 Ok(LegacyCancelCommit::Cancelled) => {
                     return c
                         .run_legacy_cancel_followups(
@@ -8788,7 +8784,7 @@ mod pg_tests {
             .await;
         let text = partial.content.as_deref().unwrap_or_default();
         assert!(
-            text.starts_with("✅ Coaching abgebrochen, aber nicht alles kam bei Discord an:"),
+            text.starts_with("✅ Coaching abgebrochen, aber nicht alles hat geklappt:"),
             "{text}"
         );
         assert!(text.contains("DM an den Spieler kam nicht an"), "{text}");
@@ -10154,6 +10150,7 @@ mod pg_tests {
         let mirror = wait_website_payload(&website, 1).await;
         assert_eq!(mirror["status"], "cancelled");
         assert_eq!(mirror["session_status"], "cancelled");
+        assert_eq!(request_status_of(&db, request_id).await, "cancelled");
 
         let third = handler
             .handle(BridgeInteraction {
@@ -10172,15 +10169,92 @@ mod pg_tests {
         assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
 
         coaching.reconcile_terminal_requests().await;
-        let request_status: String =
-            sqlx::query_scalar("SELECT status FROM coaching.requests WHERE bot_request_id = $1")
-                .bind(request_id)
-                .fetch_one(db.pool())
-                .await
-                .expect("request status");
-        assert_eq!(request_status, "cancelled");
+        assert_eq!(request_status_of(&db, request_id).await, "cancelled");
         assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
         assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+    }
+
+    async fn request_status_of(db: &TestDb, request_id: i32) -> String {
+        sqlx::query_scalar("SELECT status FROM coaching.requests WHERE bot_request_id = $1")
+            .bind(request_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("request status")
+    }
+
+    #[tokio::test]
+    async fn legacy_cancel_with_failed_request_status_is_repaired_by_the_second_click() {
+        let db = test_pool().await.expect("test pool");
+        let port = Arc::new(MockCoachingPort::default());
+        let website = Arc::new(MockWebsiteSync::default());
+        let coaching = CoachingRequests::new(
+            db.pool().clone(),
+            port.clone(),
+            None,
+            1,
+            Some(website.clone()),
+        );
+        let upsert = coaching
+            .upsert_request_created_notification(&notification("legacy-cancel-status", 100))
+            .await
+            .expect("upsert");
+        let request_id = i32::try_from(upsert.local_request_id).expect("request id fits i32");
+        sqlx::query(
+            "UPDATE coaching.requests SET status = 'matched', message_id = 8823, channel_id = $1 WHERE bot_request_id = $2",
+        )
+        .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel id fits bigint"))
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed matched request");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.sessions(
+                id, bot_request_id, coach_id, discord_user_id, discord_username,
+                discord_channel_id, status, created_at
+            )
+            VALUES ('sess-cancel-status', $1, '200', 100, 'Player100', 500, 'active', now())
+            "#,
+        )
+        .bind(request_id)
+        .execute(db.pool())
+        .await
+        .expect("seed active session");
+        sqlx::query(
+            "ALTER TABLE coaching.requests ADD CONSTRAINT refuse_cancel CHECK (status <> 'cancelled')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("refuse cancelled requests");
+        let handler = CoachingHandler {
+            coaching: coaching.clone(),
+        };
+        let click = || BridgeInteraction {
+            custom_id: "coach_cancel_sess-cancel-status_100".to_string(),
+            user_id: 200,
+            guild_id: 1,
+            channel_id: 500,
+            ..BridgeInteraction::default()
+        };
+
+        let first = handler.handle(click()).await;
+        assert!(first
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Status der Anfrage konnte nicht gespeichert werden"));
+        assert_eq!(request_status_of(&db, request_id).await, "matched");
+        assert!(website.payloads.lock().expect("payloads lock").is_empty());
+
+        sqlx::query("ALTER TABLE coaching.requests DROP CONSTRAINT refuse_cancel")
+            .execute(db.pool())
+            .await
+            .expect("allow cancelled requests");
+        handler.handle(click()).await;
+        assert_eq!(request_status_of(&db, request_id).await, "cancelled");
+        let mirror = wait_website_payload(&website, 1).await;
+        assert_eq!(mirror["status"], "cancelled");
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
     }
 
     #[tokio::test]

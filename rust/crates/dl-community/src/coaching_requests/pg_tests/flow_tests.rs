@@ -794,7 +794,6 @@ async fn claim_und_keine_zeit_funktionieren_aus_der_dm() {
 }
 
 #[tokio::test]
-#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn repeated_own_claim_is_answered_as_claimed_by_that_coach() {
     let (db, _port, coaching, _clock) = flow_coaching().await;
     let request_id = create_new_flow_request(&coaching, "claim-repeat").await;
