@@ -111,3 +111,21 @@ Rechecked against main up to b9a2a939 (main side of `serversync.rs`, `lfg_panel.
 the changes move rank names, tiers and rank role ids to the shared ladder in `dl_core::ranks`. Package code
 carries no rank name, rank list or rank role id, so nothing to adapt. The switch-off table still holds.
 `RANK_GATE_ENABLED` and `voice_lane_panel_enabled` are `false` at the 3b head.
+
+## Gate round 1 on 3b (2026-12-30): readers of raw custom ids
+
+Class: a wrapped custom id (`tv_lane:<lane>:<action>`) or a new id bypasses a list keyed on the plain action.
+Pattern: `custom_id ==`, `contains(&custom_id)`, `custom_id.starts_with`, `Matcher::`, `sanitize_interaction_route`.
+
+| Reader | State |
+|---|---|
+| `component_immediate_defer` (dl-discord `interactions.rs`) | fixed: unwraps the lane prefix, lists `tv_lane_rename_modal` and `tv_panel_post` |
+| `modal_immediate_defer` (`dispatch.rs`) | fixed through the same function; its DM special case concerns `tv_prefs_name_limit_modal` only, never lane bound |
+| modal openers `tv_rename_btn`, `tv_limit_btn` and the mode button | stay undeferred on purpose, same as the plain ids, covered by the test |
+| `InteractionRouter` matcher | exempt: prefix route `tv_lane:` is registered |
+| `sanitize_interaction_route` (journey) | exempt: masks the lane id, keeps the action |
+| history adoption in `LanePanels` | exempt: parses with the same `parse_lane_action` |
+
+`parse_lane_action` moved to dl-discord, so prefix and parser exist once. Also removed: the unused
+`TempVoiceInterface::new` and the `unconfirmed` entry left after the last failed post.
+The off-topic refusal without `requires_presence` stays as noted by the gate (low).

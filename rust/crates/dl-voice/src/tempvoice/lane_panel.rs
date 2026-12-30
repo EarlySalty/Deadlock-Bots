@@ -1,4 +1,5 @@
 use dl_discord::components_v2 as kit;
+pub use dl_discord::interactions::{parse_lane_action, LANE_ACTION_PREFIX};
 use serde_json::{json, Map, Value};
 
 use crate::router;
@@ -7,7 +8,6 @@ use crate::tempvoice::logic;
 pub mod my_lane;
 pub mod service;
 
-pub const LANE_ACTION_PREFIX: &str = "tv_lane:";
 pub const SUPPRESS_NOTIFICATIONS_FLAG: u64 = 1 << 12;
 
 pub const ACTION_RENAME: &str = "tv_rename_btn";
@@ -50,13 +50,6 @@ pub struct LanePanelState {
 
 pub fn lane_action_id(lane_id: u64, action: &str) -> String {
     format!("{LANE_ACTION_PREFIX}{lane_id}:{action}")
-}
-
-pub fn parse_lane_action(custom_id: &str) -> Option<(u64, &str)> {
-    let rest = custom_id.strip_prefix(LANE_ACTION_PREFIX)?;
-    let (lane, action) = rest.split_once(':')?;
-    let lane_id = lane.parse::<u64>().ok().filter(|id| *id != 0)?;
-    (!action.is_empty()).then_some((lane_id, action))
 }
 
 pub fn escape_markdown(text: &str) -> String {

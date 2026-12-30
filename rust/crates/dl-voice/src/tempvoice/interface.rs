@@ -158,21 +158,6 @@ pub struct TempVoiceInterface {
 }
 
 impl TempVoiceInterface {
-    pub fn new(
-        engine: Arc<TempVoiceEngine>,
-        port: Arc<dyn TempVoiceInterfacePort>,
-        lfg_cutover_active: bool,
-        router_lobby_fill_enabled: bool,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            engine,
-            port,
-            lfg_cutover_active,
-            router_lobby_fill_enabled,
-            lane_panels: None,
-        })
-    }
-
     pub fn with_lane_panels(
         engine: Arc<TempVoiceEngine>,
         port: Arc<dyn TempVoiceInterfacePort>,

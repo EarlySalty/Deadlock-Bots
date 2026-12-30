@@ -200,6 +200,7 @@ impl LanePanels {
             waiting.post_attempts -= 1;
             if outcome != PostOutcome::Failed || waiting.post_attempts == 0 {
                 panels.waiting.remove(&lane_id);
+                panels.unconfirmed.remove(&lane_id);
             } else {
                 panels.waiting.insert(lane_id, waiting);
             }
