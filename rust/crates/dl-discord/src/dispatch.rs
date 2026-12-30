@@ -2063,6 +2063,53 @@ mod tests {
     }
 
     #[test]
+    fn lane_bound_clicks_are_acknowledged_like_the_plain_action() {
+        for action in [
+            "tv_owner_claim",
+            "tv_kick",
+            "tv_kick_sel",
+            "tv_ban",
+            "tv_ban_sel",
+            "tv_unban",
+            "tv_unban_sel",
+            "tv_limit_modal",
+            "tv_lane_rename_modal",
+            "tv_mode_switch_select",
+            "tv_preset_pick",
+            "lfg:publish_lane",
+        ] {
+            let custom_id = format!("tv_lane:42:{action}");
+            assert_eq!(
+                component_immediate_defer(&custom_id),
+                ImmediateDefer::Ephemeral,
+                "{custom_id}"
+            );
+            assert_eq!(
+                modal_immediate_defer(&custom_id, false),
+                ImmediateDefer::Ephemeral,
+                "{custom_id}"
+            );
+        }
+        for custom_id in [
+            "tv_lane:42:tv_rename_btn",
+            "tv_lane:42:tv_limit_btn",
+            "tv_lane:42:tv_mode_switch_btn",
+            "tv_lane:0:tv_kick",
+            "tv_lane:42:",
+        ] {
+            assert_eq!(
+                component_immediate_defer(custom_id),
+                ImmediateDefer::None,
+                "{custom_id}"
+            );
+        }
+        assert_eq!(
+            component_immediate_defer("tv_panel_post"),
+            ImmediateDefer::Ephemeral
+        );
+    }
+
+    #[test]
     fn modal_openers_and_neighbour_ids_are_not_deferred() {
         for custom_id in [
             "turnier-proposal:n:7",
