@@ -7,7 +7,8 @@ const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 12] = [
+const ROLLBACKS: [&str; 13] = [
+    include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
     include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
     include_str!("../../rollbacks/20261230173300_guild_registry_owners_rollback.sql"),
     include_str!("../../rollbacks/20261230173200_guild_operator_tables_rollback.sql"),
@@ -31,7 +32,7 @@ async fn applied(pool: &PgPool) -> Vec<(i64, String)> {
     .expect("applied migrations")
 }
 
-async fn execute(pool: &PgPool, sql: &str) {
+pub(crate) async fn execute(pool: &PgPool, sql: &str) {
     sqlx::raw_sql(sql)
         .execute(pool)
         .await
@@ -270,7 +271,7 @@ async fn assert_usage_view(pool: &PgPool) {
     assert_eq!(shared, 2);
 }
 
-async fn upgrade_from<C, F>(version: i64, check: C)
+pub(crate) async fn upgrade_from<C, F>(version: i64, check: C)
 where
     C: FnOnce(PgPool) -> F,
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -308,7 +309,7 @@ where
     }
 }
 
-async fn migrate_all(pool: &PgPool) {
+pub(crate) async fn migrate_all(pool: &PgPool) {
     sqlx::migrate!("./migrations")
         .run(pool)
         .await
@@ -356,7 +357,10 @@ async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     .await;
 }
 
-const CHANGED_TABLES: [&str; 11] = [
+const CHANGED_TABLES: [&str; 14] = [
+    "voice.lfg_posts",
+    "bot.concierge_patenschaften",
+    "bot.concierge_pate_requests",
     "activity.voice_feedback_responses",
     "activity.voice_mate_ratings",
     "bot.survey_waves",
@@ -384,6 +388,14 @@ async fn seed_changed_tables(pool: &PgPool) {
          INSERT INTO bot.faq_chat_messages (session_id, role, content) VALUES ('s', 'user', 'x');
          INSERT INTO voice.rename_requests (channel_id, new_name) VALUES (5, 'x');
          INSERT INTO voice.tempvoice_lane_tag_filter (channel_id) VALUES (5);
+         INSERT INTO voice.lfg_posts
+             (guild_id, forum_channel_id, owner_id, mode, requested_slots, status, expires_at)
+         VALUES (6, 5, 2, 'casual', 1, 'open', now());
+         INSERT INTO bot.concierge_patenschaften (user_id, pate_id, guild_id, created_at)
+         VALUES (2, 3, 6, now());
+         INSERT INTO bot.concierge_pate_requests
+             (user_id, guild_id, channel_id, message_id, created_at)
+         VALUES (2, 6, 5, 1, now());
          INSERT INTO guild_config.activity_stats (guild_id) VALUES (6);
          INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id, channel_id, enabled)
          VALUES (20, 1, 5, true)",
