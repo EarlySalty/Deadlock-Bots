@@ -1545,6 +1545,7 @@ dependencies = [
  "dl-clip-studio",
  "dl-core",
  "dl-discord",
+ "dl-moderation",
  "dl-squads",
  "flate2",
  "hmac",

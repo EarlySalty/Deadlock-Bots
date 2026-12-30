@@ -4049,28 +4049,64 @@ async fn purge_expired_server_sync_rollback_exports_tx(
 
 const MODERATION_CONTENT_RETENTION_DAYS: i64 = 90;
 
+const PURGE_EXPIRED_MODERATION_CASES: &str = r#"
+    UPDATE moderation.ai_moderation_cases
+    SET original_content = NULL,
+        attachments = NULL,
+        user_tag = NULL,
+        ai_reason = NULL,
+        mod_deny_reason = NULL,
+        ai_raw = CASE WHEN ai_raw IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(
+            'purged', true,
+            'hash_match', jsonb_build_object('hash_id', COALESCE(
+                ai_raw #> '{hash_match,hash_id}',
+                CASE WHEN pg_input_is_valid(ai_raw #>> '{verification,raw}', 'jsonb')
+                     THEN (ai_raw #>> '{verification,raw}')::jsonb -> 'hash_id'
+                END
+            )),
+            'verification', jsonb_build_object('confirmed', ai_raw #> '{verification,confirmed}'),
+            'policy', jsonb_build_object('timeout_minutes', ai_raw #> '{policy,timeout_minutes}'),
+            'behavior', jsonb_build_object(
+                'messages', (
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'channel_id', message -> 'channel_id',
+                        'message_id', message -> 'message_id'
+                    ))
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(ai_raw #> '{behavior,messages}') = 'array'
+                             THEN ai_raw #> '{behavior,messages}'
+                             ELSE '[]'::jsonb
+                        END
+                    ) AS message
+                ),
+                'evidence', jsonb_build_object(
+                    'channel_ids', ai_raw #> '{behavior,evidence,channel_ids}',
+                    'message_ids', ai_raw #> '{behavior,evidence,message_ids}'
+                )
+            )
+        )) END
+    WHERE created_at < $1
+      AND (
+          original_content IS NOT NULL
+          OR attachments IS NOT NULL
+          OR user_tag IS NOT NULL
+          OR ai_reason IS NOT NULL
+          OR mod_deny_reason IS NOT NULL
+          OR (ai_raw IS NOT NULL AND ai_raw -> 'purged' IS NULL)
+      )
+"#;
+
 pub async fn anonymize_expired_moderation_content(
     pool: &PgPool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CommunityDbResult<u64> {
     let cutoff = now - chrono::Duration::days(MODERATION_CONTENT_RETENTION_DAYS);
     // ponytail: NULL created_at wird bewusst nicht erfasst; diese Altlast ist akzeptiert.
-    let cases = sqlx::query(
-        r#"
-        UPDATE moderation.ai_moderation_cases
-        SET original_content = NULL,
-            attachments = NULL,
-            user_tag = NULL,
-            ai_reason = NULL,
-            mod_deny_reason = NULL
-        WHERE created_at < $1
-          AND original_content IS NOT NULL
-        "#,
-    )
-    .bind(cutoff)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let cases = sqlx::query(PURGE_EXPIRED_MODERATION_CASES)
+        .bind(cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
     let ragebait_hits = sqlx::query(
         r#"
         UPDATE moderation.ai_moderation_ragebait_hits
@@ -10850,6 +10886,71 @@ mod tests {
         assert!(old.0.is_none());
         assert_eq!(old.1.as_deref(), Some("spam"));
         assert_eq!(fresh.as_deref(), Some("frisch"));
+    }
+
+    #[tokio::test]
+    async fn moderation_retention_strips_ai_raw_but_keeps_the_hash_reference() {
+        let db = mk_db().await;
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO moderation.ai_moderation_cases(
+                case_id, guild_id, channel_id, message_id, user_id, action, created_at, ai_raw
+            )
+            VALUES
+              ('raw-old', 1, 2, 3, 4, 'proposed', $1, $2::jsonb),
+              ('raw-string', 1, 2, 5, 4, 'proposed', $1, to_jsonb('GEHEIM_TEXT'::text))
+            "#,
+        )
+        .bind(now - chrono::Duration::days(91))
+        .bind(
+            serde_json::json!({
+                "analysis": {"reason": "GEHEIM_ANALYSE", "raw": "GEHEIM_ROH"},
+                "verification": {
+                    "confirmed": true,
+                    "reason": "GEHEIM_GRUND",
+                    "raw": "{\"hash_id\": 42, \"note\": \"GEHEIM_NOTIZ\"}",
+                },
+                "policy": {"action": "proposed", "timeout_minutes": 60},
+                "behavior": {
+                    "messages": [{"channel_id": "20", "message_id": "30", "content": "GEHEIM_POST"}],
+                    "evidence": {"image_urls": ["https://example.invalid/GEHEIM.png"]},
+                },
+            })
+            .to_string(),
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert moderation cases");
+
+        let purged = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize");
+        assert_eq!(purged, 2);
+        let repeated = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize again");
+        assert_eq!(repeated, 0);
+
+        let stored: String = sqlx::query_scalar(
+            "SELECT string_agg(ai_raw::text, ' ') FROM moderation.ai_moderation_cases",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("ai_raw");
+        assert!(!stored.contains("GEHEIM"), "{stored}");
+
+        let case = dl_moderation::store::ModerationStore {
+            pool: db.pool().clone(),
+        }
+        .fetch_case("raw-old")
+        .await
+        .expect("fetch case")
+        .expect("case");
+        assert_eq!(case.matched_hash_id, Some(42));
+        assert_eq!(case.timeout_minutes, Some(60));
+        assert_eq!(case.wave_messages, vec![(20, 30), (2, 3)]);
+        assert!(case.image_urls.is_empty());
     }
 
     #[tokio::test]
