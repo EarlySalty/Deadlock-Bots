@@ -2982,6 +2982,7 @@
                 <h2 id="facts-week-title">Die letzte Woche</h2>
                 <div class="section-actions"><a class="detail-link" href="#insights" data-section="insights-kpis">Zur Statistik</a></div>
             </div>
+            <p id="facts-server" class="voice-meta" hidden></p>
             <div id="facts-week-body"></div>
             <div class="all-time"><div id="server-stats-summary"></div><span class="voice-meta" id="server-stats-updated"></span></div>
         </section>
@@ -3077,7 +3078,7 @@
 
         <section>
             <div class="section-header"><h2>Wer spielt mit wem?</h2><div class="section-actions"><button class="reload" id="co-network-refresh">Neu laden</button><span class="voice-meta" id="co-network-meta" aria-live="polite"></span></div></div>
-            <p class="voice-meta">Gemeinsame Zeit im selben Sprachkanal. Wähle oben ein Mitglied, um nur dessen Mitspieler zu sehen. Wer gerade im Voice ist, zählt erst nach dem Verlassen.</p>
+            <p class="voice-meta">Gemeinsame Zeit im selben Sprachkanal. Wähle oben ein Mitglied, um nur dessen Mitspieler zu sehen. Wer gerade im Voice ist, zählt erst nach dem Verlassen. Zählt alle Server.</p>
             <div class="filter-row"><label for="co-network-range">Zeitraum <select id="co-network-range"><option value="7">7 Tage</option><option value="30" selected>30 Tage</option><option value="90">90 Tage</option></select></label><span id="co-network-generated" class="voice-meta"></span></div>
             <div id="co-network-list" class="coplayer-list"></div>
         </section>
@@ -3875,6 +3876,7 @@
       <h3>Länger nicht mehr gesehen</h3>
       <div class="section-actions"><span class="voice-meta" id="retention-updated"></span><button class="reload" id="retention-refresh">Neu laden</button></div>
     </div>
+    <p class="hint">Gilt für alle Server.</p>
     <div id="retention-summary" class="retention-summary"></div>
     <div id="retention-recent"></div>
   </section>
@@ -3943,6 +3945,7 @@
         <button class="secondary" id="insights-pickFiles">Dateien wählen…</button>
         <input type="file" id="insights-fileInput" accept=".csv,text/csv" multiple hidden>
       </div>
+      <p class="hint">Die Server-ID gilt für die Startseite, den Überblick zu Voice und Chat, die Statistik, das Protokoll, das Zweitgehirn und den CSV-Import. Ein ausgewähltes Mitglied, „Wer spielt mit wem?“ und „Länger nicht mehr gesehen“ zählen immer alle Server.</p>
       <button type="button" class="dropzone" id="insights-dropzone">CSV-Dateien hierher ziehen oder auswählen</button>
       <div class="import-log" id="insights-importLog"></div>
       <div class="note" id="insights-importedKinds"></div>
@@ -4346,7 +4349,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             openingSignal = before;
         }
     }
-    const SERVER_ROUTES = /^\/api\/(server-stats|member-events|message-activity|voice-history|co-player-network|user-retention|leave-surveys|leave-timing|audit-log|brain\/overview|insights\/)/;
+    const SERVER_ROUTES = /^\/api\/(server-stats|member-events|message-activity|voice-history(?!\?(?:[^#]*&)?(?:user_id|search)=)|user-retention\?view=away|leave-surveys|leave-timing|audit-log|brain\/overview|insights\/)/;
 
     function forServer(url) {
         return SERVER_ROUTES.test(url) ? `${url}${url.includes('?') ? '&' : '?'}${guildParam()}` : url;
@@ -7483,7 +7486,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         currentVoiceUser = String(user.user_id);
         voiceHistoryUser.value = user.display_name || currentVoiceUser;
         searchResults.replaceChildren();
-        document.getElementById('voice-search-hint').textContent = 'Ausgewählt: ' + (user.display_name || currentVoiceUser);
+        document.getElementById('voice-search-hint').textContent = `Ausgewählt: ${user.display_name || currentVoiceUser}. Die Werte zu diesem Mitglied zählen alle Server.`;
         loadVoiceHistory();
         loadCoNetwork();
     }
@@ -8278,30 +8281,35 @@ function showWaiting(node) {
 }
 
 function dropServerData() {
-    for (const runs of [serverStatsRuns, overviewFactRuns, userRetentionRuns, leaveSurveyRuns]) runs.drop();
-    ++voiceHistorySequence;
-    ++coNetworkSequence;
-    voiceHistoryShown = coNetworkShown = '';
+    for (const runs of [serverStatsRuns, overviewFactRuns, leaveSurveyRuns]) runs.drop();
     seededServerStats = seededMemberEvents = seededFacts = null;
-    for (const key of ['server-stats', 'member-events', 'message-activity', 'voice-history', 'co-network', 'user-retention', 'leave-surveys', ...FACT_PARTS.map(([part]) => `overview-${part}`)]) keptStands.delete(key);
+    for (const key of ['server-stats', 'member-events', 'message-activity', 'leave-surveys', ...FACT_PARTS.map(([part]) => `overview-${part}`)]) keptStands.delete(key);
     resetServerStats();
     for (const [, id] of FACT_PARTS) dropFactChart(id);
-    if (currentVoiceUser || voiceHistoryUser.value) forgetVoiceMember();
-    resetVoiceHistoryView();
-    clearBlock(serverStatsUpdated, voiceHistoryUpdated, coNetworkMeta, coNetworkGenerated, retentionUpdated, leaveSurveysUpdated);
+    if (!currentVoiceUser) dropServerVoice();
+    clearBlock(serverStatsUpdated, leaveSurveysUpdated);
     window.clearInsights?.();
     window.clearAuditLog?.();
     window.clearBrain?.();
     const blocks = [
         '#server-stats-summary', ...FACT_PARTS.map(([, id]) => `#${id}`), '#overview-moves',
-        '#voice-recent-sessions', '#co-network-list', '#message-activity-container',
-        '#member-source-summary', '#member-events-container', '#retention-summary', '#retention-recent',
+        '#message-activity-container',
+        '#member-source-summary', '#member-events-container',
         '#leave-surveys-summary', '#leave-surveys-reasons', '#leave-surveys-recent',
         '#insights-kpiGrid', '#insights-invitesTable tbody', '#insights-activation-counts', '#insights-activation-values',
         '#insights-retention-counts', '#insights-retention-values', '#insights-importStatus',
         '#audit-entries', '#brain-effectiveness', '#brain-ledger-body', '#brain-report-text',
     ];
     for (const selector of blocks) showWaiting(document.querySelector(selector));
+}
+
+function dropServerVoice() {
+    ++voiceHistorySequence;
+    voiceHistoryShown = '';
+    keptStands.delete('voice-history');
+    resetVoiceHistoryView();
+    clearBlock(voiceHistoryUpdated);
+    showWaiting(voiceRecentSessions);
 }
 
 function resetServerStats() {
@@ -8734,7 +8742,7 @@ function factRequests() {
         voice: `/api/voice-history?range=${FACT_DAYS + 1}&top=${FACT_RANKS}&top_range=${FACT_DAYS}&mode=hour`,
         chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}`,
         leaving: '/api/leave-timing',
-        away: '/api/user-retention',
+        away: '/api/user-retention?view=away',
     };
 }
 
@@ -11218,8 +11226,15 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let pending = null;
         const serverTabs = new Set(['overview', 'activity', 'insights', 'audit', 'brain']);
         const serverField = document.getElementById('insights-guildId');
+        const nameOtherServer = () => {
+            const note = document.getElementById('facts-server');
+            note.hidden = !isGuildId(committedGuild) || committedGuild === serverField.defaultValue;
+            note.textContent = note.hidden ? '' : `Zahlen für Server ${committedGuild}.`;
+        };
+        nameOtherServer();
         serverField.addEventListener('change', () => {
             committedGuild = serverField.value.trim();
+            nameOtherServer();
             generation++;
             firstParts = {};
             for (const tab of serverTabs) {
@@ -11277,8 +11292,8 @@ insightsRefreshButton.addEventListener("click", loadAll);
             const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
             if (target === 'overview') return [...part('overview', () => [attentionPoller.runNow(), serverStats()]), overviewFactsPoller.runNow()];
             if (target === 'clips') return [clipsPoller.runNow()];
-            if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStats()];
-            if (target === 'insights') return [window.loadInsights?.(), serverLink(), part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
+            if (target === 'activity') return [currentVoiceUser && keptStands.has('voice-history') ? null : loadVoiceHistory(), keptStands.has('co-network') ? null : loadCoNetwork(), serverStats()];
+            if (target === 'insights') return [window.loadInsights?.(), serverLink(), keptStands.has('user-retention') ? null : part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
             if (target === 'entwicklung') return [window.loadRepoActivity?.()];
             if (target === 'deadlock') return [loadDeadlockHeroes(), loadReactionRoles()];
             if (target === 'scrims') return [loadScrims()];

@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use chrono::{Days, Utc};
 use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
 
 use crate::names::NameResolver;
 use crate::web::DashboardApp;
@@ -13,6 +14,7 @@ use crate::web::DashboardApp;
 const PART_TIME_LIMIT: Duration = Duration::from_secs(3);
 const OVERVIEW_MEMBER_EVENTS: i64 = 50;
 const FACT_DAYS: u64 = 30;
+const FACT_LOADS_AT_ONCE: usize = 3;
 const FACT_RANKS: u64 = 5;
 
 struct StoredNamesOnly;
@@ -106,11 +108,13 @@ fn fact_params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 }
 
 async fn fact(
+    slots: &Semaphore,
     name: &'static str,
     fields: &'static [&'static str],
     load: impl Future<Output = Response>,
 ) -> (&'static str, Option<Value>) {
     let body = part(name, true, async {
+        let _slot = slots.acquire().await.ok()?;
         let response = load.await;
         if response.status() != StatusCode::OK {
             return None;
@@ -155,33 +159,40 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
         ("to", &to),
     ]);
     let names = StoredNamesOnly;
+    let slots = Semaphore::new(FACT_LOADS_AT_ONCE);
     let bodies = tokio::join!(
         fact(
+            &slots,
             "overview",
             &[],
             crate::insights::overview_data(app, weekly.clone())
         ),
         fact(
+            &slots,
             "weeklyGrowth",
             &[],
             crate::insights::growth_data(app, weekly.clone())
         ),
         fact(
+            &slots,
             "dailyGrowth",
             &[],
             crate::insights::growth_data(app, daily.clone())
         ),
         fact(
+            &slots,
             "dailyEngagement",
             &[],
             crate::insights::engagement_data(app, daily)
         ),
         fact(
+            &slots,
             "retention",
             &[],
             crate::insights::retention_data(app, weekly)
         ),
         fact(
+            &slots,
             "voice",
             &["daily", "top_users"],
             crate::analytics::voice_history_data(
@@ -197,6 +208,7 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
             ),
         ),
         fact(
+            &slots,
             "chatRanking",
             &["top_users"],
             crate::analytics::message_activity_data(
@@ -206,11 +218,13 @@ async fn load_facts(app: &DashboardApp, allowed: bool) -> Option<Value> {
             ),
         ),
         fact(
+            &slots,
             "leaving",
             &[],
             crate::analytics::leave_timing_data(app, fact_params(&[("guild_id", &guild)])),
         ),
         fact(
+            &slots,
             "away",
             &["recently_away"],
             crate::analytics::user_retention_data(

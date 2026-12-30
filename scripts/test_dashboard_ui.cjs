@@ -192,7 +192,7 @@ function richPayload(url) {
     const uri = new URL(url, 'https://admin.example.test');
     const n = RICH_NUMBER, when = '2026-09-07T18:00:00Z';
     switch (uri.pathname) {
-    case '/api/server-stats': return {growth_30d:{net:n,joins:n,leaves:n},active_users_7d:n,total_messages:n,total_voice_hours:n,member_sources:{tracked_joins:n,known_joins:n,bucket_counts:{website:n},top_website:[{label:'MrkQuelle',count:n}]},member_events:{join:n,leave:n,ban:n}};
+    case '/api/server-stats': return {total_messages:n,total_voice_hours:n,member_sources:{tracked_joins:n,known_joins:n,bucket_counts:{website:n},top_website:[{label:'MrkQuelle',count:n}]},member_events:{join:n,leave:n,ban:n}};
     case '/api/member-events': return {events:[{user_id:ID_A,display_name:'MrkBeitritt',event_type:'join',timestamp:when}]};
     case '/api/message-activity': return {summary:{total_users:n,total_messages:n,avg_per_user:n},top_users:[{display_name:'MrkSchreiber',message_count:n}]};
     case '/api/leave-timing': return {days:30,total:n,never_active:n,stayed:{under_day:n,under_month:0,under_half_year:0,under_year:0,over_year:0,unknown:0}};
@@ -234,8 +234,8 @@ function deliver(viewer = 'member', data = {}, without = []) {
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
 const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
-const FACT_PATHS = {overview:'/api/insights/overview', weeklyGrowth:'/api/insights/growth?interval=weekly', dailyGrowth:'/api/insights/growth?interval=daily&to='+dayBefore(1), dailyEngagement:'/api/insights/engagement?interval=daily&to='+dayBefore(1), retention:'/api/insights/retention?interval=weekly', voice:'/api/voice-history', chatRanking:'/api/message-activity', leaving:'/api/leave-timing', away:'/api/user-retention'};
-const FACT_REQUEST = /^\/api\/(insights\/|voice-history\?range=31&top=5&top_range=30&|message-activity\?days=30&limit=5&|leave-timing\?guild_id=|user-retention\?guild_id=)/;
+const FACT_PATHS = {overview:'/api/insights/overview', weeklyGrowth:'/api/insights/growth?interval=weekly', dailyGrowth:'/api/insights/growth?interval=daily&to='+dayBefore(1), dailyEngagement:'/api/insights/engagement?interval=daily&to='+dayBefore(1), retention:'/api/insights/retention?interval=weekly', voice:'/api/voice-history', chatRanking:'/api/message-activity', leaving:'/api/leave-timing', away:'/api/user-retention?view=away'};
+const FACT_REQUEST = /^\/api\/(insights\/|voice-history\?range=31&top=5&top_range=30&|message-activity\?days=30&limit=5&|leave-timing\?guild_id=|user-retention\?view=away&guild_id=)/;
 const factsData = () => ({today:new Date().toISOString().slice(0,10), guild:'1289721245281292288', bodies:Object.fromEntries(Object.entries(FACT_PATHS).map(([name, url]) => [name, richPayload(url)]))});
 const partData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
 const fullPageData = () => ({...partData(), facts:factsData()});
@@ -338,10 +338,7 @@ const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-v
 const factsTexts = document => Object.fromEntries(FACT_BLOCKS.map(id => [id, document.getElementById(id).textContent]));
 async function checkDeliveredFacts() {
     const factRequests = page => {
-        const found = page.requests.filter(url => FACT_REQUEST.test(url)).map(url => url.split('?')[0]);
-        const bindingBlock = found.indexOf('/api/user-retention');
-        if (bindingBlock >= 0) found.splice(bindingBlock, 1);
-        return found;
+        return page.requests.filter(url => FACT_REQUEST.test(url)).map(url => url.split('?')[0]);
     };
     const seeded = openDelivered();
     await paintReady();
@@ -381,7 +378,7 @@ async function checkDeliveredFacts() {
         assert.equal(factRequests(page).length, Object.keys(FACT_PATHS).length, 'facts for another day or server are each fetched once: '+JSON.stringify(change));
         page.dom.window.close();
     }
-    const serverBound = ['/api/server-stats', '/api/member-events', '/api/insights/overview', '/api/leave-timing', '/api/user-retention', '/api/message-activity?days='];
+    const serverBound = ['/api/server-stats', '/api/member-events', '/api/insights/overview', '/api/leave-timing', '/api/user-retention?view=away', '/api/message-activity?days='];
     for (const data of [fullPageData(), partData()]) {
         for (const failing of [[], ['/api/server-stats']]) {
             const page = openDelivered({hash:'#clips', data});
@@ -454,13 +451,15 @@ const SERVER_READS = {
     audit: ['audit-log'],
     brain: ['brain/overview'],
     overview: ['server-stats?', 'member-events?', 'message-activity?limit=', 'message-activity?days=', 'insights/overview?', 'insights/growth?', 'insights/engagement?', 'insights/retention?', 'voice-history?range=', 'leave-timing?', 'user-retention?'],
-    activity: ['voice-history?mode=', 'co-player-network?', 'server-stats?', 'member-events?', 'message-activity?limit='],
-    insights: ['insights/overview?', 'insights/growth?', 'insights/activation?', 'insights/retention?', 'insights/engagement?', 'insights/audience?', 'insights/top-invites?', 'server-stats?', 'member-events?', 'message-activity?limit=', 'user-retention?', 'leave-surveys?'],
+    activity: ['voice-history?mode=', 'server-stats?', 'member-events?', 'message-activity?limit='],
+    insights: ['insights/overview?', 'insights/growth?', 'insights/activation?', 'insights/retention?', 'insights/engagement?', 'insights/audience?', 'insights/top-invites?', 'server-stats?', 'member-events?', 'message-activity?limit=', 'leave-surveys?'],
 };
-const SERVER_PATHS = [...new Set(Object.values(SERVER_READS).flat().map(read => '/api/'+read.split('?')[0]))];
-const SERVER_A = /SrvA|1\.?313/, SERVER_B = /SrvB|2\.?424/;
+const SERVER_PATHS = [...new Set([...Object.values(SERVER_READS).flat().map(read => '/api/'+read.split('?')[0]), '/api/co-player-network'])];
+const ALL_SERVERS = url => /^\/api\/(co-player-network|user-retention(?!\?view=away)|voice-history\?([^#]*&)?(user_id|search)=)/.test(url);
+const SERVER_A = /SrvA|1\.?313/, SERVER_B = /SrvB|2\.?424/, EVERY_SERVER = /Gesamt|7\.?575/;
 const serverBodies = () => Object.fromEntries(SERVER_PATHS.map(path => [path, (options, uri) => {
-    const [name, figure] = uri.searchParams.get('guild_id') === GUILD_B ? ['SrvB', '2424'] : ['SrvA', '1313'];
+    const guild = uri.searchParams.get('guild_id');
+    const [name, figure] = guild === null ? ['Gesamt', '7575'] : guild === GUILD_B ? ['SrvB', '2424'] : ['SrvA', '1313'];
     const member = {user_id:ID_A, display_name:name+'Mitglied'};
     if (uri.searchParams.has('search')) return {users:[member]};
     const body = JSON.parse(JSON.stringify(richPayload(uri.href)).replaceAll('Mrk', name).replaceAll(String(RICH_NUMBER), figure));
@@ -573,7 +572,8 @@ async function checkLoaderFailures() {
     page.dom.window.close();
 }
 async function checkServerChange() {
-    const serverReads = requests => requests.filter(url => url !== '/api/brain/overview' && SERVER_PATHS.includes(url.split('?')[0]));
+    const serverReads = requests => requests.filter(url => url !== '/api/brain/overview' && !ALL_SERVERS(url) && SERVER_PATHS.includes(url.split('?')[0]));
+    const noServerOnWideReads = (page, tab) => assert.deepEqual(page.requests.filter(url => ALL_SERVERS(url) && url.includes('guild_id=')), [], tab+': views across all servers send no server id');
     const panelText = (page, tab) => panelOf(page, tab).textContent;
     const selectMember = async page => {
         const {document} = page.dom.window;
@@ -591,6 +591,9 @@ async function checkServerChange() {
         const {document} = page.dom.window;
         assert.equal(document.getElementById('insights-guildId').getAttribute('autocomplete'), 'off', 'the browser never restores another server over the delivered figures');
         if (tab === 'activity') await selectMember(page);
+        const note = document.getElementById('facts-server');
+        assert.ok(note.hidden && !note.textContent, 'the main server is not named on the start page');
+        noServerOnWideReads(page, tab);
         const unscoped = serverReads(page.requests).filter(url => !url.includes('guild_id='+GUILD_A));
         assert.deepEqual(unscoped, [], tab+': every server request names the typed server');
         assert.match(panelText(page, tab), SERVER_A, tab+': shows the first server');
@@ -600,7 +603,10 @@ async function checkServerChange() {
         const before = page.requests.length;
         await typeServer(page, GUILD_B);
         const sent = serverReads(page.requests.slice(before));
-        for (const read of reads) assert.ok(sent.some(url => url.startsWith('/api/'+read)), tab+': the change reloads '+read+' at once: '+sent);
+        for (const read of reads.filter(read => !(tab === 'activity' && read === 'voice-history?mode='))) assert.ok(sent.some(url => url.startsWith('/api/'+read)), tab+': the change reloads '+read+' at once: '+sent);
+        assert.deepEqual(page.requests.slice(before).filter(ALL_SERVERS), [], tab+': views across all servers are not reloaded');
+        assert.equal(note.textContent, `Zahlen für Server ${GUILD_B}.`, 'the start page names another server');
+        assert.equal(note.hidden, false);
         assert.ok(sent.every(url => url.includes('guild_id='+GUILD_B) && !url.includes('user_id=')), tab+': reloads name the new server and no member: '+sent);
         assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': no figure of the previous server stays while loading');
         assert.match(panelText(page, tab), LOADING, tab+': the reload is named');
@@ -611,11 +617,15 @@ async function checkServerChange() {
         assert.match(panelText(page, tab), SERVER_B, tab+': shows the new server');
         assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': a late answer of the previous server is dropped');
         if (tab === 'activity') {
-            assert.equal(document.getElementById('voice-history-user').value, '', 'the member selection ends with the server');
-            await selectMember(page);
-            const search = page.requests.filter(url => url.startsWith('/api/voice-history?search=')).at(-1);
-            assert.ok(search.includes('guild_id='+GUILD_B), 'the member search names the server: '+search);
+            assert.match(document.getElementById('voice-search-hint').textContent, /Ausgewählt: GesamtMitglied\. Die Werte zu diesem Mitglied zählen alle Server\./, 'the member stays selected');
+            for (const id of ['voice-recent-sessions', 'co-network-list']) assert.match(document.getElementById(id).textContent, EVERY_SERVER, id+' keeps its figures across all servers');
+            assert.match(panelText(page, tab), /Zählt alle Server\./, 'the co-players name their scope');
         }
+        if (tab === 'insights') {
+            assert.match(document.getElementById('retention-recent').textContent + document.getElementById('retention-summary').textContent, EVERY_SERVER, 'retention keeps its figures across all servers');
+            assert.match(document.getElementById('retention-recent').closest('section').textContent, /Gilt für alle Server\./, 'retention names its scope');
+        }
+        noServerOnWideReads(page, tab);
         for (const other of Object.keys(SERVER_READS).filter(name => name !== tab)) {
             clickTab(page, other);
             await settled(page);
@@ -630,6 +640,7 @@ async function checkServerChange() {
         assert.doesNotMatch(panelText(page, tab), SERVER_B, tab+': an invalid id shows no figures');
         assert.match(panelText(page, tab), /nicht geladen|fehlgeschlagen|gültige Server-ID|Eingabe ist ungültig/, tab+': an invalid id is named');
         await typeServer(page, GUILD_A);
+        assert.ok(note.hidden && !note.textContent, 'the main server is not named again');
         assert.match(panelText(page, tab), SERVER_A, tab+': the first server comes back');
         assert.doesNotMatch(panelText(page, tab), SERVER_B, tab+': nothing of the second server stays');
         for (const other of Object.keys(SERVER_READS).filter(name => name !== tab)) {
