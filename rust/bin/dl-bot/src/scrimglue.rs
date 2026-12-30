@@ -6382,6 +6382,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nicht_finale_id_wird_nach_backoff_erneut_geholt_und_einmal_abgeschlossen() -> TestResult
+    {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 30, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 70, 30, 987_654_321).await?;
+        claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("first attempt");
+        let not_final = ScrimMatchErr::ResultNotFinal {
+            match_id: 30,
+            status: "started".to_string(),
+        };
+        settle_unfetched_result(pool, 30, Some(70), &not_final).await?;
+        assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+
+        sqlx::query(
+            "UPDATE scrim.match_result_refs SET updated_at = now() - interval '16 minutes' WHERE id = 70",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        let claim = claim_next_pending_match_or_result_retry(pool)
+            .await?
+            .expect("retry after backoff");
+        assert_eq!(claim.action, ScrimDriverAction::FetchResult);
+        let claimed = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("same ref again");
+        assert_eq!(claimed.ref_id, 70);
+
+        let outcome = ScrimMatchResultOutcome {
+            steam_match_id: Some(987_654_321),
+            winner_team_id: Some(1),
+            result_json: json!({ "match_id": 987_654_321, "winning_team": 0 }),
+        };
+        save_match_result_ref_success(pool, 70, &outcome).await?;
+        assert_eq!(
+            credit_scrim_result(pool, 30, Some(70), &outcome).await?,
+            ResultCredit::Selected
+        );
+        assert_eq!(
+            set_result_state_after_attempt(pool, 30, ResultAttempt::Fetched).await?,
+            ResultQueueState::Finished
+        );
+        sqlx::query(
+            "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn fehlgeschlagene_id_wird_trotz_finished_match_neu_geclaimt() -> TestResult {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool();
