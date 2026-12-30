@@ -16,6 +16,7 @@ Search: added lines of `git diff origin/main...HEAD -- rust config` matching
 | 4 | `timeout_ms` of the software rows and background jobs (`config.rs`, `config/dl-ai-gateway.toml`) | exempt | Limit of one call by definition, as in the old slot form. The total is `deadline_ms`, computed once. A caller limit per provider now bounds all tries together. |
 | 5 | `queue_timeout_ms` of the rows | exempt | Limit of one queue wait by definition. A queue timeout is `Busy`, which is never retried, and every wait ends at the provider and total deadline. |
 | 6 | `retry_backoff_ms` | exempt | A pause, not a limit. A retry only starts if it can begin before the provider deadline. |
+| 7 | `LEDGER_FINISH_BUDGET`, 2 s per try (`router.rs`) | exempt | Older than this branch. Bounds one bookkeeping write after the call and ignores the deadlines. A retry still has to begin before the provider deadline, so only the last write of a provider can end up to 2 s past it, the same as for the total budget. |
 
 ## Related, not this class
 - `evaluate_followup_for_brain` (`modglue.rs`) starts its 12 s before the privacy check and the history read. The gateway
