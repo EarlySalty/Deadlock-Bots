@@ -19,6 +19,9 @@ const USER_AGENT: &str = "dl-bot-dev-access";
 
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(timeout)
         .user_agent(USER_AGENT)
         .build()
@@ -51,7 +54,15 @@ fn rate_limited() -> ApiError {
 
 fn transport_error(err: reqwest::Error) -> ApiError {
     tracing::warn!(err = %err.without_url(), "dev_access_http_transport_failed");
-    ApiError::Failed("Dienst nicht erreichbar, bitte später erneut versuchen".into())
+    ApiError::Failed("Dienst hat nicht geantwortet, bitte später erneut versuchen".into())
+}
+
+fn invite_error(err: reqwest::Error) -> ApiError {
+    if err.is_connect() {
+        return transport_error(err);
+    }
+    tracing::warn!(err = %err.without_url(), "dev_access_invite_outcome_unknown");
+    ApiError::InviteUnknown
 }
 
 fn body_error(err: reqwest::Error) -> ApiError {
@@ -374,15 +385,20 @@ impl TailscalePort for TailscaleHttp {
             .json(&json!([{ "multiUse": false, "allowExitNode": false }]))
             .send()
             .await
-            .map_err(transport_error)?;
-        if !response.status().is_success() {
+            .map_err(invite_error)?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+            tracing::warn!(%status, "dev_access_invite_outcome_unknown");
+            return Err(ApiError::InviteUnknown);
+        }
+        if !status.is_success() {
             return Err(status_error(&response));
         }
-        let body: Vec<TailscaleInviteBody> = response.json().await.map_err(body_error)?;
+        let body: Vec<TailscaleInviteBody> = response.json().await.map_err(invite_error)?;
         body.into_iter()
             .next()
             .map(TailscaleInvite::from)
-            .ok_or_else(|| ApiError::Failed("keine Einladung erhalten".into()))
+            .ok_or(ApiError::InviteUnknown)
     }
 
     async fn invite(&self, invite_id: &str) -> Result<Option<TailscaleInvite>, ApiError> {

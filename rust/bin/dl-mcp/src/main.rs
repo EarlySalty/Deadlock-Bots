@@ -30,6 +30,7 @@ use serde_json::{json, Value};
 
 const DISCORD_API: &str = "https://discord.com/api/v10";
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+const CONNECT_TIMEOUT_MS: u64 = 5_000;
 const PAGE_DELAY_MS: u64 = 450;
 const MAX_INLINE_RESULT_CHARS: usize = 300_000;
 const PROTOCOL_FALLBACK: &str = "2025-03-26";
@@ -67,6 +68,7 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| PathBuf::from("data/mcp_exports"));
 
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_secs(60))
         .build()
         .context("reqwest client")?;

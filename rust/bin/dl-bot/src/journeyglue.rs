@@ -558,7 +558,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool().clone();
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, []));
         let lookup = Arc::new(CountingLookup {
             calls: AtomicUsize::new(0),
         });

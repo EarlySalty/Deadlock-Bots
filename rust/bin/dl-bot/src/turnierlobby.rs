@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::turnierglue::{internal_api_client_builder, internal_api_target, INTERNAL_API_ERROR};
 
 const PREFIX: &str = "turnier-lobby:create:";
+const LOBBY_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob die Lobby erstellt wurde. Bitte schau erst im Match-Channel oder auf der Turnierseite nach, bevor du es noch einmal versuchst.";
 const ROUTE: &str = "/internal/turnier/v1/matches/lobby";
 const INTERNAL_TOKEN_HEADER: &str = "X-Internal-Token";
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 300;
@@ -77,8 +78,13 @@ impl TurnierLobbyHandler {
         let response = match sent {
             Ok(response) => response,
             Err(error) => {
-                tracing::warn!(error = %error.without_url(), "Turnier-Lobby-Anfrage nicht zugestellt");
-                return INTERNAL_API_ERROR.to_string();
+                let not_sent = error.is_connect();
+                tracing::warn!(error = %error.without_url(), not_sent, "Turnier-Lobby-Anfrage ohne Antwort");
+                return if not_sent {
+                    INTERNAL_API_ERROR.to_string()
+                } else {
+                    LOBBY_OUTCOME_UNKNOWN.to_string()
+                };
             }
         };
         let status = response.status();
@@ -87,12 +93,15 @@ impl TurnierLobbyHandler {
                 Ok(answer) => success_text(&answer),
                 Err(error) => {
                     tracing::warn!(error = %error.without_url(), "Turnier-Lobby-Antwort unlesbar");
-                    INTERNAL_API_ERROR.to_string()
+                    LOBBY_OUTCOME_UNKNOWN.to_string()
                 }
             };
         }
         tracing::warn!(%status, match_id = target.match_id, "Turnier-Lobby abgelehnt");
-        if status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED {
+        if !status.is_client_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+            return LOBBY_OUTCOME_UNKNOWN.to_string();
+        }
+        if status != reqwest::StatusCode::UNAUTHORIZED {
             if let Ok(rejection) = response.json::<Rejection>().await {
                 let detail = rejection.detail.trim();
                 if !detail.is_empty() {
@@ -204,6 +213,59 @@ mod tests {
         assert!(parse_custom_id("turnier-lobby:create:scrim:17:42").is_none());
         assert!(parse_custom_id("turnier-lobby:create:group:17").is_none());
         assert!(parse_custom_id("turnier-lobby:create:group:17:42:9").is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_outcome_is_reported_as_unknown() {
+        use axum::http::StatusCode;
+
+        async fn answer(base_url: String) -> String {
+            let handler = TurnierLobbyHandler {
+                http: reqwest::Client::new(),
+                base_url,
+                token: "test-token".to_string(),
+                request_timeout: Duration::from_millis(200),
+            };
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: "turnier-lobby:create:bracket:17:42".to_string(),
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            reply.content.unwrap_or_default()
+        }
+
+        async fn serve(status: StatusCode, body: &'static str, delay: Duration) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("local test listener");
+            let address = listener.local_addr().expect("local test address");
+            let app = axum::Router::new().route(
+                ROUTE,
+                axum::routing::post(move || async move {
+                    tokio::time::sleep(delay).await;
+                    (status, body)
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            format!("http://{address}")
+        }
+
+        let now = Duration::ZERO;
+        for (status, delay) in [
+            (StatusCode::BAD_GATEWAY, now),
+            (StatusCode::OK, now),
+            (StatusCode::OK, Duration::from_secs(5)),
+        ] {
+            let base_url = serve(status, "kein json", delay).await;
+            assert_eq!(answer(base_url).await, LOBBY_OUTCOME_UNKNOWN, "{status}");
+        }
+        let rejected = serve(StatusCode::CONFLICT, r#"{"detail":"Match läuft"}"#, now).await;
+        assert_eq!(answer(rejected).await, "Match läuft");
+        assert_eq!(
+            answer("http://127.0.0.1:1".to_string()).await,
+            INTERNAL_API_ERROR
+        );
     }
 
     #[test]

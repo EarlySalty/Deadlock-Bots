@@ -8,7 +8,7 @@ INFISICAL_READY_INTERVAL="${INFISICAL_READY_INTERVAL:-2}"
 deadline=$((SECONDS + INFISICAL_READY_TIMEOUT))
 
 while true; do
-  if curl -fsS "$INFISICAL_READY_URL" >/dev/null; then
+  if curl -fsS --connect-timeout 5 --max-time 10 "$INFISICAL_READY_URL" >/dev/null; then
     exit 0
   fi
 

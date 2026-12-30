@@ -64,6 +64,9 @@ pub fn validate_base_url(base: &str) -> anyhow::Result<reqwest::Url> {
 /// HTTP-Client wie beim Invite-Sync: kein Proxy, keine Redirects.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
