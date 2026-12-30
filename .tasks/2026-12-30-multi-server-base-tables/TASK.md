@@ -148,4 +148,4 @@ After the fix of gate round 2, `test-db-run dlcentral_test_p1a -- cargo-slot tes
 
 The two tests that act on live systems are not part of these five crates. `dl-ai` ran on `eed6d5c4`, the others on `5caf92c4`; the commit between them changes only the query guard. No file outside the query guard, its lists and `dl-ai/src/usage.rs` needed a fix. `cargo-slot clippy -p dl-central-db -p dl-ai --all-targets --no-deps -- -D warnings` and `cargo fmt --check` for both crates pass.
 
-A temporary print in the guard listed every literal naming a per-server table: 1216 of 2674 are test code. Each of the 1052 outside skipped files was compared with the source text outside the column-0 test modules; the only one without a longer production literal is the insert in `mark_dm_logged`, which has its own test gate.
+A temporary print in the guard listed every literal naming a per-server table: 1216 of 2674 are test code. Each of the 1052 test literals that sit outside skipped files was compared with the source text outside the column-0 test modules; the only one without a longer production literal is the insert in `mark_dm_logged`, which has its own test gate.
