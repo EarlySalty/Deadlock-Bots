@@ -2934,40 +2934,67 @@ async fn handle_result(
                 claim.match_id,
             )
             .await;
-            if set_result_state_after_attempt(pool, claim.match_id, false).await?
+            if set_result_state_after_attempt(pool, claim.match_id, ResultAttempt::Fetched).await?
                 == ResultQueueState::Finished
             {
                 generate_lagebilder_after_result(pool, adapter, lagebild, claim.match_id).await;
             }
         }
-        Err(ScrimMatchErr::ResultNotFinal { status, .. }) => {
-            tracing::info!(
-                match_id = claim.match_id,
-                %status,
-                "Scrim-Ergebnis noch nicht final, neuer Versuch folgt"
-            );
-        }
         Err(err) => {
-            tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Ergebnis fehlgeschlagen");
-            if let Some(result_ref) = claimed_ref.as_ref() {
-                save_match_result_ref_failure(pool, result_ref.ref_id, &err.to_string()).await?;
+            let not_final = matches!(err, ScrimMatchErr::ResultNotFinal { .. });
+            if not_final {
+                tracing::info!(%err, match_id = claim.match_id, "Scrim-Ergebnis noch nicht final, neuer Versuch folgt");
+            } else {
+                tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Ergebnis fehlgeschlagen");
             }
-            let queue_state = set_result_state_after_attempt(pool, claim.match_id, true).await?;
+            let queue_state = settle_unfetched_result(
+                pool,
+                claim.match_id,
+                claimed_ref.as_ref().map(|result_ref| result_ref.ref_id),
+                &err,
+            )
+            .await?;
             if queue_state == ResultQueueState::Finished
                 && matches!(lagebild, LagebildMode::On(_))
                 && !has_match_lagebild_snapshot(pool, claim.match_id).await?
             {
                 generate_lagebilder_after_result(pool, adapter, lagebild, claim.match_id).await;
             }
-            post_log(
-                adapter,
-                result_failure_message(claim.match_id, &err.to_string(), line!()),
-                claim.match_id,
-            )
-            .await;
+            if !not_final {
+                post_log(
+                    adapter,
+                    result_failure_message(claim.match_id, &err.to_string(), line!()),
+                    claim.match_id,
+                )
+                .await;
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultAttempt {
+    Fetched,
+    NotFinal,
+    Failed,
+}
+
+async fn settle_unfetched_result(
+    pool: &PgPool,
+    match_id: i64,
+    claimed_ref_id: Option<i64>,
+    err: &ScrimMatchErr,
+) -> anyhow::Result<ResultQueueState> {
+    if let Some(ref_id) = claimed_ref_id {
+        save_match_result_ref_failure(pool, ref_id, &err.to_string()).await?;
+    }
+    let attempt = if matches!(err, ScrimMatchErr::ResultNotFinal { .. }) {
+        ResultAttempt::NotFinal
+    } else {
+        ResultAttempt::Failed
+    };
+    set_result_state_after_attempt(pool, match_id, attempt).await
 }
 
 async fn generate_lagebilder_after_result(
@@ -3010,7 +3037,7 @@ async fn has_match_lagebild_snapshot(pool: &PgPool, match_id: i64) -> anyhow::Re
 async fn set_result_state_after_attempt(
     pool: &PgPool,
     match_id: i64,
-    failed: bool,
+    attempt: ResultAttempt,
 ) -> anyhow::Result<ResultQueueState> {
     let match_id_i32 = i32::try_from(match_id)?;
     let mut tx = pool.begin().await?;
@@ -3018,34 +3045,10 @@ async fn set_result_state_after_attempt(
         .bind(match_id_i32)
         .fetch_one(&mut *tx)
         .await?;
-    let has_pending = sqlx::query_scalar::<_, bool>(
-        r#"
-        SELECT EXISTS(
-            SELECT 1
-              FROM scrim.match_result_refs
-             WHERE match_id = $1
-               AND fetch_status = $2
-        )
-        "#,
-    )
-    .bind(match_id_i32)
-    .bind(MATCH_RESULT_REF_STATUS_PENDING)
-    .fetch_one(&mut *tx)
-    .await?;
-    let has_fetching = sqlx::query_scalar::<_, bool>(
-        r#"
-        SELECT EXISTS(
-            SELECT 1
-              FROM scrim.match_result_refs
-             WHERE match_id = $1
-               AND fetch_status = $2
-        )
-        "#,
-    )
-    .bind(match_id_i32)
-    .bind(MATCH_RESULT_REF_STATUS_FETCHING)
-    .fetch_one(&mut *tx)
-    .await?;
+    let has_pending =
+        has_open_result_ref(&mut tx, match_id_i32, MATCH_RESULT_REF_STATUS_PENDING).await?;
+    let has_fetching =
+        has_open_result_ref(&mut tx, match_id_i32, MATCH_RESULT_REF_STATUS_FETCHING).await?;
     let has_success = sqlx::query_scalar::<_, bool>(
         r#"
         SELECT result_json IS NOT NULL OR EXISTS(
@@ -3066,8 +3069,10 @@ async fn set_result_state_after_attempt(
         ResultQueueState::Pending
     } else if has_fetching {
         ResultQueueState::Fetching
-    } else if has_success || !failed {
+    } else if has_success || attempt == ResultAttempt::Fetched {
         ResultQueueState::Finished
+    } else if attempt == ResultAttempt::NotFinal {
+        ResultQueueState::Fetching
     } else {
         ResultQueueState::Failed
     };
@@ -3084,6 +3089,36 @@ async fn set_result_state_after_attempt(
         .await?;
     tx.commit().await?;
     Ok(queue_state)
+}
+
+async fn has_open_result_ref(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    match_id: i32,
+    fetch_status: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS(
+            SELECT 1
+              FROM scrim.match_result_refs result_ref
+             WHERE result_ref.match_id = $1
+               AND result_ref.fetch_status = $2
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM scrim.match_result_selections selection
+                     JOIN scrim.match_result_refs selected_ref
+                       ON selected_ref.id = selection.result_ref_id
+                    WHERE selection.match_id = result_ref.match_id
+                      AND (selected_ref.entered_at, selected_ref.id)
+                          > (result_ref.entered_at, result_ref.id)
+               )
+        )
+        "#,
+    )
+    .bind(match_id)
+    .bind(fetch_status)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 async fn set_lobby_state(
@@ -6143,10 +6178,9 @@ mod tests {
             .await?;
 
         let pool_for_state = pool.clone();
-        let mut update =
-            tokio::spawn(
-                async move { set_result_state_after_attempt(&pool_for_state, 30, true).await },
-            );
+        let mut update = tokio::spawn(async move {
+            set_result_state_after_attempt(&pool_for_state, 30, ResultAttempt::Failed).await
+        });
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut update)
                 .await
@@ -6233,7 +6267,7 @@ mod tests {
         .await?;
 
         assert_eq!(
-            set_result_state_after_attempt(pool, 30, true).await?,
+            set_result_state_after_attempt(pool, 30, ResultAttempt::Failed).await?,
             ResultQueueState::Finished
         );
 
@@ -6260,10 +6294,90 @@ mod tests {
         .await?;
 
         assert_eq!(
-            set_result_state_after_attempt(pool, 30, false).await?,
+            set_result_state_after_attempt(pool, 30, ResultAttempt::Fetched).await?,
             ResultQueueState::Fetching
         );
         assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FETCHING);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nicht_finale_id_wird_freigegeben_und_nach_neuer_id_nicht_erneut_gemeldet() -> TestResult
+    {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 30, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 70, 30, 987_654_321).await?;
+        let claimed = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("first ref");
+        let not_final = ScrimMatchErr::ResultNotFinal {
+            match_id: 30,
+            status: "started".to_string(),
+        };
+
+        assert_eq!(
+            settle_unfetched_result(pool, 30, Some(claimed.ref_id), &not_final).await?,
+            ResultQueueState::Fetching
+        );
+        assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FETCHING);
+        let status = sqlx::query_scalar::<_, String>(
+            "SELECT fetch_status FROM scrim.match_result_refs WHERE id = 70",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(status, MATCH_RESULT_REF_STATUS_FAILED);
+
+        insert_match_result_ref(pool, 71, 30, 987_654_322).await?;
+        sqlx::query(
+            "UPDATE scrim.match_result_refs SET entered_at = now() - interval '1 hour' WHERE id = 70",
+        )
+        .execute(pool)
+        .await?;
+        let claimed = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("second ref");
+        assert_eq!(claimed.ref_id, 71);
+        let outcome = ScrimMatchResultOutcome {
+            steam_match_id: Some(987_654_322),
+            winner_team_id: Some(1),
+            result_json: json!({ "match_id": 987_654_322, "winning_team": 0 }),
+        };
+        save_match_result_ref_success(pool, 71, &outcome).await?;
+        assert_eq!(
+            credit_scrim_result(pool, 30, Some(71), &outcome).await?,
+            ResultCredit::Selected
+        );
+        assert_eq!(
+            set_result_state_after_attempt(pool, 30, ResultAttempt::Fetched).await?,
+            ResultQueueState::Finished
+        );
+
+        for status in [
+            MATCH_RESULT_REF_STATUS_PENDING,
+            MATCH_RESULT_REF_STATUS_FETCHING,
+            MATCH_RESULT_REF_STATUS_FAILED,
+        ] {
+            sqlx::query(
+                "UPDATE scrim.match_result_refs SET fetch_status = $1, updated_at = now() - interval '16 minutes' WHERE id = 70",
+            )
+            .bind(status)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
+            )
+            .execute(pool)
+            .await?;
+            assert_eq!(
+                set_result_state_after_attempt(pool, 30, ResultAttempt::Fetched).await?,
+                ResultQueueState::Finished,
+                "{status}"
+            );
+            assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+        }
         Ok(())
     }
 
