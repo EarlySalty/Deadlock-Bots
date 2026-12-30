@@ -46,6 +46,14 @@ const TICKET_OPENING_MAX_CHARS: usize = 3500;
 /// damit Rust das bestehende Panel übernimmt statt ein Duplikat zu posten.
 pub const PANEL_KV_KEY: &str = "panel_msg_id";
 
+enum PanelOutcome {
+    Ready(u64),
+    NotPosted,
+    Withdrawn,
+    Unsaved(u64),
+    Unknown,
+}
+
 fn answer_text(answer: KnowledgeLookup) -> Option<String> {
     let KnowledgeLookup::Answer(answer) = answer else {
         return None;
@@ -1039,6 +1047,10 @@ impl FaqChat {
     /// gemerkt, wird sie editiert; nur wenn das fehlschlägt (z. B. gelöscht),
     /// wird eine neue gepostet. Wird beim Start aufgerufen.
     pub async fn ensure_panel(&self) {
+        self.publish_panel().await;
+    }
+
+    async fn publish_panel(&self) -> PanelOutcome {
         // Selbstheilung: eine frühere (fehlerhafte) Rust-Version merkte die
         // Panel-ID unter dem falschen Key `message_id` und postete dadurch beim
         // Cutover ein Duplikat. Ist dort eine ID gemerkt, die nicht dem
@@ -1051,7 +1063,7 @@ impl FaqChat {
             Ok(stored) => stored,
             Err(err) => {
                 tracing::warn!(%err, "FAQ: Panel-ID konnte nicht gelesen werden, kein neues Panel gepostet");
-                return;
+                return PanelOutcome::Unknown;
             }
         };
         if let Some(message_id) = stored {
@@ -1060,28 +1072,49 @@ impl FaqChat {
                 .edit_rich(PANEL_CHANNEL_ID, message_id, body.clone())
                 .await
             {
-                Ok(true) => return,
+                Ok(true) => return PanelOutcome::Ready(message_id),
                 Ok(false) => {}
                 Err(err) => {
                     tracing::warn!(%err, message_id, "FAQ-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
-                    return;
+                    return PanelOutcome::Ready(message_id);
                 }
             }
         }
         match self.port.post_rich(PANEL_CHANNEL_ID, body).await {
-            Ok(message_id) => {
-                if let Err(err) = kv::set(
-                    &self.store.pool,
-                    PANEL_KV_NS,
-                    PANEL_KV_KEY,
-                    &message_id.to_string(),
-                )
-                .await
-                {
-                    tracing::warn!(%err, "FAQ-Panel-ID konnte nicht gespeichert werden");
-                }
+            Ok(message_id) => self.remember_panel(message_id).await,
+            Err(err) => {
+                tracing::warn!(%err, "FAQ-Panel konnte nicht gepostet werden");
+                PanelOutcome::NotPosted
             }
-            Err(err) => tracing::warn!(%err, "FAQ-Panel konnte nicht gepostet werden"),
+        }
+    }
+
+    async fn remember_panel(&self, message_id: u64) -> PanelOutcome {
+        let Err(err) = kv::set(
+            &self.store.pool,
+            PANEL_KV_NS,
+            PANEL_KV_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        else {
+            return PanelOutcome::Ready(message_id);
+        };
+        tracing::warn!(%err, message_id, "FAQ-Panel-ID konnte nicht gespeichert werden");
+        match self.panel_message_id().await {
+            Ok(Some(stored)) if stored == message_id => return PanelOutcome::Ready(message_id),
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(%err, message_id, "FAQ: Unklar, ob die Panel-ID gespeichert ist, Panel bleibt stehen");
+                return PanelOutcome::Unsaved(message_id);
+            }
+        }
+        match self.port.delete_panel(PANEL_CHANNEL_ID, message_id).await {
+            Ok(()) => PanelOutcome::Withdrawn,
+            Err(err) => {
+                tracing::warn!(%err, message_id, "FAQ: Ungespeichertes Panel konnte nicht entfernt werden");
+                PanelOutcome::Unsaved(message_id)
+            }
         }
     }
 
@@ -1101,20 +1134,22 @@ impl FaqChat {
                 );
             }
         }
-        self.ensure_panel().await;
-        match self.panel_message_id().await {
-            Ok(Some(message_id)) => BridgeReply::ephemeral_text(format!(
+        match self.publish_panel().await {
+            PanelOutcome::Ready(message_id) => BridgeReply::ephemeral_text(format!(
                 "✅ FAQ Panel wurde erstellt: https://discord.com/channels/{guild_id}/{PANEL_CHANNEL_ID}/{message_id}"
             )),
-            Ok(None) => BridgeReply::ephemeral_text(format!(
+            PanelOutcome::NotPosted => BridgeReply::ephemeral_text(format!(
                 "❌ Konnte Panel nicht erstellen. Channel {PANEL_CHANNEL_ID} prüfen."
             )),
-            Err(err) => {
-                tracing::warn!(%err, guild_id, "FAQ: Panel-ID konnte nach Erstellung nicht gelesen werden");
-                BridgeReply::ephemeral_text(
-                    "❌ Konnte den Panel-Status gerade nicht aus der Datenbank lesen. Bitte prüf den Kanal direkt.",
-                )
-            }
+            PanelOutcome::Withdrawn => BridgeReply::ephemeral_text(
+                "❌ Das Panel konnte nicht gespeichert werden und wurde wieder entfernt. Bitte versuch es gleich noch einmal.",
+            ),
+            PanelOutcome::Unsaved(message_id) => BridgeReply::ephemeral_text(format!(
+                "⚠️ Das Panel steht im Channel, konnte aber nicht gespeichert werden: https://discord.com/channels/{guild_id}/{PANEL_CHANNEL_ID}/{message_id}\nBitte lösch es dort, bevor du den Befehl noch einmal nutzt, sonst gibt es zwei Panels."
+            )),
+            PanelOutcome::Unknown => BridgeReply::ephemeral_text(
+                "❌ Konnte den Panel-Status gerade nicht aus der Datenbank lesen. Bitte prüf den Kanal direkt.",
+            ),
         }
     }
 
@@ -2513,6 +2548,7 @@ mod tests {
         faq
     }
 
+    #[cfg(feature = "testing")]
     async fn evidence_server(
         status: u16,
         body: &'static str,
@@ -5087,6 +5123,52 @@ mod tests {
         assert_eq!(port.sent.lock().unwrap().len(), 1);
     }
 
+    #[cfg(feature = "testing")]
+    async fn block_panel_id_writes(pool: &PgPool) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION bot.refuse_panel_id() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'write refused'; END $$; \
+             CREATE TRIGGER refuse_panel_id BEFORE INSERT OR UPDATE ON bot.kv_store \
+             FOR EACH ROW EXECUTE FUNCTION bot.refuse_panel_id();",
+        )
+        .execute(pool)
+        .await
+        .expect("block panel id writes");
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn an_unsaved_panel_is_removed_again_and_named_in_the_reply() {
+        let db = db_with_kv().await;
+        block_panel_id_writes(db.pool()).await;
+        let port = panel_port();
+        let faq = FaqChat::new(db.pool().clone(), port.clone());
+
+        let text = faq.faqpanel_command(42).await.content.unwrap_or_default();
+
+        assert!(text.contains("wieder entfernt"), "text: {text}");
+        assert_eq!(*port.deleted.lock().unwrap(), vec![55501]);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn an_unsaved_panel_that_stays_is_linked_in_the_reply() {
+        let db = db_with_kv().await;
+        block_panel_id_writes(db.pool()).await;
+        let port = panel_port();
+        *port.delete_panel_fails.lock().unwrap() = true;
+        let faq = FaqChat::new(db.pool().clone(), port.clone());
+
+        let text = faq.faqpanel_command(42).await.content.unwrap_or_default();
+
+        assert!(text.contains("nicht gespeichert"), "text: {text}");
+        assert!(
+            text.contains("/42/1491953161747955853/55501"),
+            "text: {text}"
+        );
+    }
+
+    #[cfg(feature = "testing")]
     #[tokio::test]
     async fn fehlgeschlagener_panel_id_read_postet_kein_panel_und_loescht_nichts() {
         let port = panel_port();
