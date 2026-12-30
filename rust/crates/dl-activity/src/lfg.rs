@@ -491,7 +491,6 @@ pub struct RouteResult {
     pub decision_log: Vec<DecisionLogLine>,
 }
 
-/// Intent aus Keywords (ranked nur ab Emissary/Rang 6 — wie das Original).
 pub fn detect_intent(content_lower: &str, rank_value: i64) -> (bool, bool) {
     let ranked = ["ranked", "grind", "comp", "competitive", "tryhard"]
         .iter()
@@ -1514,7 +1513,6 @@ impl LfgResponder {
             "Unbekannt".to_string()
         };
         let is_new_player = is_new_player_request(&content_lower, rank_value, has_rank_role);
-        // Anfänger ohne Rang routen wie ein Acolyte 1 (Original-Fallback)
         let (routing_value, routing_sub) = if is_new_player && !has_rank_role && rank_value == 0 {
             has_explicit_rank = true;
             (3, Some(1))

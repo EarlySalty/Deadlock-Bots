@@ -241,7 +241,7 @@ impl RankStore {
                 channel_id,
                 Anchor {
                     user_id,
-                    rank_name: row.rank_name,
+                    rank_name: rank_name_from_value(i64::from(row.rank_value)),
                     rank_value: i64::from(row.rank_value),
                     allowed_min: i64::from(row.allowed_min),
                     allowed_max: i64::from(row.allowed_max),
@@ -1257,7 +1257,6 @@ impl RankCommands {
         }
     }
 
-    /// `rollen` — Rang-Rollen je Stufe + Mitgliederzahl.
     async fn tracked_roles(&self, guild_id: u64) -> RankReply {
         let guild_roles = self.manager.port.guild_roles(guild_id).await;
         let mut lines: Vec<String> = Vec::new();
@@ -1514,7 +1513,6 @@ mod tests {
 
     #[test]
     fn rang_aus_rollen() {
-        // Sub-Rang-Rolle zählt, Rolle ohne Sub-Rang nicht
         let roles = vec![
             (1331458016356208680u64, "Phantom".to_string()),
             (99, "Asc 3".to_string()),

@@ -569,19 +569,6 @@ pub const REQUEST_LOGO_FILENAME: &str = "logo-badge.png";
 pub const REQUEST_LOGO_BYTES: &[u8] =
     include_bytes!("../../../../assets/welcome-banners/logo-badge.png");
 
-pub const RANK_EMOJIS: [(&str, &str); 11] = rank_emojis();
-
-const fn rank_emojis() -> [(&'static str, &'static str); 11] {
-    let mut out = [("", ""); 11];
-    let mut index = 0;
-    while index < dl_core::ranks::LADDER.len() {
-        let rank = dl_core::ranks::LADDER[index];
-        out[index] = (rank.key, rank.emoji_id);
-        index += 1;
-    }
-    out
-}
-
 pub fn rank_emoji(rank: &str) -> Option<(&'static str, &'static str)> {
     let word = rank.split_whitespace().next()?;
     dl_core::ranks::by_name(word).map(|rank| (rank.key, rank.emoji_id))

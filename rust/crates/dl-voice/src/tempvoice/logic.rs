@@ -13,7 +13,7 @@ const fn rank_order() -> [&'static str; 12] {
     out
 }
 
-pub const SUFFIX_THRESHOLD_RANK: &str = "emissary";
+pub const SUFFIX_THRESHOLD_RANK: &str = "ritualist";
 pub const CASUAL_RANK_FALLBACK: &str = "Chill";
 pub const DEFAULT_CASUAL_CAP: i64 = 8;
 pub const DEFAULT_RANKED_CAP: i64 = 6;
@@ -224,7 +224,6 @@ mod tests {
 
     #[test]
     fn durchschnittsrang() {
-        // initiate(1) + eternus(11) → avg 6 → ritualist
         assert_eq!(average_rank_prefix(&[1, 11]).as_deref(), Some("Ritualist"));
         assert_eq!(average_rank_prefix(&[0, 0]), None);
         // unknown wird ignoriert: nur seeker(2)

@@ -108,11 +108,18 @@ pub struct VisibilityRequest {
     visibility: String,
 }
 
+fn rank_label(badge_level: i32, stored: String) -> String {
+    match dl_core::ranks::by_tier(i64::from(badge_level / 10)) {
+        Some(rank) => rank.name.to_string(),
+        None => stored,
+    }
+}
+
 impl From<RankSnapshot> for RankEntry {
     fn from(value: RankSnapshot) -> Self {
         Self {
             badge_level: value.badge_level,
-            rank_name: value.rank_name,
+            rank_name: rank_label(value.badge_level, value.rank_name),
             captured_at: isoformat_utc(value.captured_at),
         }
     }
@@ -488,7 +495,7 @@ async fn visible_leaderboard_rows(
         .map(|row| LeaderboardRow {
             user_id: row.user_id,
             badge_level: row.badge_level,
-            rank_name: row.rank_name,
+            rank_name: rank_label(row.badge_level, row.rank_name),
             delta: row.delta,
         })
         .collect())
