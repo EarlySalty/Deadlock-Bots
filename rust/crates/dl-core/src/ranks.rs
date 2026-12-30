@@ -141,24 +141,23 @@ const RETIRED_NAMES: [(&str, i64); 3] = [("alchemist", 3), ("arcanist", 4), ("ar
 
 const RETIRED_SHORTS: [(&str, i64); 3] = [("alc", 3), ("arc", 4), ("arch", 7)];
 
-const CHAT_WORDS: [(&str, i64); 16] = [
-    ("ini", 1),
+const CHAT_WORDS: [(&str, i64); 13] = [
     ("seek", 2),
     ("alchemist", 3),
     ("alch", 3),
+    ("acoly", 3),
     ("arcanist", 4),
     ("arkanist", 4),
-    ("arc", 4),
-    ("rit", 6),
-    ("emi", 7),
+    ("senti", 4),
+    ("myst", 5),
     ("emiss", 7),
     ("archon", 7),
-    ("arch", 7),
-    ("asc", 10),
     ("ascendent", 10),
     ("et", 11),
     ("ethernus", 11),
 ];
+
+const GERMAN_WORD_SHORT: &str = "see";
 
 fn by_alias(word: &str, aliases: &[(&str, i64)]) -> Option<&'static Rank> {
     aliases
@@ -190,7 +189,14 @@ pub fn by_role_word(word: &str) -> Option<&'static Rank> {
 
 pub fn by_chat_word(word: &str) -> Option<&'static Rank> {
     let word = word.trim().to_lowercase();
-    by_key(&word).or_else(|| by_alias(&word, &CHAT_WORDS))
+    by_key(&word)
+        .or_else(|| {
+            LADDER
+                .iter()
+                .find(|rank| rank.short == word && rank.short != GERMAN_WORD_SHORT)
+        })
+        .or_else(|| by_alias(&word, &RETIRED_SHORTS))
+        .or_else(|| by_alias(&word, &CHAT_WORDS))
 }
 
 pub fn by_unverified_role(role_id: u64) -> Option<&'static Rank> {
@@ -249,6 +255,19 @@ mod tests {
         assert_eq!(by_role_word("arch").map(|r| r.name), Some("Emissary"));
         assert_eq!(by_chat_word("arkanist").map(|r| r.name), Some("Sentinel"));
         assert_eq!(by_chat_word("see"), None);
+        for (short, name) in [("aco", "Acolyte"), ("sen", "Sentinel"), ("mys", "Mystic")] {
+            assert_eq!(by_chat_word(short).map(|r| r.name), Some(name));
+        }
+    }
+
+    #[test]
+    fn jedes_rangkuerzel_wird_im_chat_gelesen() {
+        for rank in LADDER.iter().filter(|rank| rank.short != GERMAN_WORD_SHORT) {
+            assert_eq!(by_chat_word(rank.short).map(|r| r.tier), Some(rank.tier));
+        }
+        for (short, tier) in RETIRED_SHORTS {
+            assert_eq!(by_chat_word(short).map(|r| r.tier), Some(tier));
+        }
     }
 
     #[test]
