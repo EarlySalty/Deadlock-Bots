@@ -57,25 +57,19 @@ pub fn stringify_wide_integers(value: Value) -> Value {
 const STORED_NAMES: &str = r#"
     SELECT discord_id AS user_id,
            COALESCE(NULLIF(global_name, ''), NULLIF(username, '')) AS name,
-           last_seen AS seen_at, NULL::BIGINT AS guild_id
+           last_seen AS seen_at
       FROM core.users
     UNION ALL
-    SELECT user_id, NULLIF(display_name, ''), occurred_at, guild_id FROM activity.member_events
+    SELECT user_id, NULLIF(display_name, ''), occurred_at FROM activity.member_events WHERE guild_id = $2
     UNION ALL
-    SELECT user_id, NULLIF(display_name, ''), ended_at, guild_id FROM activity.voice_session_log
-    UNION ALL
-    SELECT user_id, NULLIF(user_display_name, ''), last_played_together, NULL::BIGINT
-      FROM activity.user_co_players
-    UNION ALL
-    SELECT co_player_id, NULLIF(co_player_display_name, ''), last_played_together, NULL::BIGINT
-      FROM activity.user_co_players
+    SELECT user_id, NULLIF(display_name, ''), ended_at FROM activity.voice_session_log WHERE guild_id = $2
 "#;
 
 /// Erst aktuelle Broker-Namen, dann der jüngste gespeicherte Name derselben ID.
 pub async fn resolve_with_history(
     pool: &PgPool,
     resolver: &dyn NameResolver,
-    guild: Option<i64>,
+    guild: i64,
     user_ids: &[u64],
 ) -> HashMap<u64, String> {
     let mut names = resolver.resolve(user_ids).await;
@@ -93,7 +87,6 @@ pub async fn resolve_with_history(
     let query = format!(
         "SELECT DISTINCT ON (user_id) user_id, name FROM ({STORED_NAMES}) names \
          WHERE user_id = ANY($1) AND name IS NOT NULL \
-           AND (guild_id IS NULL OR $2::BIGINT IS NULL OR guild_id = $2) \
          ORDER BY user_id, seen_at DESC NULLS LAST, name"
     );
     match sqlx::query_as::<_, (i64, String)>(&query)
@@ -127,7 +120,7 @@ pub async fn search_users(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "WITH names AS (SELECT * FROM ({STORED_NAMES}) stored WHERE guild_id IS NULL OR guild_id = $2), matches AS (\
+        "WITH names AS ({STORED_NAMES}), matches AS (\
            SELECT user_id, MAX(seen_at) AS seen_at FROM names \
            WHERE (user_id IN (SELECT user_id FROM activity.voice_session_log WHERE guild_id = $2) \
               OR user_id IN (SELECT user_id FROM activity.member_events WHERE guild_id = $2) \
@@ -212,7 +205,7 @@ mod identity_tests {
         .execute(db.pool())
         .await
         .expect("gültige Testdaten");
-        for (guild, expected) in [(Some(1), "Philipp"), (None, "Fremder Spitzname")] {
+        for (guild, expected) in [(1, "Philipp"), (2, "Fremder Spitzname")] {
             let names = resolve_with_history(
                 db.pool(),
                 &EmptyResolver,

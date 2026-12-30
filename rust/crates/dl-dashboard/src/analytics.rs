@@ -314,7 +314,7 @@ pub(crate) async fn message_activity_data(
         .iter()
         .filter_map(|r| u64::try_from(r.user_id).ok())
         .collect();
-    let names = resolve_with_history(app.pool(), names, Some(guild), &ids).await;
+    let names = resolve_with_history(app.pool(), names, guild, &ids).await;
 
     let users: Vec<Value> = rows
         .iter()
@@ -757,7 +757,7 @@ pub async fn co_player_network(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let names = resolve_with_history(app.pool(), app.names().as_ref(), None, &ids).await;
+    let names = resolve_with_history(app.pool(), app.names().as_ref(), main_guild(), &ids).await;
     let nodes: Vec<Value> = ids
         .iter()
         .map(|id| {
@@ -1326,7 +1326,7 @@ pub(crate) async fn voice_history_data(
             name_ids.push(u);
         }
     }
-    let name_map = resolve_with_history(app.pool(), names, Some(guild), &name_ids).await;
+    let name_map = resolve_with_history(app.pool(), names, guild, &name_ids).await;
 
     // buckets bauen + nach mode auffüllen.
     let mut raw_buckets: Vec<(String, Value, i64, i64)> = data
@@ -1449,7 +1449,7 @@ pub(crate) async fn voice_history_data(
             let co_names = if all_co.is_empty() {
                 HashMap::new()
             } else {
-                resolve_with_history(app.pool(), names, Some(guild), &all_co).await
+                resolve_with_history(app.pool(), names, guild, &all_co).await
             };
 
             let recent: Vec<Value> = u
@@ -1666,7 +1666,7 @@ pub(crate) async fn user_retention_data(
         .chain(data.recently_away.iter())
         .filter_map(|c| c["user_id"].as_str().and_then(|id| id.parse::<u64>().ok()))
         .collect();
-    let names = resolve_with_history(app.pool(), names, Some(guild), &ids).await;
+    let names = resolve_with_history(app.pool(), names, guild, &ids).await;
     for c in data
         .candidates
         .iter_mut()
@@ -1796,7 +1796,7 @@ pub async fn voice_stats(
         .chain(data.top_points.iter())
         .filter_map(|c| c["user_id"].as_str().and_then(|id| id.parse::<u64>().ok()))
         .collect();
-    let names = resolve_with_history(app.pool(), app.names().as_ref(), None, &ids).await;
+    let names = resolve_with_history(app.pool(), app.names().as_ref(), main_guild(), &ids).await;
     for c in data.top_time.iter_mut().chain(data.top_points.iter_mut()) {
         let uid = c["user_id"]
             .as_str()
