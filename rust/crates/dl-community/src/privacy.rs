@@ -1246,6 +1246,27 @@ const USER_TABLES: &[TableSpec] = &[
         "discord_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "brain_dm_origin",
+        "user_id",
+        "bot.brain_dm_origin",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "portal_sessions",
+        "user_id",
+        "portal.sessions",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "portal_guild_visits",
+        "user_id",
+        "portal.guild_visits",
+        "user_id",
+        ColumnType::I64,
+    ),
 ];
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
@@ -1310,6 +1331,97 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "coach_spectator_discord_id",
         "scrim.matches",
         "coach_spectator_discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_installs",
+        "owner_id",
+        "core.guild_installs",
+        "owner_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_installs",
+        "installed_by",
+        "core.guild_installs",
+        "installed_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_installs",
+        "deletion_requested_by",
+        "core.guild_installs",
+        "deletion_requested_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_created_objects",
+        "created_by",
+        "core.guild_created_objects",
+        "created_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_config_feature",
+        "updated_by",
+        "guild_config.feature",
+        "updated_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_config_change_log",
+        "actor_id",
+        "guild_config.change_log",
+        "actor_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_settings",
+        "updated_by",
+        "core.guild_settings",
+        "updated_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_config_multi_server",
+        "updated_by",
+        "guild_config.multi_server",
+        "updated_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "ai_price_table",
+        "updated_by",
+        "core.ai_price_table",
+        "updated_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "foreign_brain_budget",
+        "updated_by",
+        "core.foreign_brain_budget",
+        "updated_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_scam_hash_exceptions",
+        "created_by",
+        "moderation.guild_scam_hash_exceptions",
+        "created_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "portal_provision_plans",
+        "created_by",
+        "portal.provision_plans",
+        "created_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "portal_legal_approvals",
+        "approved_by",
+        "portal.legal_approvals",
+        "approved_by",
         ColumnType::I64,
     ),
 ];
@@ -4864,6 +4976,13 @@ mod privacy_contract_tests {
         // geblockt werden und der Delete-Zeitpunkt auditierbar bleibt.
         out.insert((USER_PRIVACY_REL.to_string(), "user_id".to_string()));
         out.insert(("core.dm_optout".to_string(), "user_id".to_string()));
+        for (relation, column) in [
+            ("guild_config.coaching", "coach_chat_channel_id"),
+            ("guild_config.coaching", "coach_role_id"),
+            ("guild_config.scrims", "coach_role_id"),
+        ] {
+            out.insert((relation.to_string(), column.to_string()));
+        }
         // Öffentliche Partnerkanal-Referenzen werden nicht als Zuschauerprofil
         // geführt. Die personenbezogene Viewer-ID steht dagegen in USER_TABLES.
         for (relation, column) in [
