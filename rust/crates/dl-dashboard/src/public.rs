@@ -104,6 +104,9 @@ const GUILD_STATS_FRESH_SECS: f64 = 30.0;
 
 pub(crate) fn broker_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|err| tracing::error!(%err, "Broker-Client konnte nicht gebaut werden"))

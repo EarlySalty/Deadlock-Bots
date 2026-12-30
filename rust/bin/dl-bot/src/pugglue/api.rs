@@ -324,6 +324,9 @@ pub struct PugClient {
 impl PugClient {
     pub fn new(base_url: String, token: String, timeout: Duration) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(timeout)
             .build()
             .map_err(|error| format!("HTTP-Client für die PUG-API: {error}"))?;
