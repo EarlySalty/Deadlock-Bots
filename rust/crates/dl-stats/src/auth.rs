@@ -69,7 +69,11 @@ pub async fn handle_login(State(app): State<SharedApp>, Query(params): Params) -
             .into_response();
     }
 
-    let exp = chrono::Utc::now().timestamp() + PRE_AUTH_TTL;
+    let ttl_seconds = initiate
+        .state_ttl_seconds
+        .unwrap_or_default()
+        .max(PRE_AUTH_TTL);
+    let exp = chrono::Utc::now().timestamp() + ttl_seconds;
     let payload: BTreeMap<String, Value> = BTreeMap::from([
         ("state_id".to_string(), json!(initiate.state_id)),
         ("redirect".to_string(), json!(redirect_path)),
@@ -87,7 +91,7 @@ pub async fn handle_login(State(app): State<SharedApp>, Query(params): Params) -
     let mut response = redirect_to(&initiate.authorize_url);
     response.headers_mut().append(
         header::SET_COOKIE,
-        cookie_header(&app, PRE_AUTH_COOKIE, &pre_auth, PRE_AUTH_TTL),
+        cookie_header(&app, PRE_AUTH_COOKIE, &pre_auth, ttl_seconds),
     );
     response
 }
@@ -170,7 +174,156 @@ pub async fn handle_logout() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_redirect;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::extract::{Query, State};
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use axum::response::Response;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use dl_webcore::{DashboardClient, SessionCodec};
+    use serde_json::{json, Value};
+
+    use super::{handle_complete, handle_login, sanitize_redirect};
+    use crate::{SharedApp, StatsApp, PRE_AUTH_COOKIE, SESSION_COOKIE};
+
+    async fn broker(state_ttl_seconds: Option<i64>) -> String {
+        let router = Router::new()
+            .route(
+                "/internal/v1/discord/initiate",
+                post(move || async move {
+                    let mut result = json!({
+                        "authorize_url": "https://discord.com/oauth2/authorize",
+                        "state_id": "browser-state"
+                    });
+                    if let Some(ttl) = state_ttl_seconds {
+                        result["state_ttl_seconds"] = json!(ttl);
+                    }
+                    Json(result)
+                }),
+            )
+            .route(
+                "/internal/v1/discord/consume-result",
+                post(|Json(body): Json<Value>| async move {
+                    let mut result = json!({ "discord_id": "4242", "discord_name": "tester" });
+                    if body["state_id"] == "result-state" {
+                        result["origin_state_id"] = json!("browser-state");
+                    }
+                    Json(result)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind broker");
+        let address = listener.local_addr().expect("broker address");
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("broker");
+        });
+        format!("http://{address}")
+    }
+
+    async fn app(state_ttl_seconds: Option<i64>) -> SharedApp {
+        Arc::new(StatsApp {
+            pool: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+                .expect("lazy pool"),
+            codec: SessionCodec::new(Some("test-secret".to_string())),
+            dashboard: DashboardClient::new(
+                broker(state_ttl_seconds).await,
+                Some("relay".to_string()),
+                None,
+                Duration::from_secs(5),
+            ),
+            cookie_secure: true,
+            cors_origins: Default::default(),
+            callback_url: "https://example.invalid/auth/complete".to_string(),
+            static_dir: Default::default(),
+        })
+    }
+
+    fn pre_auth(app: &SharedApp, state_id: &str) -> String {
+        let payload: BTreeMap<String, Value> = BTreeMap::from([
+            ("state_id".to_string(), json!(state_id)),
+            ("redirect".to_string(), json!("/aktivitaet/")),
+            (
+                "exp".to_string(),
+                json!(chrono::Utc::now().timestamp() + 60),
+            ),
+        ]);
+        let signed = app.codec.sign(&payload).expect("signed pre auth");
+        format!("{PRE_AUTH_COOKIE}={signed}")
+    }
+
+    async fn complete(app: &SharedApp, state_id: &str, cookie: Option<&str>) -> Response {
+        let mut headers = HeaderMap::new();
+        if let Some(cookie) = cookie {
+            headers.insert(
+                header::COOKIE,
+                HeaderValue::from_str(cookie).expect("cookie header"),
+            );
+        }
+        let params = HashMap::from([("state_id".to_string(), state_id.to_string())]);
+        handle_complete(State(app.clone()), headers, Query(params)).await
+    }
+
+    fn cookies(response: &Response) -> Vec<String> {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn anmeldung_gilt_nur_im_browser_der_sie_begonnen_hat() {
+        let app = app(None).await;
+        let own = pre_auth(&app, "browser-state");
+        let foreign = pre_auth(&app, "foreign-state");
+        let session_prefix = format!("{SESSION_COOKIE}=");
+
+        for (state_id, cookie, signed_in) in [
+            ("result-state", None, false),
+            ("result-state", Some(&foreign), false),
+            ("foreign-state", Some(&own), false),
+            ("result-state", Some(&own), true),
+            ("browser-state", Some(&own), true),
+        ] {
+            let response = complete(&app, state_id, cookie.map(String::as_str)).await;
+            let has_session = cookies(&response)
+                .iter()
+                .any(|value| value.starts_with(&session_prefix));
+            assert_eq!(has_session, signed_in, "{state_id} {cookie:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anmelde_cookie_lebt_so_lange_wie_der_broker_state() {
+        for (broker_ttl, expected) in [(None, 21_600), (Some(600), 21_600), (Some(43_200), 43_200)]
+        {
+            let app = app(broker_ttl).await;
+            let response = handle_login(State(app.clone()), Query(HashMap::new())).await;
+            let cookie = cookies(&response)
+                .into_iter()
+                .find(|value| value.starts_with(&format!("{PRE_AUTH_COOKIE}=")))
+                .expect("pre auth cookie");
+            assert!(
+                cookie.contains(&format!("Max-Age={expected}")),
+                "{broker_ttl:?}: {cookie}"
+            );
+            let signed = cookie
+                .split(';')
+                .next()
+                .and_then(|pair| pair.split_once('='))
+                .map(|(_, value)| value)
+                .expect("signed value");
+            let later = chrono::Utc::now().timestamp() + expected - 60;
+            assert!(app.codec.verify(signed, later).is_some(), "{broker_ttl:?}");
+        }
+    }
 
     #[test]
     fn redirect_sanitisierung() {

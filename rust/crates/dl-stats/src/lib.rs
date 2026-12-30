@@ -35,7 +35,7 @@ pub use ranks::RANK_ORDER;
 pub const SESSION_COOKIE: &str = "dl_session";
 pub const PRE_AUTH_COOKIE: &str = "dl_pre_auth";
 pub const SESSION_TTL: i64 = 14 * 24 * 60 * 60;
-pub const PRE_AUTH_TTL: i64 = 10 * 60;
+pub const PRE_AUTH_TTL: i64 = 6 * 60 * 60;
 pub const DEFAULT_REDIRECT: &str = "/aktivitaet/";
 
 pub struct StatsApp {

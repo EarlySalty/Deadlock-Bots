@@ -15,6 +15,7 @@ use crate::agent_access::AgentIssuer;
 pub struct InitiateResult {
     pub authorize_url: String,
     pub state_id: String,
+    pub state_ttl_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl DashboardClient {
         Some(InitiateResult {
             authorize_url,
             state_id,
+            state_ttl_seconds: data.get("state_ttl_seconds").and_then(Value::as_i64),
         })
     }
 
