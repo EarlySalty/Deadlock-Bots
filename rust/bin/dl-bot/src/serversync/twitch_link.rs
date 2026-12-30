@@ -40,6 +40,9 @@ impl DashboardTwitchLinkClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(
+                    dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+                ))
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .unwrap_or_default(),

@@ -115,7 +115,12 @@ pub fn with_card_nonce(mut body: Map<String, Value>, nonce: String) -> Map<Strin
 }
 
 pub fn upload_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().timeout(timeout).build()
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(timeout)
+        .build()
 }
 
 pub fn coaching_glue(

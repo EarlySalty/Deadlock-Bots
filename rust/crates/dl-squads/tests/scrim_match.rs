@@ -333,8 +333,9 @@ fn fake_gc(pool: &sqlx::PgPool, failing_type: Option<&'static str>) -> FakeGc {
             let _ = sqlx::query(
                 "UPDATE steam.steam_tasks SET status = 'DONE', result = '{}'::jsonb, \
                  updated_at = now(), finished_at = now() \
-                 WHERE status = 'PENDING' AND type <> 'GC_CREATE_CUSTOM_LOBBY'",
+                 WHERE status = 'PENDING' AND type <> 'GC_CREATE_CUSTOM_LOBBY' AND type <> $1",
             )
+            .bind(failing_type.unwrap_or(""))
             .execute(&pool)
             .await;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

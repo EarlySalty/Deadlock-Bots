@@ -357,7 +357,7 @@ impl dl_discord::InteractionHandler for RuntimeAwareMatchRequestResponseHandler 
             Err(error) => {
                 tracing::warn!(%error, "Scrim-Runtime-Gate blockiert Interaction fail-closed");
                 dl_discord::BridgeReply::ephemeral_text(
-                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz spaeter erneut versuchen.",
+                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz später erneut versuchen.",
                 )
             }
         }
@@ -370,6 +370,11 @@ impl dl_discord::InteractionHandler for ScrimLobbyButtonHandler {
         let Some(match_id) = parse_scrim_lobby_custom_id(&interaction.custom_id) else {
             return dl_discord::BridgeReply::ephemeral_text("Dieser Knopf ist nicht mehr gültig.");
         };
+        if !scrim_lobby_click_allowed(&self.access, &interaction) {
+            return dl_discord::BridgeReply::ephemeral_text(
+                "Nur die Orga kann die Lobby erstellen.",
+            );
+        }
         match self.runtime_gate.interaction_route_fresh().await {
             Ok(InteractionRoute::LegacyMutation) => {}
             Ok(InteractionRoute::RelayToTurnier) => {
@@ -381,11 +386,6 @@ impl dl_discord::InteractionHandler for ScrimLobbyButtonHandler {
                 tracing::warn!(%error, "Scrim-Runtime-Gate blockiert Lobby-Knopf fail-closed");
                 return dl_discord::BridgeReply::ephemeral_text(SCRIM_LOBBY_BUSY_TEXT);
             }
-        }
-        if !scrim_lobby_click_allowed(&self.access, &interaction) {
-            return dl_discord::BridgeReply::ephemeral_text(
-                "Nur die Orga kann die Lobby erstellen.",
-            );
         }
         match request_scrim_lobby_gated(&self.pool, match_id, SCRIM_LOBBY_PREFIX, "click").await {
             Ok(decision) => {
@@ -478,7 +478,7 @@ impl dl_discord::InteractionHandler for RuntimeAwareReplacementRequestResponseHa
             Err(error) => {
                 tracing::warn!(%error, "Scrim-Runtime-Gate blockiert Ersatz-Interaction fail-closed");
                 dl_discord::BridgeReply::ephemeral_text(
-                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz spaeter erneut versuchen.",
+                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz später erneut versuchen.",
                 )
             }
         }
@@ -5251,7 +5251,7 @@ fn match_request_response_reply(outcome: MatchRequestResponseOutcome) -> dl_disc
             "Diese Terminabfrage gehört nicht zu deinem Team.".to_string()
         }
         MatchRequestResponseOutcome::RuntimeClosed => {
-            "Scrim-Planung ist gerade nicht eindeutig lokal beschreibbar. Bitte kurz spaeter erneut versuchen."
+            "Scrim-Planung ist gerade nicht eindeutig lokal beschreibbar. Bitte kurz später erneut versuchen."
                 .to_string()
         }
     };
@@ -8016,6 +8016,34 @@ mod tests {
         )
         .await?;
         Ok((dl_dashboard::router(app), session_id, csrf))
+    }
+
+    #[tokio::test]
+    async fn lobby_click_without_orga_rights_is_refused_before_the_gate_read() -> anyhow::Result<()>
+    {
+        use dl_discord::InteractionHandler;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")?;
+        let handler = ScrimLobbyButtonHandler {
+            pool: pool.clone(),
+            runtime_gate: ScrimRuntimeGate::new(pool, Duration::ZERO),
+            access: dl_dashboard::DashboardConfig::from_lookup(|_| None),
+        };
+        let reply = handler
+            .handle(dl_discord::BridgeInteraction {
+                custom_id: format!("{SCRIM_LOBBY_PREFIX}7"),
+                user_id: 1,
+                member_present: true,
+                ..dl_discord::BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            reply.content.as_deref(),
+            Some("Nur die Orga kann die Lobby erstellen.")
+        );
+        Ok(())
     }
 
     fn dashboard_release_request(

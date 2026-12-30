@@ -61,7 +61,7 @@ const WEBSITE_SLUGS: [&str; 6] = [
 #[derive(Debug, Deserialize)]
 struct InviteEntry {
     streamer_login: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "numeric_twitch_id")]
     twitch_user_id: Option<String>,
     #[serde(default)]
     channel_id: Option<i64>,
@@ -72,6 +72,21 @@ struct InviteEntry {
     created_at: Option<String>,
     #[serde(default)]
     last_sent_at: Option<String>,
+}
+
+fn numeric_twitch_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let id = raw.trim();
+    if !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Some(id.to_string()));
+    }
+    tracing::warn!("Twitch-Invite ohne gültige Twitch-ID übernommen");
+    Ok(None)
 }
 
 struct SyncSummary {
@@ -545,6 +560,24 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invite_entries_keep_only_numeric_twitch_ids() {
+        for (raw, expected) in [
+            (r#""twitch_user_id":"918273645042","#, Some("918273645042")),
+            (r#""twitch_user_id":" 42 ","#, Some("42")),
+            (r#""twitch_user_id":"","#, None),
+            (r#""twitch_user_id":"name","#, None),
+            (r#""twitch_user_id":null,"#, None),
+            ("", None),
+        ] {
+            let json = format!(
+                r#"{{"streamer_login":"a",{raw}"guild_id":1,"invite_code":"c","invite_url":"u"}}"#
+            );
+            let entry: super::InviteEntry = serde_json::from_str(&json).expect("invite entry");
+            assert_eq!(entry.twitch_user_id.as_deref(), expected, "{raw}");
+        }
+    }
+
     use super::*;
     use sqlx::Row as _;
 
