@@ -62,9 +62,13 @@ Live wiring from the dl-bot startup journal and the code. List only, nothing mov
 | faq, ai_onboarding | no | none |
 
 ## Proof
+Checks on `dl-ai`, `dl-core`, `dl-ai-gateway`, `dl-bot`, after merging `origin/main`:
 - `cargo fmt --all -- --check`: pass.
-- Clippy and tests: see "Checks" below.
-- Fault evidence: 15 journal warnings with HTTP 412, 15 recorded calls, last 2026-12-30T20:37Z.
+- `cargo-slot clippy --all-targets -- -D warnings`: pass.
+- `test-db-run ... cargo-slot test --no-fail-fast -- --test-threads=4`: dl-ai 244, dl-ai-gateway 17, dl-bot 678, dl-core 70 passed, 0 failed.
+- With full test parallelism 77 dl-bot tests fail with Postgres "out of shared memory" (already listed in `OFFENE-URSACHEN.md`, 2026-12-30).
+
+Fault evidence: 15 journal warnings with HTTP 412, 15 recorded calls, last 2026-12-30T20:37Z.
 
 ## Open
 - Cause layer 3: nothing alarms when one use case fails on every call.
