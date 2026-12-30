@@ -6116,7 +6116,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
             Ok(_) => Ok(ChannelTextOutcome::Sent),
             Err(err) => {
                 let err = DmError::send_message(*err);
@@ -6275,7 +6275,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         use dl_community::coaching_requests::ChannelTextOutcome;
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
-        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
             Ok(_) => Ok(ChannelTextOutcome::Sent),
             Err(err) => {
                 let err = DmError::send_message(*err);
@@ -12502,32 +12502,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coaching_thread_creation_ends_at_the_call_limit() {
+    async fn coaching_writes_end_at_the_call_limit() {
         use axum::{routing::post, Json, Router};
-        use dl_community::coaching_requests::CoachingPort;
+        use dl_community::coaching_requests::{ChannelTextOutcome, CoachingPort};
 
         let slow_reply = Duration::from_secs(30);
-        let app = Router::new().route(
-            "/api/v10/channels/42/threads",
-            post(move || async move {
-                tokio::time::sleep(slow_reply).await;
-                Json(json!({
-                    "id": "777",
-                    "type": 11,
-                    "guild_id": "1",
-                    "name": "coaching-thread",
-                    "parent_id": "42",
-                    "message_count": 0,
-                    "member_count": 1,
-                    "thread_metadata": {
-                        "archived": false,
-                        "auto_archive_duration": 10080,
-                        "archive_timestamp": "2026-12-27T00:00:00+00:00",
-                        "locked": false
-                    }
-                }))
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/api/v10/channels/42/threads",
+                post(move || async move {
+                    tokio::time::sleep(slow_reply).await;
+                    Json(json!({
+                        "id": "777",
+                        "type": 11,
+                        "guild_id": "1",
+                        "name": "coaching-thread",
+                        "parent_id": "42",
+                        "message_count": 0,
+                        "member_count": 1,
+                        "thread_metadata": {
+                            "archived": false,
+                            "auto_archive_duration": 10080,
+                            "archive_timestamp": "2026-12-27T00:00:00+00:00",
+                            "locked": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v10/channels/42/messages",
+                post(move || async move { tokio::time::sleep(slow_reply).await }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind coaching thread mock");
@@ -12557,9 +12562,20 @@ mod tests {
         let created = tokio::time::timeout(guard, coaching_glue.create_thread(42, "Coaching"))
             .await
             .expect("create_thread finished within guard");
+        let panel = tokio::time::timeout(
+            guard,
+            coaching_glue.post_message(42, serde_json::Map::new(), Vec::new()),
+        )
+        .await
+        .expect("post_message finished within guard");
+        let notice = tokio::time::timeout(guard, coaching_glue.send_channel_text(42, "Hinweis"))
+            .await
+            .expect("send_channel_text finished within guard");
         server.abort();
 
         assert!(created.is_err());
+        assert_eq!(panel, Ok(ChannelTextOutcome::Uncertain));
+        assert_eq!(notice, Ok(ChannelTextOutcome::Uncertain));
     }
 
     #[tokio::test]
