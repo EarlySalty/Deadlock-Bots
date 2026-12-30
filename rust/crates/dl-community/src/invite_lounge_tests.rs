@@ -405,9 +405,13 @@ impl Lounge {
 
     async fn direct_request(&self) {
         self.decide(vec![wants(InviteTurnAction::Invite, None)]);
-        self.post(message(1, NOW, "Kannst du mich einladen? 123456789"), NOW)
-            .await;
+        let asked = to_bot("Kannst du mich einladen? 123456789");
+        self.post(message(1, NOW, &asked), NOW).await;
     }
+}
+
+fn to_bot(content: &str) -> String {
+    format!("<@{BOT}> {content}")
 }
 
 fn silent() -> ScriptedReply {
@@ -829,7 +833,10 @@ async fn bekannter_steam_link_reicht_fuer_die_einladung() {
     lounge.store.known.lock().await.insert(USER, CODE.into());
     lounge.decide(vec![wants(InviteTurnAction::Invite, None)]);
     lounge
-        .post(message(1, NOW, "Kannst du mich bitte einladen?"), NOW)
+        .post(
+            message(1, NOW, &to_bot("Kannst du mich bitte einladen?")),
+            NOW,
+        )
         .await;
     assert!(turns(&lounge.brain)[0].member.has_friend_code);
     assert_eq!(
@@ -851,7 +858,10 @@ async fn bereits_eingeladene_bekommen_hilfe_statt_einladung() {
         ),
     ]);
     lounge
-        .post(message(1, NOW, "Kannst du mich einladen? 123456789"), NOW)
+        .post(
+            message(1, NOW, &to_bot("Kannst du mich einladen? 123456789")),
+            NOW,
+        )
         .await;
     assert_eq!(lounge.store.state().await.last_seen, 1);
     lounge
@@ -911,7 +921,7 @@ async fn entscheidung_waehrend_laufendem_versand_bleibt_still() {
         state.dispatch_started_at_millis = Some(NOW * 1000);
         lounge.store.put(state.clone()).await;
         lounge.decide(vec![wants(action, text)]);
-        let event = message(2, NOW + 5, "und jetzt? 123456789");
+        let event = message(2, NOW + 5, &to_bot("und jetzt? 123456789"));
         lounge.post(event.clone(), NOW + 5).await;
         let turn = turns(&lounge.brain).remove(0);
         assert_eq!(turn.member.phase, InviteRequestPhase::InProgress);
@@ -1117,7 +1127,7 @@ async fn rueckblick_holt_jede_nachricht_ab_der_marke_der_reihe_nach_nach() {
         message(1, NOW - 900, "Kann mich wer einladen?"),
         from(10, message(2, NOW - 800, "invite bitte 111222333")),
         answered,
-        message(4, NOW - 300, "hallo? 123456789"),
+        message(4, NOW - 300, &to_bot("hallo? 123456789")),
         from(11, message(5, NOW - 200, "brauche invite")),
         by_bot,
     ]);
@@ -1139,7 +1149,7 @@ async fn rueckblick_holt_jede_nachricht_ab_der_marke_der_reihe_nach_nach() {
         asked,
         [
             ("habs dir geschickt".to_string(), 2),
-            ("hallo? 123456789".to_string(), 3),
+            ("@Bot hallo? 123456789".to_string(), 3),
             ("brauche invite".to_string(), 4),
         ]
     );
@@ -1178,7 +1188,7 @@ async fn rueckblick_ohne_marke_beginnt_beim_start_statt_beim_alten_verlauf() {
 async fn fehlgeschlagener_turn_haelt_die_marke_und_kommt_in_der_naechsten_runde() {
     let lounge = setup();
     lounge.port.history.lock().await.extend([
-        message(1, NOW - 300, "Kann mich wer einladen? 123456789"),
+        message(1, NOW - 300, &to_bot("Kann mich wer einladen? 123456789")),
         from(OTHER, message(2, NOW - 200, "moin")),
         message(3, NOW - 100, "hallo?"),
     ]);
@@ -1194,7 +1204,7 @@ async fn fehlgeschlagener_turn_haelt_die_marke_und_kommt_in_der_naechsten_runde(
         .into_iter()
         .map(|turn| turn.message)
         .collect();
-    assert_eq!(first, ["Kann mich wer einladen? 123456789", "moin"]);
+    assert_eq!(first, ["@Bot Kann mich wer einladen? 123456789", "moin"]);
     assert_eq!(*lounge.store.mark.lock().await, Some(0));
     lounge.decide(vec![
         wants(InviteTurnAction::Invite, None),
@@ -1209,7 +1219,7 @@ async fn fehlgeschlagener_turn_haelt_die_marke_und_kommt_in_der_naechsten_runde(
         .skip(2)
         .map(|turn| turn.message)
         .collect();
-    assert_eq!(second, ["Kann mich wer einladen? 123456789", "hallo?"]);
+    assert_eq!(second, ["@Bot Kann mich wer einladen? 123456789", "hallo?"]);
     assert_eq!(*lounge.store.mark.lock().await, Some(3));
     assert_eq!(lounge.calls().await, 1);
 }
@@ -1281,9 +1291,8 @@ async fn opt_out_waehrend_der_entscheidung_schreibt_nichts_und_laedt_nicht_ein()
     let lounge = setup();
     lounge.store.opt_out_on_write.store(true, Ordering::SeqCst);
     lounge.decide(vec![wants(InviteTurnAction::Invite, None)]);
-    let stored = lounge
-        .post(message(1, NOW, "Kannst du mich einladen? 123456789"), NOW)
-        .await;
+    let asked = to_bot("Kannst du mich einladen? 123456789");
+    let stored = lounge.post(message(1, NOW, &asked), NOW).await;
     assert_eq!(stored, Turn::Skipped);
     assert_eq!(turns(&lounge.brain).len(), 1);
     assert!(notices(&lounge.brain).is_empty());
@@ -1298,7 +1307,10 @@ async fn code_aus_ungelesener_eigener_zeile_zaehlt_fuer_die_einladung() {
     lounge.post(message(1, NOW, "123456789"), NOW).await;
     lounge.decide(vec![wants(InviteTurnAction::Invite, None)]);
     lounge
-        .post(message(2, NOW + 5, "kannst du mich einladen"), NOW + 5)
+        .post(
+            message(2, NOW + 5, &to_bot("kannst du mich einladen")),
+            NOW + 5,
+        )
         .await;
     assert!(turns(&lounge.brain)[1].member.code_in_message);
     assert_eq!(
@@ -2701,51 +2713,87 @@ fn nicht_zugestellte_eintraege_geben_ihren_claim_frei() {
     assert!(state.status.notices.is_empty());
 }
 
-#[tokio::test]
-async fn bestaetigung_schliesst_auch_waehrend_steam_wartet_oder_versendet() {
+async fn confirm_while_steam_works(state: LoungeState) -> Lounge {
     let lounge = setup();
-    let mut waiting = pending(true);
-    waiting.status.wait = Some(SteamWait::Delivery);
-    waiting.status.check_at = Some(NOW + 60);
-    lounge.store.put(waiting).await;
-    *lounge.store.progress.lock().await = SteamProgress {
-        outcome: Some(SteamOutcome::Sent),
-        invited: true,
-        open: false,
-    };
+    lounge.store.put(state).await;
+    let before = lounge.store.state().await;
     lounge.decide(vec![has_access(Some("Super, viel Spaß!"))]);
     lounge
-        .post(message(2, NOW + 10, "passt, ist angekommen"), NOW + 10)
+        .post(message(2, NOW + 5, "passt, ist angekommen"), NOW + 5)
         .await;
-    lounge.poll(NOW + 600).await;
-    let state = lounge.store.state().await;
-    assert_eq!(phase(&state), Some(Phase::Attempted));
-    assert_eq!(state.status.wait, None);
-    assert_eq!(updates(&lounge.brain), vec![InviteLoungeUpdate::Reply {}]);
-    assert!(lounge.store.progress_queries.lock().await.is_empty());
-    assert_eq!(lounge.calls().await, 0);
+    assert_eq!(
+        turns(&lounge.brain)[0].member.phase,
+        InviteRequestPhase::InProgress
+    );
+    let after = lounge.store.state().await;
+    assert_eq!(after.request, before.request);
+    assert_eq!(after.status, before.status);
+    assert!(after.outbox.is_empty());
+    lounge
+}
 
+#[tokio::test]
+async fn bestaetigung_schliesst_nicht_waehrend_steam_wartet_oder_versendet() {
+    for (outcome, notice) in [
+        (SteamOutcome::Sent, Notice::Invite),
+        (SteamOutcome::Rejected, Notice::Rejected),
+    ] {
+        let mut waiting = pending(true);
+        waiting.status.wait = Some(SteamWait::Delivery);
+        waiting.status.check_at = Some(NOW + 60);
+        let lounge = confirm_while_steam_works(waiting).await;
+        *lounge.store.progress.lock().await = SteamProgress {
+            outcome: Some(outcome),
+            invited: outcome == SteamOutcome::Sent,
+            open: false,
+        };
+        lounge.poll(NOW + 600).await;
+        assert_eq!(phase(&lounge.store.state().await), Some(Phase::Attempted));
+        assert_eq!(updates(&lounge.brain), vec![notice.update()]);
+        assert!(!lounge.store.progress_queries.lock().await.is_empty());
+        assert_eq!(lounge.calls().await, 0);
+
+        let lounge = confirm_while_steam_works(dispatching(Some(NOW * 1000))).await;
+        lounge
+            .watcher
+            .finish_dispatch(
+                USER,
+                (1, CODE),
+                Step::Finish(Some(notice)),
+                "Steam-Ergebnis",
+            )
+            .await
+            .expect("Versandabschluss läuft");
+        lounge.poll(NOW + 600).await;
+        assert_eq!(phase(&lounge.store.state().await), Some(Phase::Attempted));
+        assert_eq!(updates(&lounge.brain), vec![notice.update()]);
+        assert_eq!(lounge.calls().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn witz_als_antwort_an_ein_mitglied_schickt_keine_freundschaftsanfrage() {
     let lounge = setup();
-    lounge.store.put(dispatching(Some(NOW * 1000))).await;
-    lounge.decide(vec![has_access(None)]);
+    lounge.store.known.lock().await.insert(USER, CODE.into());
     lounge
-        .post(message(2, NOW + 5, "hab sie schon, danke"), NOW + 5)
-        .await;
-    lounge
-        .watcher
-        .finish_dispatch(
-            USER,
-            (1, CODE),
-            Step::Finish(Some(Notice::Invite)),
-            "🎮 Einladung angestoßen",
-        )
+        .port
+        .history
+        .lock()
         .await
-        .expect("Versandabschluss läuft");
-    lounge.poll(NOW + 600).await;
-    let state = lounge.store.state().await;
-    assert_eq!(phase(&state), Some(Phase::Attempted));
-    assert_eq!(updates(&lounge.brain), vec![Notice::Confirmed.update()]);
+        .push(from(OTHER, message(1, NOW, "Ich warte seit 30 Minuten")));
+    lounge.decide(vec![wants(InviteTurnAction::Invite, None)]);
+    let mut joke = message(2, NOW + 5, "Sei schneller er wartet 30 min");
+    joke.reply_message_id = Some(1);
+    lounge.post(joke, NOW + 5).await;
+    let turn = turns(&lounge.brain).remove(0);
+    assert_eq!(turn.member.phase, InviteRequestPhase::None);
+    assert!(turn.member.has_friend_code);
+    assert_eq!(
+        turn.reply_to.map(|line| line.speaker),
+        Some(InviteSpeaker::Other)
+    );
     assert_eq!(lounge.calls().await, 0);
+    assert_eq!(lounge.store.state().await.request, None);
 }
 
 async fn decide_while_timer_runs(
@@ -3103,7 +3151,11 @@ async fn haengender_steam_versand_haelt_andere_nachrichten_nicht_auf() {
     let (queue, inbox) = tokio::sync::mpsc::channel(8);
     let reader = tokio::spawn(read_live(lounge.watcher.clone(), inbox));
     queue
-        .send(message(1, NOW, "Kannst du mich einladen? 123456789"))
+        .send(message(
+            1,
+            NOW,
+            &to_bot("Kannst du mich einladen? 123456789"),
+        ))
         .await
         .expect("Nachricht eingereiht");
     lounge.invite.started.notified().await;

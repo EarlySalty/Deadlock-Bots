@@ -5,7 +5,7 @@ use std::time::Duration;
 use dl_brain::brain_api::bounded_turn;
 use dl_brain::{
     ConversationReply, InviteChatLine, InviteLoungeUpdate, InviteMemberState, InviteRequestPhase,
-    InviteSpeaker, InviteTurn, InviteTurnAction, InviteTurnDecision,
+    InviteSpeaker, InviteTurn, InviteTurnAction, InviteTurnDecision, BOT_MENTION_LABEL,
 };
 use dl_bridges::steam::STEAM_BOT_FRIEND_CODE;
 use dl_central_db::kv;
@@ -2278,7 +2278,7 @@ fn mention_label(kind: &str, id: &str, member_id: u64, bot_id: u64) -> &'static 
     match kind {
         "@&" => "@Rolle",
         "#" => "#kanal",
-        _ if id == Some(bot_id) => "@Bot",
+        _ if id == Some(bot_id) => BOT_MENTION_LABEL,
         _ if id == Some(member_id) => "@Mitglied",
         _ => "@jemand",
     }
