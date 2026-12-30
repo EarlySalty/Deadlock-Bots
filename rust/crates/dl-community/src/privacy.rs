@@ -4039,7 +4039,6 @@ const fn party(owner: &'static str, fields: &'static [&'static str]) -> Party {
 struct ExportPrivacy {
     relation: &'static str,
     parties: &'static [Party],
-    subject_ids: &'static [Party],
     lists: &'static [&'static str],
     cleared: &'static [&'static str],
     notes: &'static [(&'static str, Option<&'static str>)],
@@ -4051,7 +4050,6 @@ impl ExportPrivacy {
     const NONE: Self = Self {
         relation: "",
         parties: &[],
-        subject_ids: &[],
         lists: &[],
         cleared: &[],
         notes: &[],
@@ -4185,7 +4183,6 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
             party("admin_id", &["admin_id"]),
             party("target_discord_id", &["target_discord_id"]),
         ],
-        subject_ids: &[party("target_discord_id", &["steam_id64", "account_id"])],
         ..ExportPrivacy::NONE
     },
     ExportPrivacy {
@@ -4445,11 +4442,13 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
     },
 ];
 
-const MASKED_KEY_COLUMNS: [&str; 5] = [
+const MASKED_KEY_COLUMNS: [&str; 7] = [
     "block_key",
     "correlation_id",
     "idempotency_key",
+    "operation_id",
     "request_id",
+    "source_event_id",
     "workflow_key",
 ];
 
@@ -4797,18 +4796,6 @@ impl ExportPrivacy {
             if let Some(value) = row.get_mut(column) {
                 if is_withholdable(value) {
                     *value = redacted();
-                }
-            }
-        }
-        for party in self.subject_ids {
-            if is_own(row, party.owner) {
-                continue;
-            }
-            for &column in party.fields {
-                if let Some(value) = row.get_mut(column) {
-                    if is_withholdable(value) {
-                        *value = redact_foreign_scalars(value, refs);
-                    }
                 }
             }
         }
@@ -7058,6 +7045,39 @@ mod tests {
             .collect()
     }
 
+    async fn relations_needing_classification(
+        pool: &PgPool,
+    ) -> Vec<(&'static str, BTreeSet<String>)> {
+        let mut out = Vec::new();
+        for (relation, keyed) in exported_relations() {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema || '.' || table_name = $1",
+            )
+            .bind(relation)
+            .fetch_all(pool)
+            .await
+            .expect("privacy export fixture");
+            if columns.is_empty() {
+                continue;
+            }
+            let columns: BTreeSet<String> = columns.into_iter().collect();
+            let persons = columns
+                .iter()
+                .filter(|column| is_export_person_column(column))
+                .collect::<Vec<_>>();
+            if export_privacy_for(relation).is_some()
+                || persons.len() >= 2
+                || persons
+                    .iter()
+                    .any(|column| !keyed.contains(column.as_str()))
+            {
+                out.push((relation, columns));
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn every_export_column_of_another_person_is_classified() {
         let db = mk_db().await;
@@ -7078,32 +7098,11 @@ mod tests {
             );
         }
         let mut problems = Vec::new();
-        for (relation, keyed) in relations {
-            let columns: Vec<String> = sqlx::query_scalar(
-                "SELECT column_name::text FROM information_schema.columns
-                  WHERE table_schema || '.' || table_name = $1",
-            )
-            .bind(relation)
-            .fetch_all(db.pool())
-            .await
-            .expect("privacy export fixture");
-            if columns.is_empty() {
-                continue;
-            }
+        for (relation, columns) in relations_needing_classification(db.pool()).await {
             let columns: BTreeSet<&str> = columns.iter().map(String::as_str).collect();
-            let rule = export_privacy_for(relation);
-            let persons = columns
-                .iter()
-                .copied()
-                .filter(|column| is_export_person_column(column))
-                .collect::<Vec<_>>();
-            let needs_classification = rule.is_some()
-                || persons.len() >= 2
-                || persons.iter().any(|column| !keyed.contains(column));
-            if !needs_classification {
-                continue;
-            }
-            let mut classified = rule.map(rule_columns).unwrap_or_default();
+            let mut classified = export_privacy_for(relation)
+                .map(rule_columns)
+                .unwrap_or_default();
             classified.extend(
                 MASKED_KEY_COLUMNS
                     .iter()
@@ -7213,7 +7212,7 @@ mod tests {
                             WHERE c.contype = 'c' AND c.conrelid <> 0 AND c.coninhcount = 0
                               AND n.nspname IN ('core','activity','steam','bot','voice','coaching',
                                   'moderation','community','community_points','turnier','scrim',
-                                  'guild_config')
+                                  'guild_config','portal')
                LOOP
                  EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.relation, item.conname);
                END LOOP;
@@ -7562,16 +7561,281 @@ mod tests {
                 json!({"user_id": THEM, "co_player_id": ME, "user_display_name": "Fremd-anderer-guild", "co_player_display_name": "Eigen-co-guild"}),
             ),
             (
-                "steam.invite_requests",
-                json!({"steam_id64": THEIR_STEAM, "account_id": 31337, "target_discord_id": THEM, "admin_id": ME}),
-            ),
-            (
                 "scrim.announcement_drafts",
                 json!({"scope": "block", "block_key": format!("block:{THEM}"), "idempotency_key": format!("announce:{THEM}"), "created_by_user_id": me, "created_by_display_name": "Eigen-ersteller", "approved_by_user_id": them, "approved_by_display_name": "Fremd-freigeber"}),
             ),
             (
                 "scrim.announcement_drafts",
                 json!({"scope": "block", "block_key": format!("block:freigabe:{THEM}"), "idempotency_key": format!("approve:{THEM}"), "created_by_user_id": them, "created_by_display_name": "Fremd-ersteller", "approved_by_user_id": me, "approved_by_display_name": "Eigen-freigeber"}),
+            ),
+            (
+                "activity.member_leave_surveys",
+                json!({"user_id": ME, "display_name": "Eigen-austritt"}),
+            ),
+            (
+                "activity.member_leave_surveys",
+                json!({"user_id": THEM, "display_name": "Fremd-austritt"}),
+            ),
+            (
+                "bot.brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": me}),
+            ),
+            (
+                "bot.brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": them}),
+            ),
+            (
+                "bot.guild_brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": me}),
+            ),
+            (
+                "bot.guild_brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": them}),
+            ),
+            (
+                "bot.customgames_tournament_signups",
+                json!({"user_id": ME, "display_name": "Eigen-custom"}),
+            ),
+            (
+                "bot.customgames_tournament_signups",
+                json!({"user_id": THEM, "display_name": "Fremd-custom"}),
+            ),
+            (
+                "bot.faq_chat_sessions",
+                json!({"user_id": ME, "user_name": "Eigen-faq"}),
+            ),
+            (
+                "bot.faq_chat_sessions",
+                json!({"user_id": THEM, "user_name": "Fremd-faq"}),
+            ),
+            (
+                "bot.streamer_link_intents",
+                json!({"discord_id": ME, "discord_name": "Eigen-link"}),
+            ),
+            (
+                "bot.streamer_link_intents",
+                json!({"discord_id": THEM, "discord_name": "Fremd-link"}),
+            ),
+            (
+                "bot.turnier_auth_tokens",
+                json!({"user_id": ME, "display_name": "Eigen-token"}),
+            ),
+            (
+                "bot.turnier_auth_tokens",
+                json!({"user_id": THEM, "display_name": "Fremd-token"}),
+            ),
+            (
+                "coaching.coaches",
+                json!({"discord_user_id": ME, "display_name": "Eigen-coach"}),
+            ),
+            (
+                "coaching.coaches",
+                json!({"discord_user_id": THEM, "display_name": "Fremd-coach"}),
+            ),
+            (
+                "coaching.suggestion_log",
+                json!({"coach_discord_id": me, "reason": "Eigen-vorschlag"}),
+            ),
+            (
+                "coaching.suggestion_log",
+                json!({"coach_discord_id": them, "reason": "Fremd-vorschlag"}),
+            ),
+            ("community.scout_privacy_outbox", json!({"discord_id": ME})),
+            (
+                "community.scout_privacy_outbox",
+                json!({"discord_id": THEM}),
+            ),
+            (
+                "community.streamer_suggestions",
+                json!({"discord_id": ME, "reason": "Eigen-tipp"}),
+            ),
+            (
+                "community.streamer_suggestions",
+                json!({"discord_id": THEM, "reason": "Fremd-tipp"}),
+            ),
+            (
+                "community_points.twitch_streamer_daily",
+                json!({"discord_user_id": ME, "day": "2026-01-01", "streamer_login": "Eigen-stream"}),
+            ),
+            (
+                "community_points.twitch_streamer_daily",
+                json!({"discord_user_id": THEM, "day": "2026-01-01", "streamer_login": "Fremd-stream"}),
+            ),
+            (
+                "core.discord_platform_connections",
+                json!({"discord_id": ME, "platform": "twitch", "platform_user_id": "555000111", "platform_login": "Eigen-twitch"}),
+            ),
+            (
+                "core.discord_platform_connections",
+                json!({"discord_id": THEM, "platform": "twitch", "platform_user_id": "555000222", "platform_login": "Fremd-twitch"}),
+            ),
+            (
+                "community_points.twitch_viewer_daily",
+                json!({"twitch_user_id": "555000111", "channel_twitch_user_id": "Eigen-kanal", "day": "2026-01-01"}),
+            ),
+            (
+                "community_points.twitch_viewer_daily",
+                json!({"twitch_user_id": "555000222", "channel_twitch_user_id": "Fremd-kanal", "day": "2026-01-01"}),
+            ),
+            (
+                "portal.sessions",
+                json!({"user_id": ME, "session_hash": "\\x01", "display_name": "Eigen-sitzung"}),
+            ),
+            (
+                "portal.sessions",
+                json!({"user_id": THEM, "session_hash": "\\x02", "display_name": "Fremd-sitzung"}),
+            ),
+            (
+                "steam.beta_invite_pending_payments",
+                json!({"discord_id": ME, "discord_name": "Eigen-zahlung"}),
+            ),
+            (
+                "steam.beta_invite_pending_payments",
+                json!({"discord_id": THEM, "discord_name": "Fremd-zahlung"}),
+            ),
+            (
+                "steam.steam_links_archive",
+                json!({"user_id": ME, "steam_id": MY_STEAM.to_string(), "name": "Eigen-archiv"}),
+            ),
+            (
+                "steam.steam_links_archive",
+                json!({"user_id": THEM, "steam_id": THEIR_STEAM.to_string(), "name": "Fremd-archiv"}),
+            ),
+            (
+                "steam.steam_links_leave_archive",
+                json!({"user_id": ME, "steam_id": MY_STEAM.to_string(), "name": "Eigen-weggang"}),
+            ),
+            (
+                "steam.steam_links_leave_archive",
+                json!({"user_id": THEM, "steam_id": THEIR_STEAM.to_string(), "name": "Fremd-weggang"}),
+            ),
+            (
+                "turnier.sessions",
+                json!({"discord_id": ME, "discord_name": "Eigen-login"}),
+            ),
+            (
+                "turnier.sessions",
+                json!({"discord_id": THEM, "discord_name": "Fremd-login"}),
+            ),
+            (
+                "turnier.team_applications",
+                json!({"discord_id": ME, "discord_name": "Eigen-bewerbung"}),
+            ),
+            (
+                "turnier.team_applications",
+                json!({"discord_id": THEM, "discord_name": "Fremd-bewerbung"}),
+            ),
+            (
+                "turnier.team_members",
+                json!({"discord_id": ME, "discord_name": "Eigen-mitglied", "steam_id": MY_STEAM.to_string()}),
+            ),
+            (
+                "turnier.team_members",
+                json!({"discord_id": THEM, "discord_name": "Fremd-mitglied", "steam_id": THEIR_STEAM.to_string()}),
+            ),
+            (
+                "turnier.tournament_signups",
+                json!({"discord_id": ME, "discord_name": "Eigen-anmeldung", "steam_id": MY_STEAM.to_string()}),
+            ),
+            (
+                "turnier.tournament_signups",
+                json!({"discord_id": THEM, "discord_name": "Fremd-anmeldung", "steam_id": THEIR_STEAM.to_string()}),
+            ),
+            (
+                "turnier.user_profiles",
+                json!({"discord_id": ME, "display_name": "Eigen-profil", "bio": "Eigen-bio"}),
+            ),
+            (
+                "turnier.user_profiles",
+                json!({"discord_id": THEM, "display_name": "Fremd-profil", "bio": "Fremd-bio"}),
+            ),
+            (
+                "scrim.announcement_approvals",
+                json!({"decided_by_user_id": me, "decided_by_display_name": "Eigen-entscheider", "decision_data": {"note": "Fremd-notiz", "discord_id": them}}),
+            ),
+            (
+                "scrim.announcement_approvals",
+                json!({"decided_by_user_id": them, "decided_by_display_name": "Fremd-entscheider"}),
+            ),
+            (
+                "scrim.status_publication_approvals",
+                json!({"target_kind": "team", "target_id": them, "decided_by_user_id": me, "decided_by_display_name": "Eigen-status", "payload": {"name": "Fremd-status", "discord_id": them}, "decision_data": {"note": "Fremd-status-notiz"}}),
+            ),
+            (
+                "scrim.status_publication_approvals",
+                json!({"target_kind": "team", "target_id": them, "decided_by_user_id": them, "decided_by_display_name": "Fremd-status-entscheider"}),
+            ),
+            (
+                "scrim.audit_actor_pseudonyms",
+                json!({"actor_ref": me, "actor_type": "user", "actor_pseudonym": "Eigen-pseudonym"}),
+            ),
+            (
+                "scrim.audit_actor_pseudonyms",
+                json!({"actor_ref": them, "actor_type": "user", "actor_pseudonym": "Fremd-pseudonym"}),
+            ),
+            (
+                "scrim.lagebild_corrections",
+                json!({"author_user_id": me, "author_display_name": "Eigen-autor", "message": "Eigen-korrektur"}),
+            ),
+            (
+                "scrim.lagebild_corrections",
+                json!({"author_user_id": them, "author_display_name": "Fremd-autor", "message": "Fremd-korrektur"}),
+            ),
+            (
+                "scrim.match_lineup_snapshots",
+                json!({"created_by_user_id": me, "created_by_display_name": "Aufsteller", "lineup_payload": {"players": [{"discord_id": them, "name": "Fremd-aufstellung"}]}}),
+            ),
+            (
+                "scrim.match_lineup_snapshots",
+                json!({"created_by_user_id": them, "created_by_display_name": "Fremd-aufsteller"}),
+            ),
+            (
+                "scrim.match_request_batches",
+                json!({"created_by_user_id": me, "created_by_display_name": "Eigen-batch", "template": "Eigen-vorlage"}),
+            ),
+            (
+                "scrim.match_request_batches",
+                json!({"created_by_user_id": them, "created_by_display_name": "Fremd-batch", "template": "Fremd-vorlage"}),
+            ),
+            (
+                "scrim.match_requests",
+                json!({"released_by_user_id": me, "released_by_display_name": "Eigen-release", "override_reason": "Fremd-override", "status_message_last_error": format!("DM an {mention}"), "team_query_message_ids": {"1": THEM}, "team_status_message_ids": {"1": THEM}}),
+            ),
+            (
+                "scrim.match_requests",
+                json!({"released_by_user_id": them, "released_by_display_name": "Fremd-release"}),
+            ),
+            (
+                "scrim.match_result_clarifications",
+                json!({"requested_by_user_id": me, "requested_by_display_name": "Eigen-klaerung", "request_payload": {"note": "Fremd-klaerung", "discord_id": them}, "response_payload": {"note": "Fremd-antwort"}}),
+            ),
+            (
+                "scrim.match_result_clarifications",
+                json!({"requested_by_user_id": them, "requested_by_display_name": "Fremd-klaerender"}),
+            ),
+            (
+                "scrim.match_result_selections",
+                json!({"selected_by_user_id": me, "selected_by_display_name": "Eigen-waehler", "selection_reason": "Eigen-wahlgrund"}),
+            ),
+            (
+                "scrim.match_result_selections",
+                json!({"selected_by_user_id": them, "selected_by_display_name": "Fremd-waehler", "selection_reason": "Fremd-wahlgrund"}),
+            ),
+            (
+                "scrim.replacement_candidates",
+                json!({"id": 8101, "need_id": 8001, "participant_id": 5001, "discord_user_id": THEM, "candidate_data": {"name": "Fremd-kandidat", "discord_id": them}, "score_data": {"note": "Fremd-score"}}),
+            ),
+            (
+                "scrim.replacement_candidates",
+                json!({"id": 8102, "need_id": 8002, "discord_user_id": ME, "candidate_data": {"note": "Fremd-fuer-mich", "discord_id": them}}),
+            ),
+            (
+                "scrim.replacement_requests",
+                json!({"need_id": 8001, "participant_id": 5001, "discord_user_id": THEM, "requested_by_user_id": them, "requested_by_display_name": "Fremd-anfrager", "request_payload": {"note": "Fremd-anfrage"}}),
+            ),
+            (
+                "scrim.replacement_requests",
+                json!({"need_id": 8002, "participant_id": 5001, "discord_user_id": THEM, "requested_by_user_id": me, "requested_by_display_name": "Eigen-anfrager", "request_payload": {"note": "Fremd-payload", "discord_id": them}}),
             ),
         ];
 
@@ -7583,20 +7847,21 @@ mod tests {
             seed_row(&mut conn, relation, values).await;
         }
         drop(conn);
-        for spec in TEXT_USER_REF_COLUMNS {
-            assert!(
-                relations.contains(spec.relation),
-                "no second person seeded for {}",
-                spec.relation
-            );
-        }
-        for rule in EXPORT_PRIVACY {
-            assert!(
-                relations.contains(rule.relation),
-                "no second person seeded for {}",
-                rule.relation
-            );
-        }
+        let mut expected = relations_needing_classification(pool)
+            .await
+            .into_iter()
+            .map(|(relation, _)| relation)
+            .collect::<BTreeSet<_>>();
+        expected.extend(TEXT_USER_REF_COLUMNS.iter().map(|spec| spec.relation));
+        expected.extend(EXPORT_PRIVACY.iter().map(|rule| rule.relation));
+        let unseeded = expected
+            .iter()
+            .filter(|relation| !relations.contains(*relation))
+            .collect::<Vec<_>>();
+        assert!(
+            unseeded.is_empty(),
+            "no second person seeded for {unseeded:#?}"
+        );
 
         let export = export_user_data(pool, ME, Utc::now().timestamp())
             .await

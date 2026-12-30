@@ -1,10 +1,10 @@
 # Privacy sweep of the self-service export
 
-Source of truth: `EXPORT_PRIVACY` and `SPECIAL_EXPORT_KEYS` in `rust/crates/dl-community/src/privacy.rs`. The test `every_export_column_of_another_person_is_classified` fails when an exported relation with another person's column has an unclassified or stale column; `export_never_returns_another_persons_data` seeds a second person and asserts that nothing of them appears.
+Source of truth: `EXPORT_PRIVACY` and `SPECIAL_EXPORT_KEYS` in `rust/crates/dl-community/src/privacy.rs`. The test `every_export_column_of_another_person_is_classified` fails when an exported relation with another person's column has an unclassified or stale column; `export_never_returns_another_persons_data` seeds a second person and asserts that nothing of them appears; it fails when a relation that needs classification has no seed.
 
 Own values are compared with the requester's Discord id (as text); JSON and free text also keep the requester's steam ids. Null stays null. A rule whose owner column is missing from a row treats the row as foreign.
 
-On top of the relation rules, every exported row masks foreign mentions and ids in the caller-built key columns of `MASKED_KEY_COLUMNS`: `block_key`, `correlation_id`, `idempotency_key`, `request_id`, `workflow_key`.
+On top of the relation rules, every exported row masks foreign mentions and ids in the caller-built key columns of `MASKED_KEY_COLUMNS`: `block_key`, `correlation_id`, `idempotency_key`, `operation_id`, `request_id`, `source_event_id`, `workflow_key`.
 
 ## Relations with a rule
 
@@ -46,7 +46,7 @@ On top of the relation rules, every exported row masks foreign mentions and ids 
 | scrim.replacement_needs | scrim_replacement_needs.created_by_user_id.redacted, scrim_replacement_needs.participant_id | unless requester = `created_by_user_id`: redact created_by_user_id, created_by_display_name; mask foreign mentions and ids in text: reason (unless requester = `created_by_user_id`) |
 | steam.beta_invite_audit | beta_invite_audit.discord_id, beta_invite_audit:steam_id64 | unless requester = `discord_id`: redact discord_id, discord_name |
 | steam.bot_event_log | bot_event_log.discord_id, bot_event_log:steam_id | unless requester = `discord_id`: redact discord_id; recursive JSON redaction: detail; mask foreign mentions and ids in text: reason |
-| steam.invite_requests | invite_requests:steam_id64, invite_requests_target.target_discord_id | unless requester = `admin_id`: redact admin_id; unless requester = `target_discord_id`: redact target_discord_id, and keep steam_id64 and account_id only when they are the requester's own |
+| steam.invite_requests | invite_requests:steam_id64, invite_requests_target.target_discord_id | unless requester = `admin_id`: redact admin_id; unless requester = `target_discord_id`: redact target_discord_id |
 | steam.steam_beta_invites | steam_beta_invites.discord_id, steam_beta_invites:steam_id64 | unless requester = `discord_id`: redact discord_id |
 | steam.steam_friendship_miss_tracker | steam_friendship_miss_tracker.user_id, steam_friendship_miss_tracker:steam_id | unless requester = `user_id`: redact user_id |
 | turnier.audit_log | turnier_audit_log.user_id | recursive JSON redaction: details |
@@ -239,6 +239,16 @@ Id-like columns that stay visible:
 - `match_id`, `team_id`, `need_id`, `candidate_id`, `request_id` numbers and other row ids are internal ids, not person identifiers. `participant_id` of another person is redacted by the projected replacement queries.
 - Twitch streamer ids and logins name public channels.
 
+Other key-like columns outside the key mask:
+
+- `result_ref_id`, `old_result_ref_id`, `new_result_ref_id`, `superseded_by_ref_id`, `decision_ref_id`, `decision_ref_kind`: internal row references.
+- `external_result_ref`: reference of the external match result.
+- `core.steam_links.legacy_ref`, `core.supporter_sources.source_ref`: origin marker of the requester's own link or support (payment reference, fixed words, public channel login).
+- `slot_key`, `tag_key`: configuration keys.
+- `actor_ref`: the requester's own pseudonym mapping.
+- `request_uid`, `ack_key_version`: internal counters and ids of the requester's own rows.
+- `time_keys`, `experience_key`: form choices of the coachee, redacted for everybody else by the coaching rule.
+
 Other export sections: `invite_privacy.*` and `clip_studio.*` come from their own modules, which already strip foreign ids. `kv` holds the requester's own entries; concierge claims keep their existing redaction. `steam_ids` and `user_privacy` are own data. Erasure is unchanged.
 
 ## Own choices (not requested explicitly)
@@ -249,6 +259,7 @@ Other export sections: `invite_privacy.*` and `clip_studio.*` come from their ow
 - `user_mod_tags.reason` and `guild_user_mod_tags.reason` stay hidden from the setter (existing behaviour and test).
 - `pug_requests.decline_reason` and `team_applications.status_note` stay with their author and are mention-masked for the subject.
 - Masking id runs in the key columns and in `anchor` also removes message ids from the requester's own rows (for example `lfg:{message_id}:…`).
+- In `scrim.match_lineup_snapshots` the existing row projection also redacts the requester's own display name when the lineup names other people. Unchanged from main.
 - A new free-text column about others in a relation with only one person column is not detected by the classification check.
 
 ## Gate ledger lines (not written to the ledger: outside the fixer's files)
