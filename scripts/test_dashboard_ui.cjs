@@ -451,6 +451,8 @@ async function checkDeliveredFacts() {
     pending.dom.window.close();
 }
 const SERVER_READS = {
+    audit: ['audit-log'],
+    brain: ['brain/overview'],
     overview: ['server-stats?', 'member-events?', 'message-activity?limit=', 'message-activity?days=', 'insights/overview?', 'insights/growth?', 'insights/engagement?', 'insights/retention?', 'voice-history?range=', 'leave-timing?', 'user-retention?'],
     activity: ['voice-history?mode=', 'co-player-network?', 'server-stats?', 'member-events?', 'message-activity?limit='],
     insights: ['insights/overview?', 'insights/growth?', 'insights/activation?', 'insights/retention?', 'insights/engagement?', 'insights/audience?', 'insights/top-invites?', 'server-stats?', 'member-events?', 'message-activity?limit=', 'user-retention?', 'leave-surveys?'],
@@ -465,7 +467,7 @@ const serverBodies = () => Object.fromEntries(SERVER_PATHS.map(path => [path, (o
     return uri.searchParams.has('user_id') ? {...body, user:member} : body;
 }]));
 async function checkServerChange() {
-    const serverReads = requests => requests.filter(url => SERVER_PATHS.includes(url.split('?')[0]));
+    const serverReads = requests => requests.filter(url => url !== '/api/brain/overview' && SERVER_PATHS.includes(url.split('?')[0]));
     const panelText = (page, tab) => panelOf(page, tab).textContent;
     const typeServer = async (page, value) => {
         const {window} = page.dom.window;
@@ -489,7 +491,9 @@ async function checkServerChange() {
         await settled(page);
     };
     for (const [tab, reads] of Object.entries(SERVER_READS)) {
-        const page = openDelivered({hash:'#'+tab, data:partData(), bodies:serverBodies()});
+        const data = partData();
+        if (tab === 'brain') delete data.brain;
+        const page = openDelivered({hash:'#'+tab, data, bodies:serverBodies()});
         await settled(page);
         const {document} = page.dom.window;
         assert.equal(document.getElementById('insights-guildId').getAttribute('autocomplete'), 'off', 'the browser never restores another server over the delivered figures');

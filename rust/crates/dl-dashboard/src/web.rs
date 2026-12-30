@@ -4349,6 +4349,57 @@ mod tests {
         assert_eq!(surveys["by_reason"][0]["count"], 1);
         assert_eq!(surveys["response_rate"]["dm"]["count"], 1);
 
+        for (guild, entry, word) in [(main, 901_i64, "hauptgrund"), (42, 902, "zweitgrund")] {
+            sqlx::query(
+                "INSERT INTO core.discord_audit_log \
+                 (entry_id,guild_id,action_type,reason,occurred_at) VALUES ($1,$2,22,$3,now())",
+            )
+            .bind(entry)
+            .bind(guild)
+            .bind(word)
+            .execute(db.pool())
+            .await
+            .expect("Protokolleintrag");
+            sqlx::query(
+                "INSERT INTO bot.ai_decision_ledger \
+                 (decided_at,guild_id,source,input_summary,decision,reason,action_taken) \
+                 VALUES (now(),$1,$2,'','yes',$2,'shadow')",
+            )
+            .bind(guild)
+            .bind(word)
+            .execute(db.pool())
+            .await
+            .expect("Entscheidung");
+        }
+        for (path, field) in [
+            ("/api/audit-log", "entries"),
+            ("/api/brain/overview", "ledger_week"),
+            ("/api/brain/overview", "top_reasons"),
+        ] {
+            let (status, absent) = api_body(&router, &session_id, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, own) = api_body(&router, &session_id, &format!("{path}?guild_id={main}")).await;
+            let (_, other) = api_body(&router, &session_id, &format!("{path}?guild_id=42")).await;
+            let (absent, own, other) = (
+                absent[field].to_string(),
+                own[field].to_string(),
+                other[field].to_string(),
+            );
+            assert_eq!(absent, own, "{path}");
+            assert!(
+                own.contains("hauptgrund") && !own.contains("zweitgrund"),
+                "{path}: {own}"
+            );
+            assert!(
+                other.contains("zweitgrund") && !other.contains("hauptgrund"),
+                "{path}: {other}"
+            );
+            let (status, _) = api_body(&router, &session_id, &format!("{path}?guild_id=abc")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        let (_, brain) = api_body(&router, &session_id, "/api/brain/overview?guild_id=42").await;
+        assert_eq!(brain["effectiveness_week"]["decisions"], 1);
+
         let listed = [
             (ranked, "top_users"),
             ("/api/user-retention", "recently_away"),

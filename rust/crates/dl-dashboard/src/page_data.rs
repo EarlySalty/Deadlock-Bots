@@ -76,7 +76,9 @@ pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
                 .ok()
         }),
         part("brain", rights.full, async {
-            crate::brain::load_overview(app.pool()).await.ok()
+            crate::brain::load_overview(app.pool(), crate::analytics::main_guild())
+                .await
+                .ok()
         }),
         load_facts(app, rights.read),
     );

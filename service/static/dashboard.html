@@ -10149,7 +10149,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             }
             more.disabled = true;
             try {
-                const data = await fetchJSON(`/api/audit-log?${auditParams(reset ? 0 : offset)}`);
+                const data = await fetchJSON(`/api/audit-log?${auditParams(reset ? 0 : offset)}&${guildParam()}`);
                 if (sequence !== auditSequence) return;
                 if (reset) {
                     tbody.replaceChildren();
@@ -10191,6 +10191,17 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             load(true);
         });
         more.addEventListener('click', () => load(false));
+        window.clearAuditLog = function() {
+            auditSequence++;
+            offset = 0;
+            loaded = 0;
+            total = 0;
+            keptStands.delete('audit-log');
+            clearAuditView();
+            summary.textContent = '';
+            more.disabled = false;
+            document.getElementById('audit-retry').classList.add('audit-hidden');
+        };
         window.loadAuditLog = function() {
             if (initialized) return loaded > limit ? null : load(true, true);
             initialized = true;
@@ -10357,7 +10368,7 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             try {
                 const seeded = seededBrain;
                 seededBrain = null;
-                const data = seeded || await fetchJSON('/api/brain/overview');
+                const data = seeded || await fetchJSON(`/api/brain/overview?${guildParam()}`);
                 if (sequence !== overviewSequence) return;
                 renderReport(data.report, data.report_stale);
                 renderEffectiveness(data.effectiveness_week);
@@ -10402,6 +10413,20 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             loadOverview();
         });
 
+        window.clearBrain = function() {
+            overviewSequence++;
+            seededBrain = null;
+            keptStands.delete('brain-overview');
+            statusEl.textContent = '';
+            document.getElementById('brain-verdict').textContent = '';
+            document.getElementById('brain-evaluation-note').textContent = '';
+            for (const id of ['brain-effectiveness', 'brain-ledger-body', 'brain-reasons']) document.getElementById(id).replaceChildren();
+            document.getElementById('brain-ledger-empty').classList.add('audit-hidden');
+            const period = document.getElementById('brain-report-period');
+            period.textContent = '';
+            period.classList.remove('status-warn');
+            document.getElementById('brain-report-text').textContent = '';
+        };
         window.loadBrain = loadOverview;
     })();
 
@@ -11202,13 +11227,15 @@ insightsRefreshButton.addEventListener("click", loadAll);
             { tabs: ['insights'], clear: () => window.clearInsights?.(), load: () => window.loadInsights?.() },
             { tabs: ['insights'], clear: clearUserRetention, load: () => userRetentionPoller.runNow() },
             { tabs: ['insights'], clear: clearLeaveSurveys, load: () => leaveSurveysPoller.runNow() },
+            { tabs: ['audit'], clear: () => window.clearAuditLog?.(), load: () => window.loadAuditLog?.() },
+            { tabs: ['brain'], clear: () => window.clearBrain?.(), load: () => window.loadBrain?.() },
         ];
         const serverTabs = new Set(serverBlocks.flatMap(block => block.tabs));
         const serverField = document.getElementById('insights-guildId');
         serverField.addEventListener('change', () => {
             committedGuild = serverField.value.trim();
             serverChanges++;
-            for (const name of ['serverStats', 'overview', 'userRetention', 'leaveSurveys']) delete firstParts[name];
+            for (const name of ['serverStats', 'overview', 'userRetention', 'leaveSurveys', 'brain']) delete firstParts[name];
             for (const tab of serverTabs) {
                 firstViews.delete(tab);
                 completeViews.delete(tab);

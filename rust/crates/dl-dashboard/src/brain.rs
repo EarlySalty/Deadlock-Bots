@@ -1,4 +1,6 @@
-use axum::extract::State;
+use std::collections::HashMap;
+
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::{DateTime, Duration, Utc};
@@ -7,6 +9,7 @@ use serde_json::{json, Value};
 use sqlx::FromRow;
 use sqlx::PgPool;
 
+use crate::analytics::server_guild;
 use crate::web::{err_text, ok_json, DashboardApp};
 
 #[derive(Debug, FromRow)]
@@ -31,17 +34,25 @@ struct ReasonAgg {
     count: i64,
 }
 
-pub async fn overview(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+pub async fn overview(
+    State(app): State<DashboardApp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
-    match load_overview(app.pool()).await {
+    let guild = match server_guild(&params) {
+        Ok(guild) => guild,
+        Err(resp) => return resp,
+    };
+    match load_overview(app.pool(), guild).await {
         Ok(data) => ok_json(data),
         Err(resp) => resp,
     }
 }
 
-pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
+pub(crate) async fn load_overview(pool: &PgPool, guild: i64) -> Result<Value, Response> {
     let now = Utc::now();
     let start = now - Duration::days(7);
 
@@ -54,8 +65,8 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
     .fetch_optional(pool);
     let (report, ledger, top_reasons) = tokio::join!(
         report,
-        load_ledger(pool, start, now),
-        load_reasons(pool, start, now),
+        load_ledger(pool, guild, start, now),
+        load_reasons(pool, guild, start, now),
     );
     let report = match report {
         Ok(row) => row,
@@ -92,7 +103,7 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
     let report_stale = report
         .as_ref()
         .is_none_or(|r| now - r.period_end > Duration::days(8));
-    let effectiveness = match load_effectiveness(pool, start, now).await {
+    let effectiveness = match load_effectiveness(pool, guild, start, now).await {
         Ok(value) => value,
         Err(err) => {
             tracing::error!(%err, "Zweitgehirn-Wirkungsübersicht nicht lesbar");
@@ -121,6 +132,7 @@ pub(crate) async fn load_overview(pool: &PgPool) -> Result<Value, Response> {
 
 async fn load_effectiveness(
     pool: &PgPool,
+    guild: i64,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Value, sqlx::Error> {
@@ -132,34 +144,39 @@ async fn load_effectiveness(
             'snapshots_created', count(*) FILTER (WHERE action_taken = 'snapshot_created'),
             'measured_outcomes', count(*) FILTER (WHERE outcome IN ('met', 'not_met')),
             'successful_outcomes', count(*) FILTER (WHERE outcome = 'met'))
-         FROM bot.ai_decision_ledger WHERE decided_at >= $1 AND decided_at < $2",
+         FROM bot.ai_decision_ledger
+          WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3",
     )
     .bind(start)
     .bind(end)
+    .bind(guild)
     .fetch_one(pool)
     .await
 }
 
 async fn load_ledger(
     pool: &PgPool,
+    guild: i64,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<LedgerAgg>, sqlx::Error> {
     sqlx::query_as::<_, LedgerAgg>(
         "SELECT source, decision, COUNT(*)::BIGINT AS count
            FROM bot.ai_decision_ledger
-          WHERE decided_at >= $1 AND decided_at < $2
+          WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3
           GROUP BY source, decision
           ORDER BY source, decision",
     )
     .bind(start)
     .bind(end)
+    .bind(guild)
     .fetch_all(pool)
     .await
 }
 
 async fn load_reasons(
     pool: &PgPool,
+    guild: i64,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> Result<Vec<ReasonAgg>, sqlx::Error> {
@@ -168,7 +185,7 @@ async fn load_reasons(
            SELECT source, reason, COUNT(*)::BIGINT AS count,
                   ROW_NUMBER() OVER (PARTITION BY source ORDER BY COUNT(*) DESC, reason) AS rn
              FROM bot.ai_decision_ledger
-            WHERE decided_at >= $1 AND decided_at < $2
+            WHERE decided_at >= $1 AND decided_at < $2 AND guild_id = $3
             GROUP BY source, reason
          ) ranked
          WHERE rn <= 5
@@ -176,6 +193,7 @@ async fn load_reasons(
     )
     .bind(start)
     .bind(end)
+    .bind(guild)
     .fetch_all(pool)
     .await
 }
@@ -203,17 +221,18 @@ mod tests {
         let db = crate::db::test_pool().await?;
         sqlx::raw_sql(
             "INSERT INTO bot.ai_decision_ledger
-            (decided_at, source, input_summary, decision, reason, action_taken, outcome)
+            (decided_at, guild_id, source, input_summary, decision, reason, action_taken, outcome)
             VALUES
-                (now(), 'test', '', 'yes', '', 'shadow', 'met'),
-                (now(), 'test', '', 'yes', '', 'shadow', 'not_met'),
-                (now(), 'test', '', 'yes', '', 'snapshot_created', NULL),
-                (now() - interval '10 days', 'test', '', 'yes', '', 'shadow', 'met');",
+                (now(), 1, 'test', '', 'yes', '', 'shadow', 'met'),
+                (now(), 1, 'test', '', 'yes', '', 'shadow', 'not_met'),
+                (now(), 1, 'test', '', 'yes', '', 'snapshot_created', NULL),
+                (now(), 2, 'test', '', 'yes', '', 'shadow', 'met'),
+                (now() - interval '10 days', 1, 'test', '', 'yes', '', 'shadow', 'met');",
         )
         .execute(db.pool())
         .await?;
         let now = Utc::now();
-        let result = load_effectiveness(db.pool(), now - Duration::days(7), now).await?;
+        let result = load_effectiveness(db.pool(), 1, now - Duration::days(7), now).await?;
         assert_eq!(result["decisions"], 3);
         assert_eq!(result["shadow_decisions"], 2);
         assert_eq!(result["snapshots_created"], 1);
