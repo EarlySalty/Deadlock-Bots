@@ -1217,6 +1217,21 @@ fn direct_brain_reply_body(event: &dl_discord::MessageEvent, text: &str) -> Map<
     body
 }
 
+fn direct_brain_text(answer: &str, receipt: &str, emoji_index: &BrainEmojiIndex) -> String {
+    let gap = if receipt.is_empty() { 0 } else { 2 };
+    let limit = BRAIN_V2_TEXT_LIMIT.saturating_sub(gap);
+    let [receipt, answer] = emoji_index.annotate_parts([receipt, answer], limit);
+    let answer = truncate_above_graphics(
+        &answer,
+        limit.saturating_sub(receipt.encode_utf16().count()),
+    );
+    if receipt.is_empty() {
+        answer
+    } else {
+        dl_brain::with_receipt(&answer, &receipt)
+    }
+}
+
 impl BrainHandler {
     async fn conversation_question(
         &self,
@@ -2072,10 +2087,15 @@ impl BrainHandler {
         );
         let voiced = context.voiced;
         let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
-        let answered = matches!(
-            outcome,
-            Some(dl_brain::BrainOutcome::Answer(_) | dl_brain::BrainOutcome::ActionAnswer { .. })
-        );
+        let parts = match &outcome {
+            Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => {
+                Some((answer.clone(), String::new()))
+            }
+            Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
+                Some((answer.clone(), receipt.clone()))
+            }
+            _ => None,
+        };
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => notice(dl_brain::BrainNotice::DailyLimit),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
@@ -2154,10 +2174,9 @@ impl BrainHandler {
                 }
                 *pending = None;
             }
-            let shown = if answered {
-                self.emoji_index.annotate(&text, BRAIN_V2_TEXT_LIMIT)
-            } else {
-                text.clone()
+            let shown = match &parts {
+                Some((answer, receipt)) => direct_brain_text(answer, receipt, &self.emoji_index),
+                None => text.clone(),
             };
             let body = direct_brain_reply_body(event, &shown);
             match replies.reply(event, &body).await {
@@ -2383,7 +2402,7 @@ fn brain_answer_embed_body(
     if budget <= " …".encode_utf16().count() {
         return None;
     }
-    let answer = truncate_brain_chars(emoji_index.annotate(&answer, budget).trim(), budget, " …");
+    let answer = truncate_above_graphics(emoji_index.annotate(&answer, budget).trim(), budget);
     if answer.trim().is_empty() {
         return None;
     }
@@ -11766,6 +11785,42 @@ mod tests {
             .map(|block| block.encode_utf16().count())
             .sum();
         assert!(units <= BRAIN_V2_TEXT_LIMIT);
+    }
+
+    fn magazine_index() -> BrainEmojiIndex {
+        BrainEmojiIndex::from_names(&[crate::brain_names::BrainName {
+            english: "Extended Magazine".into(),
+            german: Some("Erweitertes Magazin".into()),
+            markup: Some("<:dli_em:2>".into()),
+        }])
+    }
+
+    #[test]
+    fn a_build_receipt_shows_english_names_with_icons() {
+        let body = brain_action_embed_body(
+            "Build?",
+            "Nimm Erweitertes Magazin.",
+            "Im Build: Erweitertes Magazin, Build-ID 4711",
+            &magazine_index(),
+        );
+        let blocks = v2_blocks(&body);
+        assert_eq!(blocks[1], "Nimm <:dli_em:2> Extended Magazine.");
+        assert_eq!(
+            blocks[2],
+            "Im Build: <:dli_em:2> Extended Magazine, Build-ID 4711"
+        );
+    }
+
+    #[test]
+    fn a_direct_reply_keeps_its_receipt_within_the_limit() {
+        let answer = "ä".repeat(BRAIN_V2_TEXT_LIMIT);
+        let text = direct_brain_text(
+            &answer,
+            "Erweitertes Magazin, Build-ID 4711",
+            &magazine_index(),
+        );
+        assert!(text.ends_with("\n\nExtended Magazine, Build-ID 4711"));
+        assert!(text.encode_utf16().count() <= BRAIN_V2_TEXT_LIMIT);
     }
 
     #[tokio::test]

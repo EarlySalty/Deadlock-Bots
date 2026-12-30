@@ -5,18 +5,21 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use regex::Regex;
 
 const SOFT_HYPHEN: char = '\u{ad}';
-const GENERIC_ENGLISH: &[&str] = &["Melee"];
-const GENERIC_GERMAN: &[&str] = &[
+const GENERIC: &[&str] = &[
     "Abwurf",
     "Bosheit",
+    "Combo",
     "Eingraben",
     "Flug",
     "Heilungstempo",
     "Irreführung",
     "Kombo",
+    "Laser",
+    "Melee",
     "Nahbereich",
     "Nahkampf",
     "Offenbarung",
+    "Patron",
     "Raserei",
     "Reisender",
     "Spott",
@@ -25,8 +28,8 @@ const GENERIC_GERMAN: &[&str] = &[
     "Verfall",
     "Waffenschaden",
     "Widerstand",
-    "Zähigkeit",
     "Zerlegen",
+    "Zähigkeit",
 ];
 
 static PROTECTED: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -152,7 +155,7 @@ fn german_terms(names: &[BrainName]) -> HashMap<String, Term> {
             continue;
         };
         let german = german.replace(SOFT_HYPHEN, "").trim().to_owned();
-        if german.is_empty() || GENERIC_GERMAN.contains(&german.as_str()) {
+        if german.is_empty() || GENERIC.contains(&german.as_str()) {
             continue;
         }
         match terms.get(&german) {
@@ -181,7 +184,7 @@ impl NameTable {
         let mut terms = german_terms(names);
         let mut english: HashMap<&str, Term> = HashMap::new();
         for name in names {
-            if name.english.is_empty() || GENERIC_ENGLISH.contains(&name.english.as_str()) {
+            if name.english.is_empty() || GENERIC.contains(&name.english.as_str()) {
                 continue;
             }
             let entry = english.entry(&name.english).or_insert_with(|| term(name));
@@ -316,6 +319,18 @@ mod tests {
             "<:dlh_haze:1> Haze Haze Haze"
         );
         assert_eq!(index().annotate(text, 3), text);
+    }
+
+    #[test]
+    fn words_of_normal_language_stay_as_written() {
+        let index = BrainEmojiIndex::from_names(&[
+            name("Patron", Some("Patron"), Some("<:dla_patron:5>")),
+            name("Laser", Some("Laser"), Some("<:dla_laser:6>")),
+        ]);
+        assert_eq!(
+            index.annotate("Der Patron hat einen Laser.", 4000),
+            "Der Patron hat einen Laser."
+        );
     }
 
     #[test]
