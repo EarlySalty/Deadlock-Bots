@@ -119,6 +119,7 @@ impl CoachingRequests {
     pub async fn run_coaching_tick(&self) {
         self.run_deadline_tick().await;
         self.run_followups().await;
+        self.expire_roles().await;
     }
 
     pub async fn run_deadline_tick(&self) {

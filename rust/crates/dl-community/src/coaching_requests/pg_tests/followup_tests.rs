@@ -736,6 +736,31 @@ async fn expiry_of_old_reward_keeps_role_of_newer_reward() {
     assert!(old_marked);
 }
 
+#[tokio::test]
+async fn the_coaching_tick_removes_an_expired_reward_role() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_REWARD_ROLE_ID]));
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, discord_user_id, status, completed_at, created_at, reward_role_expires_at
+        )
+        VALUES ('reward-due', $1, 'completed', now(), now(), now() - interval '1 hour')
+        "#,
+    )
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .execute(db.pool())
+    .await
+    .expect("seed expired reward session");
+
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(removed_role_ids(&port), [COACHING_REWARD_ROLE_ID]);
+}
+
 async fn seed_closed_coaching_with_newer_request(
     db: &TestDb,
     coaching: &Arc<CoachingRequests>,
