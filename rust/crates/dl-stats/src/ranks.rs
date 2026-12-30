@@ -12,7 +12,6 @@ use sqlx::PgPool;
 
 pub const RANK_ORDER: [&str; 11] = dl_core::ranks::KEYS;
 
-/// `_get_user_rank`: verifizierter Steam-Link, primärer Account zuerst,
 pub async fn load_ranks(
     pool: &PgPool,
     user_ids: HashSet<i64>,

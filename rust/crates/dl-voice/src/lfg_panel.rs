@@ -4610,7 +4610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lfg_select_flow_archon_bis_phantom_slots_3_erstellt_ranked_post_mit_auto_tags() {
+    async fn lfg_select_flow_emissary_bis_phantom_slots_3_erstellt_ranked_post_mit_auto_tags() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
