@@ -120,6 +120,7 @@ impl CoachingRequests {
         self.run_deadline_tick().await;
         self.run_followups().await;
         self.expire_roles().await;
+        self.process_discord_erasure_queue().await;
     }
 
     pub async fn run_deadline_tick(&self) {

@@ -515,7 +515,7 @@ impl CoachingRequests {
                     .ok_or(err)?,
             },
         };
-        sqlx::query(
+        let stored = sqlx::query(
             r#"
             UPDATE coaching.requests
                SET thread_id = $1,
@@ -528,8 +528,13 @@ impl CoachingRequests {
         .bind(request_id)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .rows_affected();
         tx.commit().await.map_err(db_err)?;
+        if stored == 0 {
+            self.queue_discord_erasure("thread", thread_id, 0).await?;
+            return Err(format!("Coaching-Anfrage {request_id} nicht gefunden"));
+        }
         Ok(thread_id)
     }
 

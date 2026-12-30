@@ -1635,6 +1635,7 @@ const KV_CONCIERGE_PATE_CLAIM_NS: &str = "concierge:pate_claim";
 const KV_CONCIERGE_STECKBRIEF_REVOKED_NS: &str = "concierge:steckbrief_revoked";
 const USER_PRIVACY_REL: &str = "core.user_privacy";
 const LAUNCH_STEPS_REL: &str = "coaching.launch_steps";
+const COACHING_ERASURE_QUEUE_REL: &str = "coaching.discord_erasure_queue";
 const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
 const SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL: &str = "scrim.audit_actor_pseudonyms";
 
@@ -2096,6 +2097,73 @@ async fn relation_exists(pool: &PgPool, relation: &str) -> Result<bool, sqlx::Er
     row.try_get("exists")
 }
 
+const COACHING_DISCORD_ERASURE_SOURCES: &[(&str, &str)] = &[
+    (
+        "coaching.requests",
+        "WITH player AS MATERIALIZED (
+             SELECT card_channel_id, card_message_id, channel_id, message_id, thread_id
+               FROM coaching.requests
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT 'message', card_channel_id::BIGINT, card_message_id::BIGINT
+           FROM player
+          WHERE card_channel_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+            AND card_message_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         UNION
+         SELECT 'message', channel_id, message_id
+           FROM player
+          WHERE channel_id > 0 AND message_id > 0
+         UNION
+         SELECT 'thread', thread_id::BIGINT, 0
+           FROM player
+          WHERE thread_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions",
+        "WITH player AS MATERIALIZED (
+             SELECT discord_thread_id
+               FROM coaching.sessions
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', discord_thread_id, 0
+           FROM player
+          WHERE discord_thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions_legacy",
+        "INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', thread_id, 0
+           FROM coaching.sessions_legacy
+          WHERE user_id = $1 AND thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+];
+
+async fn queue_coaching_discord_erasure(
+    tx: &mut Transaction<'_, Postgres>,
+    relations: &HashSet<&'static str>,
+    user_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let mut queued = 0i64;
+    for (relation, statement) in COACHING_DISCORD_ERASURE_SOURCES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let result = sqlx::query(statement)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        queued += rows_to_i64(result.rows_affected());
+    }
+    Ok(queued)
+}
+
 async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx::Error> {
     let mut set = HashSet::new();
     for relation in USER_TABLES
@@ -2135,6 +2203,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
             LAUNCH_STEPS_REL,
+            COACHING_ERASURE_QUEUE_REL,
         ])
     {
         if relation_exists(pool, relation).await? {
@@ -4400,6 +4469,11 @@ pub async fn delete_user_data(
         );
     }
 
+    if relations.contains(COACHING_ERASURE_QUEUE_REL) {
+        let queued = queue_coaching_discord_erasure(&mut tx, &relations, user_id).await?;
+        counts.insert("coaching_discord_erasure_queued".to_string(), queued);
+    }
+
     // Twitch-IDs vor dem Entfernen ihrer Discord-Verknüpfung anonymisieren.
     for &spec in NULLABLE_USER_COLUMNS {
         if matches!(spec.col_type, ColumnType::TwitchUser) && relations.contains(spec.relation) {
@@ -5995,6 +6069,58 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn erasing_a_player_queues_the_coaching_posts_for_deletion() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (43)")
+            .execute(pool)
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, discord_user_id, rank, subrank,
+                card_channel_id, card_message_id, channel_id, message_id, thread_id
+            ) VALUES
+                ('erase-card', 71, 42, 'Phantom', 'III', '1576601921542688828', '501', 600, 601, '700'),
+                ('keep-card', 72, 43, 'Phantom', 'III', '1576601921542688828', '502', 600, 602, '701')
+            "#,
+        )
+        .execute(pool)
+        .await
+        .expect("requests");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, discord_user_id, discord_thread_id, status)
+             VALUES ('erase-session', 42, 702, 'completed'), ('keep-session', 43, 703, 'completed')",
+        )
+        .execute(pool)
+        .await
+        .expect("sessions");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let queued: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT kind, channel_id, message_id
+               FROM coaching.discord_erasure_queue
+              ORDER BY kind, channel_id, message_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("queue");
+        assert_eq!(
+            queued,
+            vec![
+                ("message".to_string(), 600, 601),
+                ("message".to_string(), 1576601921542688828, 501),
+                ("thread".to_string(), 700, 0),
+                ("thread".to_string(), 702, 0),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -282,7 +282,7 @@ impl CoachingRequests {
                     .await?
             }
         };
-        sqlx::query(
+        let stored = sqlx::query(
             r#"
             UPDATE coaching.requests
                SET card_channel_id = $1,
@@ -299,8 +299,14 @@ impl CoachingRequests {
         .bind(request_id)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .rows_affected();
         tx.commit().await.map_err(db_err)?;
+        if stored == 0 {
+            self.queue_discord_erasure("message", channel_id, message_id)
+                .await?;
+            return Ok(false);
+        }
         Ok(true)
     }
 

@@ -39,6 +39,7 @@ mod coach_followups;
 mod completion;
 mod deadline_runner;
 mod effect_attempts;
+mod erasure;
 mod flow;
 mod future_only;
 mod launch;
@@ -1122,6 +1123,7 @@ pub trait CoachingPort: Send + Sync {
     fn future_only_delivery_required(&self) -> bool {
         false
     }
+    async fn delete_thread(&self, thread_id: u64) -> Result<(), String>;
 }
 
 const REQUEST_MESSAGE_LOCKS: usize = 32;
@@ -5841,6 +5843,7 @@ mod pg_tests {
         posted: Mutex<Vec<PostedCall>>,
         message_edits: Mutex<Vec<PostedCall>>,
         deleted: Mutex<Vec<(u64, u64)>>,
+        deleted_threads: Mutex<Vec<u64>>,
         threads_created: Mutex<Vec<(u64, String)>>,
         existing_threads: Mutex<BTreeSet<u64>>,
         locked_threads: Mutex<Vec<u64>>,
@@ -6337,6 +6340,21 @@ mod pg_tests {
                 .lock()
                 .expect("deleted lock")
                 .push((channel_id, message_id));
+            Ok(())
+        }
+
+        async fn delete_thread(&self, thread_id: u64) -> Result<(), String> {
+            if self.delete_fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("delete failed".to_string());
+            }
+            self.existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .remove(&thread_id);
+            self.deleted_threads
+                .lock()
+                .expect("deleted_threads lock")
+                .push(thread_id);
             Ok(())
         }
 
