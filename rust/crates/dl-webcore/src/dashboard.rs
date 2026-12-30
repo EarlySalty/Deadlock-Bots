@@ -22,6 +22,7 @@ pub struct ConsumeResult {
     pub discord_id: String,
     pub discord_name: String,
     pub discord_avatar: Option<String>,
+    pub origin_state_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +151,7 @@ impl DashboardClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.is_empty()),
+            origin_state_id: non_empty_str(&data, "origin_state_id"),
         })
     }
 
@@ -179,6 +181,7 @@ impl DashboardClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|s| !s.is_empty()),
+            origin_state_id: non_empty_str(&data, "origin_state_id"),
         })
     }
     /// `POST /internal/twitch/v1/discord/validate-session` — prüft einen

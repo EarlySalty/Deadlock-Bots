@@ -1,6 +1,3 @@
-//! Discord-OAuth-Flow — delegiert ans (noch Python-)Dashboard, exakt wie
-//! `_handle_discord_login/_complete/_logout` im Original.
-
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Query, State};
@@ -15,7 +12,6 @@ use crate::{
 
 type Params = Query<HashMap<String, String>>;
 
-/// `_sanitize_redirect_path`: nur absolute Pfade ohne Schema/Host/CR/LF/NUL.
 fn sanitize_redirect(value: Option<&str>) -> String {
     let raw = value.unwrap_or("").trim();
     if raw.is_empty()
@@ -51,7 +47,6 @@ fn redirect_to(location: &str) -> Response {
         .into_response()
 }
 
-/// `GET /auth/discord/login`.
 pub async fn handle_login(State(app): State<SharedApp>, Query(params): Params) -> Response {
     let redirect_path = sanitize_redirect(params.get("redirect").map(String::as_str));
 
@@ -97,7 +92,6 @@ pub async fn handle_login(State(app): State<SharedApp>, Query(params): Params) -
     response
 }
 
-/// `GET /auth/discord/complete`.
 pub async fn handle_complete(
     State(app): State<SharedApp>,
     headers: HeaderMap,
@@ -108,27 +102,40 @@ pub async fn handle_complete(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let mut redirect_path = DEFAULT_REDIRECT.to_string();
-    if let Some(pre_auth_cookie) = cookie_value(&headers, PRE_AUTH_COOKIE) {
-        let now = chrono::Utc::now().timestamp();
-        if let Some(pre_auth) = app.codec.verify(&pre_auth_cookie, now) {
-            redirect_path = sanitize_redirect(pre_auth.get("redirect").and_then(Value::as_str));
-        }
-    }
+    let pre_auth = cookie_value(&headers, PRE_AUTH_COOKIE)
+        .and_then(|cookie| app.codec.verify(&cookie, chrono::Utc::now().timestamp()));
+    let redirect_path = sanitize_redirect(
+        pre_auth
+            .as_ref()
+            .and_then(|claims| claims.get("redirect"))
+            .and_then(Value::as_str),
+    );
+    let browser_state = pre_auth
+        .as_ref()
+        .and_then(|claims| claims.get("state_id"))
+        .and_then(Value::as_str);
 
     let mut response = redirect_to(&redirect_path);
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, delete_cookie_header(PRE_AUTH_COOKIE));
 
     if state_id.is_empty() {
         tracing::warn!("discord_complete: kein state_id → kein Login");
         return response;
     }
+    let Some(browser_state) = browser_state else {
+        tracing::warn!("discord_complete: kein Anmelde-Cookie in diesem Browser → kein Login");
+        return response;
+    };
     let Some(consume) = app.dashboard.discord_consume(&state_id).await else {
         tracing::warn!("discord_complete: kein discord_id in consume-result → kein Login");
         return response;
     };
+    if consume.origin_state_id.as_deref().unwrap_or(&state_id) != browser_state {
+        tracing::warn!("discord_complete: Anmeldung gehört nicht zu diesem Browser → kein Login");
+        return response;
+    }
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, delete_cookie_header(PRE_AUTH_COOKIE));
 
     let now = chrono::Utc::now().timestamp();
     let payload: BTreeMap<String, Value> = BTreeMap::from([
@@ -153,7 +160,6 @@ pub async fn handle_complete(
     response
 }
 
-/// `POST /auth/discord/logout` → 204 + Cookie löschen.
 pub async fn handle_logout() -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response

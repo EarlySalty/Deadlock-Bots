@@ -37,7 +37,7 @@ use crate::names::{BrokerNameResolver, NameResolver};
 use crate::oauth::{
     extract_steam_connection_ids, extract_twitch_connection, DiscordUser, OAuthClient,
 };
-use crate::oauth_state::{NewOAuthState, OAuthStateStore};
+use crate::oauth_state::{NewOAuthState, OAuthState, OAuthStateStore};
 use crate::operating_config::no_store;
 use crate::page_data::{self, PageRights};
 use crate::session::{NewSession, SessionStore};
@@ -1038,18 +1038,31 @@ async fn callback(
     }
 
     let is_delegated = state_data.flow_type.starts_with("delegated:");
-    if !is_delegated {
-        match app.inner.states.consume(state, now).await {
-            Ok(true) => {}
-            _ => return callback_page(app.cfg(), admin, CallbackFailure::Expired),
-        }
+    let is_result_state = state_data
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.get(ORIGIN_STATE_KEY).is_some());
+    if is_result_state {
+        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
+    }
+    match app.inner.states.consume(state, now).await {
+        Ok(true) => {}
+        _ => return callback_page(app.cfg(), admin, CallbackFailure::Expired),
     }
 
     let redirect_after = auth::safe_href(&state_data.redirect_after, "/admin");
-    let metadata = state_data.metadata.clone().unwrap_or(Value::Null);
+    let (result_state, metadata) = if is_delegated {
+        let Some(issued) = issue_result_state(&app, &state_data, now).await else {
+            return callback_page(app.cfg(), admin, CallbackFailure::Store);
+        };
+        issued
+    } else {
+        let metadata = state_data.metadata.clone().unwrap_or(Value::Null);
+        (state.to_string(), metadata)
+    };
+    let state = result_state.as_str();
     let completed_at = now;
 
-    // Hilfs-Closure-Ersatz: Ergebnis speichern und passend weiterleiten.
     let error = params.get("error").map(|s| s.trim()).unwrap_or("");
     if !error.is_empty() {
         store_oauth_error(&app, state, &metadata, completed_at, error).await;
@@ -1424,7 +1437,12 @@ async fn consume_result(
 
     let service_metadata: Map<String, Value> = metadata
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "redirect_uri" | "scope" | "oauth_result"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "redirect_uri" | "scope" | "oauth_result" | ORIGIN_STATE_KEY
+            )
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
@@ -1436,6 +1454,9 @@ async fn consume_result(
         "discord_roles": discord_roles.unwrap_or_default(),
         "service_metadata": service_metadata,
     });
+    if let Some(origin) = metadata.get(ORIGIN_STATE_KEY) {
+        result["origin_state_id"] = origin.clone();
+    }
 
     // Bereits im Callback verarbeitete Twitch-Verknuepfung (eigener Flow).
     if let Some(code) = oauth_result.get("twitch_link") {
@@ -2414,10 +2435,47 @@ fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -
     .into_response()
 }
 
-// ── OAuth-Ergebnis persistieren ─────────────────────────────────────────────
+const ORIGIN_STATE_KEY: &str = "broker_origin_state";
 
-async fn store_oauth_result(app: &DashboardApp, state: &str, metadata: &Value, result: Value) {
-    let mut payload = match metadata {
+async fn issue_result_state(
+    app: &DashboardApp,
+    origin: &OAuthState,
+    now: i64,
+) -> Option<(String, Value)> {
+    let mut metadata = metadata_object(origin.metadata.as_ref().unwrap_or(&Value::Null));
+    metadata.insert(ORIGIN_STATE_KEY.into(), json!(origin.state));
+    let metadata = Value::Object(metadata);
+    let result_state = crate::token::session_token();
+    let created = app
+        .inner
+        .states
+        .create(
+            NewOAuthState {
+                state: &result_state,
+                provider: &origin.provider,
+                flow_type: &origin.flow_type,
+                redirect_after: &origin.redirect_after,
+                metadata: Some(&metadata),
+                requesting_service: origin.requesting_service.as_deref(),
+            },
+            now,
+        )
+        .await;
+    match created {
+        Ok(Some(_)) => Some((result_state, metadata)),
+        Ok(None) => {
+            tracing::error!("OAuth-Abhol-State ist direkt nach dem Anlegen ungültig");
+            None
+        }
+        Err(error) => {
+            tracing::error!(%error, "OAuth-Abhol-State nicht anlegbar");
+            None
+        }
+    }
+}
+
+fn metadata_object(metadata: &Value) -> Map<String, Value> {
+    match metadata {
         Value::Object(map) => map.clone(),
         Value::Null => Map::new(),
         other => {
@@ -2425,7 +2483,11 @@ async fn store_oauth_result(app: &DashboardApp, state: &str, metadata: &Value, r
             m.insert("initial_metadata".into(), other.clone());
             m
         }
-    };
+    }
+}
+
+async fn store_oauth_result(app: &DashboardApp, state: &str, metadata: &Value, result: Value) {
+    let mut payload = metadata_object(metadata);
     payload.insert("oauth_result".into(), result);
     if let Err(err) = app
         .inner
@@ -3006,6 +3068,15 @@ mod tests {
         (state, location)
     }
 
+    fn result_state_id(response: &Response) -> String {
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("location");
+        query_param(location, "state_id")
+    }
+
     fn done_path(location: &str) -> String {
         let parsed = url::Url::parse(location).expect("location url");
         format!(
@@ -3079,10 +3150,11 @@ mod tests {
         ));
         let raw_metadata: Option<String> =
             sqlx::query_scalar("SELECT metadata::text FROM bot.oauth_states WHERE state = $1")
-                .bind(&state)
+                .bind(query_param(&location, "state_id"))
                 .fetch_one(db.pool())
                 .await
                 .expect("metadata");
+        assert_ne!(query_param(&location, "state_id"), state);
         let raw_metadata = raw_metadata.unwrap_or_default();
         assert!(!raw_metadata.contains("geheimes-test-token"));
         assert!(!raw_metadata.contains("access_token"));
@@ -3316,13 +3388,14 @@ mod tests {
             .await
             .expect("callback");
         assert_eq!(callback.status(), StatusCode::FOUND);
+        let result_id = result_state_id(&callback);
 
         let consumed = app
             .clone()
             .oneshot(internal_post(
                 "/internal/v1/discord/consume-result",
                 "brk",
-                json!({"state_id": state_id}),
+                json!({"state_id": result_id}),
             ))
             .await
             .expect("consume");
@@ -3364,18 +3437,20 @@ mod tests {
             .expect("initiate");
         let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
         let state_id = data["state_id"].as_str().expect("state").to_string();
-        app.clone()
+        let callback = app
+            .clone()
             .oneshot(loopback_get(&format!(
                 "/callback/discord?state={state_id}&code=abc"
             )))
             .await
             .expect("callback");
+        let result_id = result_state_id(&callback);
         let consumed = app
             .clone()
             .oneshot(internal_post(
                 "/internal/v1/discord/consume-result",
                 "brk",
-                json!({"state_id": state_id}),
+                json!({"state_id": result_id}),
             ))
             .await
             .expect("consume");
@@ -3389,6 +3464,73 @@ mod tests {
                 .await
                 .expect("count");
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn delegiertes_ergebnis_haengt_an_einer_neuen_state_id() {
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_router(twitch_link_cfg(&api)).await;
+        let response = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/initiate",
+                "brk",
+                json!({
+                    "scope": "identify",
+                    "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                    "requesting_service": "test",
+                }),
+            ))
+            .await
+            .expect("initiate");
+        let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
+        let state_id = data["state_id"].as_str().expect("state").to_string();
+        let callback_path = format!("/callback/discord?state={state_id}&code=abc");
+        let callback = app
+            .clone()
+            .oneshot(loopback_get(&callback_path))
+            .await
+            .expect("callback");
+        let result_id = result_state_id(&callback);
+        assert_ne!(result_id, state_id);
+
+        for path in [
+            callback_path,
+            format!("/callback/discord?state={result_id}&code=abc"),
+        ] {
+            let again = app
+                .clone()
+                .oneshot(loopback_get(&path))
+                .await
+                .expect("again");
+            assert_ne!(again.status(), StatusCode::FOUND);
+        }
+
+        let initiator = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": state_id}),
+            ))
+            .await
+            .expect("initiator");
+        assert_eq!(initiator.status(), StatusCode::NOT_FOUND);
+
+        let consumed = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": result_id}),
+            ))
+            .await
+            .expect("consume");
+        assert_eq!(consumed.status(), StatusCode::OK);
+        let result: Value = serde_json::from_str(&body_string(consumed).await).expect("json");
+        assert_eq!(result["discord_id"], "4242");
+        assert_eq!(result["origin_state_id"], json!(state_id));
+        assert_eq!(result["service_metadata"], json!({}));
     }
 
     #[tokio::test]
@@ -3413,18 +3555,20 @@ mod tests {
             .expect("initiate");
         let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
         let state_id = data["state_id"].as_str().expect("state").to_string();
-        app.clone()
+        let callback = app
+            .clone()
             .oneshot(loopback_get(&format!(
                 "/callback/discord?state={state_id}&code=abc"
             )))
             .await
             .expect("callback");
+        let result_id = result_state_id(&callback);
         let consumed = app
             .clone()
             .oneshot(internal_post(
                 "/internal/v1/discord/consume-result",
                 "brk",
-                json!({"state_id": state_id}),
+                json!({"state_id": result_id}),
             ))
             .await
             .expect("consume");
@@ -3842,18 +3986,20 @@ mod tests {
                 .expect("initiate");
             let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
             let state_id = data["state_id"].as_str().expect("state").to_string();
-            app.clone()
+            let callback = app
+                .clone()
                 .oneshot(loopback_get(&format!(
                     "/callback/discord?state={state_id}&code=abc"
                 )))
                 .await
                 .expect("callback");
+            let result_id = result_state_id(&callback);
             let consumed = app
                 .clone()
                 .oneshot(internal_post(
                     "/internal/v1/discord/consume-result",
                     "brk",
-                    json!({"state_id": state_id}),
+                    json!({"state_id": result_id}),
                 ))
                 .await
                 .expect("consume");
