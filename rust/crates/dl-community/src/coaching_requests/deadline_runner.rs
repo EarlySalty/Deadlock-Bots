@@ -761,7 +761,7 @@ impl CoachingRequests {
         };
         match taken {
             Ok(Some(thread)) => BridgeReply::ephemeral_text(texts::claim_success(thread)),
-            Ok(None) => BridgeReply::ephemeral_text(texts::already_claimed()),
+            Ok(None) => self.lost_claim_reply(request_id, coach_id).await,
             Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Weitergabe konnte nicht übernommen werden");
                 BridgeReply::ephemeral_text(
