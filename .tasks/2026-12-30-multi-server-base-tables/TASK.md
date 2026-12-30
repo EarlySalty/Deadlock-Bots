@@ -26,7 +26,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
 | 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230100900_guild_table_registry.sql` |
-| 1060 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 1076 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
 | 44 feature keys | `sed -n 8,60p migrations/20261230100100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
@@ -43,7 +43,7 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 
 - Directly before the migration, `patchnotes.guild_settings` holds exactly the two expected servers (`SELECT guild_id FROM patchnotes.guild_settings`). Afterwards, `patchnotes.sender_locks` holds the same two.
 - `20261230100300` adds two CHECKs and a non-concurrent index on `public.llm_usage` (96696 rows, 32 MB on 2026-12-30). The Twitch and patchnotes bots write to that table and wait for the lock during the migration.
-- A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it.
+- A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it. Merging `main` on 2026-12-30 added 51 lines and removed 35, all in `coaching_requests` files (P10).
 
 ## What the query guard counts
 
