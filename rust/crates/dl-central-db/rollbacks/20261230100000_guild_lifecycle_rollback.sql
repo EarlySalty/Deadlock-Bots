@@ -2,7 +2,10 @@ BEGIN;
 
 SET LOCAL lock_timeout TO '5s';
 
-DROP TRIGGER IF EXISTS guild_installs_protect_home_trg ON core.guild_installs;
-DROP FUNCTION IF EXISTS core.protect_home_install();
+DO $$
+BEGIN
+    RAISE NOTICE 'nothing to undo: new tables and the home server guard stay';
+END
+$$;
 
 COMMIT;

@@ -52,11 +52,87 @@ async fn rueckwege_laufen_zweimal_und_der_migrator_wendet_nichts_erneut_an() {
         .expect("migrator after rollback");
 
     assert_eq!(applied(pool).await, before);
+    assert_kept_after_rollback(pool).await;
     execute(
         pool,
         "INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id) VALUES (7, 1)",
     )
     .await;
+}
+
+async fn assert_kept_after_rollback(pool: &PgPool) {
+    refused(pool, "DELETE FROM core.guild_installs WHERE is_home").await;
+    refused(pool, "UPDATE core.guild_installs SET is_home = false").await;
+    let kept: bool = sqlx::query_scalar(
+        "SELECT to_regclass('core.foreign_ai_usage') IS NOT NULL
+            AND to_regclass('public.llm_usage_guild_finished_idx') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("view and index");
+    assert!(kept, "view and index must survive the rollback");
+    let usage = |guild_id: i64, origin: &str| {
+        format!(
+            "INSERT INTO public.llm_usage
+                (ts, source, purpose, provider, model, success, project, service, attempt_state,
+                 guild_id, origin)
+             VALUES ('2026-12-01T00:00:00Z', 's', 'alt', 'p', 'm', 1, 'p', 's', 'succeeded',
+                     {guild_id}, '{origin}')"
+        )
+    };
+    execute(pool, &usage(8, "member")).await;
+    refused(pool, &usage(0, "member")).await;
+    refused(pool, &usage(8, "x")).await;
+}
+
+async fn assert_install_rules(pool: &PgPool) {
+    let removed = |guild_id: i64, previous: &str| {
+        format!(
+            "INSERT INTO core.guild_installs
+                (guild_id, status, previous_status, removed_at, delete_after)
+             VALUES ({guild_id}, 'removed', {previous}, now(), now() + interval '720 hours')"
+        )
+    };
+    refused(pool, &removed(9, "NULL")).await;
+    refused(pool, &removed(9, "'removed'")).await;
+    refused(pool, &removed(9, "'deleting'")).await;
+    execute(pool, &removed(9, "'active'")).await;
+    execute(pool, &removed(10, "'pending_setup'")).await;
+}
+
+async fn save_settings(pool: &PgPool, change: &str) -> i64 {
+    sqlx::query_scalar(&format!(
+        "UPDATE patchnotes.guild_settings
+            SET {change}, updated_by_user_id = 5, updated_at = now()
+          WHERE guild_id = 11
+          RETURNING revision"
+    ))
+    .fetch_one(pool)
+    .await
+    .expect("save settings")
+}
+
+async fn stored_settings(pool: &PgPool) -> (i64, Option<i64>) {
+    sqlx::query_as(
+        "SELECT revision, updated_by_user_id FROM patchnotes.guild_settings WHERE guild_id = 11",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("stored settings")
+}
+
+async fn assert_revision_counts_saves_once(pool: &PgPool) {
+    execute(
+        pool,
+        "INSERT INTO core.user_privacy (user_id, opted_out) VALUES (5, true);
+         INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id) VALUES (11, NULL)",
+    )
+    .await;
+    assert_eq!(save_settings(pool, "language = 'en'").await, 1);
+    assert_eq!(stored_settings(pool).await, (1, None));
+    assert_eq!(save_settings(pool, "language = 'en'").await, 1);
+    assert_eq!(save_settings(pool, "revision = 40").await, 1);
+    assert_eq!(stored_settings(pool).await, (1, None));
 }
 
 async fn seed_todays_rows(pool: &PgPool) {
@@ -138,18 +214,34 @@ async fn assert_usage_view(pool: &PgPool) {
          VALUES ('p', 'm', '2026-01-01', 1000000, 2000000, 100000, 1250000);
          INSERT INTO public.llm_usage
             (ts, source, purpose, provider, model, success, project, service, attempt_state,
-             guild_id, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens)
+             guild_id, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens, error_code,
+             question_id)
          VALUES
             ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 1, 'p', 's',
-             'succeeded', 8, 100, 10, 40, 20),
+             'succeeded', 8, 100, 10, 40, 20, NULL, 'q1'),
             ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 1, 'p', 's',
-             'succeeded', 8, NULL, NULL, NULL, NULL),
+             'succeeded', 8, NULL, NULL, NULL, NULL, NULL, 'q1'),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, 1000, NULL, NULL, 'timeout', NULL),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'started', 8, NULL, NULL, NULL, NULL, NULL, NULL),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, NULL, NULL, NULL, 'billing', NULL),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, NULL, NULL, NULL, 'rate_limited', NULL),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, NULL, NULL, NULL, 'busy', NULL),
+            ('2026-12-01T00:00:00Z', 's', 'brain_guild_discord', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, NULL, NULL, NULL, 'invalid_request', NULL),
+            ('2026-12-01T00:00:00Z', 's', 'bot_guild_text', 'p', 'm', 0, 'p', 's',
+             'failed', 8, NULL, NULL, NULL, NULL, 'transport', NULL),
             ('2026-12-01T00:00:00Z', 's', 'moderation_guild_text', 'p', 'x', 1, 'p', 's',
-             'succeeded', 8, 5, 5, NULL, NULL)",
+             'succeeded', 8, 5, 5, NULL, NULL, NULL, NULL)",
     )
     .await;
-    let usage: Vec<(String, i64, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT slot_group, calls, calls_without_tokens, tokens_in, cost_micro_usd
+    let usage: Vec<(String, i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT slot_group, calls, calls_without_tokens, calls_without_price, tokens_in,
+                cost_micro_usd
            FROM core.foreign_ai_usage ORDER BY slot_group",
     )
     .fetch_all(pool)
@@ -158,10 +250,17 @@ async fn assert_usage_view(pool: &PgPool) {
     assert_eq!(
         usage,
         [
-            ("brain".to_string(), 2, 1, 100, Some(178)),
-            ("moderation".to_string(), 1, 0, 5, None),
+            ("brain".to_string(), 8, 7, 0, 100, Some(4 * 89)),
+            ("moderation".to_string(), 1, 0, 1, 5, None),
+            ("other".to_string(), 1, 1, 0, 0, Some(0)),
         ]
     );
+    let shared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.llm_usage WHERE question_id = 'q1'")
+            .fetch_one(pool)
+            .await
+            .expect("rows of one question");
+    assert_eq!(shared, 2);
 }
 
 #[tokio::test]
@@ -196,8 +295,10 @@ async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
         .await
         .expect("new migrations on existing data");
 
+    assert_revision_counts_saves_once(&pool).await;
     assert_sender_rules(&pool).await;
     assert_home_rules(&pool).await;
+    assert_install_rules(&pool).await;
     assert_usage_view(&pool).await;
 
     pool.close().await;

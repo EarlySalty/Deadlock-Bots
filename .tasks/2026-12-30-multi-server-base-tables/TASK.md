@@ -15,7 +15,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 ## Built
 
 - Migrations `20261230100000` to `20261230100500` and `20261230100900` in `rust/crates/dl-central-db/migrations`, each with `SET LOCAL lock_timeout`.
-- One rollback script per migration in `rust/crates/dl-central-db/rollbacks`.
+- One rollback script per migration in `rust/crates/dl-central-db/rollbacks`. The scripts for `20261230100000` and `20261230100300` only raise a notice: the home server guard, the view, its index and the `llm_usage` CHECKs stay. Before rolling forward again, a new migration must recreate what a script dropped, because sqlx counts the migrations as applied.
 - Test `guild_scope_queries.rs` (rule in `guild_scope_queries/restriction.rs`, exceptions and baseline). It reads the per-server tables from every migration that writes the registry and fails without a database when a table created after `20261229180000` has no registry row.
 - DB tests `fresh_migrations_schema/guild_registry.rs` and `guild_rollbacks.rs`, part of the target `fresh_migrations_schema` that `rust/scripts/central_fresh_schema.sh` runs. The registry test also compares the parsed per-server list with the database.
 - `portal.login_states` stores the code verifier encrypted (`key_version`, `verifier_enc`, rule in `docs/token-storage-db.md`). No code writes this table yet.
@@ -26,7 +26,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
 | 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230100900_guild_table_registry.sql` |
-| 1056 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 1060 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
 | 44 feature keys | `sed -n 8,60p migrations/20261230100100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
@@ -41,6 +41,7 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 
 ## For the deploy
 
+- Directly before the migration, `patchnotes.guild_settings` holds exactly the two expected servers (`SELECT guild_id FROM patchnotes.guild_settings`). Afterwards, `patchnotes.sender_locks` holds the same two.
 - `20261230100300` adds two CHECKs and a non-concurrent index on `public.llm_usage` (96696 rows, 32 MB on 2026-12-30). The Twitch and patchnotes bots write to that table and wait for the lock during the migration.
 - A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it.
 
@@ -62,16 +63,28 @@ Only the privacy export and erasure reads the new tables today (`grep -rlE "guil
 | Column | NULL or missing | Reader today |
 |---|---|---|
 | `patchnotes.guild_settings.sender` | default `patchnotes_bot` | patchnotes bot uses explicit column lists |
-| `patchnotes.guild_settings.revision` | default 0, trigger counts updates | none |
+| `patchnotes.guild_settings.revision` | default 0; the trigger raises it by 1 for an update that changes more than `updated_by_user_id`, `updated_at` and `revision`, else keeps it | none |
 | `patchnotes.guild_dispatch.sender` | trigger copies the setting, fallback `patchnotes_bot` | patchnotes bot uses explicit column lists |
+| `core.guild_installs.previous_status` | only `pending_setup` or `active`; required while `status = 'removed'`; NULL on the home row | privacy export returns the whole row |
+| `public.llm_usage.question_id` | NULL means not attributed; our id of one Brain question, many calls share it; `request_id` stays the id of the provider | none, no writer yet |
 | `public.llm_usage.guild_id`, `origin` | NULL means not attributed | view `core.foreign_ai_usage` only counts `*_guild_` purposes; a writer must set both |
 | `public.llm_usage.cache_read_tokens`, `cache_write_tokens` | NULL counts as 0 in the view | writer contract: `tokens_in` includes cache tokens |
 | `moderation.scam_image_hashes.case_id` | now nullable, no writer stores NULL | `load_active_scam_image_hashes` (`dl-moderation/src/store.rs`) drops rows with NULL; must change before anything writes NULL |
 | `moderation.scam_image_hashes.origin_guild_id`, `disputed_at` | NULL means unknown or not disputed | none |
 | `moderation.ai_moderation_cases` new columns | NULL on old and home rows | `dl-moderation` selects explicit columns |
 
+## Cost view
+
+- `calls_without_price` counts calls with no matching price row, also those that cost 0.
+- A call without tokens costs 0 when `error_code` is `billing`, `rate_limited`, `busy` or `invalid_request`. Every other one, unfinished ones too, takes the month average of its slot, or 0 while there is none. Without a price row its cost is unknown.
+- A group with one call of unknown cost has `cost_micro_usd` NULL.
+- A row with only one of `tokens_in` and `tokens_out` counts as a call without tokens and does not enter the average.
+
 ## Open
 
+- Install flow package: the privacy export of `core.guild_installs` returns the whole row, including the ids of other people (`owner_id`, `installed_by`, `deletion_requested_by`).
+- `community.team_application_discord_erasure_queue` counts as a per-server table without a server column until the applications package adds one; its statements sit in the baseline.
+- Whether a server purge also clears `public.llm_usage.question_id` is not decided; the registry reason names the server reference and the request id.
 - `dl-verbinder` queries on activity tables stay in the baseline: outside the files of this package.
 - `bin/dl-bot/src/twitch_invite_sync.rs` reads join events across all servers: home filter belongs to its own package.
 - The source test cannot see table names built with `format!`.
@@ -106,3 +119,5 @@ After the fix of gate round 1, same wrapper:
 - `fresh_migrations_schema` with `--ignored`: 8 passed.
 - `cargo-slot test -p dl-central-db` without a database: the three tests of `guild_scope_queries` pass, 8 other targets fail because they need a database; the branch does not change their files or `src`.
 - With a temporary migration `CREATE TABLE core.guard_probe (id bigint);` the test without a database failed with `Neue Tabellen ohne Registry-Zeile: ["core.guard_probe"]`.
+
+After the spec comparison fixes, same wrapper: `dl-central-db` with `--include-ignored` 31 targets, 117 passed, 0 failed; `fresh_migrations_schema` with `--ignored` 8 passed; `cargo-slot clippy -p dl-central-db --all-targets --no-deps -- -D warnings` passes.

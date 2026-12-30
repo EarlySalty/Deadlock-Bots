@@ -74,8 +74,15 @@ Ablauf des Tokens.
 
 Die Migrationen `20261230100000` bis `20261230100900` sind additiv. Das alte
 Binary läuft auf dem neuen Schema weiter, deshalb bleiben neue Tabellen und
-Spalten bei einem Rückweg stehen. Zurückgenommen wird nur, was auf Schreibzugriffe
-wirkt: Trigger, Prüfregeln, ein Index und eine Sicht.
+Spalten bei einem Rückweg stehen. Ebenfalls stehen bleiben der Schutz der Zeile des
+eigenen Servers (Trigger mit Funktion), die Sicht `core.foreign_ai_usage`, ihr Index
+und die Prüfregeln auf `public.llm_usage`: das alte Binary benutzt nichts davon.
+Zurückgenommen werden die Absender-Trigger und Prüfregeln der Patchnotes-Tabellen
+sowie die Änderungen an den Moderationstabellen.
+
+Vor einem erneuten Vorwärtsrollen muss eine neue Migration wieder anlegen, was ein
+Rückweg entfernt hat: sqlx führt die alten Migrationen als angewendet und wendet sie
+nicht noch einmal an.
 
 Zurückgerollt wird der Code per Revert-Commit, nicht durch den Deploy eines alten
 Standes: die neuen Migrationsdateien müssen im Baum bleiben, sonst lehnt

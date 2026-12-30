@@ -59,7 +59,13 @@ BEGIN
             RAISE EXCEPTION 'patchnotes sender cannot change while a dispatch is open'
                 USING ERRCODE = '23514';
         END IF;
-        NEW.revision := OLD.revision + 1;
+        IF to_jsonb(NEW) - ARRAY['updated_by_user_id', 'updated_at', 'revision']
+           IS DISTINCT FROM
+           to_jsonb(OLD) - ARRAY['updated_by_user_id', 'updated_at', 'revision'] THEN
+            NEW.revision := OLD.revision + 1;
+        ELSE
+            NEW.revision := OLD.revision;
+        END IF;
     END IF;
     RETURN NEW;
 END

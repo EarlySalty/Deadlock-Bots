@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS core.guild_installs (
     status text NOT NULL DEFAULT 'pending_setup'
         CHECK (status IN ('pending_setup', 'active', 'removed', 'deleting')),
     previous_status text
-        CHECK (previous_status IN ('pending_setup', 'active', 'removed', 'deleting')),
+        CHECK (previous_status IN ('pending_setup', 'active')),
     name text,
     member_count integer CHECK (member_count >= 0),
     owner_id bigint CHECK (owner_id > 0),
@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS core.guild_installs (
     ),
     CONSTRAINT guild_installs_removed_has_time
         CHECK ((status IN ('removed', 'deleting')) = (removed_at IS NOT NULL)),
+    CONSTRAINT guild_installs_removed_has_previous_status
+        CHECK (status <> 'removed' OR previous_status IS NOT NULL),
     CONSTRAINT guild_installs_delete_after_pair
         CHECK ((removed_at IS NULL) = (delete_after IS NULL)),
     CONSTRAINT guild_installs_delete_after_720_hours

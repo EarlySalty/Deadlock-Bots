@@ -4,7 +4,8 @@ ALTER TABLE public.llm_usage
     ADD COLUMN IF NOT EXISTS guild_id bigint,
     ADD COLUMN IF NOT EXISTS origin text,
     ADD COLUMN IF NOT EXISTS cache_read_tokens bigint,
-    ADD COLUMN IF NOT EXISTS cache_write_tokens bigint;
+    ADD COLUMN IF NOT EXISTS cache_write_tokens bigint,
+    ADD COLUMN IF NOT EXISTS question_id text;
 
 ALTER TABLE public.llm_usage
     DROP CONSTRAINT IF EXISTS llm_usage_guild_id_check,
@@ -58,14 +59,18 @@ WITH calls AS (
            u.tokens_out,
            u.cache_read_tokens,
            u.cache_write_tokens,
-           (GREATEST(u.tokens_in - COALESCE(u.cache_read_tokens, 0)
-                                 - COALESCE(u.cache_write_tokens, 0), 0)::numeric
-                * p.input_micro_usd_per_mtok
-            + u.tokens_out::numeric * p.output_micro_usd_per_mtok
-            + COALESCE(u.cache_read_tokens, 0)::numeric * p.cache_read_micro_usd_per_mtok
-            + COALESCE(u.cache_write_tokens, 0)::numeric * p.cache_write_micro_usd_per_mtok
-           ) / 1000000 AS known_cost,
-           (u.tokens_in IS NULL OR u.tokens_out IS NULL) AS without_tokens
+           CASE WHEN u.tokens_in IS NOT NULL AND u.tokens_out IS NOT NULL THEN
+               (GREATEST(u.tokens_in - COALESCE(u.cache_read_tokens, 0)
+                                     - COALESCE(u.cache_write_tokens, 0), 0)::numeric
+                    * p.input_micro_usd_per_mtok
+                + u.tokens_out::numeric * p.output_micro_usd_per_mtok
+                + COALESCE(u.cache_read_tokens, 0)::numeric * p.cache_read_micro_usd_per_mtok
+                + COALESCE(u.cache_write_tokens, 0)::numeric * p.cache_write_micro_usd_per_mtok
+               ) / 1000000
+           END AS known_cost,
+           (u.tokens_in IS NULL OR u.tokens_out IS NULL) AS without_tokens,
+           p.provider IS NULL AS without_price,
+           u.error_code
       FROM public.llm_usage u
       LEFT JOIN LATERAL (
             SELECT price.*
@@ -82,9 +87,11 @@ WITH calls AS (
 ), filled AS (
     SELECT calls.*,
            CASE
-               WHEN without_tokens THEN
-                   avg(known_cost) OVER (PARTITION BY slot, date_trunc('month', at_berlin))
-               ELSE known_cost
+               WHEN NOT without_tokens THEN known_cost
+               WHEN error_code IN ('billing', 'rate_limited', 'busy', 'invalid_request') THEN 0
+               WHEN without_price THEN NULL
+               ELSE COALESCE(
+                   avg(known_cost) OVER (PARTITION BY slot, date_trunc('month', at_berlin)), 0)
            END AS cost
       FROM calls
 )
@@ -100,6 +107,7 @@ SELECT guild_id,
        origin,
        count(*) AS calls,
        count(*) FILTER (WHERE without_tokens) AS calls_without_tokens,
+       count(*) FILTER (WHERE without_price) AS calls_without_price,
        COALESCE(sum(tokens_in), 0)::bigint AS tokens_in,
        COALESCE(sum(tokens_out), 0)::bigint AS tokens_out,
        COALESCE(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
