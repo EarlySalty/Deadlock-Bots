@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::dm_gate::{DmError, DmIntent};
+use crate::dm_gate::{DmError, DmFailureKind, DmIntent};
 use crate::guild_scope::GuildScope;
 use crate::invite_tracker::{InviteSnapshotHealth, InviteTracker};
 use dl_broker::port::{
@@ -43,7 +43,6 @@ pub struct DiscordAdapter {
     /// läse die gesamte Glue aus einem leeren Cache (alle Lookups None).
     cache: OnceLock<Arc<Cache>>,
     /// Identität dieses Discord-Bots aus dem Gateway-READY-Ereignis.
-    /// Die ID ist pro Prozess unveränderlich und braucht keinen REST-Fallback.
     bot_user_id: Arc<OnceLock<u64>>,
     /// Vom Gateway-Handler gesetzt, sobald READY empfangen wurde.
     pub gateway_ready: Arc<AtomicBool>,
@@ -139,6 +138,7 @@ impl DiscordAdapter {
         }
         adapter
     }
+    #[cfg(any(test, feature = "testing"))]
     fn from_http(http: Http) -> Arc<Self> {
         Self::from_clients(http, None, GuildScope::default())
     }
@@ -249,6 +249,19 @@ impl DiscordAdapter {
     /// gebaut werden.
     pub fn bot_user_id_cell(&self) -> Arc<OnceLock<u64>> {
         Arc::clone(&self.bot_user_id)
+    }
+
+    pub async fn resolve_bot_user_id(&self) -> Result<u64, String> {
+        if let Some(user_id) = self.bot_user_id.get() {
+            return Ok(*user_id);
+        }
+        let user = self
+            .rest(|http| http.get_current_user())
+            .await
+            .map_err(|err| format!("Bot-ID nicht lesbar: {err}"))?;
+        let user_id = user.id.get();
+        self.record_bot_user_id(user_id);
+        Ok(user_id)
     }
 
     pub(crate) fn record_bot_user_id(&self, user_id: u64) {
@@ -609,7 +622,7 @@ impl DiscordAdapter {
     ) -> Result<u64, String> {
         self.send_raw_bounded_typed(channel_id, body)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| describe_send_error(*err))
     }
 
     pub async fn send_raw_bounded_typed(
@@ -1701,6 +1714,14 @@ impl ChangelogDiscord for DiscordAdapter {
     }
 }
 
+fn describe_send_error(err: serenity::Error) -> String {
+    let err = DmError::send_message(err);
+    match err.failure_kind() {
+        DmFailureKind::NotSent => err.to_string(),
+        DmFailureKind::Unclear => format!("Zustellung unklar: {err}"),
+    }
+}
+
 /// Serialisierung im Format von ChangelogPublisher._serialize_message.
 fn serialize_message_py(message: &serenity::all::Message) -> Value {
     let author_name = match message.author.discriminator {
@@ -1801,10 +1822,9 @@ mod tests {
             tokio::time::timeout(limit, adapter.community_voice_invite_valid(1, 42, "x")).await?;
         drop(held);
         server.abort();
-        assert_eq!(
-            send_raw.err().as_deref(),
-            Some(DISCORD_CALL_TIMEOUT_MESSAGE)
-        );
+        assert!(send_raw
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
         assert!(edit_raw
             .err()
             .is_some_and(|err| err.to_string().contains(DISCORD_CALL_TIMEOUT_MESSAGE)));

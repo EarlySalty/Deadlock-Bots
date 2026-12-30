@@ -7,10 +7,13 @@
 
 use serde_json::json;
 
-const RANK_TOKENS: [&str; 35] = [
+const RANK_TOKENS: [&str; 38] = [
     // RANK_NAME_TO_VALUE-Schlüssel
     "obscurus",
     "initiate",
+    "acolyte",
+    "sentinel",
+    "mystic",
     "seeker",
     "alchemist",
     "arcanist",
@@ -488,7 +491,6 @@ pub struct RouteResult {
     pub decision_log: Vec<DecisionLogLine>,
 }
 
-/// Intent aus Keywords (ranked nur ab Emissary/Rang 6 — wie das Original).
 pub fn detect_intent(content_lower: &str, rank_value: i64) -> (bool, bool) {
     let ranked = ["ranked", "grind", "comp", "competitive", "tryhard"]
         .iter()
@@ -1204,39 +1206,9 @@ pub fn build_lfg_reply(
 
 // ── Flow-Anschluss (wie on_message + _handle_lfg_request) ─────────────────
 
-/// Rang-Namen → Wert (Initiate=1 … Eternus=11), für Text-Parsing.
-pub const RANK_NAMES: [(&str, i64); 11] = [
-    ("initiate", 1),
-    ("seeker", 2),
-    ("alchemist", 3),
-    ("arcanist", 4),
-    ("ritualist", 5),
-    ("emissary", 6),
-    ("archon", 7),
-    ("oracle", 8),
-    ("phantom", 9),
-    ("ascendant", 10),
-    ("eternus", 11),
-];
-
 /// Rang aus dem Nachrichtentext ("Oracle 3", "emi II") — wie
 /// `_parse_rank_from_message` inkl. Kurz-Aliasse und römischer Subränge.
 pub fn parse_rank_from_message(content_lower: &str) -> (String, i64, Option<i64>) {
-    const ALIASES: [(&str, &str); 13] = [
-        ("ini", "initiate"),
-        ("seek", "seeker"),
-        ("alch", "alchemist"),
-        ("arc", "arcanist"),
-        ("rit", "ritualist"),
-        ("emi", "emissary"),
-        ("emiss", "emissary"),
-        ("arch", "archon"),
-        ("asc", "ascendant"),
-        ("et", "eternus"),
-        ("arkanist", "arcanist"),
-        ("ascendent", "ascendant"),
-        ("ethernus", "eternus"),
-    ];
     let parse_sub = |token: &str| -> Option<i64> {
         let token = token.trim().trim_end_matches('+').to_lowercase();
         if let Ok(value) = token.parse::<i64>() {
@@ -1258,32 +1230,13 @@ pub fn parse_rank_from_message(content_lower: &str) -> (String, i64, Option<i64>
         .collect();
     let mut best: (String, i64, Option<i64>) = (String::new(), 0, None);
     for (index, token) in tokens.iter().enumerate() {
-        let full_name = RANK_NAMES
-            .iter()
-            .find(|(rank, _)| rank == token)
-            .map(|(rank, _)| *rank)
-            .or_else(|| {
-                ALIASES
-                    .iter()
-                    .find(|(alias, _)| alias == token)
-                    .map(|(_, full)| *full)
-            });
-        let Some(full_name) = full_name else { continue };
-        let rank_value = RANK_NAMES
-            .iter()
-            .find(|(rank, _)| *rank == full_name)
-            .map(|(_, value)| *value)
-            .unwrap_or(0);
-        if rank_value == 0 {
+        let Some(rank) = dl_core::ranks::by_chat_word(token) else {
             continue;
-        }
+        };
+        let rank_value = rank.tier;
         let sub = tokens.get(index + 1).and_then(|next| parse_sub(next));
         if rank_value > best.1 || (rank_value == best.1 && sub.is_some()) {
-            let mut display = full_name.to_string();
-            if let Some(first) = display.get_mut(0..1) {
-                first.make_ascii_uppercase();
-            }
-            best = (display, rank_value, sub);
+            best = (rank.name.to_string(), rank_value, sub);
         }
     }
     best
@@ -1560,7 +1513,6 @@ impl LfgResponder {
             "Unbekannt".to_string()
         };
         let is_new_player = is_new_player_request(&content_lower, rank_value, has_rank_role);
-        // Anfänger ohne Rang routen wie ein Alchemist 1 (Original-Fallback)
         let (routing_value, routing_sub) = if is_new_player && !has_rank_role && rank_value == 0 {
             has_explicit_rank = true;
             (3, Some(1))
@@ -1870,7 +1822,7 @@ mod tests {
         );
         assert_eq!(
             parse_rank_from_message("emi ii lobby?"),
-            ("Emissary".to_string(), 6, Some(2))
+            ("Emissary".to_string(), 7, Some(2))
         );
         assert_eq!(
             parse_rank_from_message("wer bock auf et"),
@@ -2032,7 +1984,7 @@ mod tests {
             .expect("decision log");
         let rendered = embed.to_string();
         assert!(rendered.contains("42"));
-        assert!(rendered.contains("Alchemist 3"));
+        assert!(rendered.contains("Acolyte 3"));
         assert!(rendered.contains("JoinExisting"));
         assert!(rendered.contains("<#1>"));
         assert!(rendered.contains("1"));
@@ -2094,7 +2046,7 @@ mod tests {
             .expect("route debug embed");
         let rendered = route.1.to_string();
         assert!(rendered.contains("42"));
-        assert!(rendered.contains("Alchemist 3"));
+        assert!(rendered.contains("Acolyte 3"));
         assert!(rendered.contains("JoinExisting"));
         assert!(rendered.contains("<#987654321>"));
         assert!(rendered.contains("1"));
@@ -2141,7 +2093,7 @@ mod tests {
         }
 
         async fn member_rank(&self, _guild_id: u64, _user_id: u64) -> (String, i64, Option<i64>) {
-            ("Alchemist".to_string(), 3, Some(3))
+            ("Acolyte".to_string(), 3, Some(3))
         }
 
         async fn member_in_voice(&self, _guild_id: u64, _user_id: u64) -> bool {

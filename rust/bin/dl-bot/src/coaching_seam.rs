@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use dl_community::coaching_requests::{
     CoachingDmIntent, CoachingRequests, DmOutcome, RequestAttachment, COACH_ROLE_ID,
 };
@@ -102,6 +103,90 @@ impl RecipientPolicy {
     pub fn restrict_legacy(&self, body: &mut Map<String, Value>) {
         self.apply_mentions(body, &[]);
     }
+}
+
+const DISCORD_EPOCH_MILLIS: i64 = 1_420_070_400_000;
+const CLOCK_TOLERANCE_MILLIS: i64 = 5 * 60 * 1000;
+
+pub fn snowflake_floor(not_before: Option<DateTime<Utc>>) -> u64 {
+    let Some(not_before) = not_before else {
+        return 0;
+    };
+    let millis = not_before.timestamp_millis() - CLOCK_TOLERANCE_MILLIS - DISCORD_EPOCH_MILLIS;
+    u64::try_from(millis).map_or(0, |millis| millis << 22)
+}
+
+pub fn snowflake(value: &Value) -> Result<u64, String> {
+    value
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| "Discord-ID nicht lesbar".to_string())
+}
+
+fn has_marker(node: &Value, marker: &str) -> bool {
+    match node {
+        Value::Array(items) => items.iter().any(|item| has_marker(item, marker)),
+        Value::Object(map) => {
+            ["custom_id", "url"]
+                .iter()
+                .any(|key| map.get(*key).and_then(Value::as_str) == Some(marker))
+                || map
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.lines().next() == Some(marker))
+                || map.values().any(|value| has_marker(value, marker))
+        }
+        _ => false,
+    }
+}
+
+pub fn own_message_with_marker(
+    messages: &[Value],
+    bot_id: u64,
+    marker: &str,
+    floor: u64,
+) -> Result<Option<u64>, String> {
+    let bot_id = bot_id.to_string();
+    for message in messages {
+        if message["author"]["id"].as_str() != Some(bot_id.as_str())
+            || !has_marker(&message["components"], marker)
+        {
+            continue;
+        }
+        let message_id = snowflake(&message["id"])?;
+        if message_id >= floor {
+            return Ok(Some(message_id));
+        }
+    }
+    Ok(None)
+}
+
+pub fn own_threads_named(
+    active: &Value,
+    bot_id: u64,
+    parent_id: u64,
+    name: &str,
+    floor: u64,
+) -> Result<Vec<u64>, String> {
+    let threads = active["threads"]
+        .as_array()
+        .ok_or_else(|| "Aktive Threads nicht lesbar".to_string())?;
+    let bot_id = bot_id.to_string();
+    let parent_id = parent_id.to_string();
+    let mut found = Vec::new();
+    for thread in threads {
+        if thread["owner_id"].as_str() != Some(bot_id.as_str())
+            || thread["parent_id"].as_str() != Some(parent_id.as_str())
+            || thread["name"].as_str().map(str::trim) != Some(name.trim())
+        {
+            continue;
+        }
+        let thread_id = snowflake(&thread["id"])?;
+        if thread_id >= floor {
+            found.push(thread_id);
+        }
+    }
+    Ok(found)
 }
 
 pub fn card_nonce(request_id: i32, cycle: i32) -> String {
@@ -661,5 +746,220 @@ mod tests {
             assert!(content.contains(&format!("Coach{user_id}")), "{content}");
             assert!(content.contains("/coaching/coach/profil"), "{content}");
         }
+    }
+
+    struct FakeChannel {
+        messages: Vec<(u64, bool)>,
+        refuse_before: Option<u64>,
+        pages: std::sync::atomic::AtomicUsize,
+        identity_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    fn lookup_since() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn channel_messages(newer: u64, hit_behind_newer: bool, older: u64) -> Vec<(u64, bool)> {
+        let floor = snowflake_floor(Some(lookup_since()));
+        let mut messages: Vec<(u64, bool)> = (0..newer)
+            .map(|offset| (floor + 10_000 - offset, false))
+            .collect();
+        if hit_behind_newer {
+            messages.push((floor + 1, true));
+        }
+        messages.extend((1..=older).map(|offset| (floor - offset, false)));
+        messages
+    }
+
+    fn fake_page(channel: &FakeChannel, query: &str) -> Option<Value> {
+        let param = |name: &str| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.parse::<u64>().ok())
+        };
+        let before = param("before");
+        if before.is_some() && before == channel.refuse_before {
+            return None;
+        }
+        let page: Vec<Value> = channel
+            .messages
+            .iter()
+            .filter(|(id, _)| before.is_none_or(|before| *id < before))
+            .take(param("limit").unwrap_or(50) as usize)
+            .map(|(id, hit)| {
+                let components = if *hit {
+                    json!([{ "type": 1, "components": [{ "type": 2, "custom_id": "coach_claim_7" }] }])
+                } else {
+                    json!([])
+                };
+                json!({ "id": id.to_string(), "author": { "id": "1" }, "components": components })
+            })
+            .collect();
+        Some(Value::Array(page))
+    }
+
+    async fn fake_history(channel: Arc<FakeChannel>) -> std::net::SocketAddr {
+        use axum::http::{StatusCode, Uri};
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let channel = channel.clone();
+            async move {
+                let path = uri.path().trim_start_matches("/api/v10").to_string();
+                let body = if path == "/users/@me" {
+                    channel.identity_reads.fetch_add(1, SeqCst);
+                    Some(json!({ "id": "1", "username": "bot", "discriminator": "0", "avatar": null }))
+                } else if path == "/channels/5/messages" {
+                    channel.pages.fetch_add(1, SeqCst);
+                    fake_page(&channel, uri.query().unwrap_or_default())
+                } else {
+                    None
+                };
+                match body {
+                    Some(body) => (StatusCode::OK, axum::Json(body)),
+                    None => (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "message": "Missing Access", "code": 50001 })),
+                    ),
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    async fn look_up(channel: &Arc<FakeChannel>) -> Result<Option<u64>, String> {
+        use dl_community::coaching_requests::CoachingPort;
+        let adapter =
+            dl_discord::DiscordAdapter::local_simulator(fake_history(channel.clone()).await);
+        let glue = coaching_glue(
+            adapter,
+            &dl_core::runtime_config::CommunityOptions::default(),
+            None,
+            false,
+        )
+        .expect("glue");
+        glue.find_own_message(5, "coach_claim_7", Some(lookup_since()))
+            .await
+    }
+
+    fn history(messages: Vec<(u64, bool)>, refuse_before: Option<u64>) -> Arc<FakeChannel> {
+        Arc::new(FakeChannel {
+            messages,
+            refuse_before,
+            pages: Default::default(),
+            identity_reads: Default::default(),
+        })
+    }
+
+    fn pages_read(channel: &FakeChannel) -> usize {
+        channel.pages.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn read_back_learns_the_bot_id_over_rest_without_a_gateway() {
+        let channel = history(channel_messages(3, true, 0), None);
+        let floor = snowflake_floor(Some(lookup_since()));
+        assert_eq!(look_up(&channel).await, Ok(Some(floor + 1)));
+        assert_eq!(
+            channel
+                .identity_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn read_back_stops_at_the_lower_time_bound() {
+        let channel = history(channel_messages(150, false, 1_900), None);
+        assert_eq!(look_up(&channel).await, Ok(None));
+        assert_eq!(pages_read(&channel), 2);
+    }
+
+    #[tokio::test]
+    async fn read_back_passes_a_thousand_newer_messages() {
+        let channel = history(channel_messages(1_250, true, 300), None);
+        let floor = snowflake_floor(Some(lookup_since()));
+        assert_eq!(look_up(&channel).await, Ok(Some(floor + 1)));
+        assert_eq!(pages_read(&channel), 13);
+    }
+
+    #[tokio::test]
+    async fn read_back_with_an_unreadable_page_is_an_error() {
+        let messages = channel_messages(450, true, 0);
+        let refused = messages.get(199).map(|(id, _)| *id);
+        let channel = history(messages, refused);
+        assert!(look_up(&channel).await.is_err());
+        assert_eq!(pages_read(&channel), 3);
+    }
+
+    #[test]
+    fn own_button_is_found_by_custom_id_or_link_and_only_after_the_bound() {
+        let link = "https://deutsche-deadlock-community.de/coaching";
+        let message = |id: u64, author: &str| {
+            json!({
+                "id": id.to_string(),
+                "author": { "id": author },
+                "components": [{ "type": 17, "components": [
+                    { "type": 1, "components": [{ "type": 2, "style": 5, "url": link }] },
+                ] }],
+            })
+        };
+        let messages = [message(500, "2"), message(400, "1"), message(100, "1")];
+        assert_eq!(
+            own_message_with_marker(&messages, 1, link, 0),
+            Ok(Some(400))
+        );
+        assert_eq!(own_message_with_marker(&messages, 1, link, 401), Ok(None));
+        assert_eq!(
+            own_message_with_marker(&messages, 1, "coach_claim_7", 0),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn own_text_is_found_only_by_its_exact_first_line() {
+        let message = |id: u64, content: &str| {
+            json!({
+                "id": id.to_string(),
+                "author": { "id": "1" },
+                "components": [{ "type": 17, "components": [
+                    { "type": 10, "content": content },
+                ] }],
+            })
+        };
+        let messages = [
+            message(500, "Hallo\n## Leitfaden"),
+            message(450, "## Leitfaden 2"),
+            message(400, "## Leitfaden\nText"),
+        ];
+        assert_eq!(
+            own_message_with_marker(&messages, 1, "## Leitfaden", 0),
+            Ok(Some(400))
+        );
+    }
+
+    #[test]
+    fn thread_candidates_need_owner_parent_name_and_age() {
+        let thread = |id: u64, owner: &str, parent: &str, name: &str| json!({ "id": id.to_string(), "owner_id": owner, "parent_id": parent, "name": name });
+        let active = json!({ "threads": [
+            thread(900, "1", "5", "Coaching Ada"),
+            thread(901, "2", "5", "Coaching Ada"),
+            thread(902, "1", "6", "Coaching Ada"),
+            thread(903, "1", "5", "Coaching Bo"),
+            thread(100, "1", "5", "Coaching Ada"),
+        ] });
+        assert_eq!(
+            own_threads_named(&active, 1, 5, "Coaching Ada ", 500),
+            Ok(vec![900])
+        );
+        assert!(own_threads_named(&json!({}), 1, 5, "Coaching Ada", 0).is_err());
     }
 }

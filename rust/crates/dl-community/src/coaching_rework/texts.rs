@@ -69,7 +69,7 @@ pub const THREAD_NAME_HERO: &str = "Coaching {spieler} ({held})";
 
 pub const CLAIM_SUCCESS: &str = "Die Anfrage gehört jetzt dir. Weiter geht es im Thread: {thread}";
 
-pub const CLAIM_SUCCESS_NO_THREAD: &str = "Die Anfrage gehört jetzt dir. Den Thread konnte ich gerade nicht anlegen, ich versuche es gleich noch einmal.";
+pub const CLAIM_SUCCESS_NO_THREAD: &str = "Die Anfrage gehört jetzt dir. Den Thread konnte ich gerade nicht fertig einrichten, ich versuche es gleich noch einmal.";
 
 pub const RELEASED_AFTER_CLAIM: &str = "Du hast die Anfrage freigegeben. Sie ist wieder für alle Coaches offen, und du stehst bei ihr unter „Keine Zeit“.";
 

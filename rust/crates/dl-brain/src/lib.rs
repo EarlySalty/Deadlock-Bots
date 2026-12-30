@@ -27,7 +27,7 @@ pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
     InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
-    InviteTurnDecision, NoticeTarget,
+    InviteTurnDecision, NoticeTarget, BOT_MENTION_LABEL,
 };
 pub use deadline::answered_by;
 pub use dialog::UserDialog;

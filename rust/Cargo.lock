@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=62c65d199551bc30dce05d83cc9503d3804b8bf9#62c65d199551bc30dce05d83cc9503d3804b8bf9"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=8593b1d669485c93d47c5f68ec2f7554bc9afb98#8593b1d669485c93d47c5f68ec2f7554bc9afb98"
 dependencies = [
  "brain-contracts",
  "reqwest",
@@ -428,7 +428,7 @@ dependencies = [
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=62c65d199551bc30dce05d83cc9503d3804b8bf9#62c65d199551bc30dce05d83cc9503d3804b8bf9"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=8593b1d669485c93d47c5f68ec2f7554bc9afb98#8593b1d669485c93d47c5f68ec2f7554bc9afb98"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1281,6 +1281,7 @@ dependencies = [
  "chrono-tz",
  "dl-ai",
  "dl-central-db",
+ "dl-core",
  "dl-discord",
  "hex",
  "serde",
@@ -1660,6 +1661,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dl-guild-admin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dl-central-db",
+ "dl-guild-settings",
+ "sqlx",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dl-guild-settings"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "dl-central-db",
+ "dl-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dl-infisical-env"
 version = "0.1.0"
 dependencies = [
@@ -1774,6 +1806,10 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
 ]
+
+[[package]]
+name = "dl-server-portal"
+version = "0.1.0"
 
 [[package]]
 name = "dl-squads"
@@ -1895,6 +1931,7 @@ dependencies = [
  "dl-bridges",
  "dl-central-db",
  "dl-community",
+ "dl-core",
  "dl-discord",
  "hound",
  "libc",

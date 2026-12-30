@@ -1,3 +1,4 @@
+use crate::panel_post;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration as StdDuration;
@@ -1575,6 +1576,12 @@ enum SteckbriefPostOutcome {
     CleanupUncertain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelDelivery {
+    Sent,
+    Unclear,
+}
+
 #[async_trait]
 pub trait ConciergePort: Send + Sync {
     fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
@@ -1606,6 +1613,17 @@ pub trait ConciergePort: Send + Sync {
         channel_id: u64,
         body: Map<String, Value>,
     ) -> Result<u64, String>;
+    async fn send_channel_once(
+        &self,
+        channel_id: u64,
+        body: Map<String, Value>,
+    ) -> Result<ChannelDelivery, String>;
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Option<u64>, String>;
     async fn send_channel_text(&self, channel_id: u64, content: &str) -> Result<u64, String>;
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String>;
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String>;
@@ -5907,55 +5925,18 @@ impl Concierge {
                         message_id
                     }
                     None => {
-                        let message_id = match self
-                            .port
-                            .send_channel_v2(PATE_REQUEST_CHANNEL_ID, body)
-                            .await
-                        {
-                            Ok(message_id) => message_id,
-                            Err(err) => {
-                                tracing::warn!(%err, "Concierge: Paten-Leitfaden konnte nicht neu gepostet werden");
-                                return;
-                            }
-                        };
-                        if let Err(err) = dl_central_db::kv::set(
-                            pool,
-                            CONCIERGE_PATE_LEITFADEN_NS,
-                            "message_id",
-                            &message_id.to_string(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(%err, "Concierge: Neue Leitfaden-Nachrichten-ID konnte nicht gespeichert werden");
+                        let Some(message_id) = self.place_pate_leitfaden(&content, body).await
+                        else {
                             return;
-                        }
+                        };
                         message_id
                     }
                 }
             }
             None => {
-                let message_id = match self
-                    .port
-                    .send_channel_v2(PATE_REQUEST_CHANNEL_ID, body)
-                    .await
-                {
-                    Ok(message_id) => message_id,
-                    Err(err) => {
-                        tracing::warn!(%err, "Concierge: Paten-Leitfaden konnte nicht gepostet werden");
-                        return;
-                    }
-                };
-                if let Err(err) = dl_central_db::kv::set(
-                    pool,
-                    CONCIERGE_PATE_LEITFADEN_NS,
-                    "message_id",
-                    &message_id.to_string(),
-                )
-                .await
-                {
-                    tracing::warn!(%err, "Concierge: Leitfaden-Nachrichten-ID konnte nicht gespeichert werden");
+                let Some(message_id) = self.place_pate_leitfaden(&content, body).await else {
                     return;
-                }
+                };
                 message_id
             }
         };
@@ -5977,6 +5958,77 @@ impl Concierge {
         {
             tracing::warn!(%err, "Concierge: Leitfaden-Fingerprint konnte nicht gespeichert werden");
         }
+    }
+
+    async fn place_pate_leitfaden(&self, content: &str, body: Map<String, Value>) -> Option<u64> {
+        let heading = content.lines().next().unwrap_or_default();
+        let message_id = self
+            .adopt_or_post_pate_message(
+                CONCIERGE_PATE_LEITFADEN_NS,
+                PATE_REQUEST_CHANNEL_ID,
+                heading,
+                body,
+            )
+            .await?;
+        self.store_pate_message_id(CONCIERGE_PATE_LEITFADEN_NS, &message_id.to_string())
+            .await
+            .then_some(message_id)
+    }
+
+    async fn adopt_or_post_pate_message(
+        &self,
+        ns: &str,
+        channel_id: u64,
+        marker: &str,
+        body: Map<String, Value>,
+    ) -> Option<u64> {
+        let pool = self.store.pool();
+        let found = match panel_post::pending_since(pool, ns).await {
+            Ok(Some(since)) => self.port.find_own_message(channel_id, marker, since).await,
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, ns, "Concierge: Offener Post nicht prüfbar; nichts gepostet");
+                return None;
+            }
+        };
+        if let Some(message_id) = found {
+            return match self
+                .port
+                .edit_channel_v2(channel_id, message_id, body)
+                .await
+            {
+                Ok(()) => Some(message_id),
+                Err(err) => {
+                    tracing::warn!(%err, channel_id, ns, "Concierge: Gefundene Nachricht konnte nicht aktualisiert werden");
+                    None
+                }
+            };
+        }
+        if let Err(err) = panel_post::mark_pending(pool, ns).await {
+            tracing::warn!(%err, channel_id, ns, "Concierge: Post nicht vorgemerkt; nichts gepostet");
+            return None;
+        }
+        match self.port.send_channel_v2(channel_id, body).await {
+            Ok(message_id) => Some(message_id),
+            Err(err) => {
+                tracing::warn!(%err, channel_id, ns, "Concierge: Nachricht nicht bestätigt gepostet");
+                None
+            }
+        }
+    }
+
+    async fn store_pate_message_id(&self, ns: &str, value: &str) -> bool {
+        let pool = self.store.pool();
+        if let Err(err) = dl_central_db::kv::set(pool, ns, "message_id", value).await {
+            tracing::warn!(%err, ns, "Concierge: Nachrichten-ID konnte nicht gespeichert werden");
+            return false;
+        }
+        panel_post::clear_pending(pool, ns).await;
+        true
     }
 
     pub async fn ensure_pate_panel(&self, repo_root: &std::path::Path) {
@@ -6044,22 +6096,24 @@ impl Concierge {
                 }
             }
         }
-        let message_id = match self.port.send_channel_v2(channel_id, body).await {
-            Ok(message_id) => message_id,
-            Err(err) => {
-                tracing::warn!(%err, "Concierge: Paten-Panel konnte nicht gepostet werden");
-                return;
-            }
+        let Some(message_id) = self
+            .adopt_or_post_pate_message(
+                CONCIERGE_PATE_PANEL_NS,
+                channel_id,
+                PATE_PANEL_CUSTOM_ID,
+                body,
+            )
+            .await
+        else {
+            return;
         };
-        if let Err(err) = dl_central_db::kv::set(
-            pool,
-            CONCIERGE_PATE_PANEL_NS,
-            "message_id",
-            &format!("{channel_id}:{message_id}"),
-        )
-        .await
+        if !self
+            .store_pate_message_id(
+                CONCIERGE_PATE_PANEL_NS,
+                &format!("{channel_id}:{message_id}"),
+            )
+            .await
         {
-            tracing::warn!(%err, "Concierge: Paten-Panel-Nachrichten-ID konnte nicht gespeichert werden");
             return;
         }
         self.store_pate_panel_fingerprint(&fingerprint).await;
@@ -6230,16 +6284,19 @@ impl Concierge {
     }
 
     async fn send_patenschaft_text(&self, channel_id: u64, text: &str) -> Result<(), String> {
-        match tokio::time::timeout(
-            CONCIERGE_DISCORD_IO_TIMEOUT,
-            self.port
-                .send_channel_v2(channel_id, v2_body(text, Vec::new())),
-        )
-        .await
+        match self
+            .port
+            .send_channel_once(channel_id, v2_body(text, Vec::new()))
+            .await?
         {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err("Zeitlimit beim Senden".to_string()),
+            ChannelDelivery::Sent => Ok(()),
+            ChannelDelivery::Unclear => {
+                tracing::warn!(
+                    channel_id,
+                    "Concierge: Patenschaft-Nachricht unklar zugestellt, wird nicht wiederholt"
+                );
+                Ok(())
+            }
         }
     }
 
@@ -9012,6 +9069,7 @@ mod tests {
         dm_fails: std::sync::Mutex<bool>,
         channel_send_fails: std::sync::Mutex<bool>,
         channel_send_failures_remaining: std::sync::atomic::AtomicUsize,
+        channel_once_unclear: std::sync::atomic::AtomicBool,
         created_private_channels: std::sync::Mutex<Vec<(u64, u64, Option<u64>)>>,
         sent_channel_ids: std::sync::Mutex<Vec<u64>>,
         sent_channel_v2: std::sync::Mutex<Vec<Map<String, Value>>>,
@@ -9049,6 +9107,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConciergePort for MockConciergePort {
+        async fn find_own_message(
+            &self,
+            _channel_id: u64,
+            _marker: &str,
+            _since: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+        async fn send_channel_once(
+            &self,
+            channel_id: u64,
+            body: Map<String, Value>,
+        ) -> Result<ChannelDelivery, String> {
+            self.send_channel_v2(channel_id, body).await?;
+            if self.channel_once_unclear.load(Ordering::SeqCst) {
+                return Ok(ChannelDelivery::Unclear);
+            }
+            Ok(ChannelDelivery::Sent)
+        }
         fn author_is_admin(&self, _: Option<u64>, user_id: u64) -> bool {
             user_id == 4711
         }
@@ -15455,7 +15532,6 @@ mod tests {
         assert!(raw.contains(PATE_PANEL_CUSTOM_ID), "{raw}");
     }
 
-    #[cfg(feature = "testing")]
     async fn seed_patenschaft(
         pool: &PgPool,
         user_id: i64,
@@ -15480,7 +15556,6 @@ mod tests {
         .expect("Patenschaft seeden")
     }
 
-    #[cfg(feature = "testing")]
     fn sent_texts(port: &MockConciergePort) -> Vec<String> {
         port.sent_channel_v2
             .lock()
@@ -15619,6 +15694,75 @@ mod tests {
                 PATE_INACTIVITY_NOTICE_TEXT.to_string(),
                 PATE_END_INACTIVE_TEXT.to_string()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn langsam_gescheiterter_patenschaft_hinweis_wird_nachgeholt() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockConciergePort::default());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *port.port_release.lock().unwrap() = Some(release.clone());
+        port.channel_send_failures_remaining
+            .store(1, Ordering::SeqCst);
+        let concierge = Concierge::new(pool.clone(), port.clone(), test_config(true, &[]));
+        let now = Utc::now();
+        seed_patenschaft(
+            &pool,
+            780142,
+            780177,
+            9101,
+            now - Duration::days(15),
+            Some(now - Duration::days(14)),
+        )
+        .await;
+
+        let opener = tokio::spawn(async move {
+            tokio::time::sleep(CONCIERGE_DISCORD_IO_TIMEOUT + StdDuration::from_millis(500)).await;
+            release.notify_one();
+        });
+        concierge.run_patenschaft_lifecycle(now).await;
+        opener.await.expect("opener");
+        assert!(sent_texts(&port).is_empty());
+        concierge
+            .run_patenschaft_lifecycle(now + Duration::minutes(5))
+            .await;
+        assert_eq!(
+            sent_texts(&port),
+            vec![PATE_INACTIVITY_NOTICE_TEXT.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unklarer_patenschaft_hinweis_wird_nicht_wiederholt() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockConciergePort::default());
+        port.channel_once_unclear.store(true, Ordering::SeqCst);
+        let concierge = Concierge::new(pool.clone(), port.clone(), test_config(true, &[]));
+        let now = Utc::now();
+        seed_patenschaft(
+            &pool,
+            780142,
+            780177,
+            9101,
+            now - Duration::days(15),
+            Some(now - Duration::days(14)),
+        )
+        .await;
+
+        concierge.run_patenschaft_lifecycle(now).await;
+        concierge
+            .run_patenschaft_lifecycle(now + Duration::days(1))
+            .await;
+        assert_eq!(
+            sent_texts(&port),
+            vec![PATE_INACTIVITY_NOTICE_TEXT.to_string()]
         );
     }
 

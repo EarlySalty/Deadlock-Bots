@@ -96,6 +96,11 @@ impl DmError {
                 Some(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
                     resp,
                 ))) if (400..500).contains(&resp.status_code.as_u16()) => DmFailureKind::NotSent,
+                Some(serenity::Error::Http(serenity::http::HttpError::Request(err)))
+                    if err.is_connect() =>
+                {
+                    DmFailureKind::NotSent
+                }
                 _ => DmFailureKind::Unclear,
             },
             Some(DmStage::OpenChannel) | None => DmFailureKind::NotSent,

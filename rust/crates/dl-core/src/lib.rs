@@ -7,10 +7,12 @@
 pub mod admin_settings;
 pub mod bot_config;
 pub mod config;
+pub mod feature_key;
 pub mod observability;
 pub mod operating_config;
 pub mod optional_file;
 pub mod pyfloat;
+pub mod ranks;
 pub mod runtime_config;
 pub mod settings_catalog;
 pub mod token_snapshot;
