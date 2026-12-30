@@ -261,6 +261,7 @@ mod tests {
             "test".to_string(),
             1,
             std::sync::Arc::new(crate::serversync::FixedFundingSource::standard()),
+            false,
         )
         .expect("serversync");
         let mut config =
