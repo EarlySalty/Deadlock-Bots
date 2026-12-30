@@ -925,6 +925,28 @@ mod tests {
     }
 
     #[test]
+    fn own_text_is_found_only_by_its_exact_first_line() {
+        let message = |id: u64, content: &str| {
+            json!({
+                "id": id.to_string(),
+                "author": { "id": "1" },
+                "components": [{ "type": 17, "components": [
+                    { "type": 10, "content": content },
+                ] }],
+            })
+        };
+        let messages = [
+            message(500, "Hallo\n## Leitfaden"),
+            message(450, "## Leitfaden 2"),
+            message(400, "## Leitfaden\nText"),
+        ];
+        assert_eq!(
+            own_message_with_marker(&messages, 1, "## Leitfaden", 0),
+            Ok(Some(400))
+        );
+    }
+
+    #[test]
     fn thread_candidates_need_owner_parent_name_and_age() {
         let thread = |id: u64, owner: &str, parent: &str, name: &str| json!({ "id": id.to_string(), "owner_id": owner, "parent_id": parent, "name": name });
         let active = json!({ "threads": [

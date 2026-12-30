@@ -213,7 +213,16 @@ impl FeedbackHub {
             }
         }
         match self.unconfirmed_panel().await {
-            Ok(Some(message_id)) => return self.remember_panel(message_id).await,
+            Ok(Some(message_id)) => {
+                if let Err(err) = self
+                    .port
+                    .edit_rich(FEEDBACK_CHANNEL_ID, message_id, body)
+                    .await
+                {
+                    tracing::warn!(%err, message_id, "Übernommenes Feedback-Panel konnte nicht aktualisiert werden");
+                }
+                return self.remember_panel(message_id).await;
+            }
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!(%err, "Feedback: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");

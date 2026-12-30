@@ -12368,6 +12368,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concierge_send_without_connection_is_not_sent_and_stays_retryable() {
+        use dl_community::concierge::{ChannelDelivery, ConciergePort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        let glue = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        assert!(matches!(
+            glue.send_channel_once(42, Map::new()).await,
+            Ok(ChannelDelivery::Unclear)
+        ));
+        drop(listener);
+        assert!(glue.send_channel_once(42, Map::new()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn concierge_startup_discord_calls_end_at_call_limit() {
         use dl_community::concierge::ConciergePort;
 

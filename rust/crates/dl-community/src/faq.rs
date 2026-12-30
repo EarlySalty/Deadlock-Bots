@@ -1093,7 +1093,16 @@ impl FaqChat {
             }
         }
         match self.unconfirmed_panel().await {
-            Ok(Some(message_id)) => return self.remember_panel(message_id).await,
+            Ok(Some(message_id)) => {
+                if let Err(err) = self
+                    .port
+                    .edit_rich(PANEL_CHANNEL_ID, message_id, body)
+                    .await
+                {
+                    tracing::warn!(%err, message_id, "Übernommenes FAQ-Panel konnte nicht aktualisiert werden");
+                }
+                return self.remember_panel(message_id).await;
+            }
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!(%err, "FAQ: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");
@@ -3481,6 +3490,7 @@ mod tests {
         assert!(port.faq_channels.lock().unwrap().is_empty());
     }
 
+    #[cfg(feature = "testing")]
     #[tokio::test]
     async fn unklarer_panel_post_wird_uebernommen_statt_wiederholt() {
         let db = db_with_kv().await;
@@ -3491,6 +3501,7 @@ mod tests {
         *port.found.lock().unwrap() = Some(777);
         faq.ensure_panel().await;
         assert_eq!(*port.posts.lock().unwrap(), 1);
+        assert_eq!(*port.edits.lock().unwrap(), 1);
         assert_eq!(faq.panel_message_id().await.expect("panel id"), Some(777));
     }
 

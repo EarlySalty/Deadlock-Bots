@@ -625,7 +625,16 @@ impl TeamApplications {
             }
         }
         match self.unconfirmed_panel(channel_id).await {
-            Ok(Some(message_id)) => return self.remember_panel(message_id).await,
+            Ok(Some(message_id)) => {
+                if let Err(error) = self.port.edit_panel(channel_id, message_id, body).await {
+                    tracing::warn!(
+                        ?error,
+                        message_id,
+                        "Übernommenes Team-Bewerbungs-Panel konnte nicht aktualisiert werden"
+                    );
+                }
+                return self.remember_panel(message_id).await;
+            }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "Team-Bewerbungs: Offener Panel-Post nicht prüfbar, kein neues Panel gepostet");
