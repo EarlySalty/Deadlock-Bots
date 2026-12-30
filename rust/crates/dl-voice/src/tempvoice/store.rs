@@ -33,6 +33,30 @@ pub struct LaneRecord {
     pub source_staging_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct LaneSeats {
+    pub owner_limit: i64,
+    pub confirmed_limit: i64,
+    pub pending_limit: Option<i64>,
+    pub set_limit: Option<i64>,
+    pub seats: i64,
+}
+
+impl LaneSeats {
+    pub fn target(&self) -> i64 {
+        (self.owner_limit + self.seats).min(99)
+    }
+
+    pub fn overruled_by(&self, current: i64) -> bool {
+        self.set_limit == Some(current)
+            || (current != self.confirmed_limit && self.pending_limit != Some(current))
+    }
+
+    pub fn unsettled(&self) -> bool {
+        self.set_limit.is_some() || self.pending_limit.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PresetRecord {
     pub user_id: u64,
@@ -63,6 +87,15 @@ pub struct InterfaceRecord {
     pub message_id: u64,
     pub category_id: Option<u64>,
     pub lane_id: Option<u64>,
+}
+
+pub const PARKED_LURKER_CHANNEL: u64 = 0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LurkerRow {
+    pub channel_id: u64,
+    pub user_id: u64,
+    pub original_nick: Option<String>,
 }
 
 pub struct TempVoiceStore {
@@ -353,6 +386,216 @@ impl TempVoiceStore {
 
     // ── Lurker (tempvoice_lurkers) ──────────────────────────────────────────
 
+    pub(crate) async fn lane_seats(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> VoiceDbResult<Option<LaneSeats>> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        let seats = sqlx::query_as(
+            "SELECT s.owner_limit, s.confirmed_limit, s.pending_limit, s.set_limit,
+                    (SELECT count(*) FROM voice.tempvoice_lurkers l
+                      WHERE l.guild_id = $2 AND l.channel_id = s.channel_id AND l.holds_seat) AS seats
+               FROM voice.tempvoice_lane_seats s
+              WHERE s.channel_id = $1 AND s.guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(seats)
+    }
+
+    pub(crate) async fn seat_lanes(&self, guild_id: u64) -> VoiceDbResult<Vec<u64>> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT channel_id FROM voice.tempvoice_lane_seats
+              WHERE guild_id = $1 ORDER BY channel_id",
+        )
+        .bind(guild)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|channel_id| i64_to_u64("tempvoice_lane_seats.channel_id", channel_id))
+            .collect()
+    }
+
+    pub(crate) async fn claim_seat(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+        owner_limit: i64,
+        current_limit: i64,
+    ) -> VoiceDbResult<i64> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        let user = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lane_seats (channel_id, guild_id, owner_limit, confirmed_limit)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (channel_id) DO NOTHING",
+        )
+        .bind(channel)
+        .bind(guild)
+        .bind(owner_limit)
+        .bind(current_limit)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE voice.tempvoice_lurkers SET holds_seat = true
+              WHERE channel_id = $1 AND user_id = $2 AND guild_id = $3",
+        )
+        .bind(channel)
+        .bind(user)
+        .bind(guild)
+        .execute(&mut *tx)
+        .await?;
+        let target: i64 = sqlx::query_scalar(
+            "UPDATE voice.tempvoice_lane_seats s
+                SET confirmed_limit = $3, set_limit = NULL,
+                    pending_limit = LEAST(s.owner_limit + held.seats, 99)
+               FROM (SELECT count(*) AS seats FROM voice.tempvoice_lurkers
+                      WHERE channel_id = $1 AND guild_id = $2 AND holds_seat) held
+              WHERE s.channel_id = $1 AND s.guild_id = $2
+          RETURNING s.pending_limit",
+        )
+        .bind(channel)
+        .bind(guild)
+        .bind(current_limit)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(target)
+    }
+
+    pub(crate) async fn note_seat_limits(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        confirmed_limit: i64,
+        pending_limit: Option<i64>,
+    ) -> VoiceDbResult<()> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        sqlx::query(
+            "UPDATE voice.tempvoice_lane_seats
+                SET confirmed_limit = $3, pending_limit = $4, set_limit = NULL
+              WHERE channel_id = $1 AND guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .bind(confirmed_limit)
+        .bind(pending_limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn note_set_limit(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        set_limit: i64,
+    ) -> VoiceDbResult<()> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        sqlx::query(
+            "UPDATE voice.tempvoice_lane_seats SET set_limit = $3
+              WHERE channel_id = $1 AND guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .bind(set_limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn drop_lane_seats(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> VoiceDbResult<()> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM voice.tempvoice_lane_seats WHERE channel_id = $1 AND guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE voice.tempvoice_lurkers SET holds_seat = false
+              WHERE channel_id = $1 AND guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn guild_lurkers(&self, guild_id: u64) -> VoiceDbResult<Vec<LurkerRow>> {
+        let guild = u64_to_i64("tempvoice_lurkers.guild_id", guild_id)?;
+        let rows: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT channel_id, user_id, original_nick FROM voice.tempvoice_lurkers
+              WHERE guild_id = $1 ORDER BY created_at, channel_id, user_id",
+        )
+        .bind(guild)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(channel_id, user_id, original_nick)| {
+                Ok(LurkerRow {
+                    channel_id: i64_to_u64("tempvoice_lurkers.channel_id", channel_id)?,
+                    user_id: i64_to_u64("tempvoice_lurkers.user_id", user_id)?,
+                    original_nick,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn park_lurker(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> VoiceDbResult<bool> {
+        let guild = u64_to_i64("tempvoice_lurkers.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
+        let user = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
+        let parked = u64_to_i64("tempvoice_lurkers.channel_id", PARKED_LURKER_CHANNEL)?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lurkers (guild_id, channel_id, user_id, original_nick)
+             SELECT guild_id, $3, user_id, original_nick FROM voice.tempvoice_lurkers
+              WHERE channel_id = $1 AND user_id = $2 AND guild_id = $4
+             ON CONFLICT (channel_id, user_id) DO NOTHING",
+        )
+        .bind(channel)
+        .bind(user)
+        .bind(parked)
+        .bind(guild)
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query(
+            "DELETE FROM voice.tempvoice_lurkers
+              WHERE channel_id = $1 AND user_id = $2 AND guild_id = $3",
+        )
+        .bind(channel)
+        .bind(user)
+        .bind(guild)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(removed.rows_affected() > 0)
+    }
+
     pub async fn add_lurker(
         &self,
         guild_id: u64,
@@ -405,10 +648,10 @@ impl TempVoiceStore {
         Ok(row.map(|row| row.original_nick))
     }
 
-    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<()> {
+    pub async fn remove_lurker(&self, channel_id: u64, user_id: u64) -> VoiceDbResult<bool> {
         let channel_id = u64_to_i64("tempvoice_lurkers.channel_id", channel_id)?;
         let user_id = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
-        sqlx::query!(
+        let removed = sqlx::query!(
             r#"
             DELETE FROM voice.tempvoice_lurkers
              WHERE channel_id = $1
@@ -419,7 +662,7 @@ impl TempVoiceStore {
         )
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(removed.rows_affected() > 0)
     }
 
     // ── Region-Präferenz (DE/EU) ───────────────────────────────────────────

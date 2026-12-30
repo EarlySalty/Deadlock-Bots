@@ -30,7 +30,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 dl-central-db = { workspace = true, features = ["testing"] }
+dl-discord = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 testing = ["dl-central-db/testing"]

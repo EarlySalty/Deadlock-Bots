@@ -17,6 +17,7 @@ use serenity::all::{
 };
 use serenity::builder::{CreateActionRow, CreateButton, EditMessage, EditThread};
 
+use crate::tempvoice::engine::CleanupError;
 use crate::tempvoice::LanePort;
 use crate::tracker::{VoiceMemberState, VoiceSnapshot};
 use crate::voice_pair_guard::{
@@ -51,6 +52,18 @@ fn gone_is_done(err: serenity::Error) -> Result<(), String> {
             Ok(())
         }
         err => Err(err.to_string()),
+    }
+}
+
+fn cleanup_error(err: serenity::Error) -> CleanupError {
+    let status = match &err {
+        serenity::Error::Http(http) => http.status_code().map(|status| status.as_u16()),
+        _ => None,
+    };
+    match status {
+        Some(404) => CleanupError::Gone,
+        Some(403) => CleanupError::Forbidden(err.to_string()),
+        _ => CleanupError::Failed(err.to_string()),
     }
 }
 
@@ -365,8 +378,7 @@ async fn recent_raw_bot_messages(
     limit: u8,
 ) -> Result<Vec<RawBotMessage>, String> {
     let bot_id = adapter
-        .http
-        .get_current_user()
+        .rest(|http| http.get_current_user())
         .await
         .map_err(|err| err.to_string())?
         .id
@@ -1340,7 +1352,7 @@ impl LanePort for CacheSnapshot {
                 Some(reason),
             )
             .await
-            .map_err(|e| e.to_string())
+            .or_else(gone_is_done)
     }
 
     async fn set_nick(
@@ -1361,6 +1373,56 @@ impl LanePort for CacheSnapshot {
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    async fn restore_member_nick(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        nick: Option<&str>,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.adapter
+            .http
+            .edit_member(
+                GuildId::new(guild_id),
+                UserId::new(user_id),
+                &json!({ "nick": nick }),
+                Some(reason),
+            )
+            .await
+            .map(|_| ())
+            .map_err(cleanup_error)
+    }
+
+    async fn fresh_user_limit(&self, _guild_id: u64, channel_id: u64) -> Result<i64, CleanupError> {
+        let channel = self
+            .adapter
+            .http
+            .get_channel(ChannelId::new(channel_id))
+            .await
+            .map_err(cleanup_error)?
+            .guild()
+            .ok_or(CleanupError::Gone)?;
+        Ok(channel.user_limit.map_or(0, |limit| limit as i64))
+    }
+
+    async fn write_user_limit(
+        &self,
+        channel_id: u64,
+        limit: i64,
+        reason: &str,
+    ) -> Result<(), CleanupError> {
+        self.adapter
+            .http
+            .edit_channel(
+                ChannelId::new(channel_id),
+                &json!({ "user_limit": limit }),
+                Some(reason),
+            )
+            .await
+            .map(|_| ())
+            .map_err(cleanup_error)
     }
 
     async fn member_nick(&self, guild_id: u64, user_id: u64) -> Option<String> {
@@ -1583,7 +1645,7 @@ impl VoicePairPort for CacheSnapshot {
 #[async_trait::async_trait]
 impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
     async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -1593,13 +1655,14 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
         body: Map<String, Value>,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                serenity::all::MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    serenity::all::MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -3102,6 +3165,33 @@ mod tests {
             voice_pair_store: Arc::new(VoicePairGuardStore::new(pool)),
             voice_pair_operations: Arc::new(VoicePairOperationLock::new(())),
         }
+    }
+
+    #[tokio::test]
+    async fn panel_requests_give_up_on_a_silent_discord() {
+        use crate::tempvoice::interface::{looks_missing_message, TempVoiceInterfacePort};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP server");
+        let address = listener.local_addr().expect("test HTTP server address");
+        let snapshot = test_cache_snapshot(DiscordAdapter::local_simulator_with_timeout(
+            address,
+            std::time::Duration::from_millis(200),
+        ));
+        let limit = std::time::Duration::from_secs(10);
+
+        let edit = tokio::time::timeout(limit, snapshot.edit_rich(42, 1, Map::new()))
+            .await
+            .expect("edit returns");
+        let post = tokio::time::timeout(limit, snapshot.post_rich(42, Map::new()))
+            .await
+            .expect("post returns");
+        let history = tokio::time::timeout(limit, snapshot.recent_bot_messages(42, 5))
+            .await
+            .expect("history returns");
+
+        assert!(!looks_missing_message(&edit.expect_err("edit times out")));
+        assert!(post.is_err());
+        assert!(history.is_err());
     }
 
     #[tokio::test]

@@ -31,6 +31,7 @@ use sqlx::PgPool;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::db::u64_to_i64;
+use crate::lfg_panel::is_not_found_error;
 use crate::router_feedback::{
     handle_feedback_modal_submit, handle_feedback_optout_button, handle_feedback_start_button,
     send_post_automove_feedback_dm, PendingAutoMoveFeedback, PendingFeedbackTracker,
@@ -765,8 +766,15 @@ impl RouterInterface {
         };
         let history_checked = recent.is_some();
         let history_message_id = recent.as_deref().and_then(find_existing_router_v2_panel);
-        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await;
-        let stored_payload_format = self.panel_payload_format().await;
+        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await?;
+        let mut warnings = Vec::new();
+        let stored_payload_format = match self.panel_payload_format().await {
+            Ok(format) => format,
+            Err(err) => {
+                warnings.push(err);
+                None
+            }
+        };
         let planned_message_id = kv_message_id.or(history_message_id);
         let planned_action = if planned_message_id.is_some() {
             "planned_edit"
@@ -782,7 +790,7 @@ impl RouterInterface {
             stored_message_id: kv_message_id,
             action: planned_action.to_string(),
             message_id: planned_message_id,
-            warnings: Vec::new(),
+            warnings,
             payload: Value::Object(body.clone()),
         };
         if !confirm {
@@ -798,40 +806,8 @@ impl RouterInterface {
 
         validate_router_panel_attachments(&attachments)?;
 
+        let mut ignored_history_message_id = None;
         if let Some(message_id) = kv_message_id {
-            if self
-                .port
-                .edit_rich(
-                    ROUTER_TEXT_CHANNEL_ID,
-                    message_id,
-                    body.clone(),
-                    &attachments,
-                )
-                .await
-                .is_ok()
-            {
-                self.store_panel_metadata(message_id).await;
-                output.dry_run = false;
-                output.action = "edited".to_string();
-                output.message_id = Some(message_id);
-                self.cleanup_legacy_panels(message_id, &mut output).await;
-                return Ok(output);
-            }
-            if history_message_id == Some(message_id) {
-                return Err(format!(
-                    "RouterInterface: vorhandenes Panel {message_id} konnte nicht editiert werden"
-                ));
-            }
-        }
-
-        if !history_checked {
-            return Err(
-                "RouterInterface: ohne erfolgreichen History-Scan wird kein neues Panel gepostet"
-                    .to_string(),
-            );
-        }
-
-        if let Some(message_id) = history_message_id {
             match self
                 .port
                 .edit_rich(
@@ -843,7 +819,50 @@ impl RouterInterface {
                 .await
             {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
+                    self.store_panel_metadata(message_id).await?;
+                    output.dry_run = false;
+                    output.action = "edited".to_string();
+                    output.message_id = Some(message_id);
+                    self.cleanup_legacy_panels(message_id, &mut output).await;
+                    return Ok(output);
+                }
+                Err(err) if is_not_found_error(&err) => {
+                    self.delete_panel_message_id().await?;
+                    ignored_history_message_id = Some(message_id);
+                    output.warnings.push(format!(
+                        "Router-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "RouterInterface: vorhandenes Panel {message_id} konnte nicht editiert werden: {err}"
+                    ));
+                }
+            }
+        }
+
+        if !history_checked {
+            return Err(
+                "RouterInterface: ohne erfolgreichen History-Scan wird kein neues Panel gepostet"
+                    .to_string(),
+            );
+        }
+
+        if let Some(message_id) =
+            history_message_id.filter(|message_id| Some(*message_id) != ignored_history_message_id)
+        {
+            match self
+                .port
+                .edit_rich(
+                    ROUTER_TEXT_CHANNEL_ID,
+                    message_id,
+                    body.clone(),
+                    &attachments,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.store_panel_metadata(message_id).await?;
                     output.dry_run = false;
                     output.action = "adopted_edit".to_string();
                     output.message_id = Some(message_id);
@@ -864,7 +883,9 @@ impl RouterInterface {
             .await
         {
             Ok(message_id) => {
-                self.store_panel_metadata(message_id).await;
+                self.store_panel_metadata(message_id)
+                    .await
+                    .map_err(|err| format!("Router-Panel: gepostet, aber {err}"))?;
                 output.dry_run = false;
                 output.action = "posted".to_string();
                 output.message_id = Some(message_id);
@@ -877,24 +898,30 @@ impl RouterInterface {
         }
     }
 
-    async fn panel_message_id(&self, key: &str) -> Option<u64> {
-        kv::get(&self.pool, ROUTER_PANEL_KV_NS, key)
+    async fn panel_message_id(&self, key: &str) -> Result<Option<u64>, String> {
+        let stored = kv::get(&self.pool, ROUTER_PANEL_KV_NS, key)
             .await
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map_err(|err| {
+                format!("Router-Panel: gespeicherte Nachricht aus {key} nicht lesbar: {err}")
+            })?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
-    async fn panel_payload_format(&self) -> Option<String> {
+    async fn panel_payload_format(&self) -> Result<Option<String>, String> {
         kv::get(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PAYLOAD_FORMAT_KEY)
             .await
-            .ok()
-            .flatten()
+            .map_err(|err| format!("Router-Panel: Payload-Format nicht lesbar: {err}"))
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
-        self.store_panel_message_id(ROUTER_PANEL_MESSAGE_KEY, message_id)
-            .await;
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
+            &self.pool,
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        .map_err(|err| format!("Message-ID {message_id} nicht gespeichert: {err}"))?;
         if let Err(err) = kv::set(
             &self.pool,
             ROUTER_PANEL_KV_NS,
@@ -905,21 +932,26 @@ impl RouterInterface {
         {
             tracing::warn!(%err, "RouterInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn store_panel_message_id(&self, key: &str, message_id: u64) {
-        if let Err(err) =
-            kv::set(&self.pool, ROUTER_PANEL_KV_NS, key, &message_id.to_string()).await
-        {
-            tracing::warn!(%err, key, "RouterInterface: Message-ID konnte nicht gespeichert werden");
-        }
+    async fn delete_panel_message_id(&self) -> Result<(), String> {
+        kv::delete(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("Router-Panel: stale Message-ID nicht geloescht: {err}"))
     }
 
-    async fn legacy_panel_message_ids(&self) -> Vec<(&'static str, u64)> {
+    async fn legacy_panel_message_ids(
+        &self,
+        warnings: &mut Vec<String>,
+    ) -> Vec<(&'static str, u64)> {
         let mut ids = Vec::new();
         for key in ROUTER_LEGACY_MESSAGE_KEYS {
-            if let Some(message_id) = self.panel_message_id(key).await {
-                ids.push((key, message_id));
+            match self.panel_message_id(key).await {
+                Ok(Some(message_id)) => ids.push((key, message_id)),
+                Ok(None) => {}
+                Err(err) => warnings.push(err),
             }
         }
         ids
@@ -930,7 +962,7 @@ impl RouterInterface {
         current_message_id: Option<u64>,
         output: &mut RouterApplyOutput,
     ) {
-        for (key, message_id) in self.legacy_panel_message_ids().await {
+        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
             if Some(message_id) == current_message_id {
                 output.warnings.push(format!(
                     "Router-Panel: Legacy-KV-Key {key} zeigt auf aktuelles Panel {message_id}; Dry-Run würde nur den Key entfernen."
@@ -944,7 +976,7 @@ impl RouterInterface {
     }
 
     async fn cleanup_legacy_panels(&self, current_message_id: u64, output: &mut RouterApplyOutput) {
-        for (key, message_id) in self.legacy_panel_message_ids().await {
+        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
             if message_id != current_message_id {
                 if let Err(err) = self
                     .port
@@ -1087,9 +1119,12 @@ impl LaneRouter {
         Ok(())
     }
 
-    pub async fn user_pref(&self, user_id: u64) -> Option<(String, bool)> {
-        let user_id = u64_to_i64("router_user_prefs.user_id", user_id).ok()?;
-        sqlx::query!(
+    pub async fn user_pref(
+        &self,
+        user_id: u64,
+    ) -> crate::db::VoiceDbResult<Option<(String, bool)>> {
+        let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT mode, auto_join
               FROM voice.router_user_prefs
@@ -1098,18 +1133,19 @@ impl LaneRouter {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| (row.mode, row.auto_join))
+        .await?;
+        Ok(row.map(|row| (row.mode, row.auto_join)))
     }
 
-    pub async fn set_user_pref(&self, user_id: u64, mode: &str, auto_join: bool) {
-        let mode = mode.to_string();
-        let result = async {
-            let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
-            sqlx::query!(
-                r#"
+    pub async fn set_user_pref(
+        &self,
+        user_id: u64,
+        mode: &str,
+        auto_join: bool,
+    ) -> crate::db::VoiceDbResult<()> {
+        let user_id = u64_to_i64("router_user_prefs.user_id", user_id)?;
+        sqlx::query!(
+            r#"
                 INSERT INTO voice.router_user_prefs (user_id, mode, auto_join, updated_at)
                 VALUES ($1, $2, $3, NOW())
                 ON CONFLICT (user_id) DO UPDATE SET
@@ -1117,18 +1153,13 @@ impl LaneRouter {
                     auto_join = EXCLUDED.auto_join,
                     updated_at = NOW()
                 "#,
-                user_id,
-                mode,
-                auto_join,
-            )
-            .execute(&self.pool)
-            .await?;
-            Ok::<(), crate::db::VoiceDbError>(())
-        }
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, user_id, "Router: User-Pref konnte nicht gespeichert werden");
-        }
+            user_id,
+            mode,
+            auto_join,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn handle_event(self: &Arc<Self>, event: VoiceEvent) {
@@ -1186,7 +1217,11 @@ impl LaneRouter {
         user_id: u64,
         origin_channel_id: Option<u64>,
     ) {
-        let default = self.default_preset(user_id).await;
+        let default = self
+            .engine
+            .bounded_default_preset(user_id)
+            .await
+            .unwrap_or_else(|| Some(default_preset_for_mode(user_id, ROUTER_FALLBACK_MODE)));
         let target_mode = default
             .as_ref()
             .map(|preset| preset.mode.as_str())
@@ -1734,8 +1769,10 @@ impl LaneRouter {
                 .active_lane(user_id, Instant::now())
                 .is_some();
         let target_mode = self
-            .default_preset(user_id)
+            .engine
+            .bounded_default_preset(user_id)
             .await
+            .flatten()
             .map(|preset| preset.mode)
             .unwrap_or_else(|| ROUTER_FALLBACK_MODE.to_string());
 
@@ -2102,13 +2139,17 @@ impl LaneRouter {
         else {
             return RouterSpawnOutcome::NotInVoice;
         };
-        if self
+        match self
             .user_owns_tempvoice_lane(guild_id, current_channel_id, user_id)
             .await
         {
-            return RouterSpawnOutcome::AlreadyOwnLane {
-                lane_id: current_channel_id,
-            };
+            Some(true) => {
+                return RouterSpawnOutcome::AlreadyOwnLane {
+                    lane_id: current_channel_id,
+                }
+            }
+            Some(false) => {}
+            None => return RouterSpawnOutcome::NotCreated,
         }
         let _ = interaction_role_ids;
         match self
@@ -2152,18 +2193,21 @@ impl LaneRouter {
         entries.push(now);
     }
 
-    pub async fn default_preset(&self, user_id: u64) -> Option<DefaultPresetRecord> {
-        self.engine
-            .store
-            .get_default_preset(user_id)
-            .await
-            .ok()
-            .flatten()
+    pub async fn default_preset(
+        &self,
+        user_id: u64,
+    ) -> crate::db::VoiceDbResult<Option<DefaultPresetRecord>> {
+        self.engine.store.get_default_preset(user_id).await
     }
 
     pub async fn ensure_default_mode_if_missing(&self, user_id: u64, mode: &str) -> bool {
-        if self.default_preset(user_id).await.is_some() {
-            return false;
+        match self.default_preset(user_id).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return false,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Router: Voreinstellung nicht lesbar, nichts gespeichert");
+                return false;
+            }
         }
         let Some(mode) = router_mode(mode) else {
             return false;
@@ -2181,32 +2225,40 @@ impl LaneRouter {
     async fn current_foreign_lane(&self, guild_id: u64, user_id: u64) -> Option<u64> {
         let lane_id = self.port.member_voice_channel(guild_id, user_id).await?;
         (self.engine.is_managed_lane(guild_id, lane_id).await
-            && !self
+            && self
                 .user_owns_tempvoice_lane(guild_id, lane_id, user_id)
-                .await)
-            .then_some(lane_id)
+                .await
+                == Some(false))
+        .then_some(lane_id)
     }
 
-    async fn user_owns_tempvoice_lane(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
+    async fn user_owns_tempvoice_lane(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> Option<bool> {
         if let Some(owner_id) = self.engine.lane_owner(channel_id).await {
-            return owner_id == user_id;
+            return Some(owner_id == user_id);
         }
         match self.engine.store.all_lanes().await {
-            Ok(lanes) => lanes.iter().any(|lane| {
+            Ok(lanes) => Some(lanes.iter().any(|lane| {
                 lane.guild_id == guild_id
                     && lane.channel_id == channel_id
                     && lane.owner_id == user_id
-            }),
+            })),
             Err(err) => {
                 tracing::warn!(%err, channel_id, user_id, "Router: TempVoice-Lane konnte nicht geprüft werden");
-                false
+                let lane = channel_id != ROUTER_VC_ID
+                    && self.engine.is_managed_lane(guild_id, channel_id).await;
+                (!lane).then_some(false)
             }
         }
     }
 
     /// Wie `_smart_route`: Ranked-Gate → Co-Spieler-Lane → erste passende
     /// → neue Lane über die TempVoice-Engine.
-    pub async fn smart_route(self: &Arc<Self>, guild_id: u64, user_id: u64, mode: &str) {
+    pub async fn smart_route(self: &Arc<Self>, guild_id: u64, user_id: u64, mode: &str) -> bool {
         if self.auto_move.lobby_fill_enabled {
             let category_id = mode_to_category(mode);
             let co_player_ids: std::collections::HashSet<u64> = match &self.analyzer {
@@ -2222,14 +2274,29 @@ impl LaneRouter {
             if let Some(lane_id) = pick_lane(&lanes, &co_player_ids) {
                 if let Err(err) = self.port.move_member(guild_id, user_id, lane_id).await {
                     tracing::warn!(%err, user_id, lane_id, "Router: Move fehlgeschlagen");
+                    return false;
                 }
-                return;
+                return true;
             }
         }
-        self.engine
-            .create_router_lane(guild_id, user_id, mode, ROUTER_VC_ID)
-            .await;
+        match self
+            .engine
+            .try_create_router_lane(guild_id, user_id, mode, ROUTER_VC_ID)
+            .await
+        {
+            Ok(lane) => lane.is_some(),
+            Err(err) => {
+                tracing::warn!(%err, user_id, mode, "Router: Lane nicht erstellt");
+                false
+            }
+        }
     }
+}
+
+fn router_mode_saved_for_next_visit(mode: &str) -> BridgeReply {
+    BridgeReply::ephemeral_text(format!(
+        "Modus **{mode}** gespeichert — gilt beim nächsten Router-Besuch."
+    ))
 }
 
 fn router_reply_with_default_hint(base: String, default_saved: bool) -> String {
@@ -2359,6 +2426,11 @@ fn router_dm_reply(text: impl Into<String>) -> BridgeReply {
     }
 }
 
+fn pref_not_saved(err: crate::db::VoiceDbError, user_id: u64) -> BridgeReply {
+    tracing::warn!(%err, user_id, "Router: User-Pref konnte nicht gespeichert werden");
+    BridgeReply::ephemeral_text(crate::tempvoice::interface::TV_SAVE_FAILED)
+}
+
 /// Hinweis als NEUE DM-Nachricht, ohne das Panel zu ersetzen — die Buttons
 /// (inkl. Fertig) bleiben stehen, damit der User es gleich nochmal versuchen kann.
 fn router_dm_hint(text: impl Into<String>) -> BridgeReply {
@@ -2439,8 +2511,15 @@ impl InteractionHandler for RouterPanelHandler {
             } else {
                 interaction.guild_id
             };
-            let Some(default) = self.router.default_preset(interaction.user_id).await else {
-                return router_dm_hint("Wähl oben zuerst einen Modus, dann klappt Fertig.");
+            let default = match self.router.default_preset(interaction.user_id).await {
+                Ok(Some(default)) => default,
+                Ok(None) => {
+                    return router_dm_hint("Wähl oben zuerst einen Modus, dann klappt Fertig.")
+                }
+                Err(err) => {
+                    tracing::warn!(%err, user_id = interaction.user_id, "Router: Voreinstellung nicht lesbar");
+                    return router_dm_hint(crate::tempvoice::interface::TV_PRESET_UNREADABLE);
+                }
             };
             if let Some(lane_id) = self
                 .router
@@ -2462,25 +2541,20 @@ impl InteractionHandler for RouterPanelHandler {
             // Fertig baut dann keine zweite, sondern stellt diese auf den
             // gewählten Modus um.
             if let RouterSpawnOutcome::AlreadyOwnLane { lane_id } = outcome {
-                let switch_error = self
+                let switched = self
                     .router
                     .engine
                     .switch_lane_mode(guild_id, lane_id, interaction.user_id, &default.mode)
                     .await;
-                if switch_error.is_none() {
-                    let label = router_mode(&default.mode)
-                        .map(|mode| mode.label)
-                        .unwrap_or(ROUTER_BUTTON_CASUAL);
-                    return router_dm_reply(format!(
-                        "Passt: <#{lane_id}> läuft jetzt als **{label}**, und das bleibt dein Standard. Viel Spaß."
-                    ));
+                if let Some(failure) = switched.error_text() {
+                    return router_dm_hint(format!("Dein Standard ist gespeichert. {failure}"));
                 }
-                tracing::warn!(
-                    user_id = interaction.user_id,
-                    lane_id,
-                    mode = %default.mode,
-                    "Router: Modus-Umstellung der Fallback-Lane fehlgeschlagen"
-                );
+                let label = router_mode(&default.mode)
+                    .map(|mode| mode.label)
+                    .unwrap_or(ROUTER_BUTTON_CASUAL);
+                return router_dm_reply(format!(
+                    "Passt: <#{lane_id}> läuft jetzt als **{label}**, und das bleibt dein Standard. Viel Spaß."
+                ));
             }
             return router_dm_done_reply(&outcome, self.router.auto_move.lobby_fill_enabled);
         }
@@ -2529,13 +2603,24 @@ impl InteractionHandler for RouterPanelHandler {
             };
         }
         if interaction.custom_id == "router_autojoin_toggle" {
-            let Some((mode, auto_join)) = self.router.user_pref(interaction.user_id).await else {
-                return BridgeReply::ephemeral_text(ROUTER_SELECT_MODE_BEFORE_AUTOJOIN);
+            let (mode, auto_join) = match self.router.user_pref(interaction.user_id).await {
+                Ok(Some(pref)) => pref,
+                Ok(None) => return BridgeReply::ephemeral_text(ROUTER_SELECT_MODE_BEFORE_AUTOJOIN),
+                Err(err) => {
+                    tracing::warn!(%err, user_id = interaction.user_id, "Router: User-Pref nicht lesbar");
+                    return BridgeReply::ephemeral_text(
+                        crate::tempvoice::interface::TV_PRESET_UNREADABLE,
+                    );
+                }
             };
             let new_auto = !auto_join;
-            self.router
+            if let Err(err) = self
+                .router
                 .set_user_pref(interaction.user_id, &mode, new_auto)
-                .await;
+                .await
+            {
+                return pref_not_saved(err, interaction.user_id);
+            }
             return BridgeReply::ephemeral_text(if new_auto {
                 "Auto-Join **an** — du wirst beim Betreten des Routers automatisch einsortiert."
             } else {
@@ -2549,15 +2634,22 @@ impl InteractionHandler for RouterPanelHandler {
             Some(mode) => mode.id.to_string(),
             None => return BridgeReply::ephemeral_text("Unbekannter Modus."),
         };
-        let auto_join = self
+        let auto_join = match self.router.user_pref(interaction.user_id).await {
+            Ok(pref) => pref.is_some_and(|(_, auto)| auto),
+            Err(err) => {
+                tracing::warn!(%err, user_id = interaction.user_id, "Router: User-Pref nicht lesbar");
+                return BridgeReply::ephemeral_text(
+                    crate::tempvoice::interface::TV_PRESET_UNREADABLE,
+                );
+            }
+        };
+        if let Err(err) = self
             .router
-            .user_pref(interaction.user_id)
-            .await
-            .map(|(_, auto)| auto)
-            .unwrap_or(false);
-        self.router
             .set_user_pref(interaction.user_id, &mode, auto_join)
-            .await;
+            .await
+        {
+            return pref_not_saved(err, interaction.user_id);
+        }
         // Steht der User gerade im Router-VC → sofort routen
         if self
             .router
@@ -2566,9 +2658,24 @@ impl InteractionHandler for RouterPanelHandler {
             .await
             == Some(ROUTER_VC_ID)
         {
-            self.router
+            if !self
+                .router
                 .smart_route(interaction.guild_id, interaction.user_id, &mode)
-                .await;
+                .await
+            {
+                if self
+                    .router
+                    .port
+                    .member_voice_channel(interaction.guild_id, interaction.user_id)
+                    .await
+                    != Some(ROUTER_VC_ID)
+                {
+                    return router_mode_saved_for_next_visit(&mode);
+                }
+                return BridgeReply::ephemeral_text(format!(
+                    "Modus **{mode}** gespeichert, ich konnte dich aber gerade nicht in eine Lane bringen. Wähl den Modus bitte gleich nochmal."
+                ));
+            }
             if self.router.auto_move.lobby_fill_enabled {
                 return BridgeReply::ephemeral_text(format!(
                     "Modus **{mode}** gespeichert, ich sortiere dich ein."
@@ -2578,9 +2685,7 @@ impl InteractionHandler for RouterPanelHandler {
                 "Modus **{mode}** gespeichert, ich erstelle deine Lane."
             ));
         }
-        BridgeReply::ephemeral_text(format!(
-            "Modus **{mode}** gespeichert — gilt beim nächsten Router-Besuch."
-        ))
+        router_mode_saved_for_next_visit(&mode)
     }
 }
 
@@ -2966,7 +3071,7 @@ mod tests {
             )>,
         >,
         deletes: StdMutex<Vec<(u64, u64, String)>>,
-        fail_edits: StdMutex<bool>,
+        edit_error: StdMutex<Option<&'static str>>,
         fail_recent: StdMutex<bool>,
         recent: StdMutex<Vec<RouterPanelMessage>>,
     }
@@ -2993,8 +3098,8 @@ mod tests {
             body: Map<String, serde_json::Value>,
             attachments: &[RouterPanelAttachment],
         ) -> Result<(), String> {
-            if *self.fail_edits.lock().expect("fail") {
-                return Err("missing".to_string());
+            if let Some(err) = *self.edit_error.lock().expect("edit error") {
+                return Err(err.to_string());
             }
             self.edits.lock().expect("edits").push((
                 channel_id,
@@ -3490,9 +3595,61 @@ mod tests {
             assert_eq!(edits[0].3, router_panel_attachments());
         }
 
-        *port.fail_edits.lock().expect("fail") = true;
-        interface.ensure_panel().await;
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 500: kaputt");
+        assert!(interface.apply_panel(true).await.is_err());
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 404: Unknown Message");
+        let output = interface.apply_panel(true).await.expect("apply");
+        assert_eq!(output.action, "posted");
+        assert_eq!(output.message_id, Some(9002));
         assert_eq!(port.posts.lock().expect("posts").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn router_interface_postet_nichts_wenn_die_panel_id_nicht_lesbar_ist() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(pool.clone(), port.clone());
+
+        pool.close().await;
+
+        let err = interface.apply_panel(true).await.expect_err("unreadable");
+        assert!(err.contains("nicht lesbar"));
+        assert_eq!(port.posts.lock().expect("posts").len(), 0);
+        assert_eq!(port.edits.lock().expect("edits").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn router_interface_meldet_eine_nicht_gespeicherte_panel_id_als_fehler() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "CREATE FUNCTION bot.refuse_kv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        )
+        .execute(&pool)
+        .await
+        .expect("function");
+        sqlx::query(
+            "CREATE TRIGGER refuse_kv BEFORE INSERT ON bot.kv_store FOR EACH ROW EXECUTE FUNCTION bot.refuse_kv()",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(pool.clone(), port.clone());
+
+        let err = interface.apply_panel(true).await.expect_err("unsaved");
+
+        assert!(err.contains("gepostet, aber"));
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
     }
 
     #[tokio::test]
@@ -3753,15 +3910,21 @@ mod tests {
             None,
         );
 
-        assert_eq!(router.user_pref(42).await, None);
-        router.set_user_pref(42, "ranked", true).await;
+        assert_eq!(router.user_pref(42).await.expect("pref"), None);
+        router
+            .set_user_pref(42, "ranked", true)
+            .await
+            .expect("pref");
         assert_eq!(
-            router.user_pref(42).await,
+            router.user_pref(42).await.expect("pref"),
             Some(("ranked".to_string(), true))
         );
-        router.set_user_pref(42, "casual", false).await;
+        router
+            .set_user_pref(42, "casual", false)
+            .await
+            .expect("pref");
         assert_eq!(
-            router.user_pref(42).await,
+            router.user_pref(42).await.expect("pref"),
             Some(("casual".to_string(), false))
         );
     }
@@ -3854,6 +4017,7 @@ mod tests {
                 .router
                 .default_preset(42)
                 .await
+                .expect("preset")
                 .expect("default")
                 .mode,
             "casual"
@@ -3960,7 +4124,74 @@ mod tests {
         assert_eq!(port.dm_components.lock().expect("dm").len(), 1);
         assert!(engine.store.router_intro_dm_sent(42).await.expect("marker"));
         // Der Standard bleibt leer, den setzt der User selbst in der DM.
-        assert!(router.default_preset(42).await.is_none());
+        assert!(router.default_preset(42).await.expect("preset").is_none());
+    }
+
+    #[tokio::test]
+    async fn router_join_mit_unlesbarer_voreinstellung_baut_trotzdem_eine_lane() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        let port = Arc::new(StaticRouterPort::default());
+        let router = LaneRouter::new(pool.clone(), port.clone(), engine.clone(), None);
+        sqlx::query("ALTER TABLE voice.tempvoice_presets RENAME TO tempvoice_presets_unreadable")
+            .execute(&pool)
+            .await
+            .expect("rename");
+
+        router
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: ROUTER_VC_ID,
+            })
+            .await;
+
+        let lanes = engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].category_id, mode_to_category(ROUTER_FALLBACK_MODE));
+        assert!(port.dm_components.lock().expect("dm").is_empty());
+    }
+
+    #[tokio::test]
+    async fn router_join_wiederholt_eine_einmal_gescheiterte_voreinstellung() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let engine = test_engine(pool.clone());
+        let port = Arc::new(StaticRouterPort::default());
+        let router = LaneRouter::new(pool.clone(), port.clone(), engine.clone(), None);
+        engine
+            .store
+            .save_default_preset(default_preset_for_mode(42, "street_brawl"))
+            .await
+            .expect("preset");
+        for statement in [
+            "CREATE SEQUENCE voice.preset_read_once_seq",
+            "CREATE FUNCTION voice.preset_read_once() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ BEGIN IF nextval('voice.preset_read_once_seq') = 1 THEN RAISE EXCEPTION 'once'; END IF; RETURN true; END $$",
+            "ALTER TABLE voice.tempvoice_presets RENAME TO tempvoice_presets_stored",
+            "CREATE VIEW voice.tempvoice_presets AS SELECT * FROM voice.tempvoice_presets_stored WHERE voice.preset_read_once()",
+        ] {
+            sqlx::query(statement).execute(&pool).await.expect("setup");
+        }
+
+        router
+            .handle_event(VoiceEvent::Join {
+                guild_id: 1,
+                user_id: 42,
+                channel_id: ROUTER_VC_ID,
+            })
+            .await;
+
+        let lanes = engine.store.all_lanes().await.expect("lanes");
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(
+            lanes[0].source_staging_id,
+            Some(mode_to_staging("street_brawl"))
+        );
     }
 
     #[tokio::test]
@@ -4992,7 +5223,7 @@ mod tests {
             .lock()
             .expect("vc")
             .insert(43, ROUTER_VC_ID);
-        router.smart_route(1, 43, "casual").await;
+        assert!(router.smart_route(1, 43, "casual").await);
 
         assert_eq!(
             *port.moves.lock().expect("moves"),
