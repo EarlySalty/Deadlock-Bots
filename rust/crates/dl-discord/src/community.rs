@@ -68,25 +68,10 @@ fn role_rank(name: &str) -> Option<f64> {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
-    const RANKS: [&str; 11] = [
-        "initiate",
-        "seeker",
-        "alchemist",
-        "arcanist",
-        "ritualist",
-        "emissary",
-        "archon",
-        "oracle",
-        "phantom",
-        "ascendant",
-        "eternus",
-    ];
-    let (index, tier) = tokens.iter().enumerate().find_map(|(i, token)| {
-        RANKS
-            .iter()
-            .position(|r| r == token)
-            .map(|tier| (i, tier + 1))
-    })?;
+    let (index, tier) = tokens
+        .iter()
+        .enumerate()
+        .find_map(|(i, token)| dl_core::ranks::by_key(token).map(|rank| (i, rank.tier)))?;
     let sub = tokens.get(index + 1).and_then(|s| match *s {
         "i" => Some(1),
         "ii" => Some(2),
@@ -96,7 +81,7 @@ fn role_rank(name: &str) -> Option<f64> {
         "vi" => Some(6),
         _ => s.parse::<u8>().ok().filter(|v| (1..=6).contains(v)),
     });
-    Some(tier as f64 + sub.unwrap_or(3) as f64 / 10.0)
+    Some(tier as f64 + f64::from(sub.unwrap_or(3)) / 10.0)
 }
 
 pub(crate) fn directory(
@@ -227,7 +212,7 @@ mod tests {
     #[test]
     fn rank_roles_are_optional_and_never_substring_matched() {
         assert_eq!(role_rank("Oracle III"), Some(8.3));
-        assert_eq!(role_rank("Emissary 6"), Some(6.6));
+        assert_eq!(role_rank("Emissary 6"), Some(7.6));
         assert_eq!(role_rank("Unranked"), None);
         assert_eq!(role_rank("PhantomFan"), None);
     }
