@@ -10,6 +10,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::{DateTime, Duration, Utc};
+use dl_central_db::PRIVACY_HIDDEN_PREDICATE;
 use dl_core::pyfloat::py_round;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -44,7 +45,7 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
     }
 }
 
-const OVERVIEW_VOICE_DAYS: i64 = 14;
+const DEFAULT_VOICE_RANGE_DAYS: i64 = 14;
 
 // ── /api/member-events ──────────────────────────────────────────────────────
 
@@ -215,8 +216,22 @@ pub async fn message_activity(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let days = match parse_capped(
+        &params,
+        "days",
+        0,
+        CHAT_WINDOW_MAX_DAYS,
+        "Der Zeitraum muss eine Zahl ab 1 sein.",
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     let read: DashboardDbResult<(Vec<MaRow>, MaSummary)> = async {
+        if days > 0 {
+            let cutoff = Utc::now() - Duration::days(days);
+            return Ok(load_windowed_chat(app.pool(), guild, cutoff, limit).await?);
+        }
         let rows = sqlx::query!(
             r#"
             SELECT user_id, guild_id, channel_id, COALESCE(message_count, 0)::BIGINT AS "message_count!",
@@ -315,6 +330,98 @@ pub async fn message_activity(
     }))
 }
 
+const CHAT_WINDOW_MAX_DAYS: i64 = 90;
+
+async fn load_windowed_chat(
+    pool: &PgPool,
+    guild: Option<i64>,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> sqlx::Result<(Vec<MaRow>, MaSummary)> {
+    let sql = format!(
+        "WITH per_user AS ( \
+             SELECT m.user_id, m.guild_id, COUNT(*) AS message_count, \
+                    MIN(m.occurred_at) AS first_at, MAX(m.occurred_at) AS last_at \
+               FROM activity.message_metadata_events m \
+              WHERE m.occurred_at >= $1 AND ($2::BIGINT IS NULL OR m.guild_id = $2) \
+                AND NOT EXISTS (SELECT 1 FROM core.user_privacy \
+                                 WHERE user_id = m.user_id AND {PRIVACY_HIDDEN_PREDICATE}) \
+                AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory d \
+                                 WHERE d.guild_id = m.guild_id AND d.user_id = m.user_id AND d.is_bot) \
+              GROUP BY m.user_id, m.guild_id \
+         ) \
+         SELECT user_id, guild_id, message_count, \
+                to_char(last_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), \
+                to_char(first_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), \
+                COUNT(*) OVER (), (SUM(message_count) OVER ())::BIGINT \
+           FROM per_user \
+          ORDER BY message_count DESC, user_id \
+          LIMIT $3"
+    );
+    let found =
+        sqlx::query_as::<_, (i64, i64, i64, Option<String>, Option<String>, i64, i64)>(&sql)
+            .bind(cutoff)
+            .bind(guild)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?;
+    let total_users = found.first().map_or(0, |row| row.5);
+    let total_messages = found.first().map(|row| row.6);
+    let summary = MaSummary {
+        total_users,
+        total_messages,
+        avg: total_messages
+            .filter(|_| total_users > 0)
+            .map(|total| total as f64 / total_users as f64),
+    };
+    let rows = found
+        .into_iter()
+        .map(|row| MaRow {
+            user_id: row.0,
+            guild_id: Some(row.1),
+            channel_id: None,
+            message_count: row.2,
+            last_message_at: row.3,
+            first_message_at: row.4,
+        })
+        .collect();
+    Ok((rows, summary))
+}
+
+async fn load_leave_reasons(pool: &PgPool) -> sqlx::Result<Vec<Value>> {
+    let rows = sqlx::query!(
+        r#"
+            SELECT COALESCE(NULLIF(reason_code, ''), 'unknown') AS "reason_code!",
+                   COUNT(*) AS "count!"
+              FROM activity.member_leave_surveys
+             GROUP BY COALESCE(NULLIF(reason_code, ''), 'unknown')
+             ORDER BY COUNT(*) DESC, 1 ASC
+            "#
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
+        .collect())
+}
+
+pub async fn leave_reasons(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+    if let Err(resp) = app.guard_read(&headers).await {
+        return resp;
+    }
+    match load_leave_reasons(app.pool()).await {
+        Ok(by_reason) => ok_json(json!({ "by_reason": by_reason })),
+        Err(err) => {
+            tracing::error!(%err, "leave_reasons fehlgeschlagen");
+            err_text(
+                500,
+                "Die Daten konnten nicht geladen werden. Bitte versuche es später erneut.",
+            )
+        }
+    }
+}
+
 // ── /api/leave-surveys (Admin-Übersicht) ────────────────────────────────────
 
 /// Parst `web_payload` wie `_parse_leave_survey_json`: JSON → Wert, sonst Null.
@@ -373,16 +480,7 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
             by_dm_status.insert(row.status, json!(row.count));
         }
 
-        let by_reason = sqlx::query!(
-            r#"
-            SELECT COALESCE(NULLIF(reason_code, ''), 'unknown') AS "reason_code!",
-                   COUNT(*) AS "count!"
-              FROM activity.member_leave_surveys
-             GROUP BY COALESCE(NULLIF(reason_code, ''), 'unknown')
-             ORDER BY COUNT(*) DESC, 1 ASC
-            "#
-        )
-        .fetch_all(app.pool());
+        let by_reason = load_leave_reasons(app.pool());
 
         let recent = sqlx::query!(
             r#"
@@ -400,10 +498,6 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
         )
         .fetch_all(app.pool());
         let (by_reason, recent) = tokio::try_join!(by_reason, recent)?;
-        let by_reason = by_reason
-            .into_iter()
-            .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
-            .collect::<Vec<_>>();
         let recent = recent
             .into_iter()
             .map(|row| {
@@ -684,7 +778,9 @@ struct VhData {
     user: Option<VhUserData>,
 }
 
-const RETENTION_CANDIDATES_SQL: &str = r#"
+macro_rules! retention_candidates_cte {
+    () => {
+        r#"
 WITH candidates AS (
     SELECT urt.user_id, urt.guild_id,
            EXTRACT(EPOCH FROM urt.last_active_at)::BIGINT AS last_active_at,
@@ -718,7 +814,13 @@ WITH candidates AS (
       ) latest ON TRUE
      WHERE urt.avg_weekly_sessions >= $1 AND urt.total_active_days >= $2
        AND urt.last_active_at <= $3 AND urt.opted_out = FALSE
-)
+)"#
+    };
+}
+
+const RETENTION_CANDIDATES_SQL: &str = concat!(
+    retention_candidates_cte!(),
+    r#"
 SELECT to_jsonb(candidates) || jsonb_build_object(
            'user_id', user_id::text, 'guild_id', guild_id::text,
            'present_candidates', COUNT(*) FILTER (WHERE membership_status = 'present') OVER ()
@@ -727,7 +829,22 @@ SELECT to_jsonb(candidates) || jsonb_build_object(
  ORDER BY CASE membership_status WHEN 'present' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END,
           days_inactive DESC, user_id
  LIMIT 50
-"#;
+"#
+);
+
+const RETENTION_RECENTLY_AWAY_SQL: &str = concat!(
+    retention_candidates_cte!(),
+    r#"
+SELECT jsonb_build_object(
+           'user_id', user_id::text, 'days_inactive', days_inactive,
+           'last_active_at', last_active_at
+       )
+  FROM candidates
+ WHERE membership_status = 'present'
+ ORDER BY days_inactive, last_active_at DESC, user_id
+ LIMIT 5
+"#
+);
 
 struct RetentionData {
     total_tracked: i64,
@@ -737,6 +854,7 @@ struct RetentionData {
     miss_you_sent: i64,
     feedback_received: i64,
     candidates: Vec<Value>,
+    recently_away: Vec<Value>,
 }
 
 struct VoiceStatsData {
@@ -789,11 +907,6 @@ fn daily_voice_json(daily: &[VhDaily]) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) async fn load_overview_voice(pool: &PgPool) -> DashboardDbResult<Value> {
-    let daily = load_daily_voice(pool, Utc::now() - Duration::days(OVERVIEW_VOICE_DAYS)).await?;
-    Ok(json!({ "daily": daily_voice_json(&daily) }))
-}
-
 pub async fn voice_history(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
@@ -817,7 +930,7 @@ pub async fn voice_history(
     let days = match parse_capped(
         &params,
         "range",
-        OVERVIEW_VOICE_DAYS,
+        DEFAULT_VOICE_RANGE_DAYS,
         90,
         "Zeitraum: 1 bis 90 Tage.",
     ) {
@@ -1322,8 +1435,14 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             .bind(inactive_cutoff)
             .bind(now)
             .fetch_all(app.pool());
-        let (miss_you_sent, feedback_received, mut cands) =
-            tokio::try_join!(miss_you_sent, feedback_received, cands)?;
+        let recently_away = sqlx::query_scalar::<_, Value>(RETENTION_RECENTLY_AWAY_SQL)
+            .bind(MIN_WEEKLY)
+            .bind(min_days)
+            .bind(inactive_cutoff)
+            .bind(now)
+            .fetch_all(app.pool());
+        let (miss_you_sent, feedback_received, mut cands, recently_away) =
+            tokio::try_join!(miss_you_sent, feedback_received, cands, recently_away)?;
         let inactive_candidates = cands
             .first()
             .and_then(|c| c["present_candidates"].as_i64())
@@ -1342,6 +1461,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             miss_you_sent,
             feedback_received,
             candidates: cands,
+            recently_away,
         })
     }
     .await;
@@ -1360,10 +1480,15 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
     let ids: Vec<u64> = data
         .candidates
         .iter()
+        .chain(data.recently_away.iter())
         .filter_map(|c| c["user_id"].as_str().and_then(|id| id.parse::<u64>().ok()))
         .collect();
     let names = resolve_with_history(app.pool(), app.names().as_ref(), &ids).await;
-    for c in data.candidates.iter_mut() {
+    for c in data
+        .candidates
+        .iter_mut()
+        .chain(data.recently_away.iter_mut())
+    {
         let uid = c["user_id"]
             .as_str()
             .and_then(|id| id.parse::<u64>().ok())
@@ -1383,6 +1508,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
         },
         "candidates": data.candidates,
         "recent": recent,
+        "recently_away": data.recently_away,
     }))
 }
 
@@ -1575,6 +1701,94 @@ mod tests {
         assert!(rows[1..]
             .iter()
             .all(|row| row["membership_status"] == "left"));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn chat_fenster_laesst_alte_verborgene_und_bot_nachrichten_weg() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO activity.message_metadata_events \
+             (user_id,guild_id,channel_id,message_id,occurred_at,message_length,has_attachment,is_reply) \
+             SELECT u, 1, 5, n, CASE WHEN n <= 6 THEN $1 - interval '1 day' ELSE $1 - interval '40 days' END, \
+                    1, false, false \
+               FROM (VALUES (101,1),(101,2),(102,3),(103,4),(104,5),(105,6),(102,7),(102,8)) v(u,n)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Nachrichten");
+        sqlx::query("INSERT INTO core.user_privacy(user_id,opted_out) VALUES (103,true)")
+            .execute(db.pool())
+            .await
+            .expect("Opt-out");
+        sqlx::query("INSERT INTO core.user_privacy(user_id,deleted_at) VALUES (104,now())")
+            .execute(db.pool())
+            .await
+            .expect("Löschung");
+        sqlx::query(
+            "INSERT INTO activity.guild_member_directory(guild_id,user_id,present,is_bot,synced_at) \
+             VALUES (1,105,true,true,now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("Bot");
+
+        let (rows, summary) = load_windowed_chat(db.pool(), Some(1), now - Duration::days(30), 5)
+            .await
+            .expect("Fenster");
+        let ranking: Vec<(i64, i64)> = rows
+            .iter()
+            .map(|row| (row.user_id, row.message_count))
+            .collect();
+        assert_eq!(ranking, vec![(101, 2), (102, 1)]);
+        assert_eq!(summary.total_users, 2);
+        assert_eq!(summary.total_messages, Some(3));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn lange_weg_nimmt_die_kuerzeste_abwesenheit_anwesender_mitglieder() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO activity.user_retention_tracking \
+             (user_id,guild_id,first_seen_at,last_active_at,total_active_days,avg_weekly_sessions,updated_at) \
+             SELECT id, 1, $1 - interval '400 days', $1 - make_interval(days => 10 + id::int), 10, 2, $1 \
+               FROM generate_series(1,70) id",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Verlauf");
+        sqlx::query(
+            "INSERT INTO activity.guild_member_directory(guild_id,user_id,present,synced_at) \
+             SELECT 1, id, id <> 5, $1 FROM generate_series(1,70) id",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Mitglieder");
+
+        let rows = sqlx::query_scalar::<_, Value>(RETENTION_RECENTLY_AWAY_SQL)
+            .bind(0.5_f64)
+            .bind(3_i32)
+            .bind(now - Duration::days(14))
+            .bind(now)
+            .fetch_all(db.pool())
+            .await
+            .expect("lange weg");
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["user_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["4", "6", "7", "8", "9"]);
+        assert_eq!(rows[0]["days_inactive"], 14);
     }
 
     #[cfg(feature = "testing")]

@@ -491,6 +491,7 @@ pub fn router(app: DashboardApp) -> Router {
             post(crate::repo_activity::repo_activity_refresh),
         )
         .route("/api/leave-surveys", get(crate::analytics::leave_surveys))
+        .route("/api/leave-reasons", get(crate::analytics::leave_reasons))
         .route("/api/user-retention", get(crate::analytics::user_retention))
         .route("/api/voice-stats", get(crate::analytics::voice_stats))
         .route("/api/audit-log", get(crate::audit::audit_log))
@@ -2800,7 +2801,6 @@ mod tests {
         for path in [
             "/api/server-stats",
             "/api/member-events",
-            "/api/voice-history",
             "/api/clips/overview",
             "/api/scrims",
             "/api/scrims/match-requests/defaults",
@@ -2820,6 +2820,7 @@ mod tests {
             "/api/voice-history",
             "/api/voice-stats",
             "/api/user-retention",
+            "/api/leave-reasons",
             "/api/audit-log",
             "/api/co-player-network",
             "/api/insights/overview",
@@ -3956,7 +3957,7 @@ mod tests {
         names
     }
 
-    const ALL_PARTS: [&str; 8] = [
+    const ALL_PARTS: [&str; 7] = [
         "brain",
         "clips",
         "member_events",
@@ -3964,7 +3965,6 @@ mod tests {
         "scrim_runtime",
         "scrims",
         "server_stats",
-        "voice_history",
     ];
 
     async fn dashboard_session(app: &DashboardApp, name: &str, level: AccessLevel) -> String {
@@ -4088,7 +4088,10 @@ mod tests {
         }
 
         let (_, html) = dashboard_page(&router, &limited).await;
-        assert_eq!(part_names(&page_data_of(&html)), ["server_stats"]);
+        assert_eq!(
+            part_names(&page_data_of(&html)),
+            ["member_events", "server_stats"]
+        );
     }
 
     async fn server_stats_body(router: &Router, session_id: &str) -> Value {
@@ -4231,11 +4234,7 @@ mod tests {
                 "activity",
                 "member_events",
             ),
-            (
-                &["server_stats", "voice_history"][..],
-                "activity",
-                "voice_session_log",
-            ),
+            (&["server_stats"][..], "activity", "voice_session_log"),
             (&["clips"][..], "clip_studio", "outbox"),
             (&["scrims"][..], "scrim", "participants"),
             (&["scrim_defaults"][..], "scrim", "slot_presets"),
@@ -4270,6 +4269,7 @@ mod tests {
             part_names(&page_data_of(&html)),
             [
                 "brain",
+                "member_events",
                 "scrim_defaults",
                 "scrim_runtime",
                 "scrims",

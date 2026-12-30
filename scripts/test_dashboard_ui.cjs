@@ -48,27 +48,27 @@ function assertReadableChart({id,config},checkGeneratedLabels=true) {
     const options=config.options || {};
     const plugins=options.plugins || {};
     assert.equal(options.locale,'de-DE',id+': numbers use German formatting without relying on global defaults');
-    assert.equal(plugins.legend?.labels?.color,'#e8e5dd',id+': legend text has an explicit light color');
+    assert.equal(plugins.legend?.labels?.color,'#f7e9d5',id+': legend text has an explicit light color');
     assert.ok(plugins.legend.labels.font?.size>=13,id+': legend font is at least 13px');
     for(const [axis,scale] of Object.entries(options.scales || {})) {
-        assert.equal(scale.ticks?.color,'#c8c5bd',id+'/'+axis+': axis ticks remain readable');
+        assert.equal(scale.ticks?.color,'#b9ab96',id+'/'+axis+': axis ticks remain readable');
         assert.ok(scale.ticks.font?.size>=13,id+'/'+axis+': ticks are at least 13px');
-        assert.equal(scale.grid?.color,'rgba(255,255,255,0.14)',id+'/'+axis+': grid has visible contrast');
+        assert.equal(scale.grid?.color,'rgba(247,233,213,0.12)',id+'/'+axis+': grid has visible contrast');
         if(scale.title?.display) {
-            assert.equal(scale.title.color,'#e8e5dd',id+'/'+axis+': axis title remains readable');
+            assert.equal(scale.title.color,'#f7e9d5',id+'/'+axis+': axis title remains readable');
             assert.ok(scale.title.font?.size>=14,id+'/'+axis+': axis title is at least 14px');
         }
     }
-    assert.equal(plugins.tooltip?.backgroundColor,'#202126',id+': tooltip has an opaque dark surface');
+    assert.equal(plugins.tooltip?.backgroundColor,'#28231d',id+': tooltip has an opaque dark surface');
     for(const part of ['title','body','footer']) {
-        assert.equal(plugins.tooltip[part+'Color'],'#f5f2eb',id+': '+part+' tooltip text stays light');
+        assert.equal(plugins.tooltip[part+'Color'],'#f7e9d5',id+': '+part+' tooltip text stays light');
         assert.ok(plugins.tooltip[part+'Font']?.size >= (part==='title'?14:13),id+': '+part+' tooltip font stays readable');
     }
     const generateLabels=plugins.legend.labels.generateLabels;
     if(generateLabels && checkGeneratedLabels) {
         const items=generateLabels({data:config.data,options,getDataVisibility:()=>true});
         assert.equal(items.length,config.data.labels.length,id+': custom legend covers every segment');
-        for(const item of items) assert.equal(item.fontColor,'#e8e5dd',id+': generated legend items need their own Canvas fontColor');
+        for(const item of items) assert.equal(item.fontColor,'#f7e9d5',id+': generated legend items need their own Canvas fontColor');
     }
 }
 function copyChartConfig(value) {
@@ -101,13 +101,13 @@ function assertResolvedCharts(capturedCharts,poisonDefaults=false) {
         config.options={...config.options,responsive:false,animation:false,devicePixelRatio:1};
         config.plugins=[...(config.plugins||[]),{id:'testSurface',beforeDraw(chart){
             chart.ctx.save();chart.ctx.globalCompositeOperation='destination-over';
-            chart.ctx.fillStyle='#15161b';chart.ctx.fillRect(0,0,chart.width,chart.height);chart.ctx.restore();
+            chart.ctx.fillStyle='#1b1815';chart.ctx.fillRect(0,0,chart.width,chart.height);chart.ctx.restore();
         }}];
         const canvas=createCanvas(config.type==='doughnut'?440:640,config.type==='doughnut'?285:240);
         const chart=new Chart(canvas,config);
         try {
             for(const item of chart.legend?.legendItems || []) {
-                assert.equal(item.fontColor,'#e8e5dd',id+': actual Chart.js legend uses light Canvas text');
+                assert.equal(item.fontColor,'#f7e9d5',id+': actual Chart.js legend uses light Canvas text');
             }
             assertReadableChart({id,config:chart},false);
             if(config.type==='doughnut') assert.deepEqual(Object.keys(chart.scales),[],id+': applying a theme does not add Cartesian axes to donuts');
@@ -124,6 +124,15 @@ function assertResolvedCharts(capturedCharts,poisonDefaults=false) {
     }
     console.log('PASS: real Chart.js '+Chart.version+' resolves '+latestById.size+' dashboard charts'+(poisonDefaults?' after foreign default mutations':'')+'; PNGs: '+outputDir);
 }
+const dayBefore = count => new Date(Date.now() - count * 86400000).toISOString().slice(0, 10);
+const FACT_WEEK = {period:{start:'2026-12-21',end:'2026-12-28'},cards:[{key:'new_members',value:12,previous:8,change_pct:50},{key:'contributors',value:40,previous:40,change_pct:0},{key:'messages_total',value:900,previous:1000,change_pct:-10}]};
+function factPayload(uri) {
+    const daily = uri.searchParams.get('interval') === 'daily' && uri.searchParams.get('to') === dayBefore(1);
+    if (uri.pathname.endsWith('/growth') && daily) return {live:{periods:[{period_start:dayBefore(2),joins:{website:3,unknown:1},leaves:{lt_1_month:1},member_total:103},{period_start:dayBefore(1),joins:{twitch:1},leaves:{},member_total:104}]}};
+    if (uri.pathname.endsWith('/growth') && uri.searchParams.get('interval') === 'weekly') return {live:{periods:[{period_start:'2026-12-14',joins:{website:2},leaves:{lt_1_month:1,'1_6_months':1},member_total:100},{period_start:'2026-12-21',joins:{website:3},leaves:{lt_1_month:4,'1_year_plus':1},member_total:103}]}};
+    if (uri.pathname.endsWith('/engagement') && daily) return {live:{periods:[{period_start:dayBefore(1),messages_total:13}]}};
+    return null;
+}
 function payload(url) {
     const uri = new URL(url, 'https://admin.example.test');
     const membershipBase = uri.searchParams.get('guild_id') === GUILD_B ? 900 : uri.searchParams.get('from') === '2026-09-01' ? 200 : 100;
@@ -132,11 +141,12 @@ function payload(url) {
     if (uri.pathname === '/api/brain/graph') return GRAPH_FIXTURE;
     if (uri.pathname === '/api/brain/knowledge-status') return STATUS_FIXTURE;
     if (uri.pathname === '/api/auth/me') return {authenticated:true,csrf_token:'fixture-csrf-test-only',user:{display_name:'Testadmin'}};
-    if (uri.pathname === '/api/user-retention') return {summary:{},candidates:[{user_id:ID_A,display_name:'Philipp <img src=x onerror=alert(1)>',days_inactive:14,last_active_at:'2026-09-01T12:00:00Z',membership_status:'left',last_message_status:'failed',last_message_at:'2026-09-02T12:00:00Z'}]};
+    if (uri.pathname === '/api/leave-reasons') return {by_reason:[{reason_code:'unknown',count:1}]};
+    if (uri.pathname === '/api/user-retention') return {summary:{},recently_away:[{user_id:ID_B,display_name:'Robin',days_inactive:15}],candidates:[{user_id:ID_A,display_name:'Philipp <img src=x onerror=alert(1)>',days_inactive:14,last_active_at:'2026-09-01T12:00:00Z',membership_status:'left',last_message_status:'failed',last_message_at:'2026-09-02T12:00:00Z'}]};
     if (uri.pathname === '/api/voice-history') {
         if (uri.searchParams.has('search')) return {users:uri.searchParams.get('search') === 'nobody' ? [] : [{user_id:ID_A,display_name:'Alex <img src=x>'},{user_id:ID_B,display_name:'Alex <img src=x>'}]};
         const id=uri.searchParams.get('user_id');
-        return {range_days:14,mode:uri.searchParams.get('mode')||'hour',buckets:[{label:'0',total_seconds:0,avg_peak:0},{label:'19',total_seconds:5400,avg_peak:2.5}],user:id?{user_id:id,display_name:id===ID_A?'Philipp':'Alex'}:null,user_summary:id?{user_id:id,display_name:id===ID_A?'Philipp':'Alex',range_seconds:3600,range_sessions:2}:null,recent_sessions:[]};
+        return {daily:[{day:dayBefore(1),total_seconds:5400}],top_users:[{user_id:ID_A,display_name:'Alex',total_seconds:7200}],range_days:14,mode:uri.searchParams.get('mode')||'hour',buckets:[{label:'0',total_seconds:0,avg_peak:0},{label:'19',total_seconds:5400,avg_peak:2.5}],user:id?{user_id:id,display_name:id===ID_A?'Philipp':'Alex'}:null,user_summary:id?{user_id:id,display_name:id===ID_A?'Philipp':'Alex',range_seconds:3600,range_sessions:2}:null,recent_sessions:[]};
     }
     if (uri.pathname === '/api/server-stats') return {member_sources:{tracked_joins:3,known_joins:3,bucket_counts:{website:1,twitch:2}}};
     if (uri.pathname === '/api/co-player-network') return {nodes:[{id:ID_A,name:'Philipp <img src=x>'},{id:ID_B,name:'Alex'}],links:[{source:ID_A,target:ID_B,minutes:60,shared_seconds:3600,last_played:'2026-09-07T18:00:00Z'}],meta:{range_days:30,generated_at:'2026-09-08T10:00:00Z'}};
@@ -152,8 +162,10 @@ function payload(url) {
     if (uri.pathname === '/api/repo-activity') return repoMissing?{available:false,error:'Noch keine Daten',refresh:{running:false,last_error:'Zählung kaputt'}}:{generated_at:new Date().toISOString(),repos:[{name:'Diagramme – Prüfung',days:[{d:new Date().toISOString().slice(0,10),c:3,a:20,r:2,f:1}],total_commits:3}]};
     if (uri.pathname === '/api/brain/overview') return {report:{period_start:'2026-07-27T00:00:00Z',period_end:'2026-08-02T00:00:00Z',report_text:'Alter Bericht'},report_stale:true,effectiveness_week:{decisions:5028,shadow_decisions:5024,snapshots_created:4,measured_outcomes:16,successful_outcomes:0},ledger_week:[],top_reasons:[]};
     if (uri.pathname.startsWith('/api/insights/')) {
+        const fact = factPayload(uri);
+        if (fact) return fact;
         if (uri.pathname.endsWith('/import')) return {files:1,rows:1,results:[]};
-        if (uri.pathname.endsWith('/overview')) return {live:{cards:[]},imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:membershipBase},{import_kind:'membership',period_start:'2026-09-05',dimension:'total_membership',value:membershipBase+3},{import_kind:'retention',period_start:'2026-08-30',dimension:'pct_retained',value:12}],import_status:{rows:3,last_import_at:'2026-09-07T05:16:00Z',latest_period:'2026-09-05',kinds:['membership','retention']}};
+        if (uri.pathname.endsWith('/overview')) return {live:FACT_WEEK,imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:membershipBase},{import_kind:'membership',period_start:'2026-09-05',dimension:'total_membership',value:membershipBase+3},{import_kind:'retention',period_start:'2026-08-30',dimension:'pct_retained',value:12}],import_status:{rows:3,last_import_at:'2026-09-07T05:16:00Z',latest_period:'2026-09-05',kinds:['membership','retention']}};
         if(uri.pathname.endsWith('/growth')) return {live:{periods:[{period_start:'2026-09-05',joins:{website:3},leaves:{lt_1_month:1},member_total:103}],member_total_basis:'directory'}};
         if(uri.pathname.endsWith('/activation')) {
             const missing={period_start:'2026-02-01',data_available:false,same_day_interaction_rate:null,new_members:8,same_day_interaction_count:null};
@@ -183,9 +195,10 @@ function richPayload(url) {
     case '/api/server-stats': return {growth_30d:{net:n,joins:n,leaves:n},active_users_7d:n,total_messages:n,total_voice_hours:n,member_sources:{tracked_joins:n,known_joins:n,bucket_counts:{website:n},top_website:[{label:'MrkQuelle',count:n}]},member_events:{join:n,leave:n,ban:n}};
     case '/api/member-events': return {events:[{user_id:ID_A,display_name:'MrkBeitritt',event_type:'join',timestamp:when}]};
     case '/api/message-activity': return {summary:{total_users:n,total_messages:n,avg_per_user:n},top_users:[{display_name:'MrkSchreiber',message_count:n}]};
-    case '/api/user-retention': return {summary:{tracked_users:n,active_7d:n},candidates:[{user_id:ID_A,display_name:'MrkInaktiv',days_inactive:n,last_active_at:when}]};
+    case '/api/leave-reasons': return {by_reason:[{reason_code:'unknown',count:n}]};
+    case '/api/user-retention': return {recently_away:[{user_id:ID_A,display_name:'MrkAbwesend',days_inactive:n}],summary:{tracked_users:n,active_7d:n},candidates:[{user_id:ID_A,display_name:'MrkInaktiv',days_inactive:n,last_active_at:when}]};
     case '/api/leave-surveys': return {totals:{total:n,sent:n,answered:n},by_reason:[{reason_code:'unknown',label:'MrkGrund',count:n}],recent:[{user_id:ID_A,display_name:'MrkAustritt',reason_code:'unknown',free_text:'MrkText',created_at:when,left_at:when}]};
-    case '/api/voice-history': return {range_days:14,mode:'hour',buckets:[{label:'19',total_seconds:n,avg_peak:2}],user:null,user_summary:null,recent_sessions:[{user_id:ID_A,display_name:'MrkSprecher',channel_name:'MrkKanal',started_at:when,ended_at:when,duration_seconds:n,peak_users:2}]};
+    case '/api/voice-history': return {daily:[{day:dayBefore(1),total_seconds:n}],top_users:[{user_id:ID_A,display_name:'MrkRedner',total_seconds:n}],range_days:14,mode:'hour',buckets:[{label:'19',total_seconds:n,avg_peak:2}],user:null,user_summary:null,recent_sessions:[{user_id:ID_A,display_name:'MrkSprecher',channel_name:'MrkKanal',started_at:when,ended_at:when,duration_seconds:n,peak_users:2}]};
     case '/api/co-player-network': return {nodes:[{id:ID_A,name:'MrkEins'},{id:ID_B,name:'MrkZwei'}],links:[{source:ID_A,target:ID_B,shared_seconds:n,last_played:when}],meta:{range_days:30,generated_at:when}};
     case '/api/clips/overview': return {waiting:n,ready:n,open_projects:n,failed_tasks:n};
     case '/api/deadlock/heroes': return {heroes:[{hero_id:7,name:'MrkHeld',target_build_name_override:'MrkBuild',is_active:true,builds:[]}],config:{global_target_build_name:'MrkGlobal'}};
@@ -197,7 +210,7 @@ function richPayload(url) {
     case '/api/repo-activity': return {generated_at:when,repos:[{name:'MrkRepo',days:[{d:new Date().toISOString().slice(0,10),c:RICH_NUMBER,a:1,r:1,f:1}],total_commits:RICH_NUMBER}]};
     case '/api/brain/overview': return {report:{period_start:when,period_end:when,report_text:'MrkBericht'},report_stale:false,effectiveness_week:{decisions:n,shadow_decisions:n,snapshots_created:n,measured_outcomes:n,successful_outcomes:0},ledger_week:[{source:'brain.activation',decision:'yes',count:n}],top_reasons:[{source:'brain.activation',reason:'MrkBegründung des Eintrags',count:n}]};
     }
-    if (uri.pathname === '/api/insights/overview') return {live:{cards:[{label:'MrkKarte',value:n}]},imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:n}],import_status:{rows:n,last_import_at:when,latest_period:'2026-09-05',kinds:['membership']}};
+    if (uri.pathname === '/api/insights/overview') return {live:{...FACT_WEEK,cards:[{key:'new_members',label:'MrkKarte',value:n,previous:n}]},imported:[{import_kind:'membership',period_start:'2026-09-04',dimension:'total_membership',value:n}],import_status:{rows:n,last_import_at:when,latest_period:'2026-09-05',kinds:['membership']}};
     if (uri.pathname === '/api/insights/top-invites') return {live:{top_invites:[{invite_code:'MrkEinladung',label:'MrkEinladung',joins:n,uses:n}]}};
     return payload(url);
 }
@@ -220,7 +233,7 @@ function deliver(viewer = 'member', data = {}, without = []) {
     };
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
-const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', voice_history:'/api/voice-history', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
+const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
 const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
 const PLACEHOLDER = /sobald|erscheint zusammen|Noch nicht geprüft|liegen noch nicht vor/;
 function assertNoPlaceholders() {
@@ -305,7 +318,7 @@ function assertStartView(page, label) {
     assert.ok(panel.classList.contains('ready') && !document.getElementById('tab-loading'), label+': no shared loading state');
     assert.doesNotMatch(panel.textContent, LOADING, label+': no part is still loading');
     assert.ok(document.querySelectorAll('#attention-list li').length, label+': the attention list is there');
-    assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 4, label+': the figures are there');
+    assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 1, label+': the all-time line is there');
     assert.match(document.getElementById('attention-updated').textContent, /^Stand /, label);
     assert.match(document.getElementById('server-stats-updated').textContent, /^Stand /, label);
 }
@@ -315,6 +328,48 @@ function assertClipCounts(page, label) {
     assert.ok(document.querySelector('.tab-panel[data-tab="clips"]').classList.contains('ready'), label+': the clips tab is ready');
 }
 const PART_HASHES = {clips:'#clips', scrim_defaults:'#scrims', scrim_runtime:'#scrims'};
+const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-voice','facts-sources','facts-retention','facts-reasons','facts-chat','facts-talk','facts-away'];
+const factsTexts = document => Object.fromEntries(FACT_BLOCKS.map(id => [id, document.getElementById(id).textContent]));
+async function checkOverviewFacts() {
+    const page = openDelivered({bodies:{}});
+    const {document} = page.dom.window;
+    await settled(page);
+    for (const [id, text] of Object.entries(factsTexts(document))) assert.ok(text.trim() && !/nicht geladen/.test(text), id+' shows figures: '+text);
+    assert.equal(document.querySelectorAll('.tab-panel[data-tab="overview"] canvas').length, 3, 'three curves are drawn');
+    assert.doesNotMatch(document.querySelector('.tab-panel[data-tab="overview"]').textContent, /undefined|NaN|null/, 'no raw values');
+    assert.equal(page.dom.window.document.querySelectorAll('.tab-panel[data-tab="overview"] details').length, 0, 'nothing on the start page is collapsed');
+    for (const link of [...document.querySelectorAll('.tab-panel[data-tab="overview"] a.detail-link')]) {
+        document.querySelector('.tab-btn[data-tab="overview"]').click();
+        await settled(page);
+        link.click();
+        await settled(page);
+        const tab = link.getAttribute('href').slice(1);
+        const target = document.getElementById(link.dataset.section);
+        assert.equal(document.querySelector('.tab-panel.active').dataset.tab, tab, 'detail link opens '+tab);
+        assert.ok(target && document.querySelector('.tab-panel.active').contains(target), 'detail link target exists: '+link.dataset.section);
+        for (let node = target.closest('details'); node; node = node.parentElement.closest('details')) assert.ok(node.open, 'collapsed section is opened for '+link.dataset.section);
+    }
+    assert.deepEqual(page.errors, [], 'facts: no script errors');
+    page.dom.window.close();
+    const failing = openDelivered({failing:['/api/leave-reasons']});
+    await settled(failing);
+    const texts = factsTexts(failing.dom.window.document);
+    assert.match(texts['facts-reasons'], /Austrittsgründe konnten nicht geladen werden/);
+    for (const [id, text] of Object.entries(texts)) if (id !== 'facts-reasons') assert.doesNotMatch(text, /nicht geladen/, id+' stays when one source fails');
+    failing.dom.window.close();
+    const empty = openDelivered({bodies:{
+        '/api/leave-reasons':{by_reason:[]}, '/api/user-retention':{recently_away:[]}, '/api/message-activity':{top_users:[]},
+        '/api/voice-history':{daily:[],top_users:[]}, '/api/insights/growth':{live:{periods:[]}}, '/api/insights/engagement':{live:{periods:[]}},
+        '/api/insights/retention':{live:{cohorts:[]}}, '/api/insights/overview':{live:{period:{start:'2026-12-28',end:'2027-01-04'},cards:[{key:'new_members',value:3,previous:0,change_pct:null},{key:'contributors',value:null,previous:null,change_pct:null}]}},
+    }});
+    await settled(empty);
+    const emptyText = empty.dom.window.document.querySelector('.tab-panel[data-tab="overview"]').textContent;
+    assert.doesNotMatch(emptyText, /undefined|NaN|null|Infinity/, 'empty data stays readable');
+    assert.match(emptyText, /28\. Dezember bis 3\. Januar gegen die Woche davor/);
+    for (const id of FACT_BLOCKS) assert.ok(empty.dom.window.document.getElementById(id).textContent.trim(), id+' names its empty state');
+    assert.deepEqual(empty.errors, [], 'facts: empty data causes no script errors');
+    empty.dom.window.close();
+}
 async function checkDeliveredPage() {
     const partRequests = page => page.calls.filter(path => Object.values(PART_PATHS).includes(path));
     for (const viewer of Object.keys(VIEWERS)) {
@@ -345,7 +400,7 @@ async function checkDeliveredPage() {
             page.dom.window.close();
         }
     }
-    const empty = openDelivered({data:{server_stats:richPayload(PART_PATHS.server_stats), member_events:{events:[]}, voice_history:{daily:[]}, clips:{waiting:0,ready:0,open_projects:0,failed_tasks:0}, scrims:{match_request_summaries:[]}, brain:{report_stale:false}}});
+    const empty = openDelivered({data:{server_stats:richPayload(PART_PATHS.server_stats), member_events:{events:[]}, clips:{waiting:0,ready:0,open_projects:0,failed_tasks:0}, scrims:{match_request_summaries:[]}, brain:{report_stale:false}}});
     await paintReady();
     assertStartView(empty, 'nothing open');
     assert.equal(empty.dom.window.document.getElementById('attention-list').textContent, 'Nichts offen.');
@@ -360,7 +415,7 @@ async function checkDeliveredPage() {
             const {document} = page.dom.window;
             await paintReady();
             if (part === 'server_stats') assert.ok(document.querySelectorAll('#attention-list li').length, label+': the list is visible at once');
-            else assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 4, label+': the figures are visible at once');
+            else assert.equal(document.querySelectorAll('#server-stats-summary > *').length, 1, label+': the all-time line is visible at once');
             assert.ok(document.querySelector('.tab-panel[data-tab="overview"]').classList.contains('ready'), label);
             assert.doesNotMatch(document.getElementById('attention-list').textContent, /Nichts offen/, label+': an unchecked source is not reported as done');
             await wait(60);
@@ -593,9 +648,13 @@ async function checkChartLibrary() {
     const open = async name => { document.querySelector('.tab-btn[data-tab="'+name+'"]').click(); await wait(60); };
     const insights = document.querySelector('.tab-panel[data-tab="insights"]');
     await wait(60);
-    assert.equal(libraries().length, 0, 'the start view draws no chart and loads no library');
+    assert.equal(libraries().length, 1, 'the three start view curves ask for the library once');
+    libraries()[0].onerror();
+    await wait(60);
+    assert.equal(document.querySelectorAll('.tab-panel[data-tab="overview"] .chart-note').length, 3, 'each curve names the missing library');
+    assert.ok(document.querySelectorAll('#facts-sources li').length, 'the figures beside the curves stay');
     await open('insights');
-    assert.equal(libraries().length, 1, 'the first chart asks for the library once');
+    assert.equal(libraries().length, 1, 'the next chart asks for the library again');
     libraries()[0].onerror();
     await wait(60);
     assert.equal(libraries().length, 0);
@@ -729,10 +788,15 @@ async function requestsOfTab(data, name) {
     page.dom.window.close();
     return paths;
 }
+function settledMarkup(panel) {
+    const copy = panel.cloneNode(true);
+    for (const id of ['facts-week-title', ...FACT_BLOCKS]) copy.querySelector('#' + id)?.replaceChildren();
+    return copy.innerHTML;
+}
 async function changesAfterOpening(page, name) {
-    const before = panelOf(page, name).innerHTML;
+    const before = settledMarkup(panelOf(page, name));
     await release(page);
-    const after = panelOf(page, name).innerHTML;
+    const after = settledMarkup(panelOf(page, name));
     if (after === before) return '';
     let at = 0;
     while (before[at] === after[at]) at++;
@@ -1821,6 +1885,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,6,'only the two explicit Scrim submits, two CSV fixture uploads and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
+    await checkOverviewFacts();
     await checkChartLibrary();
     assertNoPlaceholders();
     await checkTabsOpenSettled();

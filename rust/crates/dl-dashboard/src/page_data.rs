@@ -15,16 +15,7 @@ pub(crate) struct PageRights {
 }
 
 pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
-    let (
-        server_stats,
-        member_events,
-        voice_history,
-        clips,
-        scrims,
-        scrim_defaults,
-        scrim_runtime,
-        brain,
-    ) = tokio::join!(
+    let (server_stats, member_events, clips, scrims, scrim_defaults, scrim_runtime, brain) = tokio::join!(
         part("server_stats", rights.read, async {
             crate::server_stats::load_server_stats(app, None).await.ok()
         }),
@@ -32,12 +23,6 @@ pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
             crate::analytics::load_member_events(app.pool(), None, None, OVERVIEW_MEMBER_EVENTS)
                 .await
                 .map_err(|err| tracing::error!(%err, "Mitglieder-Ereignisse laden fehlgeschlagen"))
-                .ok()
-        }),
-        part("voice_history", rights.read, async {
-            crate::analytics::load_overview_voice(app.pool())
-                .await
-                .map_err(|err| tracing::error!(%err, "Voice-Verlauf laden fehlgeschlagen"))
                 .ok()
         }),
         part("clips", rights.full, async {
@@ -74,7 +59,6 @@ pub(crate) async fn load(app: &DashboardApp, rights: PageRights) -> Value {
     let parts: Map<String, Value> = [
         ("server_stats", server_stats),
         ("member_events", member_events),
-        ("voice_history", voice_history),
         ("clips", clips),
         ("scrims", scrims),
         ("scrim_defaults", scrim_defaults),
