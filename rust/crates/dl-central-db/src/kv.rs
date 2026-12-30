@@ -74,3 +74,35 @@ pub async fn delete(pool: &PgPool, ns: &str, key: &str) -> Result<(), CentralDbE
 
     Ok(())
 }
+
+fn guild_key(guild_id: i64, key: &str) -> String {
+    format!("g:{guild_id}:{key}")
+}
+
+pub async fn guild_get(
+    pool: &PgPool,
+    guild_id: i64,
+    ns: &str,
+    key: &str,
+) -> Result<Option<String>, CentralDbError> {
+    get(pool, ns, &guild_key(guild_id, key)).await
+}
+
+pub async fn guild_set(
+    pool: &PgPool,
+    guild_id: i64,
+    ns: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), CentralDbError> {
+    set(pool, ns, &guild_key(guild_id, key), value).await
+}
+
+pub async fn guild_delete(
+    pool: &PgPool,
+    guild_id: i64,
+    ns: &str,
+    key: &str,
+) -> Result<(), CentralDbError> {
+    delete(pool, ns, &guild_key(guild_id, key)).await
+}
