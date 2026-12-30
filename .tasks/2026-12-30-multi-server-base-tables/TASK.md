@@ -135,3 +135,17 @@ After the fix of gate round 1, same wrapper:
 - With a temporary migration `CREATE TABLE core.guard_probe (id bigint);` the test without a database failed with `Neue Tabellen ohne Registry-Zeile: ["core.guard_probe"]`.
 
 After the spec comparison fixes, same wrapper: `dl-central-db` with `--include-ignored` 31 targets, 117 passed, 0 failed; `fresh_migrations_schema` with `--ignored` 8 passed; `cargo-slot clippy -p dl-central-db --all-targets --no-deps -- -D warnings` passes.
+
+After the fix of gate round 2, `test-db-run dlcentral_test_p1a -- cargo-slot test -p <crate> --no-fail-fast -- --include-ignored` for every crate that touches a changed table, 0 failed and 0 ignored everywhere:
+
+| Crate | Passed |
+|---|---|
+| `dl-ai` | 242 |
+| `dl-ai-gateway` | 17 |
+| `dl-moderation` | 133 |
+| `dl-central-db` | 118 |
+| `dl-community` | 388 |
+
+The two tests that act on live systems are not part of these five crates. `dl-ai` ran on `eed6d5c4`, the others on `5caf92c4`; the commit between them changes only the query guard. No file outside the query guard, its lists and `dl-ai/src/usage.rs` needed a fix. `cargo-slot clippy -p dl-central-db -p dl-ai --all-targets --no-deps -- -D warnings` and `cargo fmt --check` for both crates pass.
+
+A temporary print in the guard listed every literal naming a per-server table: 1216 of 2674 are test code. Each of the 1052 outside skipped files was compared with the source text outside the column-0 test modules; the only one without a longer production literal is the insert in `mark_dm_logged`, which has its own test gate.
