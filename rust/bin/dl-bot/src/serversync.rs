@@ -12,6 +12,7 @@ pub(crate) mod voice_ux_publish;
 mod welcome_publish;
 mod welcome_team;
 
+use dl_voice::voice_surfaces::{serversync_channel_ids, SurfaceMaintainer, VoiceSurface};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -926,7 +927,7 @@ pub struct ServerSyncService {
     http_client: reqwest::Client,
     discord_api_base: String,
     rang_guide_repo_root: PathBuf,
-    router_interface: tokio::sync::RwLock<Option<Arc<dl_voice::router::RouterInterface>>>,
+    voice_lane_panel_enabled: bool,
     lfg_panel_interface: tokio::sync::RwLock<Option<Arc<dl_voice::lfg_panel::LfgPanelInterface>>>,
     panel_apply_lock: tokio::sync::Mutex<()>,
     supporter_funding: Arc<dyn crate::supporter::FundingSource>,
@@ -1108,6 +1109,7 @@ impl ServerSyncService {
         discord_token: String,
         guild_id: u64,
         supporter_funding: Arc<dyn crate::supporter::FundingSource>,
+        voice_lane_panel_enabled: bool,
     ) -> Result<Arc<Self>, reqwest::Error> {
         Ok(Arc::new(Self {
             pool,
@@ -1117,7 +1119,7 @@ impl ServerSyncService {
             http_client: discord_http_client()?,
             discord_api_base: DISCORD_API_BASE.to_string(),
             rang_guide_repo_root: rang_guide_publish::rang_guide_repo_root(),
-            router_interface: tokio::sync::RwLock::new(None),
+            voice_lane_panel_enabled,
             lfg_panel_interface: tokio::sync::RwLock::new(None),
             panel_apply_lock: tokio::sync::Mutex::new(()),
             supporter_funding,
@@ -1154,7 +1156,7 @@ impl ServerSyncService {
             http_client: discord_http_client().expect("Discord-HTTP-Client"),
             discord_api_base,
             rang_guide_repo_root,
-            router_interface: tokio::sync::RwLock::new(None),
+            voice_lane_panel_enabled: false,
             lfg_panel_interface: tokio::sync::RwLock::new(None),
             panel_apply_lock: tokio::sync::Mutex::new(()),
             supporter_funding,
@@ -1162,8 +1164,52 @@ impl ServerSyncService {
         })
     }
 
-    pub async fn set_router_interface(&self, interface: Arc<dl_voice::router::RouterInterface>) {
-        *self.router_interface.write().await = Some(interface);
+    async fn note_bot_owned_manage_channel(
+        &self,
+        stored_message_ids: &BTreeMap<u64, Vec<u64>>,
+        warnings: &mut Vec<String>,
+    ) -> ServerSyncResult<()> {
+        let manage = voice_ux_publish::VOICE_UX_CHANNEL_ID;
+        let chat = voice_ux_publish::VOICE_UX_ROUTER_CHAT_CHANNEL_ID;
+        warnings.push(format!(
+            "Voice-UX: das Panel in <#{manage}> verwaltet der Bot selbst. Der Chat von <#{chat}> wird weiterhin von hier veröffentlicht."
+        ));
+        let open_panel = dl_central_db::kv::get(
+            &self.pool,
+            dl_voice::router::ROUTER_PANEL_KV_NS,
+            dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
+        )
+        .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
+        .and_then(|value| value.parse::<u64>().ok());
+        let Some(open_panel) = open_panel else {
+            return Ok(());
+        };
+        let mut leftovers = Vec::new();
+        for message_id in stored_message_ids.get(&manage).into_iter().flatten() {
+            if *message_id != open_panel
+                && !self.voice_ux_message_is_gone(manage, *message_id).await
+            {
+                leftovers.push(message_id.to_string());
+            }
+        }
+        if !leftovers.is_empty() {
+            warnings.push(format!(
+                "Voice-UX: in <#{manage}> sind noch frühere Voice-UX-Nachrichten gespeichert ({}), die niemand mehr pflegt. Der Bot löscht sie nicht, bitte von Hand entfernen.",
+                leftovers.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    async fn voice_ux_message_is_gone(&self, channel_id: u64, message_id: u64) -> bool {
+        match self.voice_ux_message_exists(channel_id, message_id).await {
+            Ok(exists) => !exists,
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, "Voice-UX: frühere Nachricht nicht prüfbar");
+                false
+            }
+        }
     }
 
     pub async fn set_lfg_panel_interface(
@@ -1524,10 +1570,14 @@ impl ServerSyncService {
         discord_regelwerk_json_response(response, "GET")
     }
 
-    async fn voice_ux_forum_post_exists(&self, thread_id: u64) -> ServerSyncResult<bool> {
+    async fn voice_ux_message_exists(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+    ) -> ServerSyncResult<bool> {
         let response = self
             .discord_get_response(
-                self.discord_api_url(&format!("/channels/{thread_id}/messages/{thread_id}")),
+                self.discord_api_url(&format!("/channels/{channel_id}/messages/{message_id}")),
             )
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -4902,12 +4952,13 @@ impl ServerSyncOps for ServerSyncService {
                 "fixed_lfg_panel".to_string(),
             ),
         ];
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::router::ROUTER_PANEL_KV_NS,
             dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("tempvoice_router.components_v2_message_id", &raw)
@@ -4919,12 +4970,13 @@ impl ServerSyncOps for ServerSyncService {
                 ));
             }
         }
-        if let Ok(Some(raw)) = dl_central_db::kv::get(
+        if let Some(raw) = dl_central_db::kv::get(
             &self.pool,
             dl_voice::lfg_panel::LFG_PANEL_KV_NS,
             dl_voice::lfg_panel::LFG_PANEL_MESSAGE_KEY,
         )
         .await
+        .map_err(|err| ServerSyncError::internal(err.to_string()))?
         {
             if let Ok(message_id) =
                 parse_stored_discord_id("lfg_panel.components_v2_message_id", &raw)
@@ -5158,8 +5210,10 @@ impl ServerSyncOps for ServerSyncService {
         let forum_stored_payload_hash = self
             .load_serversync_kv(voice_ux_publish::VOICE_UX_LFG_FORUM_PAYLOAD_HASH_KEY)
             .await?;
+        let lane_panels = self.voice_lane_panel_enabled;
         let mut output = voice_ux_publish::build_voice_ux_publish_output(
             &self.rang_guide_repo_root,
+            &serversync_channel_ids(lane_panels),
             &stored_message_ids,
             &stored_payload_formats,
             &stored_payload_hashes,
@@ -5169,6 +5223,12 @@ impl ServerSyncOps for ServerSyncService {
         )
         .map_err(ServerSyncError::bad_request)?;
         let bot_user_id = self.fetch_current_bot_user_id().await?;
+        let bot_owns_manage_channel =
+            VoiceSurface::ManageChannel.maintainer(lane_panels) == SurfaceMaintainer::BotOpenPanel;
+        if bot_owns_manage_channel {
+            self.note_bot_owned_manage_channel(&stored_message_ids, &mut output.warnings)
+                .await?;
+        }
 
         let mut voice_extras = Vec::new();
         let mut voice_scans = Vec::new();
@@ -5243,14 +5303,17 @@ impl ServerSyncOps for ServerSyncService {
             voice_adopted.push(adopted_from_history);
         }
 
-        let (legacy_candidates, legacy_warnings) = self
-            .fetch_voice_ux_legacy_cleanup_candidates(bot_user_id)
-            .await?;
+        let (legacy_candidates, legacy_warnings) = if bot_owns_manage_channel {
+            Default::default()
+        } else {
+            self.fetch_voice_ux_legacy_cleanup_candidates(bot_user_id)
+                .await?
+        };
         output.legacy_cleanup_candidates = legacy_candidates;
         output.warnings.extend(legacy_warnings);
 
         let thread_exists = match output.forum_post.stored_thread_id {
-            Some(thread_id) => self.voice_ux_forum_post_exists(thread_id).await?,
+            Some(thread_id) => self.voice_ux_message_exists(thread_id, thread_id).await?,
             None => false,
         };
         let forum_noop_proven = thread_exists
@@ -5412,7 +5475,9 @@ impl ServerSyncOps for ServerSyncService {
         }
 
         output.warnings.extend(output.forum_post.warnings.clone());
-        self.cleanup_voice_ux_legacy_messages(&mut output).await?;
+        if !bot_owns_manage_channel {
+            self.cleanup_voice_ux_legacy_messages(&mut output).await?;
+        }
         output.dry_run = false;
         Ok(output)
     }
@@ -6060,11 +6125,10 @@ fn find_rank_prompt(live: &NativeOnboardingConfig) -> Option<NativeOnboardingPro
 
 fn option_points_to_unverified_rank_role(option: &NativeOnboardingOption) -> bool {
     option.role_ids.iter().any(|role_id| {
-        role_id.parse::<u64>().ok().is_some_and(|id| {
-            crate::modglue::UNVERIFIED_RANK_ROLES
-                .iter()
-                .any(|(rank_role_id, _, _)| *rank_role_id == id)
-        })
+        role_id
+            .parse::<u64>()
+            .ok()
+            .is_some_and(|id| dl_core::ranks::by_unverified_role(id).is_some())
     })
 }
 
@@ -9430,6 +9494,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         ]);
         let mut output = voice_ux_publish::build_voice_ux_publish_output(
             repo.path(),
+            &voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &BTreeMap::new(),
@@ -9739,10 +9804,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .roles
                 .insert(id, onboarding_role(id, name, mentionable));
         }
-        for (id, name, _) in crate::modglue::UNVERIFIED_RANK_ROLES {
+        for rank in dl_core::ranks::LADDER {
+            let id = rank.unverified_role_id;
             model.roles.insert(
                 id,
-                onboarding_role(id, &format!("{name} (unverifiziert)"), false),
+                onboarding_role(id, &format!("{} (unverifiziert)", rank.name), false),
             );
         }
         for (id, name) in [
@@ -9853,9 +9919,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     const ONBOARDING_STREAMS_ROLE: u64 = dl_community::onboarding::ROLE_STREAMS_PING_ID;
 
     fn rank_option_role_id(idx: usize) -> u64 {
-        crate::modglue::UNVERIFIED_RANK_ROLES
-            .get(idx)
-            .map(|(id, _, _)| *id)
+        dl_core::ranks::LADDER
+            .iter()
+            .rev()
+            .nth(idx)
+            .map(|rank| rank.unverified_role_id)
             .unwrap_or(dl_community::onboarding::ONBOARD_COMPLETE_ROLE_ID)
     }
 
@@ -13109,6 +13177,134 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[tokio::test]
+    async fn service_voice_ux_apply_with_open_panel_maintains_only_the_router_voice_chat() {
+        assert_eq!(
+            serversync_channel_ids(false),
+            voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS
+        );
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_voice_ux_repo(repo.path(), b"voice-ux-banner");
+        let open_panel_id = voice_ux_publish::VOICE_UX_OLD_ROUTER_PANEL_MESSAGE_ID;
+        let stored = [
+            (
+                dl_voice::router::ROUTER_PANEL_KV_NS,
+                dl_voice::router::ROUTER_PANEL_MESSAGE_KEY,
+                open_panel_id,
+            ),
+            (
+                dl_voice::lfg_panel::LFG_PANEL_KV_NS,
+                dl_voice::lfg_panel::LFG_PANEL_MESSAGE_KEY,
+                voice_ux_publish::VOICE_UX_OLD_LFG_PANEL_MESSAGE_ID,
+            ),
+        ];
+        for (namespace, key, message_id) in stored {
+            dl_central_db::kv::set(db.pool(), namespace, key, &message_id.to_string())
+                .await
+                .expect("set kv");
+        }
+        let prefix =
+            voice_ux_publish::voice_ux_message_id_prefix(voice_ux_publish::VOICE_UX_CHANNEL_ID);
+        for (index, message_id) in [(0, "9301"), (1, "9302")] {
+            dl_central_db::kv::set(
+                db.pool(),
+                "serversync",
+                &format!("{prefix}{index}"),
+                message_id,
+            )
+            .await
+            .expect("set kv");
+        }
+        let fake = spawn_fake_discord(
+            42,
+            vec![
+                fake_discord_message(
+                    open_panel_id,
+                    42,
+                    0,
+                    vec![json!({
+                        "type": 1,
+                        "components": [{
+                            "type": 2,
+                            "custom_id": "router_spawn_casual",
+                        }],
+                    })],
+                    Vec::new(),
+                ),
+                fake_discord_message(9301, 42, 0, Vec::new(), Vec::new()),
+            ],
+            (9201_u64..=9209).map(FakePostResponse::Ok).collect(),
+        )
+        .await;
+        let mut service = ServerSyncService::new_for_test(
+            db.pool().clone(),
+            fake.base_url.clone(),
+            repo.path().to_path_buf(),
+        );
+        Arc::get_mut(&mut service)
+            .expect("sole service handle")
+            .voice_lane_panel_enabled = true;
+
+        let output = service.router_apply(true).await.expect("apply");
+
+        let channels = output
+            .targets
+            .iter()
+            .map(|target| target.channel_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            channels,
+            vec![voice_ux_publish::VOICE_UX_ROUTER_CHAT_CHANNEL_ID]
+        );
+        assert_eq!(output.forum_post.thread_id, Some(9201));
+        assert_eq!(output.targets[0].posted_message_ids, vec![9202, 9203]);
+        let linked = fake
+            .state
+            .post_bodies
+            .lock()
+            .expect("post bodies")
+            .iter()
+            .any(|(channel_id, body)| {
+                *channel_id == voice_ux_publish::VOICE_UX_ROUTER_CHAT_CHANNEL_ID
+                    && body.to_string().contains("9201")
+            });
+        assert!(linked, "router voice chat panel links the new forum thread");
+        let manage_mention = format!("<#{}>", voice_ux_publish::VOICE_UX_CHANNEL_ID);
+        assert!(output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(&manage_mention)));
+        assert!(output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("9301")));
+        assert!(!output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("9302")));
+        assert!(!fake
+            .state
+            .post_calls
+            .lock()
+            .expect("post calls")
+            .contains(&voice_ux_publish::VOICE_UX_CHANNEL_ID));
+        assert!(fake.state.patch_calls.lock().expect("patches").is_empty());
+        assert!(fake.state.delete_calls.lock().expect("deletes").is_empty());
+        assert!(output.deleted_legacy_message_ids.is_empty());
+        assert!(output.cleared_legacy_kv_keys.is_empty());
+        for (namespace, key, message_id) in stored {
+            assert_eq!(
+                dl_central_db::kv::get(db.pool(), namespace, key)
+                    .await
+                    .expect("get kv"),
+                Some(message_id.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn service_voice_ux_apply_zieht_legacy_kv_auf_neue_zielkanaele_um() {
         let db = dl_central_db::testing::test_pool()
             .await
@@ -13305,6 +13501,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         ]);
         let planned = voice_ux_publish::build_voice_ux_publish_output(
             repo.path(),
+            &voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &BTreeMap::new(),
@@ -13591,6 +13788,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         ]);
         let built = voice_ux_publish::build_voice_ux_publish_output(
             repo,
+            &voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &BTreeMap::new(),
@@ -13638,6 +13836,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .collect();
         voice_ux_publish::build_voice_ux_publish_output(
             repo,
+            &voice_ux_publish::VOICE_UX_TARGET_CHANNEL_IDS,
             &ids,
             &formats,
             &hashes,

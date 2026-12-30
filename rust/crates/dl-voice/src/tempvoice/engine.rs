@@ -2876,11 +2876,10 @@ impl TempVoiceEngine {
             crate::rank::anchor_range_with_tolerance(rank_value, subrank, tolerance);
         let guild_roles = self.port.guild_role_names(guild_id).await;
         let allowed = crate::rank::allowed_subrank_roles(&guild_roles, score_min, score_max);
-        let mut rank_roles: HashSet<u64> = guild_roles
+        let rank_roles: HashSet<u64> = guild_roles
             .iter()
             .filter_map(|(role_id, name)| (logic::rank_score(name) > 0).then_some(*role_id))
             .collect();
-        rank_roles.extend(crate::rank::major_rank_roles().keys().copied());
         let clear: HashSet<u64> = rank_roles.difference(&allowed).copied().collect();
         let denied = HashSet::from([guild_id]);
         self.port
@@ -2914,7 +2913,6 @@ impl TempVoiceEngine {
             .iter()
             .filter_map(|(role_id, name)| (logic::rank_score(name) > 0).then_some(*role_id))
             .collect();
-        clear.extend(crate::rank::major_rank_roles().keys().copied());
         clear.insert(guild_id);
         self.port
             .apply_role_connect_overwrites(

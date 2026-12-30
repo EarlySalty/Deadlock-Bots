@@ -1,22 +1,19 @@
 //! Pure TempVoice-Logik (Ränge, Namen, Verwaltungs-Checks) —
 //! Referenzwerte aus CPython in den Tests.
 
-pub const RANK_ORDER: [&str; 12] = [
-    "unknown",
-    "initiate",
-    "seeker",
-    "alchemist",
-    "arcanist",
-    "ritualist",
-    "emissary",
-    "archon",
-    "oracle",
-    "phantom",
-    "ascendant",
-    "eternus",
-];
+pub const RANK_ORDER: [&str; 12] = rank_order();
 
-pub const SUFFIX_THRESHOLD_RANK: &str = "emissary";
+const fn rank_order() -> [&'static str; 12] {
+    let mut out = ["unknown"; 12];
+    let mut index = 0;
+    while index < dl_core::ranks::KEYS.len() {
+        out[index + 1] = dl_core::ranks::KEYS[index];
+        index += 1;
+    }
+    out
+}
+
+pub const SUFFIX_THRESHOLD_RANK: &str = "ritualist";
 pub const CASUAL_RANK_FALLBACK: &str = "Chill";
 pub const DEFAULT_CASUAL_CAP: i64 = 8;
 pub const DEFAULT_RANKED_CAP: i64 = 6;
@@ -25,35 +22,17 @@ pub const OFF_TOPIC_CATEGORY_ID: u64 = 1513468298728308757;
 pub const OWNER_CLAIM_TOP_N: usize = 3;
 pub const OWNER_CLAIM_MIN_SECONDS: i64 = 20 * 60;
 
-const RANK_SHORT: [(&str, &str); 11] = [
-    ("ini", "initiate"),
-    ("see", "seeker"),
-    ("alc", "alchemist"),
-    ("arc", "arcanist"),
-    ("rit", "ritualist"),
-    ("emi", "emissary"),
-    ("arch", "archon"),
-    ("ora", "oracle"),
-    ("pha", "phantom"),
-    ("asc", "ascendant"),
-    ("ete", "eternus"),
-];
+fn tier_index(rank: Option<&dl_core::ranks::Rank>) -> usize {
+    rank.and_then(|rank| usize::try_from(rank.tier).ok())
+        .unwrap_or(0)
+}
 
 pub fn rank_index(name: &str) -> usize {
-    let n = name.to_lowercase();
-    RANK_ORDER.iter().position(|r| *r == n).unwrap_or(0)
+    tier_index(dl_core::ranks::by_name(name))
 }
 
 fn resolve_rank_part(part: &str) -> usize {
-    let idx = rank_index(part);
-    if idx > 0 {
-        return idx;
-    }
-    RANK_SHORT
-        .iter()
-        .find(|(short, _)| *short == part)
-        .map(|(_, full)| rank_index(full))
-        .unwrap_or(0)
+    tier_index(dl_core::ranks::by_role_word(part))
 }
 
 /// Score = Hauptrangindex·6 (+ Sub-Rang 1-6 bei "Rang N"/"Kurz N").
@@ -219,11 +198,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn suffix_schwelle_bleibt_stufe_sechs() {
+        assert_eq!(rank_index(SUFFIX_THRESHOLD_RANK), 6);
+    }
+
+    #[test]
     fn rank_scores_wie_python() {
         // Referenz aus CPython (_rank_score)
         assert_eq!(rank_score("initiate"), 6);
         assert_eq!(rank_score("Initiate 3"), 9);
-        assert_eq!(rank_score("Emissary 1"), 37);
+        assert_eq!(rank_score("Emissary 1"), 43);
         assert_eq!(rank_score("Asc 3"), 63);
         assert_eq!(rank_score("eternus"), 66);
         assert_eq!(rank_score("quatsch"), 0);
@@ -245,8 +229,7 @@ mod tests {
 
     #[test]
     fn durchschnittsrang() {
-        // initiate(1) + eternus(11) → avg 6 → emissary
-        assert_eq!(average_rank_prefix(&[1, 11]).as_deref(), Some("Emissary"));
+        assert_eq!(average_rank_prefix(&[1, 11]).as_deref(), Some("Ritualist"));
         assert_eq!(average_rank_prefix(&[0, 0]), None);
         // unknown wird ignoriert: nur seeker(2)
         assert_eq!(average_rank_prefix(&[0, 2]).as_deref(), Some("Seeker"));

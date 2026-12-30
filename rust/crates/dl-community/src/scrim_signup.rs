@@ -48,20 +48,6 @@ const SCRIM_SIGNUP_REPLY_RUNTIME_DENIED: &str =
 
 const DAY_KEYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
-const RANK_ROLE_IDS: [(u64, &str); 11] = [
-    (1331457571118387210, "initiate"),
-    (1331457652877955072, "seeker"),
-    (1331457699992436829, "alchemist"),
-    (1331457724848017539, "arcanist"),
-    (1331457879345070110, "ritualist"),
-    (1331457898781474836, "emissary"),
-    (1331457949654319114, "archon"),
-    (1316966867033653338, "oracle"),
-    (1331458016356208680, "phantom"),
-    (1331458049637875785, "ascendant"),
-    (1331458087349129296, "eternus"),
-];
-
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum AvailabilityStatus {
@@ -341,25 +327,15 @@ fn display_name_from_interaction(interaction: &BridgeInteraction) -> String {
 }
 
 fn normalize_rank(raw: &str) -> Option<String> {
-    let rank = raw.trim().to_lowercase();
-    dl_activity::lfg::RANK_NAMES
-        .iter()
-        .find(|(name, _)| *name == rank)
-        .map(|(name, _)| (*name).to_string())
+    dl_core::ranks::by_role_word(raw).map(|rank| rank.key.to_string())
 }
 
 fn rank_from_role_ids(role_ids: &[u64]) -> Option<String> {
-    RANK_ROLE_IDS
+    role_ids
         .iter()
-        .filter(|(role_id, _)| role_ids.contains(role_id))
-        .max_by_key(|(_, rank)| {
-            dl_activity::lfg::RANK_NAMES
-                .iter()
-                .find(|(name, _)| name == rank)
-                .map(|(_, value)| *value)
-                .unwrap_or_default()
-        })
-        .map(|(_, rank)| (*rank).to_string())
+        .filter_map(|role_id| dl_core::ranks::by_unverified_role(*role_id))
+        .max_by_key(|rank| rank.tier)
+        .map(|rank| rank.key.to_string())
 }
 
 fn choose_rank(
@@ -374,40 +350,38 @@ fn choose_rank(
             verified: true,
         });
     }
-    if let Some(rank) = rank_from_role_ids(role_ids) {
-        return Some(RankChoice {
+    if let Some(typed) = manual_rank {
+        return normalize_rank(typed).map(|rank| RankChoice {
             rank,
-            source: RANK_SOURCE_ROLE,
-            verified: true,
+            source: RANK_SOURCE_SELF,
+            verified: false,
         });
     }
-    manual_rank.and_then(normalize_rank).map(|rank| RankChoice {
+    rank_from_role_ids(role_ids).map(|rank| RankChoice {
         rank,
-        source: RANK_SOURCE_SELF,
+        source: RANK_SOURCE_ROLE,
         verified: false,
     })
 }
 
 async fn verified_steam_rank(pool: &PgPool, discord_id: i64) -> CommunityDbResult<Option<String>> {
-    let Some(row) = sqlx::query(
+    let tier: Option<i32> = sqlx::query_scalar(
         r#"
-        SELECT deadlock_rank_name
+        SELECT deadlock_rank
           FROM core.steam_links
          WHERE discord_id = $1
            AND verified = TRUE
-           AND deadlock_rank_name IS NOT NULL
+           AND deadlock_rank IS NOT NULL
          ORDER BY primary_account DESC, deadlock_rank_updated_at DESC NULLS LAST
          LIMIT 1
         "#,
     )
     .bind(discord_id)
     .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
-    };
-    let raw: String = row.try_get("deadlock_rank_name")?;
-    Ok(normalize_rank(&raw))
+    .await?;
+    Ok(tier
+        .and_then(|tier| dl_core::ranks::by_tier(i64::from(tier)))
+        .map(|rank| rank.key.to_string()))
 }
 
 fn parse_availability_slots(
@@ -930,7 +904,7 @@ mod tests {
     #[test]
     fn rank_takeover_nimmt_steam_vor_rolle_und_manuell() {
         let choice =
-            choose_rank(Some("Oracle"), &[1331458016356208680], Some("initiate")).expect("rank");
+            choose_rank(Some("Oracle"), &[1492959474468655134], Some("initiate")).expect("rank");
         assert_eq!(
             choice,
             RankChoice {
@@ -942,15 +916,33 @@ mod tests {
     }
 
     #[test]
-    fn rank_takeover_nimmt_rolle_vor_manuell() {
-        let choice = choose_rank(None, &[1331458016356208680], Some("initiate")).expect("rank");
+    fn rank_takeover_nimmt_manuell_vor_selbst_gewaehlter_rolle() {
+        let choice = choose_rank(None, &[1492959474468655134], Some("initiate")).expect("rank");
+        assert_eq!(
+            choice,
+            RankChoice {
+                rank: "initiate".to_string(),
+                source: RANK_SOURCE_SELF,
+                verified: false,
+            }
+        );
+    }
+
+    #[test]
+    fn rank_takeover_nutzt_rolle_nur_bei_leerem_feld() {
+        let choice = choose_rank(None, &[1492959474468655134], None).expect("rank");
         assert_eq!(
             choice,
             RankChoice {
                 rank: "phantom".to_string(),
                 source: RANK_SOURCE_ROLE,
-                verified: true,
+                verified: false,
             }
         );
+        assert_eq!(
+            choose_rank(None, &[1492959474468655134], Some("Fantom")),
+            None
+        );
+        assert_eq!(choose_rank(None, &[], None), None);
     }
 }

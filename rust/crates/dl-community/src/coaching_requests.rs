@@ -569,33 +569,9 @@ pub const REQUEST_LOGO_FILENAME: &str = "logo-badge.png";
 pub const REQUEST_LOGO_BYTES: &[u8] =
     include_bytes!("../../../../assets/welcome-banners/logo-badge.png");
 
-/// Rang-Emojis des Servers, Stand 2026-09-10 live gegen
-/// `GET /guilds/{id}/emojis` geprüft. Für Alchemist, Arcanist und Archon
-/// existiert im Server kein Emoji — diese Ränge fallen auf das reine Label
-/// zurück, statt ein nicht vorhandenes `<:name:id>` zu referenzieren.
-pub const RANK_EMOJIS: [(&str, &str); 11] = [
-    ("initiate", "1546480749845418037"),
-    ("acolyte", "1546480764093202542"),
-    ("seeker", "1546480757155827752"),
-    ("mystic", "1546480778496581734"),
-    ("sentinel", "1546480771131514991"),
-    ("ritualist", "1546480786763415567"),
-    ("emissary", "1546480793961107476"),
-    ("oracle", "1546480801032704000"),
-    ("phantom", "1546480809433763902"),
-    ("ascendant", "1546480817046298675"),
-    ("eternus", "1546480824222748674"),
-];
-
-/// Findet das Server-Emoji zu einem Freitext-Rang wie "Seeker" oder
-/// "Eternus 6"; Groß-/Kleinschreibung ist egal, es reicht das Rangwort am
-/// Anfang. `None` = kein Emoji vorhanden (Label ohne Badge).
 pub fn rank_emoji(rank: &str) -> Option<(&'static str, &'static str)> {
-    let rank = rank.trim().to_lowercase();
-    RANK_EMOJIS
-        .iter()
-        .copied()
-        .find(|(name, _)| rank == *name || rank.starts_with(&format!("{name} ")))
+    let word = rank.split_whitespace().next()?;
+    dl_core::ranks::by_name(word).map(|rank| (rank.key, rank.emoji_id))
 }
 
 /// Banner-Datei einer Anfrage-Karte als Multipart-Upload. Muss bei jedem
@@ -5593,7 +5569,10 @@ mod tests {
         assert_eq!(name, "seeker");
         assert_eq!(id, "1546480757155827752");
         assert!(rank_emoji("eternus 6").is_some(), "Subrank bleibt hängen");
-        assert!(rank_emoji("ARCANIST 1").is_none(), "kein Server-Emoji");
+        assert_eq!(
+            rank_emoji("ARCANIST 1").map(|emoji| emoji.0),
+            Some("sentinel")
+        );
         assert!(rank_emoji("").is_none());
         assert!(rank_emoji("N/A").is_none());
     }
