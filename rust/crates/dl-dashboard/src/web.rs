@@ -4287,6 +4287,68 @@ mod tests {
             assert!(other.is_object(), "{path}");
         }
 
+        for (guild, user, name, token) in [
+            (main, 601_i64, "Hauptserver Zwei", "haupt"),
+            (42, 602, "Zweitserver Zwei", "zweit"),
+        ] {
+            sqlx::query(
+                "INSERT INTO activity.voice_session_log \
+                 (id,user_id,guild_id,channel_id,started_at,ended_at,duration_seconds,points,display_name) \
+                 VALUES ($1,$1,$2,5,now() - interval '1 day',now() - interval '23 hours',3600,1,$3)",
+            )
+            .bind(user)
+            .bind(guild)
+            .bind(name)
+            .execute(db.pool())
+            .await
+            .expect("gemeinsame Voice-Zeit");
+            sqlx::query(
+                "INSERT INTO activity.member_leave_surveys \
+                 (id,user_id,guild_id,left_at,display_name,user_bucket,survey_token,responded_at) \
+                 VALUES ($1,$1,$2,now() - interval '2 days',$3,$4,$4,now() - interval '1 day')",
+            )
+            .bind(user)
+            .bind(guild)
+            .bind(name)
+            .bind(token)
+            .execute(db.pool())
+            .await
+            .expect("Austrittsumfrage");
+        }
+        for (path, field, main_only, other_only) in [
+            ("/api/co-player-network", "nodes", "\"601\"", "\"602\""),
+            ("/api/leave-surveys", "recent", "\"haupt\"", "\"zweit\""),
+        ] {
+            let (status, absent) = api_body(&router, &session_id, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, own) = api_body(&router, &session_id, &format!("{path}?guild_id={main}")).await;
+            let (_, other) = api_body(&router, &session_id, &format!("{path}?guild_id=42")).await;
+            let (absent, own, other) = (
+                absent[field].to_string(),
+                own[field].to_string(),
+                other[field].to_string(),
+            );
+            assert_eq!(absent, own, "{path}");
+            assert!(
+                own.contains(main_only) && !own.contains(other_only),
+                "{path}: {own}"
+            );
+            assert!(
+                other.contains(other_only) && !other.contains(main_only),
+                "{path}: {other}"
+            );
+            assert!(!own.contains("Zweitserver"), "{path}: {own}");
+            assert!(!other.contains("Hauptserver"), "{path}: {other}");
+            let (status, _) = api_body(&router, &session_id, &format!("{path}?guild_id=abc")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        let (_, surveys) = api_body(&router, &session_id, "/api/leave-surveys?guild_id=42").await;
+        assert_eq!(surveys["totals"]["total"], 1);
+        assert_eq!(surveys["totals"]["by_user_bucket"], json!({ "zweit": 1 }));
+        assert_eq!(surveys["totals"]["by_dm_status"], json!({ "unknown": 1 }));
+        assert_eq!(surveys["by_reason"][0]["count"], 1);
+        assert_eq!(surveys["response_rate"]["dm"]["count"], 1);
+
         let listed = [
             (ranked, "top_users"),
             ("/api/user-retention", "recently_away"),

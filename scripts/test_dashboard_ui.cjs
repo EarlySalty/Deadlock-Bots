@@ -290,13 +290,13 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
                 if (page.holding.has(uri.pathname) || page.holding.has((options.method || 'GET')+' '+uri.pathname)) await new Promise((resolve, reject) => {
-                    page.held.push({path:uri.pathname, resolve});
+                    page.held.push({path:uri.pathname, url:uri.pathname+uri.search, resolve});
                     if (options.signal?.aborted) reject(options.signal.reason);
                     options.signal?.addEventListener('abort', () => reject(options.signal.reason));
                 });
                 const status = isAuth && auth !== 'ok' ? auth : page.expired.has(uri.pathname) ? 401 : page.denied.has(uri.pathname) ? 403 : page.failing.has(uri.pathname) ? 503 : uri.searchParams.get('guild_id') === 'invalid' ? 400 : 200;
                 const given = bodies[uri.pathname];
-                const body = status === 400 ? {error:INVALID_INPUT} : status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : (typeof given === 'function' ? given(options) : given) || richPayload(url);
+                const body = status === 400 ? {error:INVALID_INPUT} : status !== 200 ? {} : isAuth ? VIEWERS[viewer].me : (typeof given === 'function' ? given(options, uri) : given) || richPayload(url);
                 const response = {ok:status === 200,status,statusText:'Test',headers:{get(){return null;}},async json(){return body;},async text(){return JSON.stringify(body);}};
                 response.clone = () => response;
                 return response;
@@ -337,7 +337,12 @@ const PART_HASHES = {clips:'#clips', scrim_defaults:'#scrims', scrim_runtime:'#s
 const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-voice','facts-sources','facts-retention','facts-leaving','facts-chat','facts-talk','facts-away'];
 const factsTexts = document => Object.fromEntries(FACT_BLOCKS.map(id => [id, document.getElementById(id).textContent]));
 async function checkDeliveredFacts() {
-    const factRequests = page => page.requests.filter(url => FACT_REQUEST.test(url)).map(url => url.split('?')[0]);
+    const factRequests = page => {
+        const found = page.requests.filter(url => FACT_REQUEST.test(url)).map(url => url.split('?')[0]);
+        const bindingBlock = found.indexOf('/api/user-retention');
+        if (bindingBlock >= 0) found.splice(bindingBlock, 1);
+        return found;
+    };
     const seeded = openDelivered();
     await paintReady();
     const {document} = seeded.dom.window;
@@ -444,6 +449,93 @@ async function checkDeliveredFacts() {
     assert.ok(visible(pending, 'overview'), 'the overview opens');
     assert.deepEqual(pending.errors, []);
     pending.dom.window.close();
+}
+const SERVER_READS = {
+    overview: ['server-stats?', 'member-events?', 'message-activity?limit=', 'message-activity?days=', 'insights/overview?', 'insights/growth?', 'insights/engagement?', 'insights/retention?', 'voice-history?range=', 'leave-timing?', 'user-retention?'],
+    activity: ['voice-history?mode=', 'co-player-network?', 'server-stats?', 'member-events?', 'message-activity?limit='],
+    insights: ['insights/overview?', 'insights/growth?', 'insights/activation?', 'insights/retention?', 'insights/engagement?', 'insights/audience?', 'insights/top-invites?', 'server-stats?', 'member-events?', 'message-activity?limit=', 'user-retention?', 'leave-surveys?'],
+};
+const SERVER_PATHS = [...new Set(Object.values(SERVER_READS).flat().map(read => '/api/'+read.split('?')[0]))];
+const SERVER_A = /SrvA|1\.?313/, SERVER_B = /SrvB|2\.?424/;
+const serverBodies = () => Object.fromEntries(SERVER_PATHS.map(path => [path, (options, uri) => {
+    const [name, figure] = uri.searchParams.get('guild_id') === GUILD_B ? ['SrvB', '2424'] : ['SrvA', '1313'];
+    const member = {user_id:ID_A, display_name:name+'Mitglied'};
+    if (uri.searchParams.has('search')) return {users:[member]};
+    const body = JSON.parse(JSON.stringify(richPayload(uri.href)).replaceAll('Mrk', name).replaceAll(String(RICH_NUMBER), figure));
+    return uri.searchParams.has('user_id') ? {...body, user:member} : body;
+}]));
+async function checkServerChange() {
+    const serverReads = requests => requests.filter(url => SERVER_PATHS.includes(url.split('?')[0]));
+    const panelText = (page, tab) => panelOf(page, tab).textContent;
+    const typeServer = async (page, value) => {
+        const {window} = page.dom.window;
+        const field = window.document.getElementById('insights-guildId');
+        field.value = value;
+        field.dispatchEvent(new window.Event('change'));
+        await settled(page);
+    };
+    const release = async (page, wanted) => {
+        const chosen = page.held.filter(entry => wanted(entry.url));
+        page.held = page.held.filter(entry => !wanted(entry.url));
+        chosen.forEach(entry => entry.resolve());
+        await settled(page);
+    };
+    const selectMember = async page => {
+        const {document} = page.dom.window;
+        document.getElementById('voice-history-user').value = 'Alex';
+        document.getElementById('voice-user-apply').click();
+        await settled(page);
+        document.querySelector('.search-result').click();
+        await settled(page);
+    };
+    for (const [tab, reads] of Object.entries(SERVER_READS)) {
+        const page = openDelivered({hash:'#'+tab, data:partData(), bodies:serverBodies()});
+        await settled(page);
+        const {document} = page.dom.window;
+        assert.equal(document.getElementById('insights-guildId').getAttribute('autocomplete'), 'off', 'the browser never restores another server over the delivered figures');
+        if (tab === 'activity') await selectMember(page);
+        const unscoped = serverReads(page.requests).filter(url => !url.includes('guild_id='+GUILD_A));
+        assert.deepEqual(unscoped, [], tab+': every server request names the typed server');
+        assert.match(panelText(page, tab), SERVER_A, tab+': shows the first server');
+        SERVER_PATHS.forEach(path => page.holding.add(path));
+        clickTab(page, tab);
+        await settled(page);
+        const before = page.requests.length;
+        await typeServer(page, GUILD_B);
+        const sent = serverReads(page.requests.slice(before));
+        for (const read of reads) assert.ok(sent.some(url => url.startsWith('/api/'+read)), tab+': the change reloads '+read+' at once: '+sent);
+        assert.ok(sent.every(url => url.includes('guild_id='+GUILD_B) && !url.includes('user_id=')), tab+': reloads name the new server and no member: '+sent);
+        assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': no figure of the previous server stays while loading');
+        page.holding.clear();
+        await release(page, url => url.includes('guild_id='+GUILD_B));
+        await release(page, () => true);
+        assert.match(panelText(page, tab), SERVER_B, tab+': shows the new server');
+        assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': a late answer of the previous server is dropped');
+        if (tab === 'activity') {
+            assert.equal(document.getElementById('voice-history-user').value, '', 'the member selection ends with the server');
+            await selectMember(page);
+            const search = page.requests.filter(url => url.startsWith('/api/voice-history?search=')).at(-1);
+            assert.ok(search.includes('guild_id='+GUILD_B), 'the member search names the server: '+search);
+        }
+        for (const other of Object.keys(SERVER_READS).filter(name => name !== tab)) {
+            clickTab(page, other);
+            await settled(page);
+            assert.ok(visible(page, other), tab+' then '+other+': the other view opens');
+            assert.match(panelText(page, other), SERVER_B, tab+' then '+other+': shows the new server');
+            assert.doesNotMatch(panelText(page, other), SERVER_A, tab+' then '+other+': nothing of the previous server');
+        }
+        clickTab(page, tab);
+        await settled(page);
+        await typeServer(page, 'not-an-id');
+        assert.doesNotMatch(panelText(page, tab), SERVER_A, tab+': an invalid id shows no figures');
+        assert.doesNotMatch(panelText(page, tab), SERVER_B, tab+': an invalid id shows no figures');
+        assert.match(panelText(page, tab), /nicht geladen|fehlgeschlagen|gültige Server-ID|Eingabe ist ungültig/, tab+': an invalid id is named');
+        await typeServer(page, GUILD_A);
+        assert.match(panelText(page, tab), SERVER_A, tab+': the first server comes back');
+        assert.doesNotMatch(panelText(page, tab), SERVER_B, tab+': nothing of the second server stays');
+        assert.deepEqual(page.errors, []);
+        page.dom.window.close();
+    }
 }
 async function checkOverviewFacts() {
     const page = openDelivered({data:partData(), bodies:{'/api/leave-timing':payload('/api/leave-timing')}});
@@ -2002,6 +2094,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
     await checkDeliveredFacts();
+    await checkServerChange();
     await checkOverviewFacts();
     await checkChartLibrary();
     assertNoPlaceholders();

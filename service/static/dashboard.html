@@ -3938,7 +3938,7 @@
       <div class="import-row">
         <div>
           <label for="insights-guildId">Server-ID</label>
-          <input type="text" id="insights-guildId" value="1289721245281292288" inputmode="numeric" spellcheck="false">
+          <input type="text" id="insights-guildId" value="1289721245281292288" inputmode="numeric" spellcheck="false" autocomplete="off">
         </div>
         <button class="secondary" id="insights-pickFiles">Dateien wählen…</button>
         <input type="file" id="insights-fileInput" accept=".csv,text/csv" multiple hidden>
@@ -4487,12 +4487,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function latestRuns() {
         let sequence = 0;
         let newest = null;
-        return task => {
+        const run = task => {
             const mine = ++sequence;
             const isCurrent = () => mine === sequence;
             newest = task(isCurrent).then(result => isCurrent() ? result : newest);
             return newest;
         };
+        run.drop = () => { sequence++; newest = null; };
+        return run;
     }
 
     const drafts = (() => {
@@ -7441,7 +7443,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         hint.textContent = 'Mitglieder werden gesucht…';
         searchResults.appendChild(hint);
         try {
-            const data = await fetchJSON('/api/voice-history?search=' + encodeURIComponent(query), { trackAgentFailure: false });
+            const data = await fetchJSON(`/api/voice-history?search=${encodeURIComponent(query)}&${guildParam()}`, { trackAgentFailure: false });
             if (sequence !== voiceSearchSequence) return;
             clearAgentRejection('/api/voice-history:search');
             searchResults.replaceChildren();
@@ -7479,14 +7481,17 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         loadCoNetwork();
     }
     function resetVoiceMember() {
+        forgetVoiceMember();
+        loadVoiceHistory();
+        loadCoNetwork();
+    }
+    function forgetVoiceMember() {
         ++voiceSearchSequence;
         clearTimeout(voiceSearchTimer);
         currentVoiceUser = '';
         voiceHistoryUser.value = '';
         searchResults.replaceChildren();
         document.getElementById('voice-search-hint').textContent = 'Alle Mitglieder. Suche nach einem Namen, um einzelne Verläufe zu sehen.';
-        loadVoiceHistory();
-        loadCoNetwork();
     }
     voiceUserApply.addEventListener('click', searchVoiceMembers);
     document.getElementById('voice-user-reset').addEventListener('click', resetVoiceMember);
@@ -7995,7 +8000,7 @@ async function loadVoiceHistoryRun() {
             keptStands.delete('voice-history');
             resetVoiceHistoryView();
         }
-        const data = await fetchJSON('/api/voice-history?' + params.toString());
+        const data = await fetchJSON(`/api/voice-history?${params}&${guildParam()}`);
         if (sequence !== voiceHistorySequence) return null;
         renderVoiceHistory(data);
         voiceHistoryShown = params.toString();
@@ -8248,6 +8253,56 @@ let seededScrimRuntime = null;
 let seededBrain = null;
 let seededFacts = null;
 let serverLinkKnown = false;
+function clearBlock(...nodes) {
+    for (const node of nodes) node?.replaceChildren();
+}
+
+function clearServerStats() {
+    serverStatsRuns.drop();
+    seededServerStats = null;
+    seededMemberEvents = null;
+    for (const key of ['server-stats', 'member-events', 'message-activity']) keptStands.delete(key);
+    resetServerStats();
+    clearBlock(serverStatsSummary, serverStatsUpdated, memberSourceSummary, memberEventsContainer, overviewMovesContainer, messageActivityContainer);
+}
+
+function clearOverviewFacts() {
+    overviewFactRuns.drop();
+    for (const [key, id] of FACT_PARTS) {
+        keptStands.delete(`overview-${key}`);
+        dropFactChart(id);
+        clearBlock(document.getElementById(id));
+    }
+}
+
+function clearVoiceHistory() {
+    ++voiceHistorySequence;
+    voiceHistoryShown = '';
+    keptStands.delete('voice-history');
+    if (currentVoiceUser || voiceHistoryUser.value) forgetVoiceMember();
+    resetVoiceHistoryView();
+    clearBlock(voiceHistoryUpdated);
+}
+
+function clearCoNetwork() {
+    ++coNetworkSequence;
+    coNetworkShown = '';
+    keptStands.delete('co-network');
+    clearBlock(coNetworkList, coNetworkMeta, coNetworkGenerated);
+}
+
+function clearUserRetention() {
+    userRetentionRuns.drop();
+    keptStands.delete('user-retention');
+    clearBlock(retentionSummary, retentionRecent, retentionUpdated);
+}
+
+function clearLeaveSurveys() {
+    leaveSurveyRuns.drop();
+    keptStands.delete('leave-surveys');
+    clearBlock(leaveSurveysSummary, leaveSurveysReasons, leaveSurveysRecent, leaveSurveysUpdated);
+}
+
 function resetServerStats() {
     memberEventTotals = null;
     if (memberSourceChart) { memberSourceChart.destroy(); memberSourceChart = null; }
@@ -8649,8 +8704,10 @@ function weekCard({ label, value, previous, moreIsGood = true, note, failed }) {
     return card;
 }
 
+let committedGuild = document.getElementById('insights-guildId').value.trim();
+
 function selectedGuild() {
-    return document.getElementById('insights-guildId').value.trim();
+    return committedGuild;
 }
 
 function isGuildId(value) {
@@ -9474,7 +9531,7 @@ function loadUserRetention() {
 
 async function loadUserRetentionRun(isCurrent) {
     try {
-        const data = await fetchJSON('/api/user-retention');
+        const data = await fetchJSON(`/api/user-retention?${guildParam()}`);
         if (!isCurrent()) return null;
         renderUserRetention(data);
         keptStands.set('user-retention', formatClock());
@@ -9503,7 +9560,7 @@ function loadLeaveSurveys() {
 
 async function loadLeaveSurveysRun(isCurrent) {
     try {
-        const data = await fetchJSON('/api/leave-surveys');
+        const data = await fetchJSON(`/api/leave-surveys?${guildParam()}`);
         if (!isCurrent()) return null;
         renderLeaveSurveys(data);
         keptStands.set('leave-surveys', formatClock());
@@ -9574,7 +9631,7 @@ async function loadCoNetworkRun() {
         coNetworkGenerated.textContent = '';
     }
     try {
-        const data = await fetchJSON('/api/co-player-network?' + params.toString());
+        const data = await fetchJSON(`/api/co-player-network?${params}&${guildParam()}`);
         if (sequence !== coNetworkSequence) return null;
         renderCoNetwork(data);
         coNetworkShown = params.toString();
@@ -10384,7 +10441,7 @@ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').rep
 
 function insightsGuildId() {
   const field = document.getElementById("insights-guildId");
-  const value = field.value.trim();
+  const value = selectedGuild();
   if (!isGuildId(value)) {
     field.setAttribute('aria-invalid', 'true');
     throw new Error('Bitte trage unter „Discord-Zahlen von Hand nachladen“ eine gültige Server-ID ein.');
@@ -10996,6 +11053,34 @@ const insightsRefreshButton = document.getElementById("insights-refreshInsights"
 function loadAll() {
   return whileBusy(insightsRefreshButton, loadAllRun);
 }
+function resetInsights() {
+  keptStands.delete('insights');
+  insightsShown = '';
+  Object.values(charts).forEach(chart => chart.destroy());
+  for (const key of Object.keys(charts)) delete charts[key];
+  importedRows = [];
+  const select = document.getElementById('insights-importMetric');
+  select.replaceChildren(); select.disabled = true;
+  document.getElementById('insights-importedValues').replaceChildren();
+  document.getElementById('insights-metric-period').textContent = '';
+  document.getElementById('insights-importedKinds').textContent = '';
+  document.getElementById("insights-memberTotalBasis").textContent = memberTotalBasisDefault;
+  document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
+  document.getElementById('insights-importedChart').parentElement.hidden = true;
+}
+function clearInsights() {
+  ++insightsSequence;
+  resetInsights();
+  for (const selector of ['#insights-kpiGrid', '#insights-invitesTable tbody', '#insights-activation-values', '#insights-retention-values']) {
+    document.querySelector(selector).replaceChildren();
+  }
+  for (const id of ['insights-activation-counts', 'insights-retention-counts', 'insights-importStatus']) {
+    document.getElementById(id).textContent = '';
+  }
+  document.getElementById('insights-importedEmpty').hidden = true;
+  document.getElementById('insights-stale').hidden = true;
+  document.querySelector('.insights-panel').classList.remove("loading");
+}
 async function loadAllRun() {
   const sequence = ++insightsSequence;
   const interval = document.getElementById("insights-interval").value;
@@ -11043,19 +11128,7 @@ async function loadAllRun() {
     stale.textContent = hint;
     stale.hidden = !hint;
     if (hint) return;
-    keptStands.delete('insights');
-    insightsShown = '';
-    Object.values(charts).forEach(chart => chart.destroy());
-    for (const key of Object.keys(charts)) delete charts[key];
-    importedRows = [];
-    const select = document.getElementById('insights-importMetric');
-    select.replaceChildren(); select.disabled = true;
-    document.getElementById('insights-importedValues').replaceChildren();
-    document.getElementById('insights-metric-period').textContent = '';
-    document.getElementById('insights-importedKinds').textContent = '';
-    document.getElementById("insights-memberTotalBasis").textContent = memberTotalBasisDefault;
-    document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
-    document.getElementById('insights-importedChart').parentElement.hidden = true;
+    resetInsights();
     const empty = document.getElementById('insights-importedEmpty');
     const agentError = Boolean(err && err.isAgentRejection) || rejected;
     empty.hidden = false; empty.textContent = agentError ? err.message : 'Keine aktuellen Daten verfügbar. Bitte erneut laden.';
@@ -11075,11 +11148,12 @@ async function loadAllRun() {
   }
 }
 
-for (const id of ["insights-interval", "insights-from", "insights-to", "insights-guildId"]) {
+for (const id of ["insights-interval", "insights-from", "insights-to"]) {
   document.getElementById(id).addEventListener("change", loadAll);
 }
 wireImport();
 window.loadInsights = loadAll;
+window.clearInsights = clearInsights;
 insightsRefreshButton.addEventListener("click", loadAll);
 
 })();
@@ -11120,15 +11194,27 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let switchToken = 0;
         let firstParts = {};
         let serverChanges = 0;
-        document.getElementById('insights-guildId').addEventListener('change', () => {
+        const serverBlocks = [
+            { tabs: ['overview', 'activity', 'insights'], clear: clearServerStats, load: () => serverStatsPoller.runNow() },
+            { tabs: ['overview'], clear: clearOverviewFacts, load: () => overviewFactsPoller.runNow() },
+            { tabs: ['activity'], clear: clearVoiceHistory, load: loadVoiceHistory },
+            { tabs: ['activity'], clear: clearCoNetwork, load: loadCoNetwork },
+            { tabs: ['insights'], clear: () => window.clearInsights?.(), load: () => window.loadInsights?.() },
+            { tabs: ['insights'], clear: clearUserRetention, load: () => userRetentionPoller.runNow() },
+            { tabs: ['insights'], clear: clearLeaveSurveys, load: () => leaveSurveysPoller.runNow() },
+        ];
+        const serverTabs = new Set(serverBlocks.flatMap(block => block.tabs));
+        const serverField = document.getElementById('insights-guildId');
+        serverField.addEventListener('change', () => {
+            committedGuild = serverField.value.trim();
             serverChanges++;
-            delete firstParts.serverStats;
-            delete firstParts.overview;
-            firstViews.delete('overview');
-            completeViews.delete('overview');
-            for (const key of [...keptStands.keys()]) {
-                if (/^(server-stats|member-events|message-activity|overview-)/.test(key)) keptStands.delete(key);
+            for (const name of ['serverStats', 'overview', 'userRetention', 'leaveSurveys']) delete firstParts[name];
+            for (const tab of serverTabs) {
+                firstViews.delete(tab);
+                completeViews.delete(tab);
             }
+            for (const block of serverBlocks) block.clear();
+            for (const block of serverBlocks) if (block.tabs.includes(shown)) block.load();
         });
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
@@ -11236,7 +11322,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             const loads = withSignal(signal, () => startLoads(target, signal));
             const results = await Promise.allSettled(loads);
             await drawCharts(panel);
-            if (target === 'overview' && server !== serverChanges) return;
+            if (serverTabs.has(target) && server !== serverChanges) return;
             const late = signal.aborted || loads.some(run => lateRuns.has(run)) || results.some(result => result.status === 'rejected');
             if (late) firstViews.delete(target);
             else completeViews.add(target);

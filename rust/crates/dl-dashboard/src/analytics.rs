@@ -524,10 +524,18 @@ fn parse_survey_json(raw: Option<String>) -> Value {
     }
 }
 
-pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+pub async fn leave_surveys(
+    State(app): State<DashboardApp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    let guild = match server_guild(&params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let result: DashboardDbResult<Value> = async {
         let totals = sqlx::query!(
             r#"
@@ -535,7 +543,9 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
                    COALESCE(SUM(CASE WHEN responded_at IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT AS "responded!",
                    COALESCE(SUM(CASE WHEN web_submitted_at IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT AS "web!"
               FROM activity.member_leave_surveys
-            "#
+             WHERE guild_id = $1
+            "#,
+            guild
         )
         .fetch_one(app.pool());
 
@@ -544,9 +554,11 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
             SELECT COALESCE(NULLIF(user_bucket, ''), 'unknown') AS "bucket!",
                    COUNT(*) AS "count!"
               FROM activity.member_leave_surveys
+             WHERE guild_id = $1
              GROUP BY COALESCE(NULLIF(user_bucket, ''), 'unknown')
              ORDER BY 1 ASC
-            "#
+            "#,
+            guild
         )
         .fetch_all(app.pool());
 
@@ -555,9 +567,11 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
             SELECT COALESCE(NULLIF(dm_status, ''), 'unknown') AS "status!",
                    COUNT(*) AS "count!"
               FROM activity.member_leave_surveys
+             WHERE guild_id = $1
              GROUP BY COALESCE(NULLIF(dm_status, ''), 'unknown')
              ORDER BY 1 ASC
-            "#
+            "#,
+            guild
         )
         .fetch_all(app.pool());
         let (totals, user_bucket_rows, dm_rows) =
@@ -576,9 +590,11 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
             SELECT COALESCE(NULLIF(reason_code, ''), 'unknown') AS "reason_code!",
                    COUNT(*) AS "count!"
               FROM activity.member_leave_surveys
+             WHERE guild_id = $1
              GROUP BY COALESCE(NULLIF(reason_code, ''), 'unknown')
              ORDER BY COUNT(*) DESC, 1 ASC
-            "#
+            "#,
+            guild
         )
         .fetch_all(app.pool());
 
@@ -591,10 +607,12 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
                    EXTRACT(EPOCH FROM left_at)::BIGINT AS "left_at!",
                    EXTRACT(EPOCH FROM responded_at)::BIGINT AS "responded_at?"
               FROM activity.member_leave_surveys
-             WHERE responded_at IS NOT NULL OR web_submitted_at IS NOT NULL
+             WHERE guild_id = $1
+               AND (responded_at IS NOT NULL OR web_submitted_at IS NOT NULL)
              ORDER BY COALESCE(web_submitted_at, responded_at) DESC, id DESC
              LIMIT 30
-            "#
+            "#,
+            guild
         )
         .fetch_all(app.pool());
         let (by_reason, recent) = tokio::try_join!(by_reason, recent)?;
@@ -672,7 +690,7 @@ WITH windowed AS (
            LEAST(ended_at, $2) AS ended_at
       FROM activity.voice_session_log
      WHERE ended_at > $1 AND started_at < $2 AND ended_at > started_at
-       AND guild_id IS NOT NULL AND channel_id IS NOT NULL
+       AND guild_id = $5 AND channel_id IS NOT NULL
 ), recent AS MATERIALIZED (
     SELECT windowed.*, bucket
       FROM windowed
@@ -735,12 +753,17 @@ pub async fn co_player_network(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let guild = match server_guild(&params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let now = Utc::now();
     let rows = match sqlx::query_as::<_, (i64, i64, i64, String)>(CO_PLAYER_SQL)
         .bind(now - Duration::days(days))
         .bind(now)
         .bind(user_id)
         .bind(limit)
+        .bind(guild)
         .fetch_all(app.pool())
         .await
     {
@@ -757,7 +780,7 @@ pub async fn co_player_network(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let names = resolve_with_history(app.pool(), app.names().as_ref(), main_guild(), &ids).await;
+    let names = resolve_with_history(app.pool(), app.names().as_ref(), guild, &ids).await;
     let nodes: Vec<Value> = ids
         .iter()
         .map(|id| {
@@ -2142,6 +2165,7 @@ mod tests {
             .bind(end)
             .bind(Some(101_i64))
             .bind(50_i64)
+            .bind(1_i64)
             .fetch_all(db.pool())
             .await
             .expect("gültige Testdaten");
