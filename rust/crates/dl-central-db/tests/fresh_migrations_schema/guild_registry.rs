@@ -1,7 +1,7 @@
 use dl_central_db::testing::test_pool;
 use sqlx::PgPool;
 
-use crate::support::guild_tables;
+use crate::support::{guild_tables, tables_created_since_registry};
 
 const BASE_TABLES: &str = "
     SELECT n.nspname::text AS schema_name, c.relname::text AS table_name, c.oid AS table_oid
@@ -125,5 +125,42 @@ async fn loeschreihenfolge_passt_zu_den_fremdschluesseln() {
     assert!(
         wrong.is_empty(),
         "Kind muss vor dem Eltern-Datensatz gelöscht werden: {wrong:#?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn beide_registrys_nennen_denselben_dienst() {
+    let db = test_pool().await.expect("Wegwerf-DB");
+    let different: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT p.schema_name || '.' || p.table_name || ': ' || r.owner_service || ' <> ' || p.owner_service
+           FROM core.privacy_field_registry p
+           JOIN core.guild_table_registry r USING (schema_name, table_name)
+          WHERE p.schema_name || '.' || p.table_name = ANY($1)
+            AND p.owner_service <> r.owner_service
+          ORDER BY 1",
+    )
+    .bind(tables_created_since_registry())
+    .fetch_all(db.pool())
+    .await
+    .expect("owner comparison");
+    assert!(
+        different.is_empty(),
+        "Die beiden Registrys nennen verschiedene Dienste: {different:#?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn tabelle_mit_serverspalte_wird_nicht_mehr_behalten() {
+    let db = test_pool().await.expect("Wegwerf-DB");
+    let stale = list(
+        db.pool(),
+        &format!("r.purge_action = 'keep' AND r.reason LIKE '%comes later%' AND {HAS_GUILD_ID}"),
+    )
+    .await;
+    assert!(
+        stale.is_empty(),
+        "Tabelle hat guild_id, wird aber beim Löschen eines Servers behalten: {stale:#?}"
     );
 }

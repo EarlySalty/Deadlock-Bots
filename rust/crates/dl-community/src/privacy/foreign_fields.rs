@@ -81,7 +81,6 @@ pub(super) const FOREIGN_FIELDS: &[(&str, &[Foreign])] = &[
     ("scrim_participants.discord_id", &[Text("notes")]),
     ("tempvoice_lanes.owner_id", &[Id("initial_owner_id")]),
     ("text_conversation_log.user_id", &[Id("co_participant_ids")]),
-    ("turnier_audit_log.user_id", &[Text("details")]),
     ("turnier_captain_pick_pool.discord_id", &[Id("picked_by")]),
     ("turnier_match_casters.discord_id", &[Id("assigned_by")]),
     ("turnier_pug_requests.requested_by", &[Id("decided_by")]),
@@ -322,7 +321,7 @@ mod tests {
          VALUES (1, {own}, 1, 'join', '{\"inviter_id\":\"{foreign}\",\"inviter_name\":\"{secret}\",\"invite_code\":\"eigener-code\"}')",
         "INSERT INTO community_points.ledger(discord_id, source, ref, points, occurred_at, meta)
          VALUES ({own}, 'clip_vote', 'eigene-ref', 1, now(), '{\"voter\":{foreign}}')",
-        "INSERT INTO turnier.audit_log(action, created_at, user_id, details) VALUES ('eigene-aktion', now(), {own}, '{\"note\":\"{secret}\",\"other\":{foreign}}')",
+        "INSERT INTO turnier.audit_log(action, created_at, user_id, details) VALUES ('eigene-aktion', now(), {own}, '{\"note\":\"eigene-notiz\",\"other\":{foreign}}')",
         "INSERT INTO turnier.tournaments(name, status, team_size, bracket_format, created_by, created_at, updated_at, invite_mode,
              tournament_mode, series_format, exclude_from_leaderboard, tournament_game_mode, auto_lobby_enabled, is_test,
              match_objective, no_show_grace_minutes, source)
@@ -448,6 +447,7 @@ mod tests {
             "eigener-code",
             "eigene-ref",
             "eigene-aktion",
+            "eigene-notiz",
             "eigener name",
             "sichtbarer grund",
             "eigene lane",
