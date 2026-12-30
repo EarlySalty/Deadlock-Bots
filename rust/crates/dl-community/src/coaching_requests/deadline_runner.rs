@@ -126,6 +126,7 @@ impl CoachingRequests {
         self.retry_failed_closes().await;
         self.reconcile_claimed_threads().await;
         self.reconcile_cards().await;
+        self.reconcile_suggestions().await;
         self.reconcile_active_roles().await;
         self.reconcile_completion_rewards().await;
         let snapshots = match self.load_deadline_snapshots().await {

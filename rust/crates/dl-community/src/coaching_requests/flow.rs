@@ -1,3 +1,4 @@
+use super::effect_attempts::EFFECT_SUGGESTIONS;
 use super::*;
 use crate::coaching_rework::matching::{select_suggestions, RecipientKind, RequestFacts};
 use crate::coaching_rework::suggestion_log::{self, DeliveryChannel, LogKind, NewLogEntry};
@@ -333,6 +334,7 @@ impl CoachingRequests {
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
+        let suggestions = self.mark_suggestions_due(request_id).await?;
         if let Err(err) = self.post_card_for(request_id).await {
             tracing::warn!(%err, request_id, "Coaching-Karte nicht gepostet, der Tick versucht es erneut");
         }
@@ -346,7 +348,11 @@ impl CoachingRequests {
             request_id: i64::from(request_id),
             ..MirrorOpts::default()
         });
-        self.send_suggestions(request_id, steam_linked).await
+        self.send_suggestions(request_id, steam_linked).await?;
+        if open {
+            self.clear_effect(EFFECT_SUGGESTIONS, &suggestions).await?;
+        }
+        Ok(())
     }
 
     async fn awaiting_claim(&self, request_id: i32) -> Result<bool, String> {
