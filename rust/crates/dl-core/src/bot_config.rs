@@ -80,6 +80,8 @@ pub struct BotConfig {
     pub llm: LlmConfig,
     #[serde(default)]
     pub agent_access: AgentAccessConfig,
+    #[serde(default)]
+    pub server_portal: ServerPortalConfig,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -136,6 +138,7 @@ pub struct ServiceConfig {
     pub master_broker_port: u16,
     pub tierlist_public_port: u16,
     pub changelog_port: u16,
+    pub server_portal_port: u16,
 }
 
 impl Default for ServiceConfig {
@@ -147,8 +150,18 @@ impl Default for ServiceConfig {
             master_broker_port: 8770,
             tierlist_public_port: 8771,
             changelog_port: 8899,
+            server_portal_port: 8774,
         }
     }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerPortalConfig {
+    pub enabled: bool,
+    pub install_open: bool,
+    pub install_test_user_ids: Vec<u64>,
+    pub provisioning_enabled: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -584,6 +597,7 @@ impl BotConfig {
             self.services.master_broker_port,
             self.services.tierlist_public_port,
             self.services.changelog_port,
+            self.services.server_portal_port,
         ];
         if ports
             .iter()
@@ -594,6 +608,16 @@ impl BotConfig {
                 .any(|(i, port)| ports[..i].contains(port))
         {
             return Err(invalid("Dienstports müssen positiv und verschieden sein"));
+        }
+        if self
+            .server_portal
+            .install_test_user_ids
+            .iter()
+            .any(|id| !crate::runtime_config::DISCORD_ID_RANGE.contains(id))
+        {
+            return Err(invalid(
+                "server_portal.install_test_user_ids enthält ungültige IDs",
+            ));
         }
         let snapshot = &self.storage.legacy_snapshot_path;
         if !PathKind::File.accepts(snapshot) || snapshot.to_string_lossy().contains("://") {
@@ -898,6 +922,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_server_fields_keeps_the_start_values() {
+        let config = BotConfig::parse("schema_version = 1\n").expect("minimal file");
+        assert!(config.runtime.guild_settings.stored_features.is_empty());
+        assert!(!config.runtime.guild_settings.purge_enabled);
+        assert!(!config.server_portal.enabled);
+        assert!(!config.server_portal.install_open);
+        assert!(config.server_portal.install_test_user_ids.is_empty());
+        assert!(!config.server_portal.provisioning_enabled);
+        assert_eq!(config.services.server_portal_port, 8774);
+        rejected("schema_version = 1\n[runtime.guild_settings]\nstored_features = ['nope']");
+        rejected("schema_version = 1\n[server_portal]\ninstall_test_user_ids = [0]");
+    }
+
+    #[test]
     fn every_service_port_is_validated() {
         for key in [
             "dashboard_port",
@@ -905,6 +943,7 @@ mod tests {
             "master_broker_port",
             "tierlist_public_port",
             "changelog_port",
+            "server_portal_port",
         ] {
             for invalid in [0, -1, 65536] {
                 rejected(&format!(
