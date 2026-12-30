@@ -2095,10 +2095,10 @@ impl TempVoiceEngine {
             .add_role(guild_id, user_id, LURKER_ROLE_ID, "TempVoice: Make Lurker")
             .await
         {
-            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht vergeben");
             if let Err(err) = self.store.remove_lurker(channel_id, user_id).await {
                 tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Eintrag ohne Rolle nicht gelöscht");
             }
+            tracing::warn!(%err, channel_id, user_id, "TempVoice: Lurker-Rolle nicht vergeben");
             return (false, LURKER_ADD_FAILED_REPLY.to_string());
         }
         let _ = self

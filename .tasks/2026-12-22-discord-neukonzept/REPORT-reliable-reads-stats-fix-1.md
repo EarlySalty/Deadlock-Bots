@@ -18,15 +18,12 @@ Base head 450410c8. Findings 1-23, 25-29 (read/write honesty ported from `reliab
 1. Lurker leave: smallest equivalent instead of package 2's seat parking. Unfinished leaves are kept in memory and retried on the existing 60 s tick. Lost on restart. The lurker toggle is refused for that user while their cleanup is pending.
 2. Mode switch keeps `Option<String>` (`router.rs` not edited). A failed Discord limit or rename is not reported as a partial switch; that comes with package 2.
 3. No `kept_staging_id`, no `LaneApply` or `changed` success texts from package 2.
-4. Tracker: retried every 60 s without an attempt limit, one entry per channel. A permanently broken config warns every minute. The per-user opt-out fallback is removed. Session time counts from the first successful pass; the outage gap is not credited. Pending entries are lost on restart.
+4. Tracker: retried every 60 s by the existing grace loop, one entry per channel and no extra tasks. No attempt count; the exit is natural: a successful pass, or nobody being in the channel any more (checked before any database read). A permanently broken config therefore warns every minute for each occupied channel. A missing voice snapshot also keeps the channel queued until the cache is back. The per-user opt-out fallback is removed. Session time counts from the first successful pass; the outage gap is not credited. Pending entries are lost on restart.
 5. LOW 30 and 33 left as briefed. LOW 31, 34, 35 left: `status_base_name` is used by the engine and by tests of packages 2 and 3, `StatusGlue.tempvoice` is still constructed there.
 
 ## Merging package 1 into package 2
 
-`git merge-tree` against `origin/discord-neukonzept/reliable-lanes` reports conflicts in `engine.rs` (18 hunks) and `interface.rs` (4 hunks). Take package 2's side in every hunk. `interface.rs` then equals package 2. In `engine.rs` two auto-merged leftovers remain outside the markers and have to be deleted:
-
-- in the lurker toggle, the `if let Err(err) = self.store.remove_lurker(...)` block with "Lurker-Eintrag ohne Rolle nicht gelöscht";
-- in `switch_lane_mode`, the second `let mode_name = ...` block (the one returning `Some(MODE_SWITCH_FAILED.to_string())`); it does not compile there.
+`git merge-tree` against `origin/discord-neukonzept/reliable-lanes` reports conflicts in `engine.rs` (19 hunks) and `interface.rs` (4 hunks). Take package 2's side in every hunk. `interface.rs` then equals package 2. In `engine.rs` one auto-merged leftover remains outside the markers and has to be deleted: in `switch_lane_mode`, the second `let mode_name = ...` block (the one returning `Some(MODE_SWITCH_FAILED.to_string())`); it does not compile there.
 
 This was checked on the text level only; the resolved tree was not compiled.
 

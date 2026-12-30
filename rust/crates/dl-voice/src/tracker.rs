@@ -428,6 +428,13 @@ impl VoiceTracker {
             tracing::debug!(%error, guild_id, "Voice-Fortschreibung wartet auf bestätigten Session-Abschluss");
             return false;
         }
+        if !snapshot
+            .members
+            .values()
+            .any(|current| *current == channel_id)
+        {
+            return true;
+        }
         let cfg = match self.config(guild_id).await {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -1829,6 +1836,18 @@ mod tests {
 
         tracker.update_channel(1, 10).await;
         assert_eq!(tracker.active_sessions().await, 0);
+        assert_eq!(pending_channels(&tracker).await, 1);
+
+        snapshot.states.lock().expect("states").remove(&(1, 10));
+        tracker.retry_pending_channels().await;
+        assert_eq!(pending_channels(&tracker).await, 0);
+
+        snapshot
+            .states
+            .lock()
+            .expect("states")
+            .insert((1, 10), vec![member(100, "Anna"), member(200, "Ben")]);
+        tracker.update_channel(1, 10).await;
         assert_eq!(pending_channels(&tracker).await, 1);
 
         tracker
