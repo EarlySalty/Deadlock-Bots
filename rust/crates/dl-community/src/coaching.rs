@@ -127,6 +127,9 @@ impl WebsiteClient {
             .unwrap_or_else(|| "https://deutsche-deadlock-community.de/api".to_string());
         Some(Arc::new(Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(
+                    dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+                ))
                 .timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),

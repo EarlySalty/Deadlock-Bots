@@ -566,6 +566,9 @@ impl TurnierScrimClient {
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(
+                    dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+                ))
                 .timeout(RELAY_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()

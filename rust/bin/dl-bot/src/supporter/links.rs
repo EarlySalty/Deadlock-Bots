@@ -156,6 +156,9 @@ pub struct HttpSupporterLinks {
 impl HttpSupporterLinks {
     pub fn new(config: &SupporterConfig) -> Result<Arc<Self>, reqwest::Error> {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(config.request_timeout)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

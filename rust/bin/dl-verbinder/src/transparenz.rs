@@ -17,6 +17,8 @@ use serde_json::json;
 /// Wie im dl-bot: einen Tag lesbar, dann archiviert.
 const THREAD_AUTO_ARCHIVE_MINUTES: u32 = 1_440;
 
+const CONNECT_TIMEOUT_MS: u64 = 5_000;
+
 /// Discord antwortet auf einen haengenden Post irgendwann gar nicht mehr; der
 /// Timer-Lauf soll daran nicht kleben bleiben.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +31,7 @@ pub struct RestTransparencyMessenger {
 impl RestTransparencyMessenger {
     pub fn new(token: String) -> Result<Self, String> {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|error| error.to_string())?;
