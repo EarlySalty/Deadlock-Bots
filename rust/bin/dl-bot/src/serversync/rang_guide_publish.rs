@@ -9,7 +9,7 @@ pub const RANG_GUIDE_CHANNEL_NAME: &str = "deadlock-rang";
 pub const RANG_GUIDE_TEXTS_FILE: &str = "assets/rang_guide_texts.toml";
 pub const RANG_GUIDE_BANNER_DIR: &str = "assets/welcome-banners";
 pub const RANG_GUIDE_HERO_FILENAME: &str = "rang-guide-hero.png";
-pub const RANG_GUIDE_PAYLOAD_FORMAT: &str = "2";
+pub const RANG_GUIDE_PAYLOAD_FORMAT: &str = "3";
 pub const RANG_GUIDE_PAYLOAD_FORMAT_KEY: &str = "rang_guide_payload_format";
 pub const RANG_GUIDE_PAYLOAD_HASH_KEY: &str = "rang_guide_payload_hash";
 pub const RANG_GUIDE_MESSAGE_ID_PREFIX: &str = "rang_guide_message_id_";
@@ -18,53 +18,23 @@ pub const RANG_GUIDE_ACCENT_GOLD: u64 = 0xC8A86B;
 pub const RANG_GUIDE_COMPONENT_ID_HERO_CONTAINER: u64 = 31_001;
 pub const RANG_GUIDE_COMPONENT_ID_HERO_MEDIA: u64 = 31_002;
 pub const RANG_GUIDE_COMPONENT_ID_HERO_TEXT: u64 = 31_003;
-pub const RANG_GUIDE_COMPONENT_ID_STEP1_CONTAINER: u64 = 31_004;
-pub const RANG_GUIDE_COMPONENT_ID_STEP1_TEXT: u64 = 31_005;
-pub const RANG_GUIDE_COMPONENT_ID_STEP1_ACTION_ROW: u64 = 31_006;
-pub const RANG_GUIDE_COMPONENT_ID_STEAM_OPEN_BUTTON: u64 = 31_007;
-pub const RANG_GUIDE_COMPONENT_ID_STEP2_TEXT: u64 = 31_008;
-pub const RANG_GUIDE_COMPONENT_ID_STEP3_TEXT: u64 = 31_009;
-pub const RANG_GUIDE_COMPONENT_ID_STEP4_CONTAINER: u64 = 31_010;
-pub const RANG_GUIDE_COMPONENT_ID_STEP4_TEXT: u64 = 31_011;
-pub const RANG_GUIDE_COMPONENT_ID_STEP4_ACTION_ROW: u64 = 31_012;
-pub const RANG_GUIDE_COMPONENT_ID_LINKED_ROLE_BUTTON: u64 = 31_013;
-pub const RANG_GUIDE_COMPONENT_ID_EXTRAS_CONTAINER: u64 = 31_014;
-pub const RANG_GUIDE_COMPONENT_ID_EXTRAS_TEXT: u64 = 31_015;
-pub const RANG_GUIDE_COMPONENT_ID_EXTRAS_ACTION_ROW: u64 = 31_016;
-pub const RANG_GUIDE_COMPONENT_ID_FRIEND_CODE_BUTTON: u64 = 31_017;
-pub const RANG_GUIDE_COMPONENT_ID_RANKCHECK_BUTTON: u64 = 31_018;
+pub const RANG_GUIDE_COMPONENT_ID_ACTION_ROW: u64 = 31_006;
+pub const RANG_GUIDE_COMPONENT_ID_ACCOUNT_BUTTON: u64 = 31_007;
 pub const RANG_GUIDE_COMPONENT_ID_UNLINK_BUTTON: u64 = 31_026;
-pub const RANG_GUIDE_COMPONENT_ID_STEP2_CONTAINER: u64 = 31_019;
-pub const RANG_GUIDE_COMPONENT_ID_STEP3_CONTAINER: u64 = 31_020;
-pub const RANG_GUIDE_COMPONENT_ID_STEP1_MEDIA: u64 = 31_021;
-pub const RANG_GUIDE_COMPONENT_ID_STEP2_MEDIA: u64 = 31_022;
-pub const RANG_GUIDE_COMPONENT_ID_STEP3_MEDIA: u64 = 31_023;
-pub const RANG_GUIDE_COMPONENT_ID_STEP4_MEDIA: u64 = 31_024;
-pub const RANG_GUIDE_COMPONENT_ID_EXTRAS_MEDIA: u64 = 31_025;
 pub const RANG_GUIDE_COMPONENT_ID_TWITCH_TEXT: u64 = 31_027;
-pub const RANG_GUIDE_COMPONENT_ID_TWITCH_ACTION_ROW: u64 = 31_028;
 pub const RANG_GUIDE_COMPONENT_ID_TWITCH_LINK_BUTTON: u64 = 31_029;
 
-/// Schritt-Banner (divider-Stil) je Abschnitt; fehlende Dateien werden mit
-/// Warnung uebersprungen, der Publish laeuft dann ohne das jeweilige Banner.
-pub const RANG_GUIDE_STEP_BANNER_FILENAMES: [&str; 4] = [
-    "rang-guide-schritt-1.png",
-    "rang-guide-schritt-2.png",
-    "rang-guide-schritt-3.png",
-    "rang-guide-schritt-4.png",
-];
-pub const RANG_GUIDE_HELP_BANNER_FILENAME: &str = "rang-guide-hilfe.png";
 pub const RANG_GUIDE_MARKER_COMPONENT_IDS: &[u64] = &[
     RANG_GUIDE_COMPONENT_ID_HERO_CONTAINER,
     RANG_GUIDE_COMPONENT_ID_HERO_TEXT,
-    RANG_GUIDE_COMPONENT_ID_STEP1_CONTAINER,
-    RANG_GUIDE_COMPONENT_ID_STEP1_TEXT,
-    RANG_GUIDE_COMPONENT_ID_STEP2_TEXT,
-    RANG_GUIDE_COMPONENT_ID_STEP3_TEXT,
-    RANG_GUIDE_COMPONENT_ID_STEP4_CONTAINER,
-    RANG_GUIDE_COMPONENT_ID_STEP4_TEXT,
-    RANG_GUIDE_COMPONENT_ID_EXTRAS_CONTAINER,
-    RANG_GUIDE_COMPONENT_ID_EXTRAS_TEXT,
+    31_004,
+    31_005,
+    31_008,
+    31_009,
+    31_010,
+    31_011,
+    31_014,
+    31_015,
 ];
 
 pub const RANG_GUIDE_TEXT_CHAR_BUDGET: usize = 3500;
@@ -73,32 +43,14 @@ pub const RANG_GUIDE_ATTACHMENT_BUDGET: usize = 9;
 const MESSAGE_TEXT_DISPLAY_CHAR_LIMIT: usize = 4000;
 
 pub const STEAM_LINK_OPEN_CUSTOM_ID: &str = "steam_link_panel:open";
-pub const STEAM_LINK_FRIEND_CODE_CUSTOM_ID: &str = "steam_link_panel:friend_code";
-pub const STEAM_LINK_RANKCHECK_CUSTOM_ID: &str = "steam_link_panel:rankcheck";
 pub const STEAM_LINK_UNLINK_CUSTOM_ID: &str = "steam_link_panel:unlink";
-/// Button "Twitch verknüpfen" (Handler: `serversync::twitch_link`). Eigenes
-/// Präfix, damit die Steam-Bridge den Klick nicht an den Steam-Bot reicht.
 pub const TWITCH_LINK_OPEN_CUSTOM_ID: &str = "twitch_link_panel:open";
-pub const LINKED_ROLE_LOGIN_URL_DEFAULT: &str =
-    "https://deutsche-deadlock-community.de/coaching/api/auth/discord/linked-role/login";
 
-pub const RANG_GUIDE_HERO_INTRO: &str = "**Steam verknüpfen: Rang, Lanes & Spielersuche freischalten**\nEinmal verknüpft, erkennt der Server deinen In-Game-Rang automatisch und hält ihn aktuell, ganz ohne manuelles Nachpflegen.\n\n**Was bringt's?**\n- Dein Rang wird erkannt und als Rolle zugeordnet und bleibt von selbst aktuell\n- Live-Status in den Voice-Lanes funktioniert\n- Ranked-Lanes und die Mitspieler-Suche stehen dir offen";
-pub const RANG_GUIDE_STEP1_TITLE: &str = "1️⃣ Verifizierung starten";
-pub const RANG_GUIDE_STEP1_BODY: &str = "Drück auf **Steam verknüpfen**. Es folgt ein kurzer Steam-Login (OpenID, kein Passwort nötig), danach gibst du deinen Steam-Freundescode ein.\n\n**Was wir NICHT machen:** keine Passwörter oder Zugangsdaten, keine Steam-Freundesliste auslesen, keine Spielstände oder Profile einsehen, keine Daten an Dritte, keine Werbung oder Tracking.\n**Was wir speichern:** Discord-ID, SteamID64 und Rang-Daten, nur für die Server-Zuordnung. Der Code ist offen: https://github.com/NaniDerEchte2/Deadlock-Bots";
-pub const RANG_GUIDE_STEP2_BODY: &str = "2️⃣ **Freundschaftsanfrage annehmen.** Wir schicken dir eine Anfrage in Steam. Einfach annehmen, die Verifikation läuft dann automatisch. Alternativ schickst du selbst eine an den Freundescode **820142646**, wir nehmen automatisch an.\n⚠️ Bleib mit dem Bot befreundet. Nur so können wir deinen Rang aktuell halten.";
-pub const RANG_GUIDE_STEP3_BODY: &str = "3️⃣ **Fertig: Rang-Rollen kommen von selbst.** Dein In-Game-Rang wird erkannt, als Rolle zugeordnet und ab da automatisch aktuell gehalten.";
-pub const RANG_GUIDE_STEP4_TITLE: &str = "4️⃣ Das offizielle Discord-Siegel: Steam Verifiziert";
-pub const RANG_GUIDE_STEP4_BODY: &str = "Hol dir zum Schluss die Rolle **Steam Verifiziert**. Die vergibt **Discord selbst**, niemand kann sie von Hand verteilen. Klick auf **Discord-Verknüpfung herstellen**, kurzer Discord-Login, fertig.\nAlternativ geht's auch über den Servernamen oben links → **Verknüpfte Rollen**.";
-pub const RANG_GUIDE_EXTRAS_TITLE: &str = "Wenn's mal hakt";
-pub const RANG_GUIDE_EXTRAS_BODY: &str = "- Verknüpft, aber nichts passiert? Drück einmal auf **Rang prüfen**, der Abgleich läuft sonst automatisch alle paar Minuten.\n- Rolle da, aber es klappt trotzdem nicht? Prüf die Freundschaft mit dem Bot (Freundescode **820142646**) oder sag den Mods Bescheid.\n- Mit **Freundescode eingeben** kannst du deinen Steam-Freundescode jederzeit nachtragen oder korrigieren.";
-pub const RANG_GUIDE_STEAM_OPEN_BUTTON_LABEL: &str = "🔗 Steam verknüpfen";
-pub const RANG_GUIDE_LINKED_ROLE_BUTTON_LABEL: &str = "✅ Discord-Verknüpfung herstellen";
-pub const RANG_GUIDE_FRIEND_CODE_BUTTON_LABEL: &str = "🔢 Freundescode eingeben";
-pub const RANG_GUIDE_RANKCHECK_BUTTON_LABEL: &str = "📊 Rang prüfen";
-pub const RANG_GUIDE_UNLINK_BUTTON_LABEL: &str = "🔓 Verknüpfung entfernen";
-/// Optionaler nächster Schritt nach dem Steam-Verify (Abschnitt "Fertig").
+pub const RANG_GUIDE_CARD_TEXT: &str = "### Account verknüpfen\nFreiwillig und in einem Schritt: Drück unten auf **Account verknüpfen** und melde dich bei Steam an. Mehr ist nicht nötig, du bekommst dabei keine Freundschaftsanfrage.\n\nDamit können wir deine MMR einschätzen und sehen, wo du gut hinpasst.\n\n**Was gespeichert wird**\nDeine Discord-ID, deine SteamID, dein Steam-Anzeigename und deine Rang-Daten. Dein Passwort sehen wir nie. Deinen Rang fragen wir bei der Deadlock-API ab, dafür geht nur deine Steam-Kontonummer dorthin.\n\n**Wieder lösen**\nMit **Verknüpfung entfernen** löschst du die Verknüpfung jederzeit. Du kannst dich danach neu verknüpfen.";
 pub const RANG_GUIDE_TWITCH_HINT: &str = "-# Optional: Wenn du auf Twitch zuschaust, verknüpf dein Twitch-Konto, dann erkennt dich der Bot in Partner-Streams.";
-pub const RANG_GUIDE_TWITCH_LINK_BUTTON_LABEL: &str = "🟣 Twitch verknüpfen";
+pub const RANG_GUIDE_ACCOUNT_BUTTON_LABEL: &str = "Account verknüpfen";
+pub const RANG_GUIDE_UNLINK_BUTTON_LABEL: &str = "Verknüpfung entfernen";
+pub const RANG_GUIDE_TWITCH_LINK_BUTTON_LABEL: &str = "Twitch verknüpfen";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RangGuidePublishOutput {
@@ -110,15 +62,13 @@ pub struct RangGuidePublishOutput {
     pub stored_payload_format: Option<String>,
     pub payload_hash: String,
     pub stored_payload_hash: Option<String>,
-    pub repost_required: bool,
     pub warnings: Vec<String>,
     pub messages: Vec<RangGuideMessageOutput>,
     pub stored_message_ids: Vec<u64>,
     pub posted_message_ids: Vec<u64>,
     pub edited_message_ids: Vec<u64>,
-    pub deleted_message_ids: Vec<u64>,
+    pub surplus_message_ids: Vec<u64>,
     pub legacy_cleanup_candidates: Vec<RangGuideLegacyCleanupCandidate>,
-    pub deleted_legacy_message_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -189,36 +139,19 @@ pub struct RangGuideV2Message {
 struct ResolvedRangGuideConfig {
     texts: ResolvedRangGuideTexts,
     buttons: ResolvedRangGuideButtons,
-    urls: ResolvedRangGuideUrls,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedRangGuideTexts {
-    hero_intro: String,
-    step1_title: String,
-    step1_body: String,
-    step2_body: String,
-    step3_body: String,
-    step4_title: String,
-    step4_body: String,
-    extras_title: String,
-    extras_body: String,
+    card: String,
     twitch_hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedRangGuideButtons {
-    steam_open: String,
-    linked_role: String,
-    friend_code: String,
-    rankcheck: String,
+    account_link: String,
     unlink: String,
     twitch_link: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedRangGuideUrls {
-    linked_role_login: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -228,40 +161,21 @@ struct RangGuideTextsToml {
     texts: RangGuideBodyTextsToml,
     #[serde(default)]
     buttons: RangGuideButtonsToml,
-    #[serde(default)]
-    urls: RangGuideUrlsToml,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RangGuideBodyTextsToml {
-    hero_intro: Option<String>,
-    step1_title: Option<String>,
-    step1_body: Option<String>,
-    step2_body: Option<String>,
-    step3_body: Option<String>,
-    step4_title: Option<String>,
-    step4_body: Option<String>,
-    extras_title: Option<String>,
-    extras_body: Option<String>,
+    card: Option<String>,
     twitch_hint: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RangGuideButtonsToml {
-    steam_open: Option<String>,
-    linked_role: Option<String>,
-    friend_code: Option<String>,
-    rankcheck: Option<String>,
+    account_link: Option<String>,
     unlink: Option<String>,
     twitch_link: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RangGuideUrlsToml {
-    linked_role_login: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -297,7 +211,7 @@ pub fn build_rang_guide_publish_output(
             message_index,
             message_key: rang_guide_message_key(message_index),
             action: if dry_run {
-                planned_rang_guide_action(stored_message_id, false, false)
+                planned_rang_guide_action(stored_message_id, false)
             } else {
                 "pending".to_string()
             },
@@ -313,13 +227,10 @@ pub fn build_rang_guide_publish_output(
     }
 
     let payload_hash = rang_guide_payload_hash(&messages)?;
-    let repost_required =
-        !rang_guide_storage_matches(stored_payload_format, stored_message_ids, messages.len());
     let hash_matches = stored_payload_hash == Some(payload_hash.as_str());
     if dry_run {
         for message in &mut messages {
-            message.action =
-                planned_rang_guide_action(message.stored_message_id, repost_required, hash_matches);
+            message.action = planned_rang_guide_action(message.stored_message_id, hash_matches);
         }
     }
 
@@ -332,25 +243,14 @@ pub fn build_rang_guide_publish_output(
         stored_payload_format: stored_payload_format.map(str::to_string),
         payload_hash,
         stored_payload_hash: stored_payload_hash.map(str::to_string),
-        repost_required,
         warnings,
         messages,
         stored_message_ids: stored_message_ids.to_vec(),
         posted_message_ids: Vec::new(),
         edited_message_ids: Vec::new(),
-        deleted_message_ids: Vec::new(),
+        surplus_message_ids: Vec::new(),
         legacy_cleanup_candidates: Vec::new(),
-        deleted_legacy_message_ids: Vec::new(),
     })
-}
-
-pub fn rang_guide_storage_matches(
-    stored_payload_format: Option<&str>,
-    stored_message_ids: &[u64],
-    expected_message_count: usize,
-) -> bool {
-    stored_payload_format == Some(RANG_GUIDE_PAYLOAD_FORMAT)
-        && stored_message_ids.len() == expected_message_count
 }
 
 pub fn rang_guide_payload_is_unchanged(output: &RangGuidePublishOutput) -> bool {
@@ -501,54 +401,23 @@ impl ResolvedRangGuideConfig {
     fn from_defaults() -> Self {
         Self {
             texts: ResolvedRangGuideTexts {
-                hero_intro: RANG_GUIDE_HERO_INTRO.to_string(),
-                step1_title: RANG_GUIDE_STEP1_TITLE.to_string(),
-                step1_body: RANG_GUIDE_STEP1_BODY.to_string(),
-                step2_body: RANG_GUIDE_STEP2_BODY.to_string(),
-                step3_body: RANG_GUIDE_STEP3_BODY.to_string(),
-                step4_title: RANG_GUIDE_STEP4_TITLE.to_string(),
-                step4_body: RANG_GUIDE_STEP4_BODY.to_string(),
-                extras_title: RANG_GUIDE_EXTRAS_TITLE.to_string(),
-                extras_body: RANG_GUIDE_EXTRAS_BODY.to_string(),
+                card: RANG_GUIDE_CARD_TEXT.to_string(),
                 twitch_hint: RANG_GUIDE_TWITCH_HINT.to_string(),
             },
             buttons: ResolvedRangGuideButtons {
-                steam_open: RANG_GUIDE_STEAM_OPEN_BUTTON_LABEL.to_string(),
-                linked_role: RANG_GUIDE_LINKED_ROLE_BUTTON_LABEL.to_string(),
-                friend_code: RANG_GUIDE_FRIEND_CODE_BUTTON_LABEL.to_string(),
-                rankcheck: RANG_GUIDE_RANKCHECK_BUTTON_LABEL.to_string(),
+                account_link: RANG_GUIDE_ACCOUNT_BUTTON_LABEL.to_string(),
                 unlink: RANG_GUIDE_UNLINK_BUTTON_LABEL.to_string(),
                 twitch_link: RANG_GUIDE_TWITCH_LINK_BUTTON_LABEL.to_string(),
-            },
-            urls: ResolvedRangGuideUrls {
-                linked_role_login: LINKED_ROLE_LOGIN_URL_DEFAULT.to_string(),
             },
         }
     }
 
     fn merge(mut self, file: RangGuideTextsToml) -> Self {
-        apply_optional(&mut self.texts.hero_intro, file.texts.hero_intro);
-        apply_optional(&mut self.texts.step1_title, file.texts.step1_title);
-        apply_optional(&mut self.texts.step1_body, file.texts.step1_body);
-        apply_optional(&mut self.texts.step2_body, file.texts.step2_body);
-        apply_optional(&mut self.texts.step3_body, file.texts.step3_body);
-        apply_optional(&mut self.texts.step4_title, file.texts.step4_title);
-        apply_optional(&mut self.texts.step4_body, file.texts.step4_body);
-        apply_optional(&mut self.texts.extras_title, file.texts.extras_title);
-        apply_optional(&mut self.texts.extras_body, file.texts.extras_body);
+        apply_optional(&mut self.texts.card, file.texts.card);
         apply_optional(&mut self.texts.twitch_hint, file.texts.twitch_hint);
-
-        apply_optional(&mut self.buttons.steam_open, file.buttons.steam_open);
-        apply_optional(&mut self.buttons.linked_role, file.buttons.linked_role);
-        apply_optional(&mut self.buttons.friend_code, file.buttons.friend_code);
-        apply_optional(&mut self.buttons.rankcheck, file.buttons.rankcheck);
+        apply_optional(&mut self.buttons.account_link, file.buttons.account_link);
         apply_optional(&mut self.buttons.unlink, file.buttons.unlink);
         apply_optional(&mut self.buttons.twitch_link, file.buttons.twitch_link);
-
-        apply_optional(
-            &mut self.urls.linked_role_login,
-            file.urls.linked_role_login,
-        );
         self
     }
 }
@@ -564,273 +433,68 @@ fn rang_guide_messages(
     config: &ResolvedRangGuideConfig,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<RangGuideBuiltMessage>, String> {
-    let hero_banner = optional_rang_guide_banner(repo_root, RANG_GUIDE_HERO_FILENAME, warnings)?;
-    let step_banners: Vec<Option<crate::serversync::LoadedBanner<RangGuideBannerOutput>>> =
-        RANG_GUIDE_STEP_BANNER_FILENAMES
-            .iter()
-            .map(|filename| optional_rang_guide_banner(repo_root, filename, warnings))
-            .collect::<Result<_, _>>()?;
-    let help_banner =
-        optional_rang_guide_banner(repo_root, RANG_GUIDE_HELP_BANNER_FILENAME, warnings)?;
+    let hero = optional_rang_guide_banner(repo_root, RANG_GUIDE_HERO_FILENAME, warnings)?;
 
-    let mut hero_components = Vec::new();
-    if let Some(banner) = &hero_banner {
-        hero_components.push(media_gallery(
+    let mut children = Vec::new();
+    if let Some(banner) = &hero {
+        children.push(media_gallery(
             RANG_GUIDE_COMPONENT_ID_HERO_MEDIA,
             &banner.output.filename,
         ));
     }
-    hero_components.push(text_display(
+    children.push(text_display(
         RANG_GUIDE_COMPONENT_ID_HERO_TEXT,
-        config.texts.hero_intro.clone(),
+        config.texts.card.clone(),
     ));
-
-    let step_media = |index: usize, component_id: u64| -> Option<Value> {
-        step_banners[index]
-            .as_ref()
-            .map(|banner| media_gallery(component_id, &banner.output.filename))
-    };
-
-    let mut step1_children = Vec::new();
-    step1_children.extend(step_media(0, RANG_GUIDE_COMPONENT_ID_STEP1_MEDIA));
-    step1_children.push(text_display(
-        RANG_GUIDE_COMPONENT_ID_STEP1_TEXT,
-        section_text(&config.texts.step1_title, &config.texts.step1_body),
-    ));
-    step1_children.push(action_row(
-        RANG_GUIDE_COMPONENT_ID_STEP1_ACTION_ROW,
-        vec![button(
-            RANG_GUIDE_COMPONENT_ID_STEAM_OPEN_BUTTON,
-            &config.buttons.steam_open,
-            1,
-            STEAM_LINK_OPEN_CUSTOM_ID,
-        )],
-    ));
-
-    let mut step2_children = Vec::new();
-    step2_children.extend(step_media(1, RANG_GUIDE_COMPONENT_ID_STEP2_MEDIA));
-    step2_children.push(text_display(
-        RANG_GUIDE_COMPONENT_ID_STEP2_TEXT,
-        config.texts.step2_body.clone(),
-    ));
-
-    let mut step3_children = Vec::new();
-    step3_children.extend(step_media(2, RANG_GUIDE_COMPONENT_ID_STEP3_MEDIA));
-    step3_children.push(text_display(
-        RANG_GUIDE_COMPONENT_ID_STEP3_TEXT,
-        config.texts.step3_body.clone(),
-    ));
-    // Optionaler naechster Schritt nach dem Verify: Twitch verknuepfen.
     if !config.texts.twitch_hint.trim().is_empty() {
-        step3_children.push(text_display(
+        children.push(text_display(
             RANG_GUIDE_COMPONENT_ID_TWITCH_TEXT,
             config.texts.twitch_hint.clone(),
         ));
     }
-    step3_children.push(action_row(
-        RANG_GUIDE_COMPONENT_ID_TWITCH_ACTION_ROW,
-        vec![button(
-            RANG_GUIDE_COMPONENT_ID_TWITCH_LINK_BUTTON,
-            &config.buttons.twitch_link,
-            2,
-            TWITCH_LINK_OPEN_CUSTOM_ID,
-        )],
-    ));
+    children.push(rang_guide_buttons(&config.buttons));
 
-    let mut step4_children = Vec::new();
-    step4_children.extend(step_media(3, RANG_GUIDE_COMPONENT_ID_STEP4_MEDIA));
-    step4_children.push(text_display(
-        RANG_GUIDE_COMPONENT_ID_STEP4_TEXT,
-        section_text(&config.texts.step4_title, &config.texts.step4_body),
-    ));
-    step4_children.push(action_row(
-        RANG_GUIDE_COMPONENT_ID_STEP4_ACTION_ROW,
-        vec![link_button(
-            RANG_GUIDE_COMPONENT_ID_LINKED_ROLE_BUTTON,
-            &config.buttons.linked_role,
-            &config.urls.linked_role_login,
-        )],
-    ));
+    let banner = hero.as_ref().map(|loaded| loaded.output.clone());
+    let attachments = hero
+        .into_iter()
+        .map(|loaded| RangGuidePayloadAttachment {
+            id: 0,
+            filename: loaded.output.filename,
+            bytes: loaded.bytes,
+        })
+        .collect();
+    Ok(vec![RangGuideBuiltMessage {
+        banner,
+        payload: RangGuideMessagePayload {
+            flags: RANG_GUIDE_COMPONENTS_V2_FLAG,
+            allowed_mentions: RangGuideAllowedMentions { parse: Vec::new() },
+            components: vec![container(RANG_GUIDE_COMPONENT_ID_HERO_CONTAINER, children)],
+            attachments,
+        },
+    }])
+}
 
-    let mut extras_children = Vec::new();
-    if let Some(banner) = help_banner.as_ref().map(|loaded| &loaded.output) {
-        extras_children.push(media_gallery(
-            RANG_GUIDE_COMPONENT_ID_EXTRAS_MEDIA,
-            &banner.filename,
-        ));
-    }
-    extras_children.push(text_display(
-        RANG_GUIDE_COMPONENT_ID_EXTRAS_TEXT,
-        section_text(&config.texts.extras_title, &config.texts.extras_body),
-    ));
-    extras_children.push(action_row(
-        RANG_GUIDE_COMPONENT_ID_EXTRAS_ACTION_ROW,
+fn rang_guide_buttons(buttons: &ResolvedRangGuideButtons) -> Value {
+    action_row(
+        RANG_GUIDE_COMPONENT_ID_ACTION_ROW,
         vec![
             button(
-                RANG_GUIDE_COMPONENT_ID_FRIEND_CODE_BUTTON,
-                &config.buttons.friend_code,
-                2,
-                STEAM_LINK_FRIEND_CODE_CUSTOM_ID,
-            ),
-            button(
-                RANG_GUIDE_COMPONENT_ID_RANKCHECK_BUTTON,
-                &config.buttons.rankcheck,
-                2,
-                STEAM_LINK_RANKCHECK_CUSTOM_ID,
+                RANG_GUIDE_COMPONENT_ID_ACCOUNT_BUTTON,
+                &buttons.account_link,
+                STEAM_LINK_OPEN_CUSTOM_ID,
             ),
             button(
                 RANG_GUIDE_COMPONENT_ID_UNLINK_BUTTON,
-                &config.buttons.unlink,
-                4,
+                &buttons.unlink,
                 STEAM_LINK_UNLINK_CUSTOM_ID,
             ),
+            button(
+                RANG_GUIDE_COMPONENT_ID_TWITCH_LINK_BUTTON,
+                &buttons.twitch_link,
+                TWITCH_LINK_OPEN_CUSTOM_ID,
+            ),
         ],
-    ));
-
-    let mut components = vec![
-        container(RANG_GUIDE_COMPONENT_ID_HERO_CONTAINER, hero_components),
-        container(RANG_GUIDE_COMPONENT_ID_STEP1_CONTAINER, step1_children),
-        container(RANG_GUIDE_COMPONENT_ID_STEP2_CONTAINER, step2_children),
-        container(RANG_GUIDE_COMPONENT_ID_STEP3_CONTAINER, step3_children),
-    ];
-    // Siegel-Abschnitt (Linked Role) ist per leerem step4_body abschaltbar —
-    // Re-Aktivierung ist damit reine TOML-Aenderung ohne Deploy.
-    if !config.texts.step4_body.trim().is_empty() {
-        components.push(container(
-            RANG_GUIDE_COMPONENT_ID_STEP4_CONTAINER,
-            step4_children,
-        ));
-    }
-    components.push(container(
-        RANG_GUIDE_COMPONENT_ID_EXTRAS_CONTAINER,
-        extras_children,
-    ));
-
-    let hero_output = hero_banner.as_ref().map(|loaded| loaded.output.clone());
-    let banner_candidates = std::iter::once(hero_banner)
-        .chain(step_banners)
-        .chain(std::iter::once(help_banner))
-        .flatten()
-        .collect();
-    Ok(chunk_rang_guide_components(
-        components,
-        banner_candidates,
-        hero_output,
-    ))
-}
-
-/// `**Titel**\nBody` — oder nur der Body, wenn der Titel leer ist (Ueberschrift
-/// steckt dann im Schritt-Banner).
-fn section_text(title: &str, body: &str) -> String {
-    let title = title.trim();
-    if title.is_empty() {
-        body.to_string()
-    } else {
-        format!("**{title}**\n{body}")
-    }
-}
-
-fn chunk_rang_guide_components(
-    components: Vec<Value>,
-    banner_candidates: Vec<crate::serversync::LoadedBanner<RangGuideBannerOutput>>,
-    hero_banner: Option<RangGuideBannerOutput>,
-) -> Vec<RangGuideBuiltMessage> {
-    let mut chunks = Vec::<Vec<Value>>::new();
-    let mut current = Vec::<Value>::new();
-    let mut current_text_chars = 0usize;
-    let mut current_component_count = 0usize;
-
-    for component in components {
-        let component_text_chars = text_display_chars_in_value(&component);
-        let component_count = component_count_in_value(&component);
-        if !current.is_empty()
-            && (current_text_chars + component_text_chars > RANG_GUIDE_TEXT_CHAR_BUDGET
-                || current_component_count + component_count > RANG_GUIDE_COMPONENT_BUDGET)
-        {
-            chunks.push(std::mem::take(&mut current));
-            current_text_chars = 0;
-            current_component_count = 0;
-        }
-        current_text_chars += component_text_chars;
-        current_component_count += component_count;
-        current.push(component);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-
-    let chunk_refs: Vec<Vec<String>> = chunks
-        .iter()
-        .map(|components| {
-            let mut refs = Vec::new();
-            for component in components {
-                collect_attachment_refs(component, &mut refs);
-            }
-            refs
-        })
-        .collect();
-    let mut banner_slots: Vec<Option<crate::serversync::LoadedBanner<RangGuideBannerOutput>>> =
-        banner_candidates.into_iter().map(Some).collect();
-    chunks
-        .into_iter()
-        .zip(&chunk_refs)
-        .enumerate()
-        .map(|(chunk_index, (components, refs))| {
-            let later_refs = &chunk_refs[chunk_index + 1..];
-            let attachments = refs
-                .iter()
-                .filter_map(|name| {
-                    let slot = banner_slots.iter_mut().find(|slot| {
-                        slot.as_ref()
-                            .is_some_and(|banner| &banner.output.filename == name)
-                    })?;
-                    if later_refs.iter().any(|later| later.contains(name)) {
-                        slot.clone()
-                    } else {
-                        slot.take()
-                    }
-                })
-                .enumerate()
-                .map(|(index, banner)| RangGuidePayloadAttachment {
-                    id: index as u8,
-                    filename: banner.output.filename,
-                    bytes: banner.bytes,
-                })
-                .collect();
-            let has_hero = hero_banner
-                .as_ref()
-                .is_some_and(|banner| refs.iter().any(|name| name == &banner.filename));
-            RangGuideBuiltMessage {
-                banner: if has_hero { hero_banner.clone() } else { None },
-                payload: RangGuideMessagePayload {
-                    flags: RANG_GUIDE_COMPONENTS_V2_FLAG,
-                    allowed_mentions: RangGuideAllowedMentions { parse: Vec::new() },
-                    components,
-                    attachments,
-                },
-            }
-        })
-        .collect()
-}
-
-fn collect_attachment_refs(value: &Value, refs: &mut Vec<String>) {
-    if let Some(name) = value
-        .get("media")
-        .and_then(|media| media.get("url"))
-        .and_then(Value::as_str)
-        .and_then(|url| url.strip_prefix("attachment://"))
-    {
-        if !refs.iter().any(|existing| existing == name) {
-            refs.push(name.to_string());
-        }
-    }
-    for key in ["components", "items"] {
-        if let Some(children) = value.get(key).and_then(Value::as_array) {
-            for child in children {
-                collect_attachment_refs(child, refs);
-            }
-        }
-    }
+    )
 }
 
 fn optional_rang_guide_banner(
@@ -859,20 +523,13 @@ fn optional_rang_guide_banner(
     }))
 }
 
-fn planned_rang_guide_action(
-    stored_message_id: Option<u64>,
-    repost_required: bool,
-    hash_matches: bool,
-) -> String {
-    if repost_required && stored_message_id.is_some() {
-        "planned_repost".to_string()
-    } else if stored_message_id.is_some() && hash_matches {
-        "planned_no_op".to_string()
-    } else if stored_message_id.is_some() {
-        "planned_edit".to_string()
-    } else {
-        "planned_post".to_string()
+fn planned_rang_guide_action(stored_message_id: Option<u64>, hash_matches: bool) -> String {
+    match stored_message_id {
+        Some(_) if hash_matches => "planned_no_op",
+        Some(_) => "planned_edit",
+        None => "planned_post",
     }
+    .to_string()
 }
 
 fn rang_guide_message_key(message_index: usize) -> String {
@@ -1010,23 +667,13 @@ fn action_row(id: u64, components: Vec<Value>) -> Value {
     })
 }
 
-fn button(id: u64, label: &str, style: u8, custom_id: &str) -> Value {
+fn button(id: u64, label: &str, custom_id: &str) -> Value {
     json!({
         "type": 2,
         "id": id,
-        "style": style,
+        "style": 2,
         "label": label,
         "custom_id": custom_id,
-    })
-}
-
-fn link_button(id: u64, label: &str, url: &str) -> Value {
-    json!({
-        "type": 2,
-        "id": id,
-        "style": 5,
-        "label": label,
-        "url": url,
     })
 }
 
@@ -1046,20 +693,6 @@ mod tests {
         write_banner_bytes(repo_root, b"png");
     }
 
-    fn write_named_banner(repo_root: &Path, filename: &str) {
-        let path = repo_root.join(format!("{RANG_GUIDE_BANNER_DIR}/{filename}"));
-        fs::create_dir_all(path.parent().expect("banner parent")).expect("mkdir banner parent");
-        fs::write(path, filename.as_bytes()).expect("write banner");
-    }
-
-    fn write_all_banners(repo_root: &Path) {
-        write_banner(repo_root);
-        for filename in RANG_GUIDE_STEP_BANNER_FILENAMES {
-            write_named_banner(repo_root, filename);
-        }
-        write_named_banner(repo_root, RANG_GUIDE_HELP_BANNER_FILENAME);
-    }
-
     fn write_banner_bytes(repo_root: &Path, bytes: &[u8]) {
         let path = repo_root.join(format!(
             "{RANG_GUIDE_BANNER_DIR}/{RANG_GUIDE_HERO_FILENAME}"
@@ -1068,43 +701,10 @@ mod tests {
         fs::write(path, bytes).expect("write banner");
     }
 
-    fn all_custom_ids(output: &RangGuidePublishOutput) -> Vec<String> {
-        output
-            .messages
-            .iter()
-            .flat_map(|message| collect_component_custom_ids(&message.payload.components))
-            .collect()
-    }
-
-    #[test]
-    fn rang_guide_texts_temp_toml_mergt_fehlende_felder_auf_compile_defaults() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        write_rang_guide_texts_file(
-            temp.path(),
-            r#"
-[texts]
-step2_body = "Runtime Schritt 2"
-
-[buttons]
-friend_code = "Runtime Freundescode"
-unlink = "Runtime Verknüpfung entfernen"
-"#,
-        );
-        let mut warnings = Vec::new();
-        let config = load_rang_guide_runtime_config(temp.path(), &mut warnings).expect("config");
-        assert_eq!(config.texts.hero_intro, RANG_GUIDE_HERO_INTRO);
-        assert_eq!(config.texts.step2_body, "Runtime Schritt 2");
-        assert_eq!(config.texts.step4_body, RANG_GUIDE_STEP4_BODY);
-        assert_eq!(config.buttons.friend_code, "Runtime Freundescode");
-        assert_eq!(config.buttons.rankcheck, RANG_GUIDE_RANKCHECK_BUTTON_LABEL);
-        assert_eq!(config.buttons.unlink, "Runtime Verknüpfung entfernen");
-        assert_eq!(config.urls.linked_role_login, LINKED_ROLE_LOGIN_URL_DEFAULT);
-    }
-
     #[test]
     fn rang_guide_texts_parse_fehler_schlaegt_hart_fehl() {
         let temp = tempfile::tempdir().expect("tempdir");
-        write_rang_guide_texts_file(temp.path(), "[texts]\nhero_intro = [\n");
+        write_rang_guide_texts_file(temp.path(), "[texts]\ncard = [\n");
         let mut warnings = Vec::new();
         let err =
             load_rang_guide_runtime_config(temp.path(), &mut warnings).expect_err("parse error");
@@ -1116,262 +716,94 @@ unlink = "Runtime Verknüpfung entfernen"
         let temp = tempfile::tempdir().expect("tempdir");
         let mut warnings = Vec::new();
         let config = load_rang_guide_runtime_config(temp.path(), &mut warnings).expect("defaults");
-        assert_eq!(config.texts.hero_intro, RANG_GUIDE_HERO_INTRO);
+        assert_eq!(config, ResolvedRangGuideConfig::from_defaults());
         assert!(warnings
             .iter()
             .any(|warning| warning.contains("Compile-Defaults")));
     }
 
     #[test]
-    fn rang_guide_texts_toml_mergt_teilangaben_und_url() {
+    fn rang_guide_texts_toml_mergt_teilangaben() {
         let temp = tempfile::tempdir().expect("tempdir");
-        write_rang_guide_texts_file(
-            temp.path(),
-            r#"
-[texts]
-step2_body = "Platzhalter: Runtime Schritt 2"
-
-[urls]
-linked_role_login = "https://example.invalid/linked-role"
-"#,
-        );
+        write_rang_guide_texts_file(temp.path(), "[buttons]\nunlink = \"Runtime Lösen\"\n");
         let mut warnings = Vec::new();
         let config = load_rang_guide_runtime_config(temp.path(), &mut warnings).expect("config");
-        assert_eq!(config.texts.hero_intro, RANG_GUIDE_HERO_INTRO);
-        assert_eq!(config.texts.step2_body, "Platzhalter: Runtime Schritt 2");
+        assert_eq!(config.texts.card, RANG_GUIDE_CARD_TEXT);
+        assert_eq!(config.buttons.unlink, "Runtime Lösen");
+        assert_eq!(config.buttons.account_link, RANG_GUIDE_ACCOUNT_BUTTON_LABEL);
+    }
+
+    #[test]
+    fn rang_guide_texts_datei_im_repo_passt_zu_den_compile_defaults() {
+        let file = toml::from_str::<RangGuideTextsToml>(include_str!(
+            "../../../../../assets/rang_guide_texts.toml"
+        ))
+        .expect("repo toml");
         assert_eq!(
-            config.urls.linked_role_login,
-            "https://example.invalid/linked-role"
+            ResolvedRangGuideConfig::from_defaults().merge(file),
+            ResolvedRangGuideConfig::from_defaults()
         );
     }
 
     #[test]
-    fn rang_guide_payload_haelt_budgets_reihenfolge_mentions_und_custom_ids() {
+    fn rang_guide_ist_eine_karte_mit_drei_grauen_knoepfen() {
         let temp = tempfile::tempdir().expect("tempdir");
         write_banner(temp.path());
-        let output = build_rang_guide_publish_output(
-            temp.path(),
-            &[],
-            Some(RANG_GUIDE_PAYLOAD_FORMAT),
-            None,
-            true,
-        )
-        .expect("output");
+        let output =
+            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
         assert_eq!(output.messages.len(), 1);
         let payload = &output.messages[0].payload;
         assert_eq!(payload.flags, RANG_GUIDE_COMPONENTS_V2_FLAG);
         assert!(payload.allowed_mentions.parse.is_empty());
         assert_eq!(payload.attachments.len(), 1);
         assert_eq!(payload.attachments[0].filename, RANG_GUIDE_HERO_FILENAME);
-
-        let hero_container = &payload.components[0];
-        let hero_children = hero_container["components"]
-            .as_array()
-            .expect("hero children");
+        assert_eq!(payload.components.len(), 1);
         assert_eq!(
-            hero_container["accent_color"],
-            json!(RANG_GUIDE_ACCENT_GOLD)
-        );
-        assert_eq!(hero_children[0]["type"], json!(12));
-        assert_eq!(hero_children[1]["type"], json!(10));
-        assert_eq!(
-            hero_children[0]["items"][0]["media"]["url"],
-            format!("attachment://{RANG_GUIDE_HERO_FILENAME}")
-        );
-
-        assert_eq!(
-            all_custom_ids(&output),
+            collect_component_custom_ids(&payload.components),
             vec![
                 STEAM_LINK_OPEN_CUSTOM_ID.to_string(),
-                TWITCH_LINK_OPEN_CUSTOM_ID.to_string(),
-                STEAM_LINK_FRIEND_CODE_CUSTOM_ID.to_string(),
-                STEAM_LINK_RANKCHECK_CUSTOM_ID.to_string(),
                 STEAM_LINK_UNLINK_CUSTOM_ID.to_string(),
+                TWITCH_LINK_OPEN_CUSTOM_ID.to_string(),
             ]
         );
-        assert_eq!(
-            payload.components[4]["components"][1]["components"][0]["style"],
-            json!(5)
-        );
-        assert_eq!(
-            payload.components[4]["components"][1]["components"][0]["url"],
-            LINKED_ROLE_LOGIN_URL_DEFAULT
-        );
+        let row = payload.components[0]["components"]
+            .as_array()
+            .and_then(|children| children.last())
+            .expect("row");
+        for button in row["components"].as_array().expect("buttons") {
+            assert_eq!(button["style"], json!(2));
+        }
         validate_rang_guide_message_budget(payload).expect("budget");
-        assert!(component_count(&payload.components) <= RANG_GUIDE_COMPONENT_BUDGET);
-        assert!(text_display_chars(&payload.components) <= RANG_GUIDE_TEXT_CHAR_BUDGET);
         assert!(has_rang_guide_v2_marker(&payload.components));
+        assert!(!RANG_GUIDE_CARD_TEXT.contains('—') && !RANG_GUIDE_CARD_TEXT.contains('–'));
     }
 
     #[test]
-    fn rang_guide_buttons_bleiben_in_ihren_sektionen_und_unlink_ist_letzter_help_button() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-        let payload = &output.messages[0].payload;
-
-        let step1_buttons = payload.components[1]["components"][1]["components"]
-            .as_array()
-            .expect("step1 buttons");
-        assert_eq!(step1_buttons.len(), 1);
-        assert_eq!(step1_buttons[0]["custom_id"], STEAM_LINK_OPEN_CUSTOM_ID);
-        assert_eq!(
-            step1_buttons[0]["label"],
-            RANG_GUIDE_STEAM_OPEN_BUTTON_LABEL
-        );
-        assert_eq!(step1_buttons[0]["style"], json!(1));
-
-        let help_buttons = payload.components[5]["components"][1]["components"]
-            .as_array()
-            .expect("help buttons");
-        assert_eq!(help_buttons.len(), 3);
-        assert_eq!(
-            help_buttons[0]["custom_id"],
-            STEAM_LINK_FRIEND_CODE_CUSTOM_ID
-        );
-        assert_eq!(
-            help_buttons[0]["label"],
-            RANG_GUIDE_FRIEND_CODE_BUTTON_LABEL
-        );
-        assert_eq!(help_buttons[0]["style"], json!(2));
-        assert_eq!(help_buttons[1]["custom_id"], STEAM_LINK_RANKCHECK_CUSTOM_ID);
-        assert_eq!(help_buttons[1]["label"], RANG_GUIDE_RANKCHECK_BUTTON_LABEL);
-        assert_eq!(help_buttons[1]["style"], json!(2));
-        assert_eq!(help_buttons[2]["custom_id"], "steam_link_panel:unlink");
-        assert_eq!(help_buttons[2]["label"], "🔓 Verknüpfung entfernen");
-        assert_eq!(help_buttons[2]["style"], json!(4));
+    fn rang_guide_marker_erkennt_die_alten_schritt_nachrichten() {
+        for id in [31_004, 31_009, 31_014] {
+            assert!(has_rang_guide_v2_marker(&[json!({"type": 17, "id": id})]));
+        }
     }
 
     #[test]
-    fn rang_guide_schritt_banner_media_zuerst_und_leerer_titel_ohne_fettzeile() {
+    fn rang_guide_storage_erkennt_post_edit_und_noop() {
         let temp = tempfile::tempdir().expect("tempdir");
-        write_all_banners(temp.path());
-        write_rang_guide_texts_file(
+        let post =
+            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("post");
+        assert_eq!(post.messages[0].action, "planned_post");
+        let edit = build_rang_guide_publish_output(temp.path(), &[7001], Some("2"), None, true)
+            .expect("edit");
+        assert_eq!(edit.messages[0].action, "planned_edit");
+        let unchanged = build_rang_guide_publish_output(
             temp.path(),
-            r#"
-[texts]
-step1_title = ""
-"#,
-        );
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-        assert_eq!(output.messages.len(), 1);
-        let payload = &output.messages[0].payload;
-        assert_eq!(payload.attachments.len(), 6);
-        for (index, attachment) in payload.attachments.iter().enumerate() {
-            assert_eq!(attachment.id as usize, index);
-        }
-        // Jeder Abschnitts-Container beginnt mit seinem Banner (type 12)
-        assert!(payload.components.len() >= 6);
-        for (container_index, component) in payload.components.iter().enumerate().take(6) {
-            assert_eq!(
-                component["components"][0]["type"],
-                json!(12),
-                "Container {container_index} ohne Banner-Media"
-            );
-        }
-        // Leerer Titel: Text startet direkt mit dem Body statt einer Fettzeile
-        let step1_text = payload.components[1]["components"][1]["content"]
-            .as_str()
-            .expect("step1 text");
-        assert!(!step1_text.starts_with("**"));
-        validate_rang_guide_message_budget(payload).expect("budget");
-    }
-
-    #[test]
-    fn rang_guide_attachments_haengen_am_referenzierenden_chunk() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        write_all_banners(temp.path());
-        let long_step2 = format!("Platzhalter: Schritt 2 lang. {}", "Satz. ".repeat(400));
-        let long_step3 = format!("Platzhalter: Schritt 3 lang. {}", "Satz. ".repeat(400));
-        write_rang_guide_texts_file(
-            temp.path(),
-            &format!(
-                r#"
-[texts]
-step2_body = "{long_step2}"
-step3_body = "{long_step3}"
-"#
-            ),
-        );
-
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-        assert!(output.messages.len() > 1);
-        for message in &output.messages {
-            let mut refs = Vec::new();
-            for component in &message.payload.components {
-                collect_attachment_refs(component, &mut refs);
-            }
-            let filenames: Vec<String> = message
-                .payload
-                .attachments
-                .iter()
-                .map(|attachment| attachment.filename.clone())
-                .collect();
-            assert_eq!(refs, filenames, "Attachments passen nicht zu Referenzen");
-            for (index, attachment) in message.payload.attachments.iter().enumerate() {
-                assert_eq!(attachment.id as usize, index);
-            }
-            validate_rang_guide_message_budget(&message.payload).expect("budget");
-        }
-        assert!(output.messages[0].banner.is_some());
-        assert!(output.messages[1..].iter().all(|m| m.banner.is_none()));
-    }
-
-    #[test]
-    fn rang_guide_fertig_schritt_bietet_twitch_verknuepfung_optional_an() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-        let payload = &output.messages[0].payload;
-        let step3 = payload
-            .components
-            .iter()
-            .find(|c| c["id"] == json!(RANG_GUIDE_COMPONENT_ID_STEP3_CONTAINER))
-            .expect("step3");
-        let children = step3["components"].as_array().expect("children");
-        let hint = children
-            .iter()
-            .find(|c| c["id"] == json!(RANG_GUIDE_COMPONENT_ID_TWITCH_TEXT))
-            .expect("hint");
-        assert_eq!(hint["content"], RANG_GUIDE_TWITCH_HINT);
-        assert!(RANG_GUIDE_TWITCH_HINT.contains(
-            "Wenn du auf Twitch zuschaust, verknüpf dein Twitch-Konto, dann erkennt dich der Bot in Partner-Streams"
-        ));
-        assert!(!RANG_GUIDE_TWITCH_HINT.contains('—') && !RANG_GUIDE_TWITCH_HINT.contains('–'));
-        let row = children.last().expect("row");
-        assert_eq!(row["id"], json!(RANG_GUIDE_COMPONENT_ID_TWITCH_ACTION_ROW));
-        let button = &row["components"][0];
-        assert_eq!(button["custom_id"], TWITCH_LINK_OPEN_CUSTOM_ID);
-        assert_eq!(button["label"], RANG_GUIDE_TWITCH_LINK_BUTTON_LABEL);
-        assert!(!TWITCH_LINK_OPEN_CUSTOM_ID.starts_with("steam_link_panel:"));
-    }
-
-    #[test]
-    fn rang_guide_leerer_step4_body_laesst_siegel_abschnitt_weg() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        write_all_banners(temp.path());
-        write_rang_guide_texts_file(temp.path(), "[texts]\nstep4_body = \"\"\n");
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-        assert_eq!(output.messages.len(), 1);
-        let payload = &output.messages[0].payload;
-        assert_eq!(payload.components.len(), 5);
-        let blob = serde_json::to_string(&payload.components).expect("json");
-        assert!(!blob.contains(LINKED_ROLE_LOGIN_URL_DEFAULT));
-        assert!(!blob.contains("rang-guide-schritt-4.png"));
-        assert_eq!(payload.attachments.len(), 5);
-        assert_eq!(
-            all_custom_ids(&output),
-            vec![
-                STEAM_LINK_OPEN_CUSTOM_ID.to_string(),
-                TWITCH_LINK_OPEN_CUSTOM_ID.to_string(),
-                STEAM_LINK_FRIEND_CODE_CUSTOM_ID.to_string(),
-                STEAM_LINK_RANKCHECK_CUSTOM_ID.to_string(),
-                STEAM_LINK_UNLINK_CUSTOM_ID.to_string(),
-            ]
-        );
+            &[7001],
+            Some(RANG_GUIDE_PAYLOAD_FORMAT),
+            Some(&edit.payload_hash),
+            true,
+        )
+        .expect("unchanged");
+        assert_eq!(unchanged.messages[0].action, "planned_no_op");
+        assert!(rang_guide_payload_is_unchanged(&unchanged));
     }
 
     #[test]
@@ -1460,89 +892,6 @@ step3_body = "{long_step3}"
             .warnings
             .iter()
             .any(|warning| warning.contains("ohne Banner")));
-    }
-
-    #[test]
-    fn rang_guide_chunking_bleibt_an_semantischen_top_level_schritten() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let long_step2 = format!("Platzhalter: Schritt 2 lang. {}", "Satz. ".repeat(400));
-        let long_step3 = format!("Platzhalter: Schritt 3 lang. {}", "Satz. ".repeat(400));
-        write_rang_guide_texts_file(
-            temp.path(),
-            &format!(
-                r#"
-[texts]
-step2_body = "{long_step2}"
-step3_body = "{long_step3}"
-"#
-            ),
-        );
-
-        let output =
-            build_rang_guide_publish_output(temp.path(), &[], None, None, true).expect("output");
-
-        assert!(output.messages.len() > 1);
-        for message in &output.messages {
-            validate_rang_guide_message_budget(&message.payload).expect("budget");
-            assert!(has_rang_guide_v2_marker(&message.payload.components));
-        }
-        assert_eq!(
-            output.messages[0].payload.components[0]["components"][0]["content"],
-            RANG_GUIDE_HERO_INTRO
-        );
-        assert_eq!(
-            output
-                .messages
-                .last()
-                .expect("last")
-                .payload
-                .components
-                .last()
-                .expect("last component")["components"][1]["components"][2]["custom_id"],
-            STEAM_LINK_UNLINK_CUSTOM_ID
-        );
-    }
-
-    #[test]
-    fn rang_guide_storage_erkennt_edit_noop_und_formatwechsel() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let first = build_rang_guide_publish_output(
-            temp.path(),
-            &[7001],
-            Some(RANG_GUIDE_PAYLOAD_FORMAT),
-            None,
-            true,
-        )
-        .expect("first");
-        let unchanged = build_rang_guide_publish_output(
-            temp.path(),
-            &[7001],
-            Some(RANG_GUIDE_PAYLOAD_FORMAT),
-            Some(&first.payload_hash),
-            true,
-        )
-        .expect("unchanged");
-
-        assert!(!unchanged.repost_required);
-        assert_eq!(unchanged.messages[0].action, "planned_no_op");
-        assert!(rang_guide_payload_is_unchanged(&unchanged));
-
-        let wrong_format =
-            build_rang_guide_publish_output(temp.path(), &[7001], Some("1"), None, true)
-                .expect("wrong format");
-        assert!(wrong_format.repost_required);
-        assert_eq!(wrong_format.messages[0].action, "planned_repost");
-
-        let kv_loss = build_rang_guide_publish_output(
-            temp.path(),
-            &[],
-            Some(RANG_GUIDE_PAYLOAD_FORMAT),
-            None,
-            true,
-        )
-        .expect("kv loss");
-        assert!(kv_loss.repost_required);
-        assert_eq!(kv_loss.messages[0].action, "planned_post");
     }
 
     #[test]

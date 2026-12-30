@@ -31,7 +31,7 @@ pub const NUDGE_TEST_TARGET_REQUIRED_TEXT: &str = "Bitte Ziel angeben: `!nudgese
 /// English-Only-Rolle ist ausgenommen (wie _EXEMPT_DEFAULT).
 pub const EXEMPT_ROLE_IDS: [u64; 1] = [1309741866098491479];
 
-const DM_DESCRIPTION: &str = "Schön, dass du so oft in unseren Voice-Lanes bist. Ein Tipp von mir: Verknüpf einmal kurz deinen Steam-Account, dann bekommst du deinen Deadlock-Rang als Rolle, wirst in der Spielersuche richtig einsortiert und dein Live-Status in den Lanes stimmt. Dauert keine Minute, der Knopf unten bringt dich direkt hin. Und wenn du dabei Fragen hast, schreib mir einfach, ich bin per DM da.";
+const DM_DESCRIPTION: &str = "Schön, dass du so oft in unseren Voice-Lanes bist. Wenn du magst, verknüpf deinen Account. Das ist freiwillig, läuft über die Anmeldung bei Steam und hilft uns, deine Spielstärke (MMR) einzuschätzen und zu sehen, wo du gut reinpasst. Den Knopf dafür findest du unten. Und wenn du Fragen hast, schreib mir einfach, ich bin per DM da.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NudgeDmOutcome {
@@ -398,7 +398,7 @@ impl VoiceNudge {
             );
         }
         let embed = json!({
-            "title": "Dein Rang gehört auf den Server",
+            "title": "Account verknüpfen",
             "description": description,
             "color": 0x5865F2,
             "footer": { "text": "Kurzbefehle: /account_verknüpfen · /steam unlink · /steam setprimary" },
@@ -1091,10 +1091,10 @@ mod tests {
     async fn nudge_text_ist_concierge_stimme() {
         let nudge = VoiceNudge::new(lazy_pool(), mock_port(Some("https://s.test/login")));
         let (embed, _components) = nudge.build_dm_payload(100).await;
-        assert_eq!(embed["title"], "Dein Rang gehört auf den Server");
+        assert_eq!(embed["title"], "Account verknüpfen");
         assert_eq!(
             embed["description"],
-            "Schön, dass du so oft in unseren Voice-Lanes bist. Ein Tipp von mir: Verknüpf einmal kurz deinen Steam-Account, dann bekommst du deinen Deadlock-Rang als Rolle, wirst in der Spielersuche richtig einsortiert und dein Live-Status in den Lanes stimmt. Dauert keine Minute, der Knopf unten bringt dich direkt hin. Und wenn du dabei Fragen hast, schreib mir einfach, ich bin per DM da."
+            "Schön, dass du so oft in unseren Voice-Lanes bist. Wenn du magst, verknüpf deinen Account. Das ist freiwillig, läuft über die Anmeldung bei Steam und hilft uns, deine Spielstärke (MMR) einzuschätzen und zu sehen, wo du gut reinpasst. Den Knopf dafür findest du unten. Und wenn du Fragen hast, schreib mir einfach, ich bin per DM da."
         );
     }
 

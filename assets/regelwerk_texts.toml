@@ -17,11 +17,11 @@ moderation = """**🛡️ Moderation & Konsequenzen**
 Probleme oder Streit? Ping @Moderator oder @Owner, oder mach ein Ticket in <#1459628609705738539> auf, wenn's diskreter sein soll.
 Konsequenzen je nach Schwere: Verwarnung → Timeout → Ban. Schädliche Inhalte führen direkt zum permanenten Bann."""
 wegweiser = """**🧭 Schnell zurechtfinden**
-- <#1398021105339334666>: Steam verknüpfen, Rang eintragen
+- <#1398021105339334666>: Account verknüpfen (freiwillig)
 - <#1459628609705738539>: wenn irgendwas nicht funktioniert (Ticket aufmachen)
 - <#1491953161747955853>: Fragen über Server, Bots und Concierge
 - <#1426220702054355077>: Community-Fragen; einen Deadlock-Invite gibt es in <#1464736918951432222>
-- <#1522769149208821881>: Mitspieler finden"""
+- <#1376335502919335936>: Mitspieler finden"""
 datenschutz = """**🔒 Datenschutz & KI-Moderation**
 
 **Moderation & KI**

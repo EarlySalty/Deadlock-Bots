@@ -898,7 +898,6 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     serversync::register_commands(&mut router, serversync_service.clone(), owner_id);
     serversync::register_regelwerk_components(&mut router);
-    serversync::register_faq_components(&mut router);
     serversync::register_welcome_components(&mut router, serversync_concrete.clone());
     supporter::register(&mut router, supporter_links, &supporter_config);
     let concierge_twitch_link = serversync::register_twitch_link_components(

@@ -811,10 +811,8 @@ impl InteractionHandler for PublishPanel {
 /// Panel-Komponenten (Labels aus dem Original-Panel-Posting).
 fn steam_panel_components() -> Value {
     json!([{ "type": 1, "components": [
-        { "type": 2, "style": 1, "label": "🔗 Steam verknüpfen", "custom_id": "steam_link_panel:open" },
-        { "type": 2, "style": 2, "label": "🔢 Freundescode eingeben", "custom_id": "steam_link_panel:friend_code" },
-        { "type": 2, "style": 2, "label": "📊 Rang prüfen", "custom_id": "steam_link_panel:rankcheck" },
-        { "type": 2, "style": 4, "label": "🔓 Verknüpfung entfernen", "custom_id": "steam_link_panel:unlink" },
+        { "type": 2, "style": 2, "label": "Account verknüpfen", "custom_id": "steam_link_panel:open" },
+        { "type": 2, "style": 2, "label": "Verknüpfung entfernen", "custom_id": "steam_link_panel:unlink" },
     ]}])
 }
 
@@ -877,7 +875,7 @@ fn register_inner(
         "account_verknüpfen",
         spec(json!({
             "name": "account_verknüpfen",
-            "description": "Zeigt den Steam-OpenID-Link zur Account-Verknüpfung.",
+            "description": "Zeigt deinen Link, um deinen Account zu verknüpfen.",
         })),
         ImmediateDefer::Ephemeral,
         forward_slash("account_verknüpfen", &[], 15),
@@ -1005,7 +1003,7 @@ fn register_inner(
         "publish_steam_panel",
         spec(json!({
             "name": "publish_steam_panel",
-            "description": "(Admin) Steam-Verknüpfen-Panel in diesem Channel posten.",
+            "description": "(Admin) Panel „Account verknüpfen“ in diesem Channel posten.",
             "default_member_permissions": "8",
             "options": [{
                 "type": 3,
@@ -1273,14 +1271,12 @@ mod tests {
     }
 
     #[test]
-    fn steam_panel_hat_unlink_button_als_vierten_button() {
+    fn steam_panel_hat_nur_verknuepfen_und_entfernen() {
         assert_eq!(
             steam_panel_components(),
             json!([{ "type": 1, "components": [
-                { "type": 2, "style": 1, "label": "🔗 Steam verknüpfen", "custom_id": "steam_link_panel:open" },
-                { "type": 2, "style": 2, "label": "🔢 Freundescode eingeben", "custom_id": "steam_link_panel:friend_code" },
-                { "type": 2, "style": 2, "label": "📊 Rang prüfen", "custom_id": "steam_link_panel:rankcheck" },
-                { "type": 2, "style": 4, "label": "🔓 Verknüpfung entfernen", "custom_id": "steam_link_panel:unlink" },
+                { "type": 2, "style": 2, "label": "Account verknüpfen", "custom_id": "steam_link_panel:open" },
+                { "type": 2, "style": 2, "label": "Verknüpfung entfernen", "custom_id": "steam_link_panel:unlink" },
             ]}])
         );
     }

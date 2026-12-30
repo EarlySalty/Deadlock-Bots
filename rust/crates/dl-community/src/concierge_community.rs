@@ -6,7 +6,7 @@ pub const TWITCH_LINK_BUTTON_LABEL: &str = "Twitch verknüpfen";
 pub const TWITCH_LINK_OPEN_LABEL: &str = "Jetzt mit Twitch verknüpfen";
 pub const VERIFY_CHANNEL_ID: u64 = 1_398_021_105_339_334_666;
 pub const STEAM_LINK_CUSTOM_ID: &str = "steam:openid";
-pub const STEAM_LINK_BUTTON_LABEL: &str = "Steam verknüpfen";
+pub const STEAM_LINK_BUTTON_LABEL: &str = "Account verknüpfen";
 
 pub const TOUR_COMMUNITY_BLOCK: &str = "**Community und Streamer**\nVerknüpf dein Discord mit Twitch, dann sammelst du Punkte, wenn du bei unseren Partner-Streamern zuschaust und mitchattest. Die Punkte landen zusammen mit deinen Voice-Punkten in einem gemeinsamen Leaderboard. Jede Woche gibt es einen Clip-Contest, die Community stimmt ab und die Links und Credits der Top 3 werden dach_lock zur kuratierten Auswahl bereitgestellt. Und wenn du einen Streamer kennst, der zu uns passt, kannst du ihn für unser Streamer-Programm vorschlagen. Fragen dazu? Schreib mir einfach, zum Beispiel \"Wie bekomme ich Punkte?\".";
 

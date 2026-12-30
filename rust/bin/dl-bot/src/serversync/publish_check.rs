@@ -14,27 +14,8 @@ const PLACEHOLDERS: &[&str] = &[
 ];
 
 pub(crate) fn check_publishable(model: &GuildModel, components: &[Value]) -> Result<(), String> {
-    let mut problems = Vec::new();
-    if let Err(problem) = components_v2::validate_limits(components) {
-        problems.push(problem);
-    }
-
-    let mut channel_ids = BTreeSet::new();
-    components_v2::walk(components, &mut |component| {
-        for field in ["content", "label"] {
-            let Some(text) = component.get(field).and_then(Value::as_str) else {
-                continue;
-            };
-            problems.extend(text_problem(text));
-            channel_ids.extend(mentioned_channel_ids(text));
-        }
-        channel_ids.extend(
-            component
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(|url| linked_channel_id(model.guild_id, url)),
-        );
-    });
+    let mut problems = content_problems(components);
+    let channel_ids = linked_channels(model.guild_id, components);
 
     if !model.roles.contains_key(&ONBOARD_COMPLETE_ROLE_ID) {
         problems.push(format!(
@@ -49,6 +30,39 @@ pub(crate) fn check_publishable(model: &GuildModel, components: &[Value]) -> Res
     }
 
     publish_result(problems)
+}
+
+pub(crate) fn content_problems(components: &[Value]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(problem) = components_v2::validate_limits(components) {
+        problems.push(problem);
+    }
+    components_v2::walk(components, &mut |component| {
+        for field in ["content", "label"] {
+            if let Some(text) = component.get(field).and_then(Value::as_str) {
+                problems.extend(text_problem(text));
+            }
+        }
+    });
+    problems
+}
+
+pub(crate) fn linked_channels(guild_id: u64, components: &[Value]) -> BTreeSet<u64> {
+    let mut channel_ids = BTreeSet::new();
+    components_v2::walk(components, &mut |component| {
+        for field in ["content", "label"] {
+            if let Some(text) = component.get(field).and_then(Value::as_str) {
+                channel_ids.extend(mentioned_channel_ids(text));
+            }
+        }
+        channel_ids.extend(
+            component
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|url| linked_channel_id(guild_id, url)),
+        );
+    });
+    channel_ids
 }
 
 pub(crate) fn publish_result(problems: Vec<String>) -> Result<(), String> {
