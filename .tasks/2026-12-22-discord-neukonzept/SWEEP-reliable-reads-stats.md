@@ -130,3 +130,21 @@ Do not move it: tag filter, region, owner bans, `apply_rank_gate` (the category 
 ### Lock
 
 A per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer above. Lock order is gate, then state. Unknown lanes get no registered gate. `moderation_operations` was not used: `claim_owner` holds it while calling writers, so covering them with it deadlocks.
+
+## Integrator sweep before gate round 4
+
+Read: the full code diff `31967f5b..ebfebbde` plus `switch_lane_mode`, `retry_repairs`, `on_leave`, `rename_queue.rs` and the event loops. Question per repeat: what may the owner have set between failure and repeat.
+
+| Class | Search | Result |
+|---|---|---|
+| replay over a newer choice | every `Repair` variant, every caller of `handle_category_changed` | category: revision and stored category checked under the gate; transfer: owner re-read under `moderation_operations`; bans: read the current owner and bans; tag lift: presence re-read under the pair lock. None left. |
+| own move in `switch_lane_mode`, event first | event stores defaults before the switch stores its mode | the switch takes the gate afterwards and writes mode, limit and name last; a queued repair of that event is dropped by the moved revision |
+| own move, event second | event waits on the gate or arrives later | dropped by revision or by the equal stored category |
+| own move, switch save fails | member is told `MODE_NOT_SAVED` | the event or its repair stores the real category |
+| gate taken twice in one call chain | all 10 `write_gate` callers | none; `*_locked` and `put_*` never take it, `set_min_rank` drops it before `refresh_name` |
+| lock order | gate and state | state is released before waiting on a gate; gate then state everywhere |
+| gate held across a slow call | `put_name`, `put_limit`, role batch | renames only write the queue row (`rename_queue::enqueue_or_direct`), so the Discord rename throttle is not under the gate; limit and role writes are bounded HTTP calls |
+
+Accepted limits: a category repair dropped by a newer write leaves the stored category behind the real one until the next category or mode change (before this branch every failed write was lost that way); a live category event that waits behind an owner write is dropped the same way; queue, revisions and gates are lost on restart.
+
+Missed members: none.
