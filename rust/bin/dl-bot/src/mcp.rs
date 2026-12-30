@@ -591,12 +591,10 @@ impl std::error::Error for DiscordError {}
 
 const DISCORD_WRONG_CHANNEL_TYPE: u64 = 50024;
 
-fn thread_listing_unavailable(error: &anyhow::Error) -> bool {
+fn archived_listing_unavailable(error: &anyhow::Error, kind: &str) -> bool {
     error.downcast_ref::<DiscordError>().is_some_and(|error| {
-        matches!(
-            error.status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
-        ) || error.code == Some(DISCORD_WRONG_CHANNEL_TYPE)
+        error.code == Some(DISCORD_WRONG_CHANNEL_TYPE)
+            || (kind == "private" && error.status == reqwest::StatusCode::FORBIDDEN)
     })
 }
 
@@ -892,20 +890,13 @@ async fn fetch_threads(st: &McpState, guild_id: &str, channel_id: &str) -> Resul
     let mut threads: Vec<Value> = Vec::new();
 
     let path = format!("/guilds/{guild_id}/threads/active");
-    match discord_call(st, "GET", &path, &[], None, None).await {
-        Ok(active) => {
-            if let Some(arr) = active.get("threads").and_then(|t| t.as_array()) {
-                threads.extend(
-                    arr.iter()
-                        .filter(|t| t["parent_id"].as_str() == Some(channel_id))
-                        .cloned(),
-                );
-            }
-        }
-        Err(error) if thread_listing_unavailable(&error) => {
-            tracing::debug!(channel_id, %error, "MCP: aktive Threads übersprungen");
-        }
-        Err(error) => return Err(error),
+    let active = discord_call(st, "GET", &path, &[], None, None).await?;
+    if let Some(arr) = active.get("threads").and_then(|t| t.as_array()) {
+        threads.extend(
+            arr.iter()
+                .filter(|t| t["parent_id"].as_str() == Some(channel_id))
+                .cloned(),
+        );
     }
 
     for kind in ["public", "private"] {
@@ -918,7 +909,7 @@ async fn fetch_threads(st: &McpState, guild_id: &str, channel_id: &str) -> Resul
             let path = format!("/channels/{channel_id}/threads/archived/{kind}");
             let page = match discord_call(st, "GET", &path, &query, None, None).await {
                 Ok(p) => p,
-                Err(error) if thread_listing_unavailable(&error) => {
+                Err(error) if archived_listing_unavailable(&error, kind) => {
                     tracing::debug!(kind, channel_id, %error, "MCP: archivierte Threads übersprungen");
                     break;
                 }
@@ -1798,6 +1789,8 @@ mod tests {
                 "/channels/10/threads/archived/public" => axum::Json(thread("101")).into_response(),
                 "/channels/10/threads/archived/private" => StatusCode::FORBIDDEN.into_response(),
                 "/channels/11/threads/archived/public" => limited(),
+                "/channels/14/threads/archived/public" => StatusCode::FORBIDDEN.into_response(),
+                "/channels/15/threads/archived/public" => StatusCode::NOT_FOUND.into_response(),
                 path if path.starts_with("/channels/12/") => {
                     (StatusCode::BAD_REQUEST, axum::Json(json!({"code":50024}))).into_response()
                 }
@@ -1818,11 +1811,18 @@ mod tests {
             .await
             .expect("Teilliste ohne private Threads");
         assert_eq!(threads.len(), 2);
-        assert!(super::fetch_threads(&st, "3", "12")
+        assert!(super::fetch_threads(&st, "1", "12")
             .await
             .expect("Kanal ohne Threads")
             .is_empty());
-        for (guild, channel) in [("1", "11"), ("2", "10"), ("1", "13")] {
+        for (guild, channel) in [
+            ("1", "11"),
+            ("2", "10"),
+            ("3", "10"),
+            ("1", "13"),
+            ("1", "14"),
+            ("1", "15"),
+        ] {
             assert!(
                 super::fetch_threads(&st, guild, channel).await.is_err(),
                 "{guild} {channel}"
