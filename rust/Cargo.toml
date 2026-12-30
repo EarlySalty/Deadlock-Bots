@@ -24,6 +24,8 @@ members = [
     "crates/dl-token-secrets",
     "crates/dl-server-as-code",
     "crates/dl-clip-studio",
+    "crates/dl-guild-settings",
+    "crates/dl-server-portal",
     "bin/dl-bot",
     "bin/dl-knowledge",
     "bin/dl-web",
@@ -36,6 +38,7 @@ members = [
     "bin/dl-infisical-env",
     "bin/dl-unit-failure-notify",
     "bin/dl-ai-gateway",
+    "bin/dl-guild-admin",
 ]
 exclude = ["vendor/uplink-infisical-transport", "vendor/fireworks-model-selection"]
 
@@ -115,6 +118,7 @@ dl-moderation = { path = "crates/dl-moderation" }
 dl-squads = { path = "crates/dl-squads" }
 dl-community = { path = "crates/dl-community" }
 dl-clip-studio = { path = "crates/dl-clip-studio" }
+dl-guild-settings = { path = "crates/dl-guild-settings" }
 uuid = { version = "1", features = ["serde", "v4"] }
 dl-dashboard = { path = "crates/dl-dashboard" }
 dl-central-db = { path = "crates/dl-central-db" }

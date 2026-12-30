@@ -1,0 +1,26 @@
+[package]
+name = "dl-guild-admin"
+description = "Operator tool for the server settings store"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dl-central-db.workspace = true
+dl-guild-settings.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+dl-central-db = { workspace = true, features = ["testing"] }
+
+[features]
+testing = ["dl-central-db/testing"]
+
+[lints]
+workspace = true
