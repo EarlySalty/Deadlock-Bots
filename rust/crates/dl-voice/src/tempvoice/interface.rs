@@ -18,7 +18,11 @@ use dl_discord::{
 use serde_json::{json, Map, Value};
 
 use super::engine::{ModeSwitch, TempVoiceEngine, VERIFIED_ROLE_ID};
+use super::lane_panel::service::LanePanels;
+use super::lane_panel::LANE_ACTION_PREFIX;
 use super::store::{DefaultPresetRecord, InterfaceRecord, PresetRecord};
+
+mod lane_clicks;
 
 const NOT_IN_LANE: &str = "Du musst dafür in einem Sprachkanal sein.";
 const NOT_OWNER: &str =
@@ -125,6 +129,7 @@ pub struct TempVoicePanelMessage {
     pub has_embeds: bool,
     pub has_components: bool,
     pub embed_titles: Vec<String>,
+    pub custom_ids: Vec<String>,
 }
 
 #[async_trait::async_trait]
@@ -149,6 +154,7 @@ pub struct TempVoiceInterface {
     port: Arc<dyn TempVoiceInterfacePort>,
     lfg_cutover_active: bool,
     router_lobby_fill_enabled: bool,
+    lane_panels: Option<Arc<LanePanels>>,
 }
 
 impl TempVoiceInterface {
@@ -163,6 +169,23 @@ impl TempVoiceInterface {
             port,
             lfg_cutover_active,
             router_lobby_fill_enabled,
+            lane_panels: None,
+        })
+    }
+
+    pub fn with_lane_panels(
+        engine: Arc<TempVoiceEngine>,
+        port: Arc<dyn TempVoiceInterfacePort>,
+        lfg_cutover_active: bool,
+        router_lobby_fill_enabled: bool,
+        lane_panels: Option<Arc<LanePanels>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            port,
+            lfg_cutover_active,
+            router_lobby_fill_enabled,
+            lane_panels,
         })
     }
 
@@ -285,7 +308,9 @@ impl TempVoiceInterface {
         }
         self.engine.rehydrate().await;
         self.refresh_global_interface_messages().await;
-        self.rehydrate_lane_interfaces().await;
+        if let Some(panels) = &self.lane_panels {
+            panels.start();
+        }
     }
 
     async fn refresh_global_interface_messages(&self) {
@@ -320,66 +345,6 @@ impl TempVoiceInterface {
             }
         }
     }
-
-    async fn rehydrate_lane_interfaces(&self) {
-        let rows = match self.engine.store.lane_interface_messages().await {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(%err, "TempVoice-Interface: Lane-Panels konnten nicht gelesen werden");
-                return;
-            }
-        };
-        for row in rows {
-            let Some(lane_id) = row.lane_id else {
-                continue;
-            };
-            let Some((lane_name, category_id)) = self.engine.lane_snapshot(lane_id).await else {
-                if let Err(err) = self
-                    .engine
-                    .store
-                    .remove_lane_interface_record(lane_id)
-                    .await
-                {
-                    tracing::debug!(%err, lane_id, "TempVoice-Interface: verwaister Lane-Panel-Eintrag konnte nicht entfernt werden");
-                }
-                continue;
-            };
-            let owner_id = self.engine.lane_owner(lane_id).await;
-            let category_id = (category_id > 0).then_some(category_id).or(row.category_id);
-            let include_ranked = self.engine.lane_is_ranked(lane_id).await;
-            let body = lane_panel_body_for_cutover(
-                &lane_name,
-                owner_id,
-                category_id,
-                include_ranked,
-                self.lfg_cutover_active,
-                super::RANK_GATE_ENABLED,
-            );
-            if let Err(err) = self
-                .port
-                .edit_rich(row.channel_id, row.message_id, body)
-                .await
-            {
-                if looks_missing_message(&err) {
-                    if let Err(remove_err) = self
-                        .engine
-                        .store
-                        .remove_lane_interface_record(lane_id)
-                        .await
-                    {
-                        tracing::debug!(%remove_err, lane_id, "TempVoice-Interface: verwaister Lane-Panel-Eintrag konnte nicht entfernt werden");
-                    }
-                    continue;
-                }
-                tracing::debug!(
-                    %err,
-                    lane_id,
-                    message_id = row.message_id,
-                    "TempVoice-Interface: Lane-Panel konnte nicht editiert werden"
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -399,38 +364,6 @@ fn global_panel_body_for_cutover(
     )
 }
 
-#[cfg(test)]
-fn lane_panel_body(
-    lane_name: &str,
-    owner_id: Option<u64>,
-    category_id: Option<u64>,
-    rank_gate_enabled: bool,
-) -> Map<String, Value> {
-    lane_panel_body_for_cutover(
-        lane_name,
-        owner_id,
-        category_id,
-        is_ranked_lane_name(lane_name),
-        false,
-        rank_gate_enabled,
-    )
-}
-
-fn lane_panel_body_for_cutover(
-    lane_name: &str,
-    owner_id: Option<u64>,
-    category_id: Option<u64>,
-    include_ranked: bool,
-    lfg_cutover_active: bool,
-    rank_gate_enabled: bool,
-) -> Map<String, Value> {
-    let _ = category_id;
-    panel_body(
-        lane_panel_embed(lane_name, owner_id, rank_gate_enabled),
-        main_view_components(include_ranked, lfg_cutover_active, rank_gate_enabled),
-    )
-}
-
 fn panel_body(embed: Value, components: Value) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("embeds".to_string(), json!([embed]));
@@ -439,11 +372,6 @@ fn panel_body(embed: Value, components: Value) -> Map<String, Value> {
 }
 
 const GLOBAL_PANEL_RANK_GATE: &str = "\n• **🔓 Rang-Gate** *(nur Ranked)*: Mach deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus — wirkt nur auf neue Joins.";
-const LANE_PANEL_RANK_GATE: &str = "\n\n**🔓 Rang-Gate** *(nur Ranked)*\n\
-Macht die Lane exklusiv für verifizierte Ränge in einem Fenster\n\
-(Standard: dein Rang ±1,5). Wer drin ist, bleibt drin —\n\
-wirkt nur auf neue Joins. Nochmal drücken = wieder offen.";
-
 fn global_panel_embed(rank_gate_enabled: bool) -> Value {
     let rank_gate = if rank_gate_enabled {
         GLOBAL_PANEL_RANK_GATE
@@ -470,43 +398,6 @@ fn global_panel_embed(rank_gate_enabled: bool) -> Value {
         "color": 0x2ECC71,
         "footer": {"text": "Deutsche Deadlock Community • Sprachkanäle"},
     })
-}
-
-fn lane_panel_embed(lane_name: &str, owner_id: Option<u64>, rank_gate_enabled: bool) -> Value {
-    let rank_gate = if rank_gate_enabled {
-        LANE_PANEL_RANK_GATE
-    } else {
-        ""
-    };
-    let owner_display = owner_id
-        .map(|id| format!("<@{id}>"))
-        .unwrap_or_else(|| "Unbekannt".to_string());
-    json!({
-        "title": format!("🎙️ Sprachkanal – {lane_name}"),
-        "description": format!(
-            concat!(
-                "**Owner:** {}\n",
-                "**Live-Streamer:** Mit Streamer-Rolle kannst du diesen Call während deines Streams ebenfalls verwalten. Der Owner bleibt vor Kick und Ban geschützt.\n\n",
-                "**Steuerung** *(nur wenn du in dieser Lane bist)*\n",
-                "🇩🇪 / 🌍 – Sprachfilter: nur DE oder alle EU\n",
-                "👑 – Owner übernehmen (wenn der Owner die Lane verlassen hat)\n",
-                "🔢 – Spielerlimit setzen (0 = kein Limit)\n",
-                "🦵 Kick · 🚫 Ban · ✅ Unban – Bann sperrt künftige Beitritte in die Lanes dieses Owners\n",
-                "👥 Duo / Trio · 🔄 Reset – Lane-Größe schnell anpassen\n",
-                "👻 Lurker – stumm beitreten ohne Limit-Slot zu belegen{}"
-            ),
-            owner_display,
-            rank_gate
-        ),
-        "color": 0x2ECC71,
-        "footer": {"text": "Deutsche Deadlock Community • Sprachkanäle"},
-    })
-}
-
-#[cfg(test)]
-fn is_ranked_lane_name(lane_name: &str) -> bool {
-    let lower = lane_name.trim().to_lowercase();
-    lower == "ranked" || lower.starts_with("ranked ")
 }
 
 fn main_view_components(
@@ -824,7 +715,8 @@ impl PanelHandler {
             .port
             .member_voice_channel(interaction.guild_id, interaction.user_id)
             .await?;
-        if self.engine.config.fixed_lane_ids.contains(&channel_id)
+        if lane_clicks::leaves_clicked_lane(channel_id)
+            || self.engine.config.fixed_lane_ids.contains(&channel_id)
             || self.engine.config.staging_channels.contains(&channel_id)
         {
             return None;
@@ -1373,6 +1265,9 @@ fn prefs_mode_label(mode: &str) -> &'static str {
 #[async_trait::async_trait]
 impl InteractionHandler for PanelHandler {
     async fn handle(&self, mut interaction: BridgeInteraction) -> BridgeReply {
+        if interaction.custom_id.starts_with(LANE_ACTION_PREFIX) {
+            return self.handle_lane_click(interaction).await;
+        }
         let expected_moderation = if interaction.custom_id.starts_with(MODERATION_PREFIX) {
             let Some((context, action)) = ModerationContext::parse(&interaction.custom_id) else {
                 return BridgeReply::ephemeral_text("Ungültige Moderationsaktion.");
@@ -2769,6 +2664,7 @@ pub fn register(
         router.on_custom_id(custom_id, handler.clone());
     }
     router.on_prefix(MODERATION_PREFIX, handler.clone());
+    router.on_prefix(LANE_ACTION_PREFIX, handler.clone());
     if lfg_active {
         router.on_custom_id(crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID, handler);
     }
@@ -2955,26 +2851,6 @@ mod tests {
             assert!(!custom_ids.contains(&"tv_minrank"));
             assert!(labels.contains(&"👢 Kick"));
             assert!(labels.contains(&"🛡️ Tag-Filter"));
-
-            let ranked = lane_panel_body(
-                "Ranked Phantom 3 1",
-                Some(42),
-                Some(1289721245281292290),
-                rank_gate_enabled,
-            );
-            let ranked_components = ranked
-                .get("components")
-                .and_then(serde_json::Value::as_array)
-                .expect("ranked components");
-            let ranked_ids: Vec<&str> = ranked_components
-                .iter()
-                .flat_map(|row| row["components"].as_array().into_iter().flatten())
-                .filter_map(|component| component["custom_id"].as_str())
-                .collect();
-            assert!(!ranked_ids.contains(&"tv_minrank"));
-            assert!(!ranked_ids.contains(&"tv_subrank_perm"));
-            assert_eq!(ranked_ids.contains(&"tv_rank_gate"), rank_gate_enabled);
-            assert!(ranked_ids.contains(&"tv_preset_save"));
         }
     }
 
@@ -3096,25 +2972,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lane_panel_body_enthaelt_python_lane_embed() {
-        for rank_gate_enabled in [false, true] {
-            let body = lane_panel_body(
-                "Lane 1",
-                Some(42),
-                Some(1412804540994162789),
-                rank_gate_enabled,
+    #[tokio::test]
+    async fn clicks_from_another_lane_change_nothing() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(ForeignLanePort::default());
+        port.voice_channels
+            .lock()
+            .expect("test mutex")
+            .insert(42, Some(5001));
+        let engine = TempVoiceEngine::new(
+            TempVoiceConfig {
+                empty_lane_grace_seconds: 300,
+                guild_id_hint: 1,
+                staging_channels: HashSet::new(),
+                fixed_lane_ids: HashSet::new(),
+                tempvoice_categories: HashSet::new(),
+                minrank_categories: HashSet::new(),
+                ranked_category_id: 0,
+                staging_rules: HashMap::new(),
+            },
+            TempVoiceStore::new(db.pool().clone()),
+            port.clone(),
+        );
+        let handler = PanelHandler {
+            engine: engine.clone(),
+            lfg: None,
+            router_lobby_fill_enabled: false,
+            rank_gate_enabled: true,
+            pending_main_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_default_rank: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            pending_rank_gate: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+
+        for action in [
+            "tv_rename_btn",
+            "tv_lane_rename_modal",
+            "tv_limit_btn",
+            "tv_limit_modal",
+            "tv_mode_switch_btn",
+            "tv_owner_claim",
+            "tv_kick",
+            "tv_kick_select",
+            "tv_ban_modal",
+            "tv_unban_select",
+            "tv_preset_save",
+            crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID,
+        ] {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    custom_id: format!("tv_lane:5000:{action}"),
+                    guild_id: 1,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(
+                reply.content.as_deref(),
+                Some("Du musst dafür in diesem Sprachkanal sein."),
+                "{action}"
             );
-            let embed = &body
-                .get("embeds")
-                .and_then(serde_json::Value::as_array)
-                .expect("embeds")[0];
-            assert_eq!(embed["title"], "🎙️ Sprachkanal – Lane 1");
-            let description = embed["description"].as_str().expect("description");
-            assert!(description.contains("**Owner:** <@42>"));
-            assert!(description.contains("👻 Lurker – stumm beitreten ohne Limit-Slot zu belegen"));
-            assert_eq!(description.contains("Rang-Gate"), rank_gate_enabled);
+            assert!(reply.ephemeral, "{action}");
+            assert!(reply.modal.is_none(), "{action}");
         }
+        assert!(port.actions.lock().expect("test mutex").is_empty());
+        assert!(engine
+            .store
+            .get_default_preset(42)
+            .await
+            .expect("default")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn rename_replies_do_not_claim_the_name_has_changed() {
+        let (_db, handler) = panel_handler_for_test().await;
+        handler
+            .engine
+            .store
+            .upsert_lane(LaneRecord {
+                channel_id: 4242,
+                guild_id: 1,
+                owner_id: 42,
+                initial_owner_id: Some(42),
+                base_name: "Lane 1".to_string(),
+                category_id: 1289721245281292290,
+                source_staging_id: None,
+            })
+            .await
+            .expect("lane");
+        handler.engine.rehydrate().await;
+
+        for custom_id in ["tv_lane:4242:tv_lane_rename_modal", "tv_rename_modal"] {
+            let mut interaction = BridgeInteraction {
+                custom_id: custom_id.to_string(),
+                guild_id: 1,
+                user_id: 42,
+                ..BridgeInteraction::default()
+            };
+            interaction
+                .options
+                .insert("name".to_string(), json!("Abendrunde"));
+            let reply = handler.handle(interaction).await;
+
+            assert_eq!(
+                reply.content.as_deref(),
+                Some("#### Name wird geändert\nDein Kanal heißt gleich **Abendrunde**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."),
+                "{custom_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_up_controls_stay_bound_to_the_panel_lane() {
+        let (_db, handler) = panel_handler_for_test().await;
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: "tv_lane:4242:tv_presets".to_string(),
+                guild_id: 1,
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let components = reply.components.expect("components").to_string();
+        assert!(components.contains("tv_lane:4242:tv_preset_save"));
+        assert!(components.contains("tv_lane:4242:tv_preset_load"));
     }
 
     #[test]
@@ -3139,24 +3122,28 @@ mod tests {
                 has_embeds: true,
                 has_components: false,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 11,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 12,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec!["Anderes Panel".to_string()],
+                custom_ids: Vec::new(),
             },
             TempVoicePanelMessage {
                 message_id: 13,
                 has_embeds: true,
                 has_components: true,
                 embed_titles: vec![GLOBAL_PANEL_TITLE.to_string()],
+                custom_ids: Vec::new(),
             },
         ];
 

@@ -43,6 +43,7 @@ pub const LFG_WHEN_SELECT_CUSTOM_ID: &str = "lfg:when";
 pub const LFG_POST_PREFIX: &str = "lfg:post:";
 pub const LFG_OPEN_LANE_PREFIX: &str = "lfg:open_lane:";
 pub const LFG_JOIN_PREFIX: &str = "lfg:join:";
+const LFG_ERR_NICHT_IN_DIESEM_KANAL: &str = "Du musst dafür in diesem Sprachkanal sein.";
 pub const LFG_PUBLISH_LANE_CUSTOM_ID: &str = "lfg:publish_lane";
 pub const LFG_EXPIRY_HOURS: i64 = 24;
 pub const LFG_CREATING_STALE_MINUTES: i64 = 5;
@@ -126,6 +127,8 @@ pub const LFG_ERR_PUBLISH_LANE_MODUS_GEAENDERT: &str =
     "Der Modus deiner Lane hat sich inzwischen geändert. Starte dein Gesuch über „Mitspieler suchen“ neu.";
 pub const LFG_ERR_PUBLISH_LANE_NUR_OWNER: &str =
     "Ein Gesuch für diesen Kanal kann nur der Lane-Owner oder das Server-Team posten.";
+pub const LFG_ERR_PUBLISH_LANE_OFF_TOPIC: &str =
+    "In einem Off-Topic-Kanal gibt es keine Mitspielersuche.";
 pub const LFG_ERR_OPEN_NICHT_IN_VOICE: &str =
     "Geh erst in einen Voice-Kanal (z. B. über den Router), dann machen wir deine Lane auf.";
 pub const LFG_ERR_OPEN_LANE_SCHON_VERKNUEPFT: &str = "Zu dem Gesuch läuft schon eine Lane.";
@@ -252,6 +255,7 @@ struct LfgDraft {
     slots: Option<i32>,
     play_window: Option<LfgPlayWindow>,
     lane_id: Option<u64>,
+    requires_presence: bool,
 }
 
 impl LfgDraft {
@@ -263,6 +267,7 @@ impl LfgDraft {
             slots: None,
             play_window: None,
             lane_id,
+            requires_presence: false,
         }
     }
 }
@@ -310,6 +315,7 @@ impl LfgUserPreset {
                 .as_deref()
                 .and_then(LfgPlayWindow::from_str),
             lane_id: None,
+            requires_presence: false,
         })
     }
 }
@@ -1635,6 +1641,10 @@ pub(crate) fn may_post_lane_search(owner_id: u64, user_id: u64, manages_channels
     owner_id == user_id || manages_channels
 }
 
+pub(crate) fn category_takes_searches(category_id: u64) -> bool {
+    category_id != crate::tempvoice::logic::OFF_TOPIC_CATEGORY_ID
+}
+
 pub(crate) async fn lane_search_conflict(
     pool: &PgPool,
     guild_id: u64,
@@ -2194,6 +2204,20 @@ impl LfgPanelInterface {
         if !self.ranked_allowed(&interaction, guild_id, mode).await {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
+        if draft.requires_presence
+            && self
+                .port
+                .member_voice_channel(guild_id, interaction.user_id)
+                .await
+                != draft.lane_id
+        {
+            return BridgeReply::ephemeral_text(LFG_ERR_NICHT_IN_DIESEM_KANAL);
+        }
+        if let Some(lane_id) = draft.lane_id.filter(|_| draft.requires_presence) {
+            if !self.lane_takes_searches(guild_id, lane_id).await {
+                return BridgeReply::ephemeral_text(LFG_ERR_PUBLISH_LANE_OFF_TOPIC);
+            }
+        }
         let owner_id = if let Some(lane_id) = draft.lane_id {
             let (owner_id, current_mode) = match self.searchable_lane(lane_id).await {
                 Ok(lane) => lane,
@@ -2713,6 +2737,23 @@ impl LfgPanelInterface {
         interaction: BridgeInteraction,
         lane_id: u64,
     ) -> BridgeReply {
+        self.start_lane_publish(interaction, lane_id, false).await
+    }
+
+    pub async fn handle_publish_from_lane_panel(
+        &self,
+        interaction: BridgeInteraction,
+        lane_id: u64,
+    ) -> BridgeReply {
+        self.start_lane_publish(interaction, lane_id, true).await
+    }
+
+    async fn start_lane_publish(
+        &self,
+        interaction: BridgeInteraction,
+        lane_id: u64,
+        requires_presence: bool,
+    ) -> BridgeReply {
         if !self.cutover_active {
             return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
         }
@@ -2721,6 +2762,9 @@ impl LfgPanelInterface {
         } else {
             interaction.guild_id
         };
+        if requires_presence && !self.lane_takes_searches(guild_id, lane_id).await {
+            return BridgeReply::ephemeral_text(LFG_ERR_PUBLISH_LANE_OFF_TOPIC);
+        }
         let (owner_id, mode) = match self.searchable_lane(lane_id).await {
             Ok(lane) => lane,
             Err(refusal) => return BridgeReply::ephemeral_text(refusal),
@@ -2734,12 +2778,20 @@ impl LfgPanelInterface {
         if !self.ranked_allowed(&interaction, guild_id, mode).await {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
-        let draft = LfgDraft::new(mode, Some(lane_id));
+        let mut draft = LfgDraft::new(mode, Some(lane_id));
+        draft.requires_presence = requires_presence;
         self.pending_drafts
             .lock()
             .await
             .insert(interaction.user_id, draft.clone());
         lfg_draft_reply(&draft, false)
+    }
+
+    async fn lane_takes_searches(&self, guild_id: u64, lane_id: u64) -> bool {
+        self.port
+            .channel_category(guild_id, lane_id)
+            .await
+            .is_none_or(category_takes_searches)
     }
 
     async fn lane_search_refusal(
@@ -3504,6 +3556,7 @@ mod tests {
             slots: Some(2),
             play_window: Some(LfgPlayWindow::HeuteAbend),
             lane_id: None,
+            requires_presence: false,
         };
         let preset = LfgUserPreset::from_draft(&draft);
         let back = preset.into_draft(LfgMode::Casual).expect("preset -> draft");
@@ -5515,6 +5568,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn off_topic_lane_gets_its_reason_at_entry_and_submit() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lanes (
+                 channel_id, guild_id, owner_id, base_name, category_id, source_staging_id, initial_owner_id
+             )
+             VALUES (7777, $1, 42, 'Chill Lane 1', $2, NULL, 42)",
+        )
+        .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+        .bind(i64::try_from(crate::router::mode_to_category("casual")).expect("category"))
+        .execute(&pool)
+        .await
+        .expect("lane");
+        let port = Arc::new(MockLfgPanelPort::default());
+        *port.voice_channel.lock().expect("voice channel") = Some(7777);
+        let set_category = |category: u64| {
+            port.categories
+                .lock()
+                .expect("categories")
+                .insert(7777, category);
+        };
+        set_category(crate::router::mode_to_category("casual"));
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+        let start = interface
+            .handle_publish_from_lane_panel(lfg_interaction("start", 42), 7777)
+            .await;
+        assert!(start.components.is_some());
+        fill_lfg_draft(&interface, 42, LFG_RANK_ANY_VALUE, LFG_RANK_ANY_VALUE, "2").await;
+        set_category(crate::tempvoice::logic::OFF_TOPIC_CATEGORY_ID);
+        sqlx::query(
+            "UPDATE voice.tempvoice_lanes SET base_name = 'Quatschecke' WHERE channel_id = 7777",
+        )
+        .execute(&pool)
+        .await
+        .expect("rename");
+
+        let submit = post_lfg_draft(&interface, LfgMode::Casual, 42).await;
+        let entry = interface
+            .handle_publish_from_lane_panel(lfg_interaction("start", 42), 7777)
+            .await;
+
+        assert_eq!(
+            submit.content.as_deref(),
+            Some(LFG_ERR_PUBLISH_LANE_OFF_TOPIC)
+        );
+        assert_eq!(
+            entry.content.as_deref(),
+            Some(LFG_ERR_PUBLISH_LANE_OFF_TOPIC)
+        );
+        assert!(entry.components.is_none());
+        assert!(port.forum_posts.lock().expect("forum posts").is_empty());
+    }
+
+    #[tokio::test]
     async fn lfg_publish_lane_select_flow_erstellt_direkt_verknuepften_post() {
         let db = dl_central_db::testing::test_pool()
             .await
@@ -5583,6 +5693,53 @@ mod tests {
                 .await
                 .expect("lane id");
         assert_eq!(lane_id, Some(7777));
+    }
+
+    #[tokio::test]
+    async fn lfg_lane_panel_draft_is_refused_after_leaving_the_lane() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO voice.tempvoice_lanes (
+                 channel_id, guild_id, owner_id, base_name, category_id, source_staging_id, initial_owner_id
+             )
+             VALUES ($1, $2, 42, 'Chill Lane 1', $3, NULL, 42)",
+        )
+        .bind(7777_i64)
+        .bind(i64::try_from(LFG_GUILD_ID).expect("guild id"))
+        .bind(i64::try_from(crate::router::mode_to_category("casual")).expect("category"))
+        .execute(&pool)
+        .await
+        .expect("lane");
+        let port = Arc::new(MockLfgPanelPort::default());
+        port.categories
+            .lock()
+            .expect("categories")
+            .insert(7777, crate::router::mode_to_category("casual"));
+        *port.voice_channel.lock().expect("voice channel") = Some(7778);
+        let interface = LfgPanelInterface::new(pool, port.clone(), Some(777));
+
+        let start = interface
+            .handle_publish_from_lane_panel(
+                BridgeInteraction {
+                    guild_id: LFG_GUILD_ID,
+                    user_id: 42,
+                    ..BridgeInteraction::default()
+                },
+                7777,
+            )
+            .await;
+        assert!(start.components.is_some());
+        fill_lfg_draft(&interface, 42, LFG_RANK_ANY_VALUE, LFG_RANK_ANY_VALUE, "2").await;
+        let reply = post_lfg_draft(&interface, LfgMode::Casual, 42).await;
+
+        assert_eq!(
+            reply.content.as_deref(),
+            Some(LFG_ERR_NICHT_IN_DIESEM_KANAL)
+        );
+        assert!(port.forum_posts.lock().expect("forum posts").is_empty());
     }
 
     #[tokio::test]
