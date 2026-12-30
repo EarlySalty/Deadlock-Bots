@@ -27,7 +27,9 @@ use sqlx::PgPool;
 
 use crate::agent_rules::AGENT_RULES;
 use crate::auth::{self, InternalReject};
-use crate::authority::{decide_access, moderation, BrokerMemberLookup, MemberLookup, Moderation};
+use crate::authority::{
+    decide_access, may_moderate, moderation, BrokerMemberLookup, MemberLookup, Moderation,
+};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
 use crate::error_page::{ErrorPage, COMMUNITY_URL};
@@ -867,7 +869,8 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
         Some(session) => Viewer::Member {
             full: session.has_full_access(),
             mod_audit: app.cfg().mod_audit_dir.is_some()
-                && app.moderation(session.user_id).await != Moderation::Refused,
+                && session.has_full_access()
+                && may_moderate(&session.reason),
             name: session.display_name,
         },
         None => Viewer::Anonymous,
@@ -3603,9 +3606,12 @@ mod tests {
     impl MemberLookup for RoleLookup {
         async fn member_access(
             &self,
-            _guild_id: Option<u64>,
+            guild_id: Option<u64>,
             user_id: u64,
         ) -> Option<crate::authority::MemberAccessInfo> {
+            if guild_id != Some(dl_squads::lagebild::MAIN_GUILD_ID) {
+                return Some(crate::authority::MemberAccessInfo::default());
+            }
             let role_ids = match user_id {
                 LOOKUP_DOWN => return None,
                 MODERATOR => vec![self.moderator_role_id],
@@ -3717,7 +3723,7 @@ mod tests {
                 }
             }
             let (_, _, dashboard) = mod_audit_get(&app, "/admin", Some(&session_id)).await;
-            let shown = if expected == StatusCode::FORBIDDEN {
+            let shown = if stored_reason == "dashboard_access_role" {
                 "none"
             } else {
                 "inline-flex"
@@ -3972,7 +3978,9 @@ mod tests {
             .expect("broker");
         let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
         cfg.broker_base = format!("http://{}", broker.local_addr().expect("address"));
-        let (_dir, _db, app) = test_app(cfg).await;
+        cfg.mod_audit_dir = Some(std::env::temp_dir());
+        let lookup = Arc::new(BrokerMemberLookup::new(cfg.broker_base.clone()));
+        let (_dir, _db, app) = test_app_with_lookup(cfg, lookup).await;
         let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
         let router = router(app);
 
