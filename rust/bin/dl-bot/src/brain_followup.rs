@@ -69,6 +69,8 @@ const QUESTION_WORDS: &[&str] = &[
     "welcher", "welches", "welchen", "welchem", "womit", "wofür", "wogegen", "what", "how", "why",
     "when", "where", "which",
 ];
+const WHICH_WORDS: &[&str] = &["welche", "welcher", "welches", "welchen", "welchem"];
+const HOW_TO_VERBS: &[&str] = &["counter", "kontere", "kontert", "baue", "baut"];
 const QUESTION_VERBS: &[&str] = &[
     "ist", "sind", "wird", "werden", "gibt", "kann", "sollte", "lohnt", "is", "are", "does",
     "should", "can",
@@ -84,6 +86,8 @@ const IMPERATIVES: &[&str] = &[
     "nenne mir",
     "tell me",
     "show me",
+    "kannst du mir",
+    "can you tell me",
 ];
 const NOT_A_REQUEST_WORDS: &[&str] = &["nicht", "nichts", "not", "nothing"];
 const NOT_A_REQUEST_PHRASES: &[&str] = &["tell me about it"];
@@ -209,18 +213,24 @@ fn asks_with_question_mark(fillers: &[String], rest: &[String]) -> bool {
 }
 
 fn asks_without_question_mark(rest: &[String]) -> bool {
-    let has = |list: &[&str]| rest.iter().any(|word| list.contains(&word.as_str()));
-    if has(SELF_WORDS) {
-        return false;
-    }
-    let interrogative = matches!(
-        rest,
-        [first, verb, ..]
-            if first != "which"
-                && QUESTION_WORDS.contains(&first.as_str())
-                && QUESTION_VERBS.contains(&verb.as_str())
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let which = matches!(words.as_slice(), [first, _, _, ..] if WHICH_WORDS.contains(first));
+    let how_to = matches!(
+        words.as_slice(),
+        ["wie", verb, "ich" | "man", ..] if HOW_TO_VERBS.contains(verb)
     );
-    interrogative
+    let interrogative = !has(SELF_WORDS)
+        && matches!(
+            words.as_slice(),
+            [first, verb, ..]
+                if *first != "which"
+                    && QUESTION_WORDS.contains(first)
+                    && QUESTION_VERBS.contains(verb)
+        );
+    which
+        || how_to
+        || interrogative
         || (starts_with_phrase(rest, IMPERATIVES)
             && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
             && !has(NOT_A_REQUEST_WORDS))
@@ -713,6 +723,11 @@ mod tests {
             "Ist Ivy stark ? 😂",
             "Und warum?",
             "Danke, erzähl mir mehr über Haze",
+            "Welche Items passen dazu",
+            "welche items soll ich kaufen",
+            "Wie counter ich Haze",
+            "lol wie counter ich den",
+            "Kannst du mir das Build erklären",
             "sag mir die besten Items für Ivy",
             "What items should I buy?",
             "How do I counter Haze?",
@@ -745,7 +760,6 @@ mod tests {
             "danke für die Info",
             "thx man",
             "lol das war nichts",
-            "lol wie counter ich den",
             "Und mit dem Build hab ich gestern verloren",
             "und danach geh ich schlafen",
             "so was hab ich noch nie gesehen",
