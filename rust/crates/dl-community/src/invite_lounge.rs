@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use dl_brain::brain_api::bounded_turn;
 use dl_brain::{
-    ConversationReply, InviteChatLine, InviteMemberState, InviteRequestPhase, InviteSpeaker,
-    InviteTurn, InviteTurnAction, InviteTurnDecision,
+    ConversationReply, InviteChatLine, InviteLoungeUpdate, InviteMemberState, InviteRequestPhase,
+    InviteSpeaker, InviteTurn, InviteTurnAction, InviteTurnDecision,
 };
 use dl_bridges::steam::STEAM_BOT_FRIEND_CODE;
 use dl_central_db::kv;
@@ -939,6 +939,29 @@ impl InviteLoungeWatcher {
             .collect())
     }
 
+    async fn replied_outside_context(
+        &self,
+        event: &LoungeMessage,
+        context: &[LoungeMessage],
+    ) -> Result<Option<LoungeMessage>, String> {
+        let Some(reply_id) = event.reply_message_id else {
+            return Ok(None);
+        };
+        if context.iter().any(|message| message.message_id == reply_id) {
+            return Ok(None);
+        }
+        let page = self
+            .port
+            .history(event.channel_id, Some(reply_id.saturating_add(1)))
+            .await
+            .map_err(|error| format!("Verlauf für den Kontext nicht lesbar: {error}"))?;
+        let target = page
+            .into_iter()
+            .filter(|message| message.message_id == reply_id)
+            .collect();
+        Ok(self.visible(target, event.author_id).await?.pop())
+    }
+
     async fn follow_up(&self, user_id: u64, now: i64) {
         match self.store.opted_out(user_id).await {
             Ok(false) => {}
@@ -997,13 +1020,14 @@ impl InviteLoungeWatcher {
             Context::Fetch => self.context_page(event).await?,
             Context::Given(context) => context.to_vec(),
         };
+        let replied = self.replied_outside_context(event, &context).await?;
         let context = self.visible(context, user_id).await?;
         let last_seen = previous.as_ref().map_or(0, |state| state.last_seen);
         let facts = self
             .member_facts(event, &context, last_seen, previous.as_ref())
             .await?;
         let member = member_state(previous.as_ref(), &facts);
-        let turn = build_turn(event, message, &context, bot_id, member);
+        let turn = build_turn(event, message, &context, replied.as_ref(), bot_id, member);
         let decision = match self.decide(event, &turn).await {
             TurnOutcome::Failed if !self.brain_retries.give_up(event.message_id, now) => {
                 return Ok(Turn::Failed);
@@ -1029,6 +1053,12 @@ impl InviteLoungeWatcher {
             action = decision
                 .as_ref()
                 .map_or("silent", |decision| decision.action.as_str()),
+            phase = turn.member.phase.as_str(),
+            last_update = %update_label(turn.member.last_update),
+            reply_to = turn
+                .reply_to
+                .as_ref()
+                .map_or("none", |line| line.speaker.as_str()),
             "Invite-Lounge-Entscheidung"
         );
         self.store_turn(event, &turn, decision.as_ref(), &facts, now)
@@ -2101,6 +2131,7 @@ fn build_turn(
     event: &LoungeMessage,
     message: String,
     context: &[LoungeMessage],
+    replied: Option<&LoungeMessage>,
     bot_id: u64,
     member: InviteMemberState,
 ) -> InviteTurn {
@@ -2122,6 +2153,7 @@ fn build_turn(
         .and_then(|id| {
             context
                 .iter()
+                .chain(replied)
                 .find(|message| !message.system && message.message_id == id)
         })
         .and_then(line);
@@ -2261,6 +2293,17 @@ fn member_state(state: Option<&LoungeState>, facts: &MemberFacts) -> InviteMembe
         last_update: state
             .and_then(|state| state.status.notices.last())
             .map(|notice| notice.update()),
+    }
+}
+
+fn update_label(update: Option<InviteLoungeUpdate>) -> String {
+    match update {
+        None => "none".into(),
+        Some(InviteLoungeUpdate::Status { status }) => format!("status:{}", status.as_str()),
+        Some(InviteLoungeUpdate::Problem { problem }) => format!("problem:{}", problem.as_str()),
+        Some(InviteLoungeUpdate::CheckIn {}) => "check_in".into(),
+        Some(InviteLoungeUpdate::Confirmed {}) => "confirmed".into(),
+        Some(InviteLoungeUpdate::Reply {}) => "reply".into(),
     }
 }
 

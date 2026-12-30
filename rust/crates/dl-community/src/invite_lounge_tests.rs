@@ -1045,7 +1045,7 @@ fn turn_benennt_erwaehnungen_kuerzt_und_waehlt_den_verlauf() {
     event.reply_message_id = Some(3);
     let member = member_state(None, &MemberFacts::default());
     let text = turn_text(&event.content, USER, BOT).expect("Nachricht ist nicht leer");
-    let turn = build_turn(&event, text, &context, BOT, member);
+    let turn = build_turn(&event, text, &context, None, BOT, member);
     assert!(turn
         .message
         .starts_with("@Bot @Mitglied @jemand @Rolle #kanal y"));
@@ -1586,6 +1586,79 @@ async fn fa_raus_wird_einmal_gemeldet_und_danach_die_einladung() {
         keys,
         ["invite-lounge:1:friend_request", "invite-lounge:1:invite"]
     );
+}
+
+#[tokio::test]
+async fn ablehnung_nach_angenommen_nachricht_erreicht_das_mitglied() {
+    let lounge = setup();
+    *lounge.invite.reply.lock().await =
+        Some("📨 Freundschaftsanfrage ist raus. Sag ihm, er soll sie auf Steam annehmen.".into());
+    lounge.store.progress.lock().await.open = true;
+    lounge.direct_request().await;
+    let before = lounge.store.state().await;
+    lounge.decide(vec![silent()]);
+    lounge
+        .post(
+            message(2, NOW + 30, "ok ist angekommen hab auch angenommen"),
+            NOW + 30,
+        )
+        .await;
+    let after = lounge.store.state().await;
+    assert_eq!(after.request, before.request);
+    assert_eq!(after.status, before.status);
+    *lounge.store.progress.lock().await = SteamProgress {
+        outcome: Some(SteamOutcome::Rejected),
+        invited: false,
+        open: false,
+    };
+    lounge.poll(NOW + 600).await;
+    assert_eq!(lounge.calls().await, 1);
+    assert_eq!(
+        updates(&lounge.brain),
+        vec![
+            InviteLoungeUpdate::Status {
+                status: InviteStatus::FriendshipMissing,
+            },
+            InviteLoungeUpdate::Problem {
+                problem: dl_brain::InviteProblem::SteamRejected,
+            },
+        ]
+    );
+}
+
+async fn reply_seen_by_brain(older: Vec<LoungeMessage>, hidden: bool) -> InviteTurn {
+    let lounge = setup();
+    let filler = (3..=102).map(|id| from(OTHER, message(id, NOW, "Geplauder")));
+    lounge
+        .port
+        .history
+        .lock()
+        .await
+        .extend(older.into_iter().chain(filler));
+    if hidden {
+        lounge.store.hidden.lock().await.insert(55);
+    }
+    lounge.decide(vec![silent()]);
+    let mut event = message(200, NOW, "Sei schneller");
+    event.reply_message_id = Some(2);
+    lounge.live(event, NOW).await;
+    turns(&lounge.brain).remove(0)
+}
+
+#[tokio::test]
+async fn antwortziel_ausserhalb_der_kontextseite_wird_nachgeladen() {
+    let older = from(OTHER, message(1, NOW, "Noch älter"));
+    let target = from(55, message(2, NOW, "Der Bot klaut unsere Jobs"));
+    let turn = reply_seen_by_brain(vec![older.clone(), target.clone()], false).await;
+    assert_eq!(
+        turn.reply_to.map(|line| line.text),
+        Some("Der Bot klaut unsere Jobs".to_string())
+    );
+    assert!(turn.recent.iter().all(|line| line.text == "Geplauder"));
+    let hidden = reply_seen_by_brain(vec![older.clone(), target], true).await;
+    assert_eq!(hidden.reply_to, None);
+    let deleted = reply_seen_by_brain(vec![older], false).await;
+    assert_eq!(deleted.reply_to, None);
 }
 
 #[tokio::test]
