@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use chrono::Utc;
 use dl_activity::join_source::{self, website_subpage_label};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -142,39 +141,11 @@ pub(crate) async fn load_server_stats(
         for row in event_rows {
             member_events.insert(row.event_type, json!(row.count));
         }
-        let active_cutoff = Utc::now() - chrono::Duration::days(7);
-        let active_users_7d = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(DISTINCT user_id) AS "count!"
-              FROM activity.message_activity
-             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-               AND last_message_at >= $2
-            "#,
-            guild,
-            active_cutoff,
-        )
-        .fetch_one(app.pool());
-        let growth_cutoff = Utc::now() - chrono::Duration::days(30);
-        let growth = sqlx::query!(
-            r#"
-            SELECT COALESCE(SUM(CASE WHEN event_type = 'join' THEN 1 ELSE 0 END), 0)::BIGINT AS "joins!",
-                   COALESCE(SUM(CASE WHEN event_type = 'leave' THEN 1 ELSE 0 END), 0)::BIGINT AS "leaves!"
-              FROM activity.member_events
-             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-               AND occurred_at >= $2
-            "#,
-            guild,
-            growth_cutoff,
-        )
-        .fetch_one(app.pool());
-        let (active_users_7d, growth) = tokio::try_join!(active_users_7d, growth)?;
         Ok(json!({
-                "member_events": member_events,
-                "total_messages": total_messages,
-                "total_voice_hours": total_seconds / 3600,
-                "active_users_7d": active_users_7d,
-                "growth_30d": { "joins": growth.joins, "leaves": growth.leaves, "net": growth.joins - growth.leaves },
-            }))
+            "member_events": member_events,
+            "total_messages": total_messages,
+            "total_voice_hours": total_seconds / 3600,
+        }))
     }
     .await;
     let mut payload = match aggregates {

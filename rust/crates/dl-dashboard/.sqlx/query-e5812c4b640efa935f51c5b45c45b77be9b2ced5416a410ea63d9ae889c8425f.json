@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n                SELECT id, guild_id, channel_id, channel_name,\n                       to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS \"started_at?\",\n                       to_char(ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS \"ended_at?\",\n                       duration_seconds,\n                       points::BIGINT AS \"points!\",\n                       COALESCE(peak_users, 0)::BIGINT AS \"peak_users!\",\n                       co_player_ids::text AS \"co_player_ids?\"\n                  FROM activity.voice_session_log\n                 WHERE user_id = $1\n                   AND guild_id = $3\n                 ORDER BY ended_at DESC, id DESC\n                 LIMIT $2\n                ",
+  "query": "\n                SELECT id, guild_id, channel_id, channel_name,\n                       to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS \"started_at?\",\n                       to_char(ended_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS \"ended_at?\",\n                       duration_seconds,\n                       points::BIGINT AS \"points!\",\n                       COALESCE(peak_users, 0)::BIGINT AS \"peak_users!\",\n                       co_player_ids::text AS \"co_player_ids?\"\n                  FROM activity.voice_session_log\n                 WHERE user_id = $1\n                 ORDER BY ended_at DESC, id DESC\n                 LIMIT $2\n                ",
   "describe": {
     "columns": [
       {
@@ -57,7 +57,6 @@
     "parameters": {
       "Left": [
         "Int8",
-        "Int8",
         "Int8"
       ]
     },
@@ -74,5 +73,5 @@
       null
     ]
   },
-  "hash": "d0bdf5e7e0d5aa57c757fcff3c08d40493dac831a437c568d6c3c7cd713b3679"
+  "hash": "e5812c4b640efa935f51c5b45c45b77be9b2ced5416a410ea63d9ae889c8425f"
 }

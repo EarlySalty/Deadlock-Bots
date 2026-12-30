@@ -4204,8 +4204,6 @@ mod tests {
     fn overview_figures(path: &str, body: &Value) -> Value {
         match path {
             "/api/voice-history?range=30&top=5" => json!([body["top_users"], body["daily"]]),
-            "/api/voice-history?search=server" => body["users"].clone(),
-            "/api/user-retention" => json!([body["summary"], body["recently_away"]]),
             "/api/member-events?limit=50" => body["events"].clone(),
             "/api/server-stats" => json!([
                 body["total_messages"],
@@ -4249,8 +4247,6 @@ mod tests {
 
         for path in [
             "/api/voice-history?range=30&top=5",
-            "/api/voice-history?search=server",
-            "/api/user-retention",
             "/api/member-events?limit=50",
             "/api/server-stats",
             "/api/message-activity?limit=20",
@@ -4290,13 +4286,46 @@ mod tests {
         assert_ne!(own["buckets"], other["buckets"]);
 
         let member = "/api/voice-history?range=30&user_id=502";
-        let (_, foreign) = api_body(&router, &session_id, member).await;
-        assert_eq!(foreign["user_summary"]["range_seconds"], 0);
-        assert_eq!(foreign["user_summary"]["lifetime_sessions"], 0);
-        assert_eq!(foreign["recent_sessions"], json!([]));
-        let (_, own) = api_body(&router, &session_id, &format!("{member}&guild_id=42")).await;
-        assert_eq!(own["user_summary"]["range_seconds"], 7200);
-        assert_eq!(own["user_summary"]["lifetime_seconds"], 7200);
+        let (_, everywhere) = api_body(&router, &session_id, member).await;
+        assert_eq!(everywhere["user_summary"]["range_seconds"], 7200);
+        assert_eq!(everywhere["user_summary"]["lifetime_sessions"], 1);
+        assert_eq!(
+            everywhere["recent_sessions"].as_array().map(Vec::len),
+            Some(1)
+        );
+        for guild in [main.to_string(), "42".to_string()] {
+            let (_, chosen) =
+                api_body(&router, &session_id, &format!("{member}&guild_id={guild}")).await;
+            assert_eq!(
+                chosen["user_summary"], everywhere["user_summary"],
+                "{guild}"
+            );
+            assert_eq!(
+                chosen["recent_sessions"], everywhere["recent_sessions"],
+                "{guild}"
+            );
+        }
+
+        let (_, retention) = api_body(&router, &session_id, "/api/user-retention").await;
+        assert_eq!(retention["summary"]["total_tracked"], 2);
+        let (_, elsewhere) =
+            api_body(&router, &session_id, "/api/user-retention?guild_id=42").await;
+        assert_eq!(retention["summary"], elsewhere["summary"]);
+        assert_eq!(retention["candidates"], elsewhere["candidates"]);
+        let away = |body: &Value| body["recently_away"].to_string();
+        assert!(away(&retention).contains("\"501\"") && !away(&retention).contains("\"502\""));
+        assert!(away(&elsewhere).contains("\"502\"") && !away(&elsewhere).contains("\"501\""));
+
+        for path in ["/api/voice-history?search=server", "/api/co-player-network"] {
+            let join = if path.contains('?') { '&' } else { '?' };
+            let (status, absent) = api_body(&router, &session_id, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, other) =
+                api_body(&router, &session_id, &format!("{path}{join}guild_id=42")).await;
+            for key in ["users", "nodes"] {
+                assert_eq!(absent[key], other[key], "{path}");
+            }
+        }
 
         for path in [
             "/api/insights/overview",
@@ -4342,10 +4371,9 @@ mod tests {
             .await
             .expect("Austrittsumfrage");
         }
-        for (path, field, main_only, other_only) in [
-            ("/api/co-player-network", "nodes", "\"601\"", "\"602\""),
-            ("/api/leave-surveys", "recent", "\"haupt\"", "\"zweit\""),
-        ] {
+        for (path, field, main_only, other_only) in
+            [("/api/leave-surveys", "recent", "\"haupt\"", "\"zweit\"")]
+        {
             let (status, absent) = api_body(&router, &session_id, path).await;
             assert_eq!(status, StatusCode::OK, "{path}");
             let (_, own) = api_body(&router, &session_id, &format!("{path}?guild_id={main}")).await;
