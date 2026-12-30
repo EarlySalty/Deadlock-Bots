@@ -5,9 +5,12 @@ use std::{
 
 #[path = "guild_scope_queries/restriction.rs"]
 mod restriction;
+#[path = "guild_scope_queries/source.rs"]
+mod source;
 mod support;
 
 use restriction::restricts_guild;
+use source::{parse, test_only_files, Parsed};
 use support::{guild_tables, migrations, registry, sql_tokens};
 
 const EXCEPTIONS: &str = include_str!("guild_scope_exceptions.txt");
@@ -24,148 +27,6 @@ fn has_word(text: &str, word: &str) -> bool {
         let after = text.as_bytes().get(start + word.len()).copied();
         !before.is_some_and(is_word) && !after.is_some_and(is_word)
     })
-}
-
-struct Literal {
-    text: String,
-    test_only: bool,
-}
-
-#[derive(Default)]
-struct Scanner {
-    literals: Vec<Literal>,
-    depth: usize,
-    test_depth: Option<usize>,
-    pending_test: bool,
-    test_modules: Vec<String>,
-}
-
-impl Scanner {
-    fn open(&mut self) {
-        if self.pending_test && self.test_depth.is_none() {
-            self.test_depth = Some(self.depth);
-        }
-        self.pending_test = false;
-        self.depth += 1;
-    }
-
-    fn close(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
-        if self.test_depth == Some(self.depth) {
-            self.test_depth = None;
-        }
-    }
-
-    fn end_statement(&mut self, source: &str, end: usize) {
-        if !self.pending_test {
-            return;
-        }
-        let name = source[..end]
-            .rsplit_once("mod ")
-            .map(|(_, name)| name.trim());
-        if let Some(name) = name.filter(|name| name.bytes().all(is_word)) {
-            self.test_modules.push(name.to_string());
-        }
-        self.pending_test = false;
-    }
-
-    fn literal(&mut self, text: &str) {
-        self.literals.push(Literal {
-            text: text.to_string(),
-            test_only: self.test_depth.is_some() || self.pending_test,
-        });
-    }
-}
-
-fn raw_string(source: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = source.as_bytes();
-    if bytes[start] != b'r' || (start > 0 && is_word(bytes[start - 1]) && bytes[start - 1] != b'b')
-    {
-        return None;
-    }
-    let hashes = bytes[start + 1..]
-        .iter()
-        .take_while(|b| **b == b'#')
-        .count();
-    let open = start + 1 + hashes;
-    if bytes.get(open) != Some(&b'"') {
-        return None;
-    }
-    let terminator = format!("\"{}", "#".repeat(hashes));
-    let length = source[open + 1..].find(&terminator)?;
-    Some((
-        &source[open + 1..open + 1 + length],
-        open + 1 + length + terminator.len(),
-    ))
-}
-
-fn quoted_end(bytes: &[u8], mut index: usize, quote: u8) -> usize {
-    while index < bytes.len() && bytes[index] != quote {
-        index += if bytes[index] == b'\\' { 2 } else { 1 };
-    }
-    index.min(bytes.len())
-}
-
-fn char_end(source: &str, start: usize) -> usize {
-    let bytes = source.as_bytes();
-    if bytes.get(start + 1) == Some(&b'\\') {
-        return quoted_end(bytes, start + 1, b'\'') + 1;
-    }
-    match source[start + 1..].chars().next() {
-        Some(c) if bytes.get(start + 1 + c.len_utf8()) == Some(&b'\'') => start + 2 + c.len_utf8(),
-        _ => start + 1,
-    }
-}
-
-fn skip_line(rest: &[u8]) -> usize {
-    rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len())
-}
-
-fn skip_block_comment(rest: &[u8]) -> usize {
-    rest.windows(2)
-        .position(|w| w == b"*/")
-        .map_or(rest.len(), |p| p + 2)
-}
-
-fn step(scanner: &mut Scanner, source: &str, i: usize) -> usize {
-    let bytes = source.as_bytes();
-    let rest = &bytes[i..];
-    if rest.starts_with(b"//") {
-        return i + skip_line(rest);
-    }
-    if rest.starts_with(b"/*") {
-        return i + skip_block_comment(rest);
-    }
-    if rest.starts_with(b"#[cfg(test)]") {
-        scanner.pending_test = true;
-        return i + "#[cfg(test)]".len();
-    }
-    if let Some((text, next)) = raw_string(source, i) {
-        scanner.literal(text);
-        return next;
-    }
-    match bytes[i] {
-        b'"' => {
-            let end = quoted_end(bytes, i + 1, b'"');
-            scanner.literal(&source[i + 1..end]);
-            return end + 1;
-        }
-        b'\'' => return char_end(source, i),
-        b'{' => scanner.open(),
-        b'}' => scanner.close(),
-        b';' => scanner.end_statement(source, i),
-        _ => {}
-    }
-    i + 1
-}
-
-fn scan(source: &str) -> Scanner {
-    let mut scanner = Scanner::default();
-    let mut i = 0;
-    while i < source.len() {
-        i = step(&mut scanner, source, i);
-    }
-    scanner
 }
 
 fn unescaped(literal: &str) -> String {
@@ -226,55 +87,28 @@ fn source_files(workspace: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn test_only_file(path: &Path, test_modules: &BTreeSet<PathBuf>) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    name == "tests.rs"
-        || name == "testing.rs"
-        || name.ends_with("_tests.rs")
-        || path.components().any(|part| part.as_os_str() == "tests")
-        || test_modules
-            .iter()
-            .any(|module| path.starts_with(module) || path == module.with_extension("rs"))
-}
-
-fn module_dir(file: &Path) -> PathBuf {
-    let parent = file.parent().unwrap_or(file);
-    match file.file_stem().and_then(|stem| stem.to_str()) {
-        Some("lib" | "main" | "mod") | None => parent.to_path_buf(),
-        Some(stem) => parent.join(stem),
-    }
-}
-
 fn find_unscoped() -> BTreeSet<(String, String)> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)
         .expect("workspace root");
     let tables = guild_tables();
-    let mut scanned = Vec::new();
-    let mut test_modules = BTreeSet::new();
-    for path in source_files(workspace) {
-        let source = std::fs::read_to_string(&path).expect("read source file");
-        let scanner = scan(&source);
-        for module in &scanner.test_modules {
-            test_modules.insert(module_dir(&path).join(module));
-        }
-        scanned.push((path, scanner.literals));
-    }
+    let files: BTreeMap<PathBuf, Parsed> = source_files(workspace)
+        .into_iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(&path).expect("read source file");
+            (path, parse(&source))
+        })
+        .collect();
+    let skipped = test_only_files(&files);
     let mut found = BTreeSet::new();
-    for (path, literals) in scanned {
-        if test_only_file(&path, &test_modules) {
-            continue;
-        }
+    for (path, parsed) in files.iter().filter(|(path, _)| !skipped.contains(*path)) {
         let file = path
             .strip_prefix(workspace)
             .expect("path in workspace")
             .to_string_lossy()
             .into_owned();
-        for literal in literals.iter().filter(|literal| !literal.test_only) {
+        for literal in parsed.literals.iter().filter(|literal| !literal.test_only) {
             if is_unscoped_query(&literal.text, &tables) {
                 found.insert((file.clone(), fingerprint(&normalized_sql(&literal.text))));
             }
@@ -388,8 +222,8 @@ fn quelltextsuche_erkennt_abfragen_und_laesst_tests_aus() {
         #[cfg(test)]
         mod extern_tests;
     "##;
-    let scanner = scan(source);
-    let hits: Vec<String> = scanner
+    let parsed = parse(source);
+    let hits: Vec<String> = parsed
         .literals
         .iter()
         .filter(|literal| !literal.test_only)
@@ -397,7 +231,21 @@ fn quelltextsuche_erkennt_abfragen_und_laesst_tests_aus() {
         .map(|literal| normalized_sql(&literal.text))
         .collect();
     assert_eq!(hits, ["SELECT 1 FROM voice.voice_stats WHERE user_id = $1"]);
-    assert_eq!(scanner.test_modules, ["extern_tests"]);
+    for (case, test_only) in GATES {
+        let parsed = parse(case);
+        let marked = |name: &str| -> Vec<bool> {
+            parsed
+                .literals
+                .iter()
+                .filter(|literal| literal.text == name)
+                .map(|literal| literal.test_only)
+                .collect()
+        };
+        assert_eq!(marked("in"), [*test_only], "Testschalter: {case}");
+        assert!(!marked("out").contains(&true), "läuft über: {case}");
+        assert!(!marked("out").is_empty(), "ohne Folgestelle: {case}");
+    }
+    externe_testdateien();
 
     let tables = vec!["voice.voice_stats".to_string(), "core.other".to_string()];
     for sql in UNSCOPED {
@@ -407,6 +255,264 @@ fn quelltextsuche_erkennt_abfragen_und_laesst_tests_aus() {
         assert!(!is_unscoped_query(sql, &tables), "ist eingeschränkt: {sql}");
     }
 }
+
+fn externe_testdateien() {
+    let files: BTreeMap<PathBuf, Parsed> = [
+        (
+            "src/lib.rs",
+            r#"#[cfg(test)] mod a; #[cfg(all(test, feature = "testing"))] mod b;
+               #[cfg(any(test, feature = "testing"))] mod testing; mod tests; mod c;"#,
+        ),
+        (
+            "src/a.rs",
+            r#"mod child; #[path = "a_more.rs"] mod more; include!("a_included.rs");"#,
+        ),
+        ("src/a/child.rs", ""),
+        ("src/a_more.rs", ""),
+        ("src/a_included.rs", ""),
+        ("src/b/mod.rs", ""),
+        ("src/testing.rs", ""),
+        ("src/tests.rs", ""),
+        (
+            "src/c.rs",
+            r#"#[cfg(test)] #[path = "c_checks.rs"] mod checks;
+               #[cfg(test)] mod pg { mod flow; }
+               #[cfg(test)] mod shared; #[cfg(unix)] #[path = "c/shared.rs"] mod real;
+               mod next;"#,
+        ),
+        ("src/c_checks.rs", ""),
+        ("src/c/pg/flow.rs", ""),
+        ("src/c/shared.rs", ""),
+        ("src/c/next.rs", ""),
+        ("src/inner.rs", "#![cfg(test)]"),
+    ]
+    .into_iter()
+    .map(|(path, source)| (PathBuf::from(path), parse(source)))
+    .collect();
+    let skipped: Vec<String> = test_only_files(&files)
+        .into_iter()
+        .filter(|path| files.contains_key(path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "src/a.rs",
+            "src/a/child.rs",
+            "src/a_included.rs",
+            "src/a_more.rs",
+            "src/b/mod.rs",
+            "src/c/pg/flow.rs",
+            "src/c_checks.rs",
+            "src/inner.rs",
+        ]
+    );
+}
+
+const GATES: &[(&str, bool)] = &[
+    (
+        r#"fn f() { g('\'','"'); } #[cfg(test)] fn h() { "in" } fn i() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"struct S { #[cfg(test)] a: [u8; "in"], b: [u8; "out"] } fn f() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"struct S { #[cfg(test)] a: u8 } impl S { fn f() { "out"; } } const A: &str = "in";"#,
+        false,
+    ),
+    (
+        r#"struct S { #[cfg(test)] a: Faults } impl S { #[cfg(test)] fn f() { "in"; } fn g() { "out"; } }"#,
+        true,
+    ),
+    (r#"enum E { #[cfg(test)] A = "in", B = "out" }"#, true),
+    (
+        r#"enum E { #[cfg(test)] A { x: [u8; "in"] }, B = "out" }"#,
+        true,
+    ),
+    (
+        r#"fn f() { match x { #[cfg(test)] A => "in", B => "out", } }"#,
+        true,
+    ),
+    (
+        r#"fn f() { match x { #[cfg(test)] A { y } if y => { "in" } B => "out", } }"#,
+        true,
+    ),
+    (
+        r#"fn f() { match x { #[cfg(test)] A | B => { "in" } | C => "out", } }"#,
+        true,
+    ),
+    (
+        r#"fn f() { match x { #[cfg(test)] A => "in" } "out"; }"#,
+        true,
+    ),
+    (
+        r#"fn f() { #[cfg(test)] let a = S { b: "in", c: 1 }; "out"; }"#,
+        true,
+    ),
+    (
+        r#"fn f() { #[cfg(test)] let (a, b): (u8, u8) = g("in"); "out"; }"#,
+        true,
+    ),
+    (r#"fn f() { #[cfg(test)] hook("in", 1); "out"; }"#, true),
+    (r#"fn f() { #[cfg(test)] self.hook = "in"; "out"; }"#, true),
+    (r#"fn f() { #[cfg(test)] { "in"; } "out"; }"#, true),
+    (
+        r#"fn f() { #[cfg(test)] if a { "in"; } else if b { "in2"; } else { x("out_no") } "out"; }"#,
+        true,
+    ),
+    (
+        r#"fn f() { #[cfg(test)] if a { b(); } else { "in"; } "out"; }"#,
+        true,
+    ),
+    (
+        r#"fn f() { #[cfg(test)] if a { "in"; } if b { "out"; } }"#,
+        true,
+    ),
+    (
+        r#"fn f() { #[cfg(test)] for x in y { "in"; } "out"; }"#,
+        true,
+    ),
+    (r#"fn f() { #[cfg(test)] record! { "in" } "out"; }"#, true),
+    (r#"fn f() { g(#[cfg(test)] "in", "out"); }"#, true),
+    (r#"fn f() { let a = [#[cfg(test)] "in"]; "out"; }"#, true),
+    (
+        r#"fn f(#[cfg(test)] a: [u8; "in"], b: [u8; "out"]) {}"#,
+        true,
+    ),
+    (r#"S { #[cfg(test)] a: "in", b: "out" }"#, true),
+    (
+        r#"#[cfg(test)] use a::{b, c}; const A: &str = "out"; const B: &str = "in";"#,
+        false,
+    ),
+    (
+        r#"#[cfg(test)] const A: S = S { a: "in" }; const B: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] pub(crate) static A: &[&str] = &["in"]; const B: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] type A = [u8; "in"]; const B: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] mod x; const A: &str = "out"; const B: &str = "in";"#,
+        false,
+    ),
+    (
+        r#"#[cfg(test)] mod x { const A: &str = "in"; } const B: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] pub async fn f<A, B>(a: A) -> Result<A, B> { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] const fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] impl<A, B> T<A, B> for S where A: X, B: Y { fn f() { "in" } } const C: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] pub struct S<A, B> { a: [u8; "in"] } const C: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] struct S([u8; "in"]); const C: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] trait T { fn f() { "in" } } const C: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] macro_rules! m { () => { "in" } } const C: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(test)] #[allow(dead_code)] #[derive(Debug)] fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[allow(dead_code)] #[cfg(test)] /* a */ fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"mod x { #![cfg(test)] const A: &str = "in"; } const B: &str = "out";"#,
+        true,
+    ),
+    (r#"fn f() { #![cfg(test)] "in"; } fn g() { "out"; }"#, true),
+    (r#"#[test] fn f() { "in" } fn g() { "out"; }"#, true),
+    (
+        r#"#[tokio::test] async fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[tokio::test(start_paused = true)] async fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (r#"#[cfg( test )] fn f() { "in" } fn g() { "out"; }"#, true),
+    (
+        r#"#[cfg(all(test, feature = "testing"))] mod x { const A: &str = "in"; } const B: &str = "out";"#,
+        true,
+    ),
+    (
+        r#"#[cfg(all(unix, all(feature = "a", test)))] fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[cfg(any(all(test, unix), test))] fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[cfg(not(not(test)))] fn f() { "in" } fn g() { "out"; }"#,
+        true,
+    ),
+    (
+        r#"#[cfg(any(test, feature = "testing"))] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg(not(test))] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg(all(not(test), unix))] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg(not(all(test, unix)))] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg(feature = "testing")] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg_attr(test, allow(dead_code))] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (
+        r#"#[cfg_attr(not(test), test_thing)] fn f() { "in" } fn g() { "out"; }"#,
+        false,
+    ),
+    (r#"fn f() { if cfg!(test) { "in"; } "out"; }"#, false),
+    (
+        r##"#[doc = "#[cfg(test)]"] fn f() { "in" } /* /* */ #[cfg(test)] */ fn g() { "out"; }"##,
+        false,
+    ),
+    (
+        r##"fn f() { br#"}"#; '''; '{'; } #[cfg(test)] fn g() { "in" } fn h() { "out"; }"##,
+        true,
+    ),
+];
 
 const UNSCOPED: &[&str] = &[
     "SELECT guild_id, total FROM voice.voice_stats WHERE user_id = $1",

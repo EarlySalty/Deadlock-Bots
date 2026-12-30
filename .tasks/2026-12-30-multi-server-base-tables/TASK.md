@@ -26,7 +26,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
 | 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230100900_guild_table_registry.sql` |
-| 1076 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 888 baseline lines, 43 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
 | 44 feature keys | `sed -n 8,60p migrations/20261230100100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
@@ -51,6 +51,19 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 - Under `OR` every branch must restrict. So `($1 IS NULL OR guild_id = $1)` and `guild_id = $1 OR guild_id IS NULL` do not count and sit in the baseline; the second one is a choice made here.
 - One string literal is judged as a whole: one restricted `UNION` or CTE branch is enough.
 - `config_snapshot ->> 'guild_id' = $1` does not count, only the column does.
+
+## What the query guard treats as test code
+
+The attribute decides, not the file name (`tests/guild_scope_queries/source.rs`). Each line has at least one case in `GATES` or `externe_testdateien`.
+
+| Point | Rule |
+|---|---|
+| Gate spellings | `#[cfg(P)]` where `P` cannot be true without `test` (`test`, nested `all`, `any`, `not`), `#[test]`, any attribute path ending in `test`, inner `#![cfg(test)]` |
+| Not a gate | `any(test, feature = "x")`, `not(test)`, a feature alone, `cfg_attr`, `cfg!(test)`, attribute text in a string or comment |
+| Gated places | struct field, enum variant, match arm, `let`, statement, block, `if`/`else`, loop, macro call, expression, argument, parameter, `use`, `const`, `static`, `type`, `mod x {}`, fn, impl, struct, trait, `macro_rules!`, stacked attributes |
+| External files | a file is test code only if every `mod`, `#[path]` or `include!("..")` that loads it sits in test code; a file nothing loads counts as production |
+
+After gate round 2 the guard reported 42 new production queries (all `coaching_requests.rs`, P10) and 380 stale lines that were test code (230 baseline, 150 exceptions), so the baseline went from 1076 to 888 and the exceptions from 193 to 43 (`wc -l`, guard: `cargo-slot test -p dl-central-db --test guild_scope_queries`). Checked against the source: the 380 removed statements were searched in their files with the top-level test modules cut out; the single hit, `mark_dm_logged` in `reaction_roles.rs`, carries its own test gate. `dl-central-db/src/testing.rs` now counts as production and has no query on a per-server table.
 
 ## Not proven
 
