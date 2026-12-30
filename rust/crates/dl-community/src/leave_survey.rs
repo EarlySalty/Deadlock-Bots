@@ -706,7 +706,7 @@ impl InteractionHandler for SurveyHandler {
                 )
             } else {
                 BridgeReply::ephemeral_text(
-                    "Die zugehörige Umfrage war nicht mehr vorhanden, und deine Antwort konnte weder gespeichert noch ans Team weitergeleitet werden.",
+                    "Die zugehörige Umfrage war nicht mehr vorhanden. Deine Antwort konnte nicht gespeichert werden, und ich kann nicht bestätigen, dass sie beim Team angekommen ist.",
                 )
             };
         }
@@ -977,7 +977,7 @@ mod pg_tests {
             .await;
         let failed_text = failed.content.as_deref().unwrap_or("");
         assert!(
-            failed_text.contains("weder gespeichert noch ans Team weitergeleitet"),
+            failed_text.contains("nicht bestätigen, dass sie beim Team angekommen ist"),
             "text: {failed_text}"
         );
         assert!(!failed_text.contains("Danke"), "text: {failed_text}");

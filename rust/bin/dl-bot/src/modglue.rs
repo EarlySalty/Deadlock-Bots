@@ -1,5 +1,6 @@
 //! Discord-Glue für dl-moderation (ModPort + aimod:*-Review-Buttons).
 
+use dl_core::ranks::{self, Rank};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -120,7 +121,7 @@ impl dl_activity::lfg_freetext::FreetextLfgPort for LfgFreetextGlue {
         text: &'static str,
     ) -> Result<(), String> {
         self.adapter
-            .send_raw_public(channel_id, &lfg_freetext_question_body(message_id, text))
+            .send_raw_bounded(channel_id, &lfg_freetext_question_body(message_id, text))
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -2795,7 +2796,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("components".into(), components);
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2817,7 +2818,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("content".into(), json!(text));
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(_) => Ok(()),
@@ -2845,7 +2846,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("embeds".into(), json!([embed]));
         let log_result = match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2871,7 +2872,7 @@ impl dl_moderation::ModPort for ModGlue {
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         if let Err(err) = self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
             .await
         {
             let classified = classify_discord_error(err.as_ref());
@@ -4325,7 +4326,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(_) => SurveyDmDelivery::Sent,
@@ -4337,7 +4338,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         self.adapter
-            .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
             .await
             .map(|_| ())
     }
@@ -4370,6 +4371,15 @@ pub struct FaqGlue {
 
 #[async_trait::async_trait]
 impl dl_community::faq::FaqPort for FaqGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
         author_is_admin(&self.adapter, guild_id, user_id)
     }
@@ -4409,7 +4419,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         components: Option<serde_json::Value>,
     ) -> Result<u64, String> {
         let body = faq_message_body(content, components);
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn channel_category(&self, guild_id: u64, channel_id: u64) -> Option<u64> {
@@ -4509,7 +4519,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4704,6 +4714,36 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
 
 #[async_trait::async_trait]
 impl dl_community::concierge::ConciergePort for ConciergeGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
+    async fn send_channel_once(
+        &self,
+        channel_id: u64,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<dl_community::concierge::ChannelDelivery, String> {
+        use dl_community::concierge::ChannelDelivery;
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelDelivery::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Concierge: Channel-Nachricht unklar zugestellt");
+                        Ok(ChannelDelivery::Unclear)
+                    }
+                }
+            }
+        }
+    }
+
     fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
         author_is_admin(&self.adapter, guild_id, user_id)
     }
@@ -4754,7 +4794,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(message_id) => ConciergeDmDelivery::Sent {
@@ -4909,7 +4949,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn set_channel_read_only(
@@ -5192,6 +5232,15 @@ pub struct FeedbackGlue {
 
 #[async_trait::async_trait]
 impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     async fn send_dm_text(&self, user_id: u64, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
@@ -5217,7 +5266,7 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -5458,71 +5507,9 @@ const LFG_STAGINGS: [u64; 3] = [
 ];
 const JUICE_KAMMER_ID: u64 = 1493690350580138114;
 const OFFTOPIC_NAME_SUBSTRING: &str = "off topic voice";
-const DISCORD_RANK_ROLES: [(u64, &str, i64); 12] = [
-    (1331457571118387210, "Initiate", 1),
-    (1331457652877955072, "Seeker", 2),
-    (1331457699992436829, "Alchemist", 3),
-    (1331457724848017539, "Arcanist", 4),
-    (1331457879345070110, "Ritualist", 5),
-    (1331457898781474836, "Emissary", 6),
-    (1331457949654319114, "Archon", 7),
-    (1316966867033653338, "Oracle", 8),
-    (1331458016356208680, "Phantom", 9),
-    (1331458049637875785, "Ascendant", 10),
-    (1331458087349129296, "Eternus", 11),
-    (1397687886580547745, "Unbekannt", 0),
-];
-pub(crate) const UNVERIFIED_RANK_ROLES: [(u64, &str, i64); 11] = [
-    (1492959003700101180, "Eternus", 11),
-    (1491935935414276198, "Ascendant", 10),
-    (1492959474468655134, "Phantom", 9),
-    (1492959889767534602, "Oracle", 8),
-    (1492959936513052672, "Archon", 7),
-    (1492960184920834110, "Emissary", 6),
-    (1492960262184239178, "Ritualist", 5),
-    (1492960274096066831, "Arcanist", 4),
-    (1492960350755225730, "Alchemist", 3),
-    (1492959966284218611, "Seeker", 2),
-    (1492960891619250408, "Initiate", 1),
-];
-const RANK_SHORT_NAMES: [(&str, &str); 11] = [
-    ("ini", "Initiate"),
-    ("see", "Seeker"),
-    ("alc", "Alchemist"),
-    ("arc", "Arcanist"),
-    ("rit", "Ritualist"),
-    ("emi", "Emissary"),
-    ("arch", "Archon"),
-    ("ora", "Oracle"),
-    ("pha", "Phantom"),
-    ("asc", "Ascendant"),
-    ("ete", "Eternus"),
-];
-
-fn rank_value_by_name(name: &str) -> Option<(&'static str, i64)> {
-    let lower = name.trim().to_lowercase();
-    dl_activity::lfg::RANK_NAMES
-        .iter()
-        .find(|(rank, _)| *rank == lower)
-        .map(|(rank, value)| match *rank {
-            "initiate" => ("Initiate", *value),
-            "seeker" => ("Seeker", *value),
-            "alchemist" => ("Alchemist", *value),
-            "arcanist" => ("Arcanist", *value),
-            "ritualist" => ("Ritualist", *value),
-            "emissary" => ("Emissary", *value),
-            "archon" => ("Archon", *value),
-            "oracle" => ("Oracle", *value),
-            "phantom" => ("Phantom", *value),
-            "ascendant" => ("Ascendant", *value),
-            "eternus" => ("Eternus", *value),
-            _ => ("Unbekannt", 0),
-        })
-}
-
-fn parse_subrank_role_name(role_name: &str) -> Option<(&'static str, i64, i64)> {
+fn parse_subrank_role_name(role_name: &str) -> Option<(&'static Rank, i64)> {
     let mut parts = role_name.split_whitespace();
-    let rank_raw = parts.next()?;
+    let word = parts.next()?;
     let sub = parts
         .next()
         .and_then(|raw| raw.trim_end_matches('+').parse::<i64>().ok())
@@ -5530,14 +5517,17 @@ fn parse_subrank_role_name(role_name: &str) -> Option<(&'static str, i64, i64)> 
     if parts.next().is_some() {
         return None;
     }
-    let rank_lower = rank_raw.to_lowercase();
-    let rank_name = RANK_SHORT_NAMES
-        .iter()
-        .find(|(short, _)| *short == rank_lower)
-        .map(|(_, full)| *full)
-        .unwrap_or(rank_raw);
-    let (name, value) = rank_value_by_name(rank_name)?;
-    Some((name, value, sub))
+    ranks::by_role_word(word).map(|rank| (rank, sub))
+}
+
+fn unverified_rank(role_id: u64, role_name: &str) -> Option<&'static Rank> {
+    ranks::by_unverified_role(role_id).or_else(|| {
+        let (prefix, rest) = role_name.trim().split_once(char::is_whitespace)?;
+        prefix
+            .eq_ignore_ascii_case("unverifiziert")
+            .then(|| ranks::by_name(rest))
+            .flatten()
+    })
 }
 
 fn is_lfg_offtopic_channel(name: &str) -> bool {
@@ -5571,51 +5561,16 @@ fn visible_lfg_member_ids(members: &[(u64, bool)]) -> Vec<u64> {
 }
 
 fn rank_from_roles(roles: &[(u64, String)]) -> (String, i64, Option<i64>) {
-    let mut best: (String, i64, Option<i64>, i64) = (String::new(), 0, None, -1);
-    for (role_id, name) in roles {
-        let mut candidate: Option<(&str, i64, Option<i64>, i64)> = None;
-        if let Some((rank_name, value, sub)) = parse_subrank_role_name(name) {
-            candidate = Some((rank_name, value, Some(sub), value * 10 + sub));
-        }
-        if candidate.is_none() {
-            if let Some((_, rank_name, value)) =
-                DISCORD_RANK_ROLES.iter().find(|(id, _, _)| id == role_id)
-            {
-                candidate = Some((*rank_name, *value, None, value * 10 + 5));
-            }
-        }
-        if candidate.is_none() {
-            if let Some((_, rank_name, value)) = UNVERIFIED_RANK_ROLES
-                .iter()
-                .find(|(id, _, _)| id == role_id)
-            {
-                candidate = Some((*rank_name, *value, Some(3), value * 10 + 3));
-            }
-        }
-        if candidate.is_none() {
-            let trimmed = name.trim();
-            let lower = trimmed.to_lowercase();
-            if lower.starts_with("unverifiziert ") {
-                let rank_name = trimmed
-                    .split_once(char::is_whitespace)
-                    .map(|(_, rest)| rest.trim())
-                    .unwrap_or_default();
-                if let Some((rank_name, value)) = rank_value_by_name(rank_name) {
-                    candidate = Some((rank_name, value, Some(3), value * 10 + 3));
-                }
-            }
-        }
-        let Some((rank_name, value, sub, score)) = candidate else {
-            continue;
-        };
-        if score > best.3 {
-            best = (rank_name.to_string(), value, sub, score);
-        }
-    }
-    if best.1 == 0 {
-        ("Unbekannt".to_string(), 0, None)
-    } else {
-        (best.0, best.1, best.2)
+    let best = roles
+        .iter()
+        .filter_map(|(role_id, name)| {
+            parse_subrank_role_name(name)
+                .or_else(|| unverified_rank(*role_id, name).map(|rank| (rank, 3)))
+        })
+        .max_by_key(|(rank, sub)| rank.tier * 10 + sub);
+    match best {
+        Some((rank, sub)) => (rank.name.to_string(), rank.tier, Some(sub)),
+        None => ("Unbekannt".to_string(), 0, None),
     }
 }
 
@@ -5696,15 +5651,9 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
                 "Leer".to_string()
             } else {
                 let tier = (avg.round() as i64).clamp(1, 11);
-                let mut name = dl_activity::lfg::RANK_NAMES
-                    .iter()
-                    .find(|(_, value)| *value == tier)
-                    .map(|(rank, _)| rank.to_string())
-                    .unwrap_or_else(|| "Unbekannt".to_string());
-                if let Some(head) = name.get_mut(0..1) {
-                    head.make_ascii_uppercase();
-                }
-                name
+                ranks::by_tier(tier)
+                    .map_or("Unbekannt", |rank| rank.name)
+                    .to_string()
             };
             let mut limit = match channel.user_limit {
                 Some(0) | None => 99,
@@ -5766,7 +5715,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5775,7 +5724,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5789,12 +5738,21 @@ pub struct TeamApplicationGlue {
 
 #[async_trait::async_trait]
 impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     async fn post_panel(
         &self,
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -5830,7 +5788,7 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_moderator_application(
@@ -5965,27 +5923,58 @@ pub struct CoachingReqGlue {
 
 const OWN_MESSAGE_PAGE_SIZE: usize = 100;
 
-impl CoachingReqGlue {
-    async fn channel_page(
-        &self,
-        channel_id: u64,
-        before: Option<u64>,
-    ) -> Result<Vec<serde_json::Value>, String> {
-        let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
-        if let Some(before) = before {
-            params.push(("before", before.to_string()));
+async fn channel_page(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    before: Option<u64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
+    if let Some(before) = before {
+        params.push(("before", before.to_string()));
+    }
+    let request = serenity::http::Request::new(
+        serenity::http::Route::ChannelMessages {
+            channel_id: ChannelId::new(channel_id),
+        },
+        serenity::http::LightMethod::Get,
+    )
+    .params(Some(params));
+    adapter
+        .rest(|http| http.fire(request))
+        .await
+        .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+}
+
+async fn find_own_marked_message(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    marker: &str,
+    not_before: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<u64>, String> {
+    let bot_id = adapter.resolve_bot_user_id().await?;
+    let floor = crate::coaching_seam::snowflake_floor(not_before);
+    let mut before: Option<u64> = None;
+    loop {
+        let messages = channel_page(adapter, channel_id, before).await?;
+        if let Some(found) =
+            crate::coaching_seam::own_message_with_marker(&messages, bot_id, marker, floor)?
+        {
+            return Ok(Some(found));
         }
-        let request = serenity::http::Request::new(
-            serenity::http::Route::ChannelMessages {
-                channel_id: ChannelId::new(channel_id),
-            },
-            serenity::http::LightMethod::Get,
-        )
-        .params(Some(params));
-        self.adapter
-            .rest(|http| http.fire(request))
-            .await
-            .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+        let Some(last) = messages.last() else {
+            return Ok(None);
+        };
+        if messages.len() < OWN_MESSAGE_PAGE_SIZE {
+            return Ok(None);
+        }
+        let oldest = crate::coaching_seam::snowflake(&last["id"])?;
+        if before.is_some_and(|previous| oldest >= previous) {
+            return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
+        }
+        if oldest < floor {
+            return Ok(None);
+        }
+        before = Some(oldest);
     }
 }
 
@@ -6005,7 +5994,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
         self.recipients.posts_allowed()?;
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -6296,31 +6285,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         marker: &str,
         not_before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<u64>, String> {
-        let bot_id = self.adapter.resolve_bot_user_id().await?;
-        let floor = crate::coaching_seam::snowflake_floor(not_before);
-        let mut before: Option<u64> = None;
-        loop {
-            let messages = self.channel_page(channel_id, before).await?;
-            if let Some(found) =
-                crate::coaching_seam::own_message_with_button(&messages, bot_id, marker, floor)?
-            {
-                return Ok(Some(found));
-            }
-            let Some(last) = messages.last() else {
-                return Ok(None);
-            };
-            if messages.len() < OWN_MESSAGE_PAGE_SIZE {
-                return Ok(None);
-            }
-            let oldest = crate::coaching_seam::snowflake(&last["id"])?;
-            if before.is_some_and(|previous| oldest >= previous) {
-                return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
-            }
-            if oldest < floor {
-                return Ok(None);
-            }
-            before = Some(oldest);
-        }
+        find_own_marked_message(&self.adapter, channel_id, marker, not_before).await
     }
 
     async fn find_created_threads(
@@ -6702,7 +6667,7 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         body.insert("content".into(), json!(text));
         if let Err(err) = self
             .adapter
-            .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::retention::LOG_CHANNEL_ID, &body)
             .await
         {
             tracing::warn!(
@@ -12301,8 +12266,8 @@ mod tests {
     #[test]
     fn lfg_rankrollen_erkennen_ids_subranks_und_unverifiziert() {
         assert_eq!(
-            rank_from_roles(&[(1331458016356208680, "irgendein name".to_string())]),
-            ("Phantom".to_string(), 9, None)
+            rank_from_roles(&[(0, "Acolyte 2".to_string()), (0, "Emissary 1".to_string())]),
+            ("Emissary".to_string(), 7, Some(1))
         );
         assert_eq!(
             rank_from_roles(&[(0, "Asc 3".to_string())]),
@@ -12314,7 +12279,7 @@ mod tests {
         );
         assert_eq!(
             rank_from_roles(&[(0, "Unverifiziert Emissary".to_string())]),
-            ("Emissary".to_string(), 6, Some(3))
+            ("Emissary".to_string(), 7, Some(3))
         );
     }
 
@@ -12328,6 +12293,28 @@ mod tests {
     fn lfg_member_count_filtert_bots() {
         let members = visible_lfg_member_ids(&[(1, false), (2, true), (3, false)]);
         assert_eq!(members, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn concierge_send_without_connection_is_not_sent_and_stays_retryable() {
+        use dl_community::concierge::{ChannelDelivery, ConciergePort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        let glue = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        assert!(matches!(
+            glue.send_channel_once(42, Map::new()).await,
+            Ok(ChannelDelivery::Unclear)
+        ));
+        drop(listener);
+        assert!(glue.send_channel_once(42, Map::new()).await.is_err());
     }
 
     #[tokio::test]

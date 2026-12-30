@@ -6060,11 +6060,10 @@ fn find_rank_prompt(live: &NativeOnboardingConfig) -> Option<NativeOnboardingPro
 
 fn option_points_to_unverified_rank_role(option: &NativeOnboardingOption) -> bool {
     option.role_ids.iter().any(|role_id| {
-        role_id.parse::<u64>().ok().is_some_and(|id| {
-            crate::modglue::UNVERIFIED_RANK_ROLES
-                .iter()
-                .any(|(rank_role_id, _, _)| *rank_role_id == id)
-        })
+        role_id
+            .parse::<u64>()
+            .ok()
+            .is_some_and(|id| dl_core::ranks::by_unverified_role(id).is_some())
     })
 }
 
@@ -9739,10 +9738,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .roles
                 .insert(id, onboarding_role(id, name, mentionable));
         }
-        for (id, name, _) in crate::modglue::UNVERIFIED_RANK_ROLES {
+        for rank in dl_core::ranks::LADDER {
+            let id = rank.unverified_role_id;
             model.roles.insert(
                 id,
-                onboarding_role(id, &format!("{name} (unverifiziert)"), false),
+                onboarding_role(id, &format!("{} (unverifiziert)", rank.name), false),
             );
         }
         for (id, name) in [
@@ -9853,9 +9853,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     const ONBOARDING_STREAMS_ROLE: u64 = dl_community::onboarding::ROLE_STREAMS_PING_ID;
 
     fn rank_option_role_id(idx: usize) -> u64 {
-        crate::modglue::UNVERIFIED_RANK_ROLES
-            .get(idx)
-            .map(|(id, _, _)| *id)
+        dl_core::ranks::LADDER
+            .iter()
+            .rev()
+            .nth(idx)
+            .map(|rank| rank.unverified_role_id)
             .unwrap_or(dl_community::onboarding::ONBOARD_COMPLETE_ROLE_ID)
     }
 

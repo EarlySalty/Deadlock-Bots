@@ -1,19 +1,5 @@
 use chrono::NaiveDate;
 
-const GAME_RANK_ORDER: [&str; 11] = [
-    "initiate",
-    "seeker",
-    "acolyte",
-    "sentinel",
-    "mystic",
-    "ritualist",
-    "emissary",
-    "oracle",
-    "phantom",
-    "ascendant",
-    "eternus",
-];
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoachProfile {
     pub discord_id: u64,
@@ -86,10 +72,9 @@ fn is_set(value: &Option<String>) -> bool {
 }
 
 pub fn rank_index(rank: &str) -> Option<usize> {
-    let rank = rank.trim().to_lowercase();
-    GAME_RANK_ORDER
-        .iter()
-        .position(|name| rank == *name || rank.starts_with(&format!("{name} ")))
+    let word = rank.split_whitespace().next()?;
+    let tier = dl_core::ranks::by_name(word)?.tier;
+    usize::try_from(tier - 1).ok()
 }
 
 pub fn on_vacation(profile: &CoachProfile, today: NaiveDate) -> bool {
@@ -379,7 +364,7 @@ mod tests {
             assert_eq!(rank_index(rank), Some(position), "{rank}");
         }
         assert_eq!(rank_index("eternus 6"), Some(10));
-        assert_eq!(rank_index("Archon"), None);
+        assert_eq!(rank_index("Archon"), rank_index("Emissary"));
         let coach = filled(1, &[], Some("Seeker"), Some("Acolyte"));
         assert!(rank_matches(&coach, "Seeker 3"));
         assert!(rank_matches(&coach, "Acolyte"));
