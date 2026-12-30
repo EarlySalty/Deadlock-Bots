@@ -735,3 +735,128 @@ async fn expiry_of_old_reward_keeps_role_of_newer_reward() {
     .expect("old reward marker");
     assert!(old_marked);
 }
+
+async fn seed_closed_coaching_with_newer_request(
+    db: &TestDb,
+    coaching: &Arc<CoachingRequests>,
+    port: &MockCoachingPort,
+    key: &str,
+    first_click: BridgeInteraction,
+) {
+    let request_id = seed_expired_request(db, coaching, &format!("{key}-old")).await;
+    sqlx::query(
+        "UPDATE coaching.requests SET status = 'matched', message_id = 8890, channel_id = $2 WHERE bot_request_id = $1",
+    )
+    .bind(request_id)
+    .bind(i64::try_from(REQUEST_CHANNEL_ID).expect("channel fits bigint"))
+    .execute(db.pool())
+    .await
+    .expect("seed matched request");
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, bot_request_id, coach_id, discord_user_id, discord_username,
+            discord_channel_id, status, created_at
+        )
+        VALUES ($1, $2, '200', $3, 'Player', 500, 'active', now())
+        "#,
+    )
+    .bind(key)
+    .bind(request_id)
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .execute(db.pool())
+    .await
+    .expect("seed session");
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let edits = port.request_edits.lock().expect("edits lock").len();
+    handler.handle(first_click).await;
+    wait_for_edit_after(port, edits).await;
+    seed_expired_request(db, coaching, &format!("{key}-new")).await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    port.removed_roles
+        .lock()
+        .expect("removed_roles lock")
+        .clear();
+}
+
+async fn wait_for_edit_after(port: &MockCoachingPort, edits: usize) {
+    for _ in 0..200 {
+        if port.request_edits.lock().expect("edits lock").len() > edits {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no card update");
+}
+
+fn coach_click(custom_id: String) -> BridgeInteraction {
+    BridgeInteraction {
+        custom_id,
+        user_id: 200,
+        guild_id: 1,
+        channel_id: 500,
+        ..BridgeInteraction::default()
+    }
+}
+
+#[tokio::test]
+async fn repeated_cancel_keeps_role_while_newer_coaching_is_open() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    let custom_id = format!("coach_cancel_repeat-cancel_{PLAYER}");
+    seed_closed_coaching_with_newer_request(
+        &db,
+        &coaching,
+        &port,
+        "repeat-cancel",
+        coach_click(custom_id.clone()),
+    )
+    .await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+
+    handler.handle(coach_click(custom_id)).await;
+
+    assert!(removed_role_ids(&port).is_empty());
+}
+
+#[tokio::test]
+async fn repeated_complete_keeps_role_while_newer_coaching_is_open() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_ACTIVE_ROLE_ID]));
+    let old_request = coaching
+        .upsert_request_created_notification(&notification("repeat-complete-old", PLAYER))
+        .await
+        .expect("upsert")
+        .local_request_id;
+    let custom_id = format!("coaching_complete_{old_request}");
+    seed_closed_coaching_with_newer_request(
+        &db,
+        &coaching,
+        &port,
+        "repeat-complete",
+        coach_click(custom_id.clone()),
+    )
+    .await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let edits = port.request_edits.lock().expect("edits lock").len();
+
+    handler.handle(coach_click(custom_id)).await;
+    wait_for_edit_after(&port, edits).await;
+
+    assert!(!removed_role_ids(&port).contains(&COACHING_ACTIVE_ROLE_ID));
+}

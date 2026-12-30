@@ -1134,6 +1134,15 @@ enum ToggleUnavailableError {
     Unknown { detail: String, intended: bool },
 }
 
+pub(super) enum ActiveRoleRemoval {
+    Removed,
+    Kept,
+    CheckFailed(String),
+    Failed(String),
+}
+
+const ROLE_CHECK_FAILED_NOTE: &str = " ⚠️ Die Coaching-Rolle bleibt vorerst bestehen, weil ich nicht prüfen konnte, ob noch ein anderes Coaching offen ist.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCompletionState {
     Completed,
@@ -1145,6 +1154,8 @@ enum SessionCompletionState {
 enum LegacyFollowupMarker {
     ClaimPlayerDm,
     ClaimChannelNotice,
+    CancelPlayerDm,
+    CancelChannelNotice,
 }
 
 impl LegacyFollowupMarker {
@@ -1152,6 +1163,8 @@ impl LegacyFollowupMarker {
         match self {
             Self::ClaimPlayerDm => "claim_player_dm_at",
             Self::ClaimChannelNotice => "claim_channel_notice_at",
+            Self::CancelPlayerDm => "cancel_player_dm_at",
+            Self::CancelChannelNotice => "cancel_channel_notice_at",
         }
     }
 }
@@ -1164,12 +1177,19 @@ const LEGACY_CLAIM_DM_UNREAD: &str =
     " (Ob die DM an den Spieler ankam, konnte nicht geprüft werden, bitte im Channel kurz nachhaken.)";
 const LEGACY_CANCEL_DM_UNCLEAR: &str =
     " Ob die DM an den Spieler ankam, ist unklar, bitte im Channel kurz nachhaken.";
+const LEGACY_CANCEL_DM_UNREAD: &str =
+    " Ob die DM an den Spieler ankam, konnte nicht geprüft werden, bitte im Channel kurz nachhaken.";
 
 const LEGACY_CHANNEL_NOTICE_FAILED: &str = "Hinweis im Channel kam nicht an";
 const LEGACY_CHANNEL_NOTICE_UNCLEAR: &str =
     "ob der Hinweis im Channel ankam, ist unklar, bitte kurz nachsehen";
 const LEGACY_CHANNEL_NOTICE_UNREAD: &str =
     "ob der Hinweis im Channel ankam, konnte nicht geprüft werden, bitte kurz nachsehen";
+
+struct LegacyChannelNotice {
+    attempted: bool,
+    note: Option<&'static str>,
+}
 
 enum LegacyClaimCommit {
     Claimed {
@@ -1181,6 +1201,7 @@ enum LegacyClaimCommit {
 
 enum LegacyCancelCommit {
     Cancelled,
+    AlreadyCancelled,
     NotActive,
 }
 
@@ -2460,26 +2481,15 @@ impl CoachingRequests {
                     continue;
                 }
             };
-            match self
-                .ended_request_must_keep_role(row.bot_request_id, row.discord_user_id)
-                .await
-            {
-                Ok(false) => {}
-                Ok(true) => continue,
-                Err(err) => {
-                    tracing::warn!(%err, request_id = row.bot_request_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
-                    continue;
-                }
-            }
-            if !self
-                .remove_role_logged(
-                    guild_id,
+            if !matches!(
+                self.drop_active_role_if_unused(
                     user_id,
-                    COACHING_ACTIVE_ROLE_ID,
+                    i64::from(row.bot_request_id),
                     "Coaching-Rolle abgelaufen (48h)",
                 )
-                .await
-            {
+                .await,
+                ActiveRoleRemoval::Removed
+            ) {
                 continue;
             }
             if let Err(err) = sqlx::query!(
@@ -2612,24 +2622,6 @@ impl CoachingRequests {
                 tracing::warn!(%err, %session_id, "reward_role_removed_at konnte nicht gespeichert werden");
             }
         }
-    }
-
-    async fn ended_request_must_keep_role(
-        &self,
-        request_id: i32,
-        user_id: i64,
-    ) -> Result<bool, String> {
-        let ended = sqlx::query_scalar::<_, bool>(
-            "SELECT COALESCE(status, '') IN ('completed', 'cancelled', 'invalid') FROM coaching.requests WHERE bot_request_id = $1",
-        )
-        .bind(request_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| err.to_string())?;
-        if !ended {
-            return Ok(false);
-        }
-        self.user_has_other_open_activity(user_id, request_id).await
     }
 
     async fn other_reward_window_open(
@@ -2842,61 +2834,15 @@ impl CoachingRequests {
         let mut role_actually_removed = role_already_removed;
         if !role_already_removed {
             if let Some(user_id) = user_id {
-                // IS DISTINCT FROM statt !=: bot_request_id ist in beiden
-                // Tabellen nullable (websiteseitige Requests/Sessions werden vor
-                // dem Matching nur ueber website_request_id verknuepft). Mit !=
-                // liefert eine NULL-Zeile SQL-NULL statt TRUE und faellt aus
-                // beiden EXISTS heraus — genau die andere offene Aktivitaet, vor
-                // der dieser Guard schuetzen soll, waere dann unsichtbar.
-                let still_has_open_activity = match (
-                    u64_to_i64(user_id, "discord_user_id"),
-                    i64_to_i32(request_id, "request_id"),
-                ) {
-                    (Ok(user_id_i64), Ok(request_id_i32)) => match sqlx::query_scalar::<_, bool>(
-                        r#"
-                    SELECT EXISTS (
-                        SELECT 1
-                          FROM coaching.requests
-                         WHERE discord_user_id = $1
-                           AND bot_request_id IS DISTINCT FROM $2
-                           AND COALESCE(status, '') NOT IN ('completed', 'cancelled', 'invalid')
-                    ) OR EXISTS (
-                        SELECT 1
-                          FROM coaching.sessions
-                         WHERE discord_user_id = $1
-                           AND status = 'active'
-                           AND bot_request_id IS DISTINCT FROM $2
+                role_actually_removed = matches!(
+                    self.drop_active_role_if_unused(
+                        user_id,
+                        request_id,
+                        "Coaching-Anfrage automatisch geschlossen",
                     )
-                    "#,
-                    )
-                    .bind(user_id_i64)
-                    .bind(request_id_i32)
-                    .fetch_one(&self.pool)
-                    .await
-                    {
-                        Ok(has_open) => has_open,
-                        Err(err) => {
-                            tracing::warn!(
-                                %err,
-                                user_id,
-                                request_id,
-                                "Offene Coaching-Aktivität nicht prüfbar, Rolle bleibt vorsichtshalber"
-                            );
-                            true
-                        }
-                    },
-                    _ => true,
-                };
-                if !still_has_open_activity {
-                    role_actually_removed = self
-                        .remove_role_logged(
-                            self.guild_id,
-                            user_id,
-                            COACHING_ACTIVE_ROLE_ID,
-                            "Coaching-Anfrage automatisch geschlossen",
-                        )
-                        .await;
-                }
+                    .await,
+                    ActiveRoleRemoval::Removed
+                );
             }
         }
         let request_id_i32 = match i64_to_i32(request_id, "request_id") {
@@ -3152,35 +3098,46 @@ impl CoachingRequests {
         })
     }
 
-    fn spawn_completed_card_refresh(self: &Arc<Self>, request_id: i64) {
-        let coaching = self.clone();
+    async fn spawn_session_completion(
+        self: &Arc<Self>,
+        session: SurveySession,
+        coach_id: u64,
+    ) -> &'static str {
+        let role_needed = self
+            .active_role_still_needed(session.user_id, session.request_id)
+            .await;
+        let note = if role_needed.is_err() {
+            ROLE_CHECK_FAILED_NOTE
+        } else {
+            ""
+        };
+        let runner = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = coaching
-                .update_request_message_terminal(
-                    request_id,
-                    "✅ Coaching abgeschlossen",
-                    "✅ abgeschlossen",
-                    COACHING_ACCENT_DONE,
-                )
-                .await
-            {
-                tracing::warn!(%err, request_id, "Abgeschlossene Coaching-Karte nicht aktualisiert");
-            }
+            runner
+                .finish_session_completion(session, coach_id, role_needed)
+                .await;
         });
+        note
     }
 
-    async fn finish_session_completion(&self, session: SurveySession, coach_id: u64) {
+    async fn finish_session_completion(
+        &self,
+        session: SurveySession,
+        coach_id: u64,
+        role_needed: Result<bool, String>,
+    ) {
         let guild = self.guild_id;
         let coach_name = self.port.member_display_name(guild, coach_id).await;
 
-        let role_removed = self
-            .remove_role_logged(
-                guild,
+        let role_removed = matches!(
+            self.drop_active_role_after_check(
+                role_needed,
                 session.user_id,
-                COACHING_ACTIVE_ROLE_ID,
                 "Coaching Session beendet",
             )
-            .await;
+            .await,
+            ActiveRoleRemoval::Removed
+        );
         if let Err(err) = self.grant_reward_role(&session.id, session.user_id).await {
             tracing::warn!(%err, user_id = session.user_id, "Feedback-Rolle nicht vergeben, der Tick versucht es erneut");
         }
@@ -3247,7 +3204,11 @@ impl CoachingRequests {
         if !claimed {
             return Ok(false);
         }
-        self.finish_session_completion(session, coach_id).await;
+        let role_needed = self
+            .active_role_still_needed(session.user_id, session.request_id)
+            .await;
+        self.finish_session_completion(session, coach_id, role_needed)
+            .await;
         Ok(true)
     }
 
@@ -3531,32 +3492,41 @@ impl CoachingRequests {
         marker: LegacyFollowupMarker,
         unclear_column: &'static str,
         content: &str,
-    ) -> Option<&'static str> {
+    ) -> LegacyChannelNotice {
         match self.claim_legacy_followup(session_id, marker).await {
-            Ok(true) => match self.port.send_channel_text(channel_id, content).await {
-                Ok(ChannelTextOutcome::Sent) => None,
-                Ok(ChannelTextOutcome::Uncertain) => {
-                    self.record_legacy_send_unclear(session_id, unclear_column)
-                        .await;
-                    Some(LEGACY_CHANNEL_NOTICE_UNCLEAR)
-                }
-                Err(err) => {
-                    self.release_legacy_followup(session_id, marker).await;
-                    tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Hinweis fehlgeschlagen");
-                    Some(LEGACY_CHANNEL_NOTICE_FAILED)
-                }
+            Ok(true) => LegacyChannelNotice {
+                attempted: true,
+                note: match self.port.send_channel_text(channel_id, content).await {
+                    Ok(ChannelTextOutcome::Sent) => None,
+                    Ok(ChannelTextOutcome::Uncertain) => {
+                        self.record_legacy_send_unclear(session_id, unclear_column)
+                            .await;
+                        Some(LEGACY_CHANNEL_NOTICE_UNCLEAR)
+                    }
+                    Err(err) => {
+                        self.release_legacy_followup(session_id, marker).await;
+                        tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Hinweis fehlgeschlagen");
+                        Some(LEGACY_CHANNEL_NOTICE_FAILED)
+                    }
+                },
             },
-            Ok(false) => match self.legacy_send_unclear(session_id, unclear_column).await {
-                Ok(true) => Some(LEGACY_CHANNEL_NOTICE_UNCLEAR),
-                Ok(false) => None,
-                Err(err) => {
-                    tracing::warn!(%err, session_id, marker = marker.column(), "Stand des Channel-Hinweises nicht lesbar");
-                    Some(LEGACY_CHANNEL_NOTICE_UNREAD)
-                }
+            Ok(false) => LegacyChannelNotice {
+                attempted: false,
+                note: match self.legacy_send_unclear(session_id, unclear_column).await {
+                    Ok(true) => Some(LEGACY_CHANNEL_NOTICE_UNCLEAR),
+                    Ok(false) => None,
+                    Err(err) => {
+                        tracing::warn!(%err, session_id, marker = marker.column(), "Stand des Channel-Hinweises nicht lesbar");
+                        Some(LEGACY_CHANNEL_NOTICE_UNREAD)
+                    }
+                },
             },
             Err(err) => {
                 tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Marker nicht speicherbar");
-                Some(LEGACY_CHANNEL_NOTICE_FAILED)
+                LegacyChannelNotice {
+                    attempted: false,
+                    note: Some(LEGACY_CHANNEL_NOTICE_FAILED),
+                }
             }
         }
     }
@@ -3826,7 +3796,7 @@ impl CoachingRequests {
                 ),
             )
             .await;
-        failed_notes.extend(notice);
+        failed_notes.extend(notice.note);
         if let Some(message_id) = message_id {
             let _message_guard = self.lock_request_message(request.id).await;
             if let Err(err) = self
@@ -3886,7 +3856,19 @@ impl CoachingRequests {
             tx.rollback()
                 .await
                 .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-            return Ok(LegacyCancelCommit::NotActive);
+            let status = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT status FROM coaching.sessions WHERE id = $1",
+            )
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?
+            .flatten();
+            return Ok(if status.as_deref() == Some("cancelled") {
+                LegacyCancelCommit::AlreadyCancelled
+            } else {
+                LegacyCancelCommit::NotActive
+            });
         }
         sqlx::query!(
             r#"
@@ -3967,64 +3949,96 @@ impl CoachingRequests {
         actor_id: u64,
         guild_id: u64,
         channel_id: u64,
+        committed_now: bool,
     ) -> BridgeReply {
         let mut failed_notes: Vec<&'static str> = Vec::new();
+        let mut did_catchup = committed_now;
         let mut unclear_note = "";
-        if !self
-            .remove_role_logged(
-                guild_id,
-                author_id,
-                COACHING_ACTIVE_ROLE_ID,
-                "Coaching abgebrochen",
-            )
+        let mut role_note = "";
+        match self
+            .drop_active_role_if_unused(author_id, request_id, "Coaching abgebrochen")
             .await
         {
-            failed_notes.push("Coaching-Rolle konnte nicht entfernt werden");
+            ActiveRoleRemoval::Removed | ActiveRoleRemoval::Kept => {}
+            ActiveRoleRemoval::CheckFailed(_) => role_note = ROLE_CHECK_FAILED_NOTE,
+            ActiveRoleRemoval::Failed(_) => {
+                failed_notes.push("Coaching-Rolle konnte nicht entfernt werden");
+            }
         }
         let coach_name = self.port.member_display_name(guild_id, actor_id).await;
-        match self.session_delivery_allowed(session_id).await {
-            Ok(true) => match self
-                .port
-                .send_dm(
-                    author_id,
-                    "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
-                     Du kannst jederzeit eine neue Anfrage stellen.",
-                )
-                .await
-            {
-                Ok(DmOutcome::Sent) => {}
-                Ok(DmOutcome::Uncertain) => {
-                    tracing::warn!(%session_id, "Coaching-Abbruch-DM: Zustellung unklar, wird nicht wiederholt");
-                    unclear_note = LEGACY_CANCEL_DM_UNCLEAR;
-                }
-                Ok(DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed) | Err(_) => {
-                    failed_notes.push("DM an den Spieler kam nicht an");
-                }
-            },
-            Ok(false) => {}
-            Err(err) => {
-                tracing::warn!(%err, %session_id, "DM-Freigabe bei Abbruch nicht prüfbar");
-                failed_notes.push("DM an den Spieler konnte nicht geprüft werden");
-            }
-        }
         match self
-            .port
-            .send_channel_text(
-                channel_id,
-                &format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
-            )
+            .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelPlayerDm)
             .await
         {
-            Ok(ChannelTextOutcome::Sent) => {}
-            Ok(ChannelTextOutcome::Uncertain) => {
-                tracing::warn!(%session_id, "Coaching-Abbruch-Hinweis: Zustellung unklar, wird nicht wiederholt");
-                failed_notes.push(LEGACY_CHANNEL_NOTICE_UNCLEAR);
+            Ok(true) => {
+                did_catchup = true;
+                match self.session_delivery_allowed(session_id).await {
+                    Ok(true) => match self
+                        .port
+                        .send_dm(
+                            author_id,
+                            "❌ Dein Coaching wurde vom Coach abgebrochen (z.B. weil du dich nicht gemeldet hast).\n\
+                             Du kannst jederzeit eine neue Anfrage stellen.",
+                        )
+                        .await
+                    {
+                        Ok(DmOutcome::Sent) => {}
+                        Ok(DmOutcome::Uncertain) => {
+                            self.record_legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
+                                .await;
+                            unclear_note = LEGACY_CANCEL_DM_UNCLEAR;
+                        }
+                        Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
+                            failed_notes.push("DM an den Spieler kam nicht an");
+                        }
+                        Ok(DmOutcome::Closed) | Err(_) => {
+                            self.release_legacy_followup(
+                                session_id,
+                                LegacyFollowupMarker::CancelPlayerDm,
+                            )
+                            .await;
+                            failed_notes.push("DM an den Spieler kam nicht an");
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.release_legacy_followup(
+                            session_id,
+                            LegacyFollowupMarker::CancelPlayerDm,
+                        )
+                        .await;
+                        tracing::warn!(%err, %session_id, "DM-Freigabe bei Abbruch nicht prüfbar");
+                        failed_notes.push("DM an den Spieler konnte nicht geprüft werden");
+                    }
+                }
             }
+            Ok(false) => match self
+                .legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
+                .await
+            {
+                Ok(true) => unclear_note = LEGACY_CANCEL_DM_UNCLEAR,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, %session_id, "DM-Stand bei Abbruch nicht lesbar");
+                    unclear_note = LEGACY_CANCEL_DM_UNREAD;
+                }
+            },
             Err(err) => {
-                tracing::warn!(%err, %session_id, "Channel-Hinweis fehlgeschlagen");
-                failed_notes.push(LEGACY_CHANNEL_NOTICE_FAILED);
+                tracing::warn!(%err, %session_id, "DM-Marker bei Abbruch nicht speicherbar");
+                failed_notes.push("DM an den Spieler kam nicht an");
             }
         }
+        let notice = self
+            .send_legacy_channel_notice(
+                session_id,
+                channel_id,
+                LegacyFollowupMarker::CancelChannelNotice,
+                "cancel_channel_notice_unclear_at",
+                &format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
+            )
+            .await;
+        did_catchup |= notice.attempted;
+        failed_notes.extend(notice.note);
         if let Err(err) = self
             .update_request_message_terminal(
                 request_id,
@@ -4054,13 +4068,16 @@ impl CoachingRequests {
         }
         if !failed_notes.is_empty() {
             return BridgeReply::ephemeral_text(format!(
-                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.{unclear_note}",
+                "✅ Coaching abgebrochen, aber nicht alles kam bei Discord an: {}.{unclear_note}{role_note}",
                 failed_notes.join(", ")
             ));
         }
-        BridgeReply::ephemeral_text(format!(
-            "✅ Coaching erfolgreich abgebrochen.{unclear_note}"
-        ))
+        if did_catchup || !unclear_note.is_empty() || !role_note.is_empty() {
+            return BridgeReply::ephemeral_text(format!(
+                "✅ Coaching erfolgreich abgebrochen.{unclear_note}{role_note}"
+            ));
+        }
+        BridgeReply::ephemeral_text(crate::coaching_rework::texts::session_not_active())
     }
 
     async fn remove_role_logged(
@@ -4624,11 +4641,13 @@ impl InteractionHandler for CoachingHandler {
             let row = match sqlx::query(&format!(
                 r#"
                 SELECT s.id, {COACH_DISCORD_ID_SQL} AS coach_discord_id,
-                       s.discord_user_id, s.voice_started_at
+                       s.discord_user_id, s.voice_started_at, COALESCE(s.status, '') AS status
                   FROM coaching.sessions s
                   LEFT JOIN coaching.coaches c ON c.id = s.coach_id
-                 WHERE s.bot_request_id = $1 AND s.status = 'active'
-                 ORDER BY s.created_at DESC
+                 WHERE s.bot_request_id = $1 AND s.status IN ('active', 'completed')
+                 ORDER BY CASE WHEN s.status = 'active' THEN 0 ELSE 1 END,
+                          s.completed_at DESC NULLS LAST,
+                          s.created_at DESC
                  LIMIT 1
                 "#
             ))
@@ -4647,7 +4666,21 @@ impl InteractionHandler for CoachingHandler {
             let Some(row) = row else {
                 match c.load_request(request_id).await {
                     Ok(Some((_, status, _, _, _, _))) if status == "completed" => {
-                        c.spawn_completed_card_refresh(request_id);
+                        let c = c.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = c
+                                .update_request_message_terminal(
+                                    request_id,
+                                    "✅ Coaching abgeschlossen",
+                                    "✅ abgeschlossen",
+                                    COACHING_ACCENT_DONE,
+                                )
+                                .await
+                            {
+                                tracing::warn!(%err, request_id, "Abgeschlossene Coaching-Karte nicht aktualisiert");
+                            }
+                            c.mirror_request_from_db(request_id).await;
+                        });
                         return BridgeReply::ephemeral_text(
                             "ℹ️ Dieses Coaching wurde bereits abgeschlossen.",
                         );
@@ -4665,8 +4698,10 @@ impl InteractionHandler for CoachingHandler {
                     }
                 }
             };
-            let decoded: Result<SurveySession, String> = (|| {
+            let decoded: Result<(SurveySession, String), String> = (|| {
                 let id: String = row.try_get("id").map_err(|err| err.to_string())?;
+                let session_status: String =
+                    row.try_get("status").map_err(|err| err.to_string())?;
                 let coach_id = match row
                     .try_get::<Option<i64>, _>("coach_discord_id")
                     .map_err(|err| err.to_string())?
@@ -4686,17 +4721,20 @@ impl InteractionHandler for CoachingHandler {
                     .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("voice_started_at")
                     .map_err(|err| err.to_string())?
                     .map(unix_from_utc);
-                Ok(SurveySession {
-                    id,
-                    coach_id,
-                    user_id,
-                    voice_started_at,
-                    voice_last_seen_at: None,
-                    request_id,
-                    completion_allowed: true,
-                })
+                Ok((
+                    SurveySession {
+                        id,
+                        coach_id,
+                        user_id,
+                        voice_started_at,
+                        voice_last_seen_at: None,
+                        request_id,
+                        completion_allowed: true,
+                    },
+                    session_status,
+                ))
             })();
-            let session = match decoded {
+            let (session, session_status) = match decoded {
                 Ok(decoded) => decoded,
                 Err(err) => {
                     tracing::warn!(%err, request_id, "Aktive Coaching-Session nicht lesbar");
@@ -4723,13 +4761,18 @@ impl InteractionHandler for CoachingHandler {
                     "❌ Nur der zugewiesene Coach kann dieses Coaching abschließen.",
                 );
             }
+            if session_status == "completed" {
+                let note = c.spawn_session_completion(session, coach_id).await;
+                return BridgeReply::ephemeral_text(format!(
+                    "ℹ️ Dieses Coaching wurde bereits abgeschlossen.{note}"
+                ));
+            }
             match c.claim_session_completion(&session.id).await {
                 Ok(true) => {
-                    let c = c.clone();
-                    tokio::spawn(async move {
-                        c.finish_session_completion(session, coach_id).await;
-                    });
-                    return BridgeReply::ephemeral_text("✅ Coaching als abgeschlossen markiert.");
+                    let note = c.spawn_session_completion(session, coach_id).await;
+                    return BridgeReply::ephemeral_text(format!(
+                        "✅ Coaching als abgeschlossen markiert.{note}"
+                    ));
                 }
                 Ok(false) => {
                     match sqlx::query_scalar::<_, Option<String>>(
@@ -4740,10 +4783,10 @@ impl InteractionHandler for CoachingHandler {
                     .await
                     {
                         Ok(Some(Some(status))) if status == "completed" => {
-                            c.spawn_completed_card_refresh(request_id);
-                            return BridgeReply::ephemeral_text(
-                                "ℹ️ Dieses Coaching wurde bereits abgeschlossen.",
-                            );
+                            let note = c.spawn_session_completion(session, coach_id).await;
+                            return BridgeReply::ephemeral_text(format!(
+                                "ℹ️ Dieses Coaching wurde bereits abgeschlossen.{note}"
+                            ));
                         }
                         Ok(_) => {
                             return BridgeReply::ephemeral_text(
@@ -4773,13 +4816,10 @@ impl InteractionHandler for CoachingHandler {
                     tracing::warn!(%err, request_id, "Coaching-Abschluss blieb ohne Bestätigung");
                     match c.verify_session_completion_after_unknown(&session.id).await {
                         Ok(SessionCompletionState::Completed) => {
-                            let c = c.clone();
-                            tokio::spawn(async move {
-                                c.finish_session_completion(session, coach_id).await;
-                            });
-                            return BridgeReply::ephemeral_text(
-                                "✅ Coaching als abgeschlossen markiert.",
-                            );
+                            let note = c.spawn_session_completion(session, coach_id).await;
+                            return BridgeReply::ephemeral_text(format!(
+                                "✅ Coaching als abgeschlossen markiert.{note}"
+                            ));
                         }
                         Ok(SessionCompletionState::StillActive) => {
                             return BridgeReply::ephemeral_text(
@@ -4851,12 +4891,14 @@ impl InteractionHandler for CoachingHandler {
                 return BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen.");
             }
             let Some(assigned) = assigned else {
+                let mut role_note = "";
                 if let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") {
                     match c.uses_new_flow(request_id).await {
                         Ok(false) => {
                             match c.latest_session_was_legacy_release(request_id_i32).await {
                                 Ok(true) => {
-                                    c.drop_legacy_session_role(request_id_i32, request.user_id)
+                                    role_note = c
+                                        .drop_legacy_session_role(request_id_i32, request.user_id)
                                         .await;
                                 }
                                 Ok(false) => {}
@@ -4876,9 +4918,9 @@ impl InteractionHandler for CoachingHandler {
                     ..MirrorOpts::default()
                 });
                 if c.redraw_card_from_db(request_id).await {
-                    return BridgeReply::ephemeral_text(
-                        "ℹ️ Dieses Coaching ist bereits für alle offen.",
-                    );
+                    return BridgeReply::ephemeral_text(format!(
+                        "ℹ️ Dieses Coaching ist bereits für alle offen.{role_note}"
+                    ));
                 }
                 return BridgeReply::ephemeral_text(
                     "ℹ️ Dieses Coaching ist bereits für alle offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
@@ -5003,6 +5045,20 @@ impl InteractionHandler for CoachingHandler {
                     return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.")
                 }
             };
+            if session_status == "cancelled" {
+                return c
+                    .run_legacy_cancel_followups(
+                        &session_id,
+                        request_id,
+                        request_id_i32,
+                        author_id,
+                        interaction.user_id,
+                        guild_id,
+                        interaction.channel_id,
+                        false,
+                    )
+                    .await;
+            }
             if session_status != "active" {
                 return BridgeReply::ephemeral_text(
                     crate::coaching_rework::texts::session_not_active(),
@@ -5019,6 +5075,21 @@ impl InteractionHandler for CoachingHandler {
                             interaction.user_id,
                             guild_id,
                             interaction.channel_id,
+                            true,
+                        )
+                        .await;
+                }
+                Ok(LegacyCancelCommit::AlreadyCancelled) => {
+                    return c
+                        .run_legacy_cancel_followups(
+                            &session_id,
+                            request_id,
+                            request_id_i32,
+                            author_id,
+                            interaction.user_id,
+                            guild_id,
+                            interaction.channel_id,
+                            false,
                         )
                         .await;
                 }
@@ -7456,15 +7527,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn complete_session_setzt_role_removed_at_trotz_zweiter_offener_anfrage() {
-        // complete_session entfernt die Rolle direkt und unbedingt, BEVOR es
-        // sync_request_to_session_terminal aufruft. Haette der interne
-        // Aktivitaets-Guard dort (der fuer den Reconcile-Pfad gebaut wurde)
-        // auch diesen Aufruf blockiert, waere role_removed_at trotz real
-        // entfernter Rolle NULL geblieben — expire_roles haette die Zeile
-        // 48h spaeter erneut aufgegriffen und der Rolle mitten in einer
-        // inzwischen neuen Session gezogen. role_already_removed muss das
-        // verhindern.
+    async fn complete_session_keeps_role_while_second_request_is_open() {
         let db = test_pool().await.expect("test pool");
         let port = Arc::new(MockCoachingPort::default());
         port.role_ids
@@ -7542,9 +7605,9 @@ mod pg_tests {
         assert!(
             removed
                 .iter()
-                .any(|(_, user_id, role_id, _)| *user_id == 904
-                    && *role_id == COACHING_ACTIVE_ROLE_ID),
-            "complete_session haette die Rolle direkt entfernen muessen: {removed:?}"
+                .all(|(_, user_id, role_id, _)| *user_id != 904
+                    || *role_id != COACHING_ACTIVE_ROLE_ID),
+            "{removed:?}"
         );
 
         let role_removed_at = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
@@ -7553,11 +7616,7 @@ mod pg_tests {
         .fetch_one(db.pool())
         .await
         .expect("role_removed_at");
-        assert!(
-            role_removed_at.is_some(),
-            "role_removed_at muss gesetzt sein, die Rolle wurde real entfernt, \
-             auch wenn Anfrage 10 fuer denselben Nutzer noch offen ist"
-        );
+        assert!(role_removed_at.is_none());
     }
 
     #[tokio::test]
@@ -9848,7 +9907,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn legacy_cancel_unknown_commit_second_click_runs_nothing_and_blocks_stranger() {
+    async fn legacy_cancel_unknown_commit_second_click_completes_followups_and_blocks_stranger() {
         let db = test_pool().await.expect("test pool");
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
@@ -9957,12 +10016,34 @@ mod pg_tests {
             .await;
         assert_eq!(
             retry.content.as_deref(),
-            Some(crate::coaching_rework::texts::session_not_active())
+            Some("✅ Coaching erfolgreich abgebrochen.")
         );
-        assert!(port.removed_roles.lock().expect("roles lock").is_empty());
-        assert!(port.dm_texts.lock().expect("dm lock").is_empty());
-        assert!(port.channel_texts.lock().expect("channel lock").is_empty());
-        assert!(port.request_edits.lock().expect("edits lock").is_empty());
+        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
+        let edits = port.request_edits.lock().expect("edits lock").clone();
+        assert_eq!(edits.len(), 1);
+        assert!(container_text(&edits[0].body).contains("## 🚫 Coaching abgebrochen"));
+        assert!(container_buttons(&edits[0].body).is_empty());
+        let mirror = wait_website_payload(&website, 1).await;
+        assert_eq!(mirror["status"], "cancelled");
+        assert_eq!(mirror["session_status"], "cancelled");
+
+        let third = handler
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-unknown_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            third.content.as_deref(),
+            Some("Diese Session läuft nicht mehr.")
+        );
+        assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        assert_eq!(port.channel_texts.lock().expect("channel lock").len(), 1);
     }
 
     #[tokio::test]
@@ -10075,7 +10156,7 @@ mod pg_tests {
 
     #[tokio::test]
     #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-    async fn legacy_cancel_unclear_dm_is_answered_honestly_and_not_repeated() {
+    async fn legacy_cancel_unclear_dm_is_recorded_and_never_repeated() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
             .lock()
@@ -10127,17 +10208,21 @@ mod pg_tests {
         assert!(!text.contains("kam nicht an"), "{text}");
         port.dm_outcomes.lock().expect("dm_outcomes lock").clear();
         let second = handler.handle(click()).await;
-        assert_eq!(
-            second.content.as_deref(),
-            Some(crate::coaching_rework::texts::session_not_active())
-        );
+        assert_eq!(second.content, first.content);
 
         assert_eq!(port.dm_texts.lock().expect("dm lock").len(), 1);
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT cancel_player_dm_at IS NOT NULL, cancel_player_dm_unclear_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-cancel-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
     }
 
     #[tokio::test]
     #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
-    async fn legacy_cancel_unclear_channel_notice_is_answered_honestly_and_not_repeated() {
+    async fn legacy_cancel_unclear_channel_notice_is_recorded_and_never_repeated() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
             .lock()
@@ -10186,19 +10271,23 @@ mod pg_tests {
         port.channel_text_unclear
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let second = handler.handle(click()).await;
-        assert_eq!(
-            second.content.as_deref(),
-            Some(crate::coaching_rework::texts::session_not_active())
-        );
+        assert_eq!(second.content, first.content);
 
         assert_eq!(
             port.channel_texts.lock().expect("channel_texts lock").len(),
             1
         );
+        let (marked, unclear): (bool, bool) = sqlx::query_as(
+            "SELECT cancel_channel_notice_at IS NOT NULL, cancel_channel_notice_unclear_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-cancel-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("markers");
+        assert_eq!((marked, unclear), (true, true));
     }
 
     #[tokio::test]
-    async fn legacy_cancel_parallel_clicks_send_one_dm_and_one_notice() {
+    async fn legacy_cancel_parallel_second_clicks_send_one_dm_and_one_notice() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
             .lock()
@@ -10243,6 +10332,36 @@ mod pg_tests {
             coaching: coaching.clone(),
         };
 
+        coaching
+            .test_faults
+            .drop_next_legacy_cancel_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        coaching
+            .test_faults
+            .fail_next_unknown_verify_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = handler_a
+            .handle(BridgeInteraction {
+                custom_id: "coach_cancel_sess-cancel-par_100".to_string(),
+                user_id: 200,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(
+            first
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("⚠️ Ich konnte nicht sicher prüfen"),
+            "{first:?}"
+        );
+
+        port.display_name_barrier
+            .lock()
+            .expect("barrier lock")
+            .replace(Arc::new(tokio::sync::Barrier::new(2)));
         let click = || BridgeInteraction {
             custom_id: "coach_cancel_sess-cancel-par_100".to_string(),
             user_id: 200,
@@ -10257,7 +10376,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn legacy_release_complete_and_cancel_repeats_stay_consistent() {
+    async fn legacy_release_complete_and_backfilled_cancel_retries_stay_consistent() {
         let db = test_pool().await.expect("test pool");
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
@@ -10413,6 +10532,20 @@ mod pg_tests {
             "{comp_first:?}"
         );
 
+        let comp_other = handler
+            .handle(BridgeInteraction {
+                custom_id: format!("coaching_complete_{comp_id}"),
+                user_id: 201,
+                guild_id: 1,
+                channel_id: 500,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert_eq!(
+            comp_other.content.as_deref(),
+            Some("❌ Nur der zugewiesene Coach kann dieses Coaching abschließen.")
+        );
+
         let comp_second = handler
             .handle(BridgeInteraction {
                 custom_id: format!("coaching_complete_{comp_id}"),
@@ -10424,9 +10557,19 @@ mod pg_tests {
             .await;
         assert_eq!(
             comp_second.content.as_deref(),
-            Some("⚠️ Keine aktive Session mehr für diese Anfrage gefunden.")
+            Some("ℹ️ Dieses Coaching wurde bereits abgeschlossen.")
         );
-        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        let comp_mirror = wait_website_payload(&website, 3).await;
+        assert_eq!(comp_mirror["status"], "completed");
+        assert_eq!(comp_mirror["session_status"], "completed");
+        let comp_req_status: String = sqlx::query_scalar(
+            "SELECT COALESCE(status, '') FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(comp_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("comp req status");
+        assert_eq!(comp_req_status, "completed");
 
         let old_cancel = coaching
             .upsert_request_created_notification(&notification("legacy-cancel-old", 102))
@@ -10445,9 +10588,10 @@ mod pg_tests {
             r#"
             INSERT INTO coaching.sessions(
                 id, bot_request_id, coach_id, discord_user_id, discord_username,
-                discord_channel_id, status, completed_at, created_at
+                discord_channel_id, status, completed_at, created_at,
+                cancel_player_dm_at, cancel_channel_notice_at
             )
-            VALUES ('sess-cancel-old', $1, '200', 102, 'Player102', 500, 'cancelled', now(), now())
+            VALUES ('sess-cancel-old', $1, '200', 102, 'Player102', 500, 'cancelled', now(), now(), now(), now())
             "#,
         )
         .bind(old_id)
@@ -10468,12 +10612,13 @@ mod pg_tests {
             .await;
         assert_eq!(
             old_reply.content.as_deref(),
-            Some(crate::coaching_rework::texts::session_not_active())
+            Some("Diese Session läuft nicht mehr.")
         );
         assert!(port.dm_texts.lock().expect("dm lock").is_empty());
         assert!(port.channel_texts.lock().expect("channel lock").is_empty());
-        assert!(port.request_edits.lock().expect("edits lock").is_empty());
-        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        assert_eq!(port.request_edits.lock().expect("edits lock").len(), 1);
+        let old_mirror = wait_website_payload(&website, 4).await;
+        assert_eq!(old_mirror["status"], "cancelled");
 
         let nf = coaching
             .upsert_request_created_notification(&notification("new-flow-unknown-mirror", 103))
@@ -10511,7 +10656,7 @@ mod pg_tests {
             ),
             "{nf_reply:?}"
         );
-        let nf_mirror = wait_website_payload(&website, 3).await;
+        let nf_mirror = wait_website_payload(&website, 5).await;
         assert_eq!(nf_mirror["status"], "matched");
         assert_eq!(nf_mirror["session_status"], "active");
         assert_eq!(nf_mirror["coach_discord_id"], 200);

@@ -281,8 +281,15 @@ async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_er
     let again = handler(&coaching)
         .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_B))
         .await;
+    assert!(again
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    let late_stranger = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_A))
+        .await;
     assert_eq!(
-        again.content.as_deref(),
+        late_stranger.content.as_deref(),
         Some("Diese Anfrage ist bereits vergeben.")
     );
     let sessions = sqlx::query_as::<_, (String, String, Option<String>)>(

@@ -300,6 +300,37 @@ impl CoachingRequests {
         thread
     }
 
+    pub(super) async fn lost_claim_reply(&self, request_id: i32, coach_id: u64) -> BridgeReply {
+        match self.own_claim_thread(request_id, coach_id).await {
+            Ok(Some(thread)) => BridgeReply::ephemeral_text(texts::claim_success(thread)),
+            Ok(None) => BridgeReply::ephemeral_text(texts::already_claimed()),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Eigener Coaching-Claim nicht prüfbar");
+                BridgeReply::ephemeral_text(
+                    "❌ Das konnte gerade nicht geladen werden. Bitte versuch es gleich nochmal.",
+                )
+            }
+        }
+    }
+
+    async fn own_claim_thread(
+        &self,
+        request_id: i32,
+        coach_id: u64,
+    ) -> Result<Option<Option<u64>>, String> {
+        let Some(session) = self.active_session(request_id).await? else {
+            return Ok(None);
+        };
+        if session.coach_id != Some(coach_id) {
+            return Ok(None);
+        }
+        if session.thread_id.is_some() {
+            return Ok(Some(session.thread_id));
+        }
+        let facts = self.thread_facts(request_id).await?;
+        Ok(Some(facts.and_then(|facts| facts.thread_id)))
+    }
+
     pub(super) async fn claim_new_flow(
         &self,
         request_id: i64,
@@ -315,7 +346,7 @@ impl CoachingRequests {
             .await
         {
             Ok(Some(cycle)) => cycle,
-            Ok(None) => return BridgeReply::ephemeral_text(texts::already_claimed()),
+            Ok(None) => return self.lost_claim_reply(request_id_i32, coach_id).await,
             Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Claim konnte nicht gespeichert werden");
                 return BridgeReply::ephemeral_text(
@@ -726,17 +757,17 @@ impl CoachingRequests {
         }
         match self.reopen_legacy(request_id_i32, &session.id).await {
             Ok(Some(player_id)) => {
-                let card_ok = self
+                let (card_ok, role_note) = self
                     .run_legacy_release_followups(request_id, request_id_i32, player_id)
                     .await;
                 if card_ok {
-                    BridgeReply::ephemeral_text(
-                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.",
-                    )
+                    BridgeReply::ephemeral_text(format!(
+                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.{role_note}"
+                    ))
                 } else {
-                    BridgeReply::ephemeral_text(
-                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.",
-                    )
+                    BridgeReply::ephemeral_text(format!(
+                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.{role_note}"
+                    ))
                 }
             }
             Ok(None) => BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen."),
@@ -767,8 +798,9 @@ impl CoachingRequests {
         request_id: i64,
         request_id_i32: i32,
         player_id: u64,
-    ) -> bool {
-        self.drop_legacy_session_role(request_id_i32, player_id)
+    ) -> (bool, &'static str) {
+        let role_note = self
+            .drop_legacy_session_role(request_id_i32, player_id)
             .await;
         let card_ok = match self.refresh_open_request_message(request_id).await {
             Ok(()) => true,
@@ -781,7 +813,7 @@ impl CoachingRequests {
             request_id,
             ..MirrorOpts::default()
         });
-        card_ok
+        (card_ok, role_note)
     }
 
     pub(super) async fn latest_session_was_legacy_release(
@@ -925,28 +957,18 @@ impl CoachingRequests {
         }
     }
 
-    pub(super) async fn drop_legacy_session_role(&self, request_id: i32, player_id: u64) {
-        let Ok(player_key) = u64_to_i64(player_id, "discord_user_id") else {
-            return;
-        };
+    pub(super) async fn drop_legacy_session_role(
+        &self,
+        request_id: i32,
+        player_id: u64,
+    ) -> &'static str {
         match self
-            .user_has_other_open_activity(player_key, request_id)
+            .drop_active_role_if_unused(player_id, i64::from(request_id), "Coaching freigegeben")
             .await
         {
-            Ok(false) => {}
-            Ok(true) => return,
-            Err(err) => {
-                tracing::warn!(%err, player_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
-                return;
-            }
+            ActiveRoleRemoval::CheckFailed(_) => ROLE_CHECK_FAILED_NOTE,
+            _ => "",
         }
-        self.remove_role_logged(
-            self.guild_id,
-            player_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching freigegeben",
-        )
-        .await;
     }
 
     async fn reopen_released(

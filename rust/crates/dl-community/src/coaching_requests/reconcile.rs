@@ -55,21 +55,17 @@ impl CoachingRequests {
         if marked > 0 {
             return Ok(Attempt::Done);
         }
-        let user_key = u64_to_i64(user_id, "discord_user_id").map_err(db_err)?;
-        if self
-            .user_has_other_open_activity(user_key, request_id)
-            .await?
+        match self
+            .drop_active_role_if_unused(
+                user_id,
+                i64::from(request_id),
+                "Coaching-Anfrage bereits geschlossen",
+            )
+            .await
         {
-            return Ok(Attempt::Done);
+            ActiveRoleRemoval::Removed | ActiveRoleRemoval::Kept => Ok(Attempt::Done),
+            ActiveRoleRemoval::CheckFailed(err) | ActiveRoleRemoval::Failed(err) => Err(err),
         }
-        self.remove_role_if_present(
-            self.guild_id,
-            user_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching-Anfrage bereits geschlossen",
-        )
-        .await?;
-        Ok(Attempt::Done)
     }
 
     pub(super) async fn reconcile_active_roles(&self) {

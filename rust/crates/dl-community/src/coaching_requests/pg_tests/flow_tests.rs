@@ -794,6 +794,35 @@ async fn claim_und_keine_zeit_funktionieren_aus_der_dm() {
 }
 
 #[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn repeated_own_claim_is_answered_as_claimed_by_that_coach() {
+    let (db, _port, coaching, _clock) = flow_coaching().await;
+    let request_id = create_new_flow_request(&coaching, "claim-repeat").await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let claim = || click(format!("coach_claim_{request_id}"), MATCH_COACH, 1);
+
+    let first = handler.handle(claim()).await;
+    let again = handler.handle(claim()).await;
+    let stranger = handler
+        .handle(click(format!("coach_claim_{request_id}"), WISH_COACH, 1))
+        .await;
+
+    assert!(first
+        .content
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    assert_eq!(again.content, first.content);
+    assert_eq!(
+        stranger.content.as_deref(),
+        Some("Diese Anfrage ist bereits vergeben.")
+    );
+    assert_eq!(sessions_of(&db, request_id).await.len(), 1);
+}
+
+#[tokio::test]
 async fn weitergabe_an_coach_beendet_die_alte_session_und_behaelt_die_erste_annahme() {
     let (db, port, coaching, clock) = flow_coaching().await;
     let request_id = create_new_flow_request(&coaching, "transfer-1").await;
