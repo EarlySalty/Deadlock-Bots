@@ -61,14 +61,33 @@ pub(super) enum Rule {
 }
 
 const LEADING_FILLERS: &[&str] = &[
-    "danke", "okay", "ok", "also", "und", "and", "aber", "but", "so", "hey", "yo", "ja", "ne",
-    "nee", "cool", "nice", "thanks",
+    "okay", "ok", "also", "und", "and", "aber", "but", "hey", "yo", "ja", "ne", "nee", "cool",
+    "nice",
 ];
 const QUESTION_WORDS: &[&str] = &[
     "was", "wie", "wieviel", "wieso", "weshalb", "warum", "wann", "wo", "woher", "wohin", "welche",
     "welcher", "welches", "welchen", "welchem", "womit", "wofür", "wogegen", "what", "how", "why",
     "when", "where", "which",
 ];
+const QUESTION_VERBS: &[&str] = &[
+    "ist", "sind", "wird", "werden", "gibt", "kann", "sollte", "lohnt", "is", "are", "does",
+    "should", "can",
+];
+const IMPERATIVES: &[&str] = &[
+    "erklär mir",
+    "erkläre mir",
+    "erzähl mir",
+    "zeig mir",
+    "zeige mir",
+    "sag mir",
+    "nenn mir",
+    "nenne mir",
+    "tell me",
+    "show me",
+];
+const NOT_A_REQUEST_WORDS: &[&str] = &["nicht", "nichts", "not", "nothing"];
+const NOT_A_REQUEST_PHRASES: &[&str] = &["tell me about it"];
+const SELF_WORDS: &[&str] = &["ich", "wir", "i", "we"];
 const REQUEST_STARTS: &[&str] = &[
     "erklär",
     "erkläre",
@@ -122,78 +141,114 @@ const ROOM_WORDS: &[&str] = &[
     "everyone",
     "here",
 ];
-const EXCLAMATION_STARTS: &[&str] = &[
-    "was ein",
-    "was eine",
-    "was für ein spiel",
-    "wie geil",
-    "wie nice",
-    "wie krass",
-    "wie cool",
-    "wie schlecht",
-    "what a",
-];
 const THANKS_WORDS: &[&str] = &["danke", "dankeschön", "thx", "thanks", "ty", "merci"];
 const LAUGHTER_WORDS: &[&str] = &["lol", "lmao", "rofl", "xd", "haha", "hahaha", "hehe"];
-const REACTION_WORDS: &[&str] = &[
-    "nice", "geil", "krass", "cool", "ja", "nein", "jo", "nö", "ok", "okay", "gg", "wow", "oha",
-    "uff", "rip",
+const EXCLAMATION_WORDS: &[&str] = &[
+    "nice", "geil", "krass", "cool", "gg", "wow", "oha", "uff", "rip",
 ];
+const ANSWER_EMOJI: &[char] = &['👍', '👎', '👌', '✅', '❌'];
+
+fn without_custom_emoji(part: &str) -> &str {
+    part.strip_suffix('>')
+        .and_then(|body| body.rsplit_once('<'))
+        .filter(|(_, tag)| tag.starts_with(':') || tag.starts_with("a:"))
+        .map_or(part, |(before, _)| before)
+}
 
 fn message_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .filter(|token| !token.starts_with("<:") && !token.starts_with("<a:"))
-        .flat_map(|token| token.split(|c: char| !c.is_alphanumeric()))
+    text.split_inclusive('>')
+        .map(without_custom_emoji)
+        .flat_map(|part| part.split(|c: char| !c.is_alphanumeric()))
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
 
-fn is_reaction(words: &[String], asks: bool) -> bool {
-    if asks {
+fn is_thanks_or_laughter(word: &str) -> bool {
+    THANKS_WORDS.contains(&word) || LAUGHTER_WORDS.contains(&word)
+}
+
+fn is_chatter(text: &str, words: &[String]) -> bool {
+    !text.contains('?')
+        && !text.contains(ANSWER_EMOJI)
+        && words
+            .iter()
+            .all(|word| is_thanks_or_laughter(word) || EXCLAMATION_WORDS.contains(&word.as_str()))
+}
+
+fn ends_as_question(text: &str) -> bool {
+    text.split_whitespace()
+        .rev()
+        .find(|token| {
+            token.contains('?')
+                || !message_words(token)
+                    .iter()
+                    .all(|word| is_thanks_or_laughter(word))
+        })
+        .is_some_and(|token| token.ends_with('?'))
+}
+
+fn starts_with_phrase(words: &[String], phrases: &[&str]) -> bool {
+    let joined = format!("{} ", words.join(" "));
+    phrases
+        .iter()
+        .any(|phrase| joined.starts_with(&format!("{phrase} ")))
+}
+
+fn asks_with_question_mark(fillers: &[String], rest: &[String]) -> bool {
+    let Some(first) = rest.first().map(String::as_str) else {
+        return false;
+    };
+    let continues = fillers.iter().any(|word| word == "und" || word == "and");
+    (continues && CONTINUATION_STARTS.contains(&first))
+        || (fillers.len() + rest.len() > 1
+            && (QUESTION_WORDS.contains(&first)
+                || VERBS_WITH_QUESTION_MARK.contains(&first)
+                || starts_with_phrase(rest, REQUEST_STARTS)
+                || starts_with_phrase(rest, IMPERATIVES)))
+}
+
+fn asks_without_question_mark(rest: &[String]) -> bool {
+    let has = |list: &[&str]| rest.iter().any(|word| list.contains(&word.as_str()));
+    if has(SELF_WORDS) {
         return false;
     }
-    words.iter().any(|word| {
-        THANKS_WORDS.contains(&word.as_str()) || LAUGHTER_WORDS.contains(&word.as_str())
-    }) || words
-        .iter()
-        .all(|word| REACTION_WORDS.contains(&word.as_str()))
+    let interrogative = matches!(
+        rest,
+        [first, verb, ..]
+            if first != "which"
+                && QUESTION_WORDS.contains(&first.as_str())
+                && QUESTION_VERBS.contains(&verb.as_str())
+    );
+    interrogative
+        || (starts_with_phrase(rest, IMPERATIVES)
+            && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
+            && !has(NOT_A_REQUEST_WORDS))
 }
 
 fn starts_like_question(words: &[String], question_mark: bool) -> bool {
     let skipped = words
         .iter()
-        .take_while(|word| LEADING_FILLERS.contains(&word.as_str()))
+        .take_while(|word| LEADING_FILLERS.contains(&word.as_str()) || is_thanks_or_laughter(word))
         .count();
     let (fillers, rest) = words.split_at(skipped);
-    let Some(first) = rest.first().map(String::as_str) else {
-        return false;
-    };
-    let joined = format!("{} ", rest.join(" "));
-    let starts = |phrases: &[&str]| {
-        phrases
-            .iter()
-            .any(|phrase| joined.starts_with(&format!("{phrase} ")))
-    };
-    if !question_mark && starts(EXCLAMATION_STARTS) {
-        return false;
+    if question_mark {
+        asks_with_question_mark(fillers, rest)
+    } else {
+        asks_without_question_mark(rest)
     }
-    let continues = fillers.iter().any(|word| word == "und" || word == "and");
-    (continues && CONTINUATION_STARTS.contains(&first))
-        || (words.len() > 1
-            && (QUESTION_WORDS.contains(&first)
-                || starts(REQUEST_STARTS)
-                || (question_mark && VERBS_WITH_QUESTION_MARK.contains(&first))))
 }
 
 pub(super) fn rule_for(text: &str) -> Rule {
     let text = text.trim();
-    let words = message_words(text);
-    let question_mark = text.ends_with('?');
-    let question = starts_like_question(&words, question_mark);
-    if is_reaction(&words, question || question_mark) {
+    let mut words = message_words(text);
+    if is_chatter(text, &words) {
         return Rule::NotForBrain;
     }
+    while words.last().is_some_and(|word| is_thanks_or_laughter(word)) {
+        words.pop();
+    }
+    let question = starts_like_question(&words, ends_as_question(text));
     let quoted = text.starts_with(['>', '*', '`']);
     let to_the_room = words.iter().any(|word| ROOM_WORDS.contains(&word.as_str()));
     if question && !quoted && !to_the_room {
@@ -647,38 +702,76 @@ mod tests {
     fn rules_decide_clear_cases_without_a_classifier() {
         for text in [
             "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
-            "Und ab Minute 10",
-            "und gegen Haze",
+            "Und ab Minute 10?",
+            "und gegen Haze?",
             "Danke, und was ist mit Mirage",
-            "Welche Items passen dazu",
-            "Kannst du mir das Build erklären",
+            "thx was ist mit Mirage",
+            "Welche Items passen dazu?",
+            "Kannst du mir das Build erklären?",
             "Ist Ivy gerade stark?",
-            "What items should I buy",
+            "Ist Ivy stark? Danke!",
+            "Ist Ivy stark ? 😂",
+            "Und warum?",
+            "Danke, erzähl mir mehr über Haze",
+            "sag mir die besten Items für Ivy",
+            "What items should I buy?",
             "How do I counter Haze?",
         ] {
             assert_eq!(rule_for(text), Rule::Question, "{text}");
         }
         for text in [
-            "danke für die Info",
-            "thx man",
-            "haha ok",
+            "danke!",
             "nice",
+            "haha lol",
+            "thx 😂",
             "😂😂",
             "<:kek:123456789012345678>",
-            "lol das war nichts",
+            "gg <a:party:123456789012345678>",
         ] {
             assert_eq!(rule_for(text), Rule::NotForBrain, "{text}");
         }
         for text in [
+            "ja",
+            "nein",
+            "Yes",
+            "no",
+            "jo",
+            "nö",
+            "ok nice",
+            "haha ok",
+            "nein danke",
+            "👍",
+            "<:kek:123456789012345678>nein",
+            "danke für die Info",
+            "thx man",
+            "lol das war nichts",
+            "lol wie counter ich den",
+            "Und mit dem Build hab ich gestern verloren",
+            "und danach geh ich schlafen",
+            "so was hab ich noch nie gesehen",
+            "so was ist mir noch nie passiert",
+            "so was gibt es doch nicht",
+            "wie gesagt",
+            "sag ich doch",
+            "was soll's",
+            "was geht",
+            "which is crazy",
+            "tell me about it",
+            "erzähl mir nichts",
+            "gib mir kurz",
+            "Und ab Minute 10",
+            "Was? lol",
             "Kommst du gleich ins Voice?",
             "Wer hat Bock auf eine Runde?",
             "Was geht bei euch heute",
             "Was ein Spiel",
+            "wie geil ist das denn",
             "Dann kann ich dir das zeigen",
             "Ist Ivy gerade stark",
             "Da oben rechts hast du so ne ID",
             "*wie immer nichts gesehen*",
             "was?",
+            "?",
             "Mirage",
         ] {
             assert_eq!(rule_for(text), Rule::Unclear, "{text}");

@@ -1686,12 +1686,13 @@ impl BrainHandler {
         let Some(question) = self.conversation_question(event, bot_id).await else {
             return false;
         };
-        let (question, ask) = match question {
+        match question {
             ConversationQuestion::Directed(question) => {
                 let question = self
                     .with_referenced_message(event, bot_id, replies, question, deadline)
                     .await;
-                (question, BrainAsk::Addressed)
+                self.answer_discord_event(event, replies, question, BrainAsk::Addressed, deadline)
+                    .await;
             }
             ConversationQuestion::Unaddressed {
                 text,
@@ -1712,16 +1713,21 @@ impl BrainHandler {
                     )
                     .await
                 };
-                if verdict != brain_followup::Verdict::ForBrain {
-                    self.note_followup_chatter(event, verdict, brain_reply_ids.last().copied())
-                        .await;
-                    return true;
+                if verdict == brain_followup::Verdict::ForBrain {
+                    let question = BrainQuestion::own(event, &text);
+                    self.answer_discord_event(
+                        event,
+                        replies,
+                        question,
+                        BrainAsk::Implicit,
+                        deadline,
+                    )
+                    .await;
                 }
-                (BrainQuestion::own(event, &text), BrainAsk::Implicit)
+                self.note_unanswered_followup(event, brain_reply_ids.last().copied())
+                    .await;
             }
-        };
-        self.answer_discord_event(event, replies, question, ask, deadline)
-            .await;
+        }
         true
     }
 
@@ -1743,15 +1749,11 @@ impl BrainHandler {
         }
     }
 
-    async fn note_followup_chatter(
+    async fn note_unanswered_followup(
         &self,
         event: &dl_discord::MessageEvent,
-        verdict: brain_followup::Verdict,
         last_reply_id: Option<u64>,
     ) {
-        if verdict != brain_followup::Verdict::NotForBrain {
-            return;
-        }
         if let Some(guild_id) = event.guild_id {
             self.conversations
                 .lock()
@@ -1834,8 +1836,10 @@ impl BrainHandler {
             .await;
         self.store_followup_decision(event.message_id, last_reply_id, decision)
             .await;
-        self.note_followup_chatter(event, decision, brain_reply_ids.last().copied())
-            .await;
+        if decision != brain_followup::Verdict::ForBrain {
+            self.note_unanswered_followup(event, brain_reply_ids.last().copied())
+                .await;
+        }
         decision
     }
 
@@ -9133,7 +9137,7 @@ mod tests {
                 handler.cached_followup_decision(11, 1001).await,
                 Some(brain_followup::Verdict::Unavailable)
             );
-            assert!(handler
+            assert!(!handler
                 .conversations
                 .lock()
                 .await
@@ -9150,6 +9154,21 @@ mod tests {
             assert_eq!(answerer.calls.lock().await.len(), 2);
             assert_eq!(replies.sent.lock().await.len(), 2);
             assert_eq!(outage.seen.lock().await.len(), 2 * usize::from(classifier));
+
+            let mut later_unclear = test_message_event(Some(1), "Dann eben morgen");
+            later_unclear.message_id = 14;
+            handler
+                .handle_message_event_with_replies(&later_unclear, 42, &replies)
+                .await;
+            let mut bare = test_message_event(Some(1), "<@42>");
+            bare.message_id = 15;
+            handler
+                .handle_message_event_with_replies(&bare, 42, &replies)
+                .await;
+            assert_eq!(outage.seen.lock().await.len(), 3 * usize::from(classifier));
+            let sent = replies.sent.lock().await;
+            assert_eq!(sent.len(), 3);
+            assert_eq!(brain_v2_text(&sent[2].2), "Was möchtest du wissen?");
         }
     }
 
@@ -10225,6 +10244,7 @@ mod tests {
                 let conversations = handler.conversations.lock().await;
                 let conversation = &conversations.entries[&(1, 1, 3)];
                 let turn = conversation.turns.last().expect("Letzter Gesprächszug");
+                assert_eq!(conversation.bare_mention_suppressed, reply);
                 if reply {
                     assert_eq!(turn.answer, expected);
                     assert_eq!(turn.reply_id, 1002);

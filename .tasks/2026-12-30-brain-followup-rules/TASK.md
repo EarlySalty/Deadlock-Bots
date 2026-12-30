@@ -19,23 +19,25 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 ## Rules
 
-- For Brain: the newest human or own-bot message before it is the latest Brain reply of this conversation, the text starts like a question or request, and nothing addresses the room (`jemand`, `ihr`, `bock`, `voice`, `kommst` ...).
-- Not for Brain: reply to or mention of another member (unchanged), acknowledgment, thanks, laughter, pure reaction.
-- Everything else goes to the classifier.
+- Question (answered without the classifier only if the newest human or own-bot message before it is the latest Brain reply of this conversation, nothing addresses the room and the text is not quoted):
+  - ending in `?` (trailing thanks, laughter and emoji ignored): question word, question-position verb first, request start, imperative, or `und`/`and` plus preposition.
+  - without `?`, strict: question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can` (not `which`), or an imperative to the bot (`sag mir`, `erklär mir`, `erzähl mir`, `zeig mir`, `nenn mir`, `tell me`, `show me`) without a negation. Never when the message speaks about oneself (`ich`, `wir`, `i`, `we`).
+- Not for Brain by rule: no `?` anywhere and every word is thanks, laughter or a pure exclamation (emoji and punctuation aside; thumbs, check and cross emoji count as a possible answer). Reply to or mention of another member and the acknowledgment list are unchanged from main.
+- Everything else goes to the classifier, including yes/no answers.
 - Public channel, reply permission and requester opt-out run before every rule.
+- A follow-up Brain does not answer releases the bare-mention suppression, whatever the reason: rule, classifier no, outage, timeout, history failure, no classifier, or a silent end of the answer path. An outage stays `Unavailable` and is not logged as a "no".
 
 ## Limits
 
 - Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
 - An adjacent question meant for a friend without any room word is answered by the rules.
+- Without `?`, short follow-ups such as "Und ab Minute 10" or "Kannst du mir das Build erklären" depend on the classifier and stay silent while the provider is down.
 
 ## Proof
 
-- `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 680 passed, 0 failed, 11 ignored. Default parallelism ran out of Postgres lock memory (25 unrelated failures).
-- `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`: clean. `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
+- After gate round 1: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot test -p dl-bot brain`: 44 passed. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
 - Symptom case, `activity.message_archive` metadata only: no other member wrote between the Brain answer (21:32:22 CET) and the follow-up (21:33:25 CET).
-- An unavailable verdict is kept per message id, so the classifier still runs once per message. It is never stored as "no" and does not reset the bare-mention state.
-- Test on the final state: `cargo-slot test -p dl-bot brain` 44 passed; clippy, format, `git diff --check` clean. The full dl-bot run above predates one added log line and two added tests.
+- An unavailable verdict is kept per message id, so the classifier still runs once per message. It is never stored as "no". Like every unanswered follow-up it releases the bare-mention suppression.
 
 ## Layer four: other consumers of `TextGenerator` returning `None`
 
