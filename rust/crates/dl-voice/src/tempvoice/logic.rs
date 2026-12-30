@@ -1,20 +1,17 @@
 //! Pure TempVoice-Logik (Ränge, Namen, Verwaltungs-Checks) —
 //! Referenzwerte aus CPython in den Tests.
 
-pub const RANK_ORDER: [&str; 12] = [
-    "unknown",
-    "initiate",
-    "seeker",
-    "alchemist",
-    "arcanist",
-    "ritualist",
-    "emissary",
-    "archon",
-    "oracle",
-    "phantom",
-    "ascendant",
-    "eternus",
-];
+pub const RANK_ORDER: [&str; 12] = rank_order();
+
+const fn rank_order() -> [&'static str; 12] {
+    let mut out = ["unknown"; 12];
+    let mut index = 0;
+    while index < dl_core::ranks::KEYS.len() {
+        out[index + 1] = dl_core::ranks::KEYS[index];
+        index += 1;
+    }
+    out
+}
 
 pub const SUFFIX_THRESHOLD_RANK: &str = "emissary";
 pub const CASUAL_RANK_FALLBACK: &str = "Chill";
@@ -25,35 +22,17 @@ pub const OFF_TOPIC_CATEGORY_ID: u64 = 1513468298728308757;
 pub const OWNER_CLAIM_TOP_N: usize = 3;
 pub const OWNER_CLAIM_MIN_SECONDS: i64 = 20 * 60;
 
-const RANK_SHORT: [(&str, &str); 11] = [
-    ("ini", "initiate"),
-    ("see", "seeker"),
-    ("alc", "alchemist"),
-    ("arc", "arcanist"),
-    ("rit", "ritualist"),
-    ("emi", "emissary"),
-    ("arch", "archon"),
-    ("ora", "oracle"),
-    ("pha", "phantom"),
-    ("asc", "ascendant"),
-    ("ete", "eternus"),
-];
+fn tier_index(rank: Option<&dl_core::ranks::Rank>) -> usize {
+    rank.and_then(|rank| usize::try_from(rank.tier).ok())
+        .unwrap_or(0)
+}
 
 pub fn rank_index(name: &str) -> usize {
-    let n = name.to_lowercase();
-    RANK_ORDER.iter().position(|r| *r == n).unwrap_or(0)
+    tier_index(dl_core::ranks::by_name(name))
 }
 
 fn resolve_rank_part(part: &str) -> usize {
-    let idx = rank_index(part);
-    if idx > 0 {
-        return idx;
-    }
-    RANK_SHORT
-        .iter()
-        .find(|(short, _)| *short == part)
-        .map(|(_, full)| rank_index(full))
-        .unwrap_or(0)
+    tier_index(dl_core::ranks::by_role_word(part))
 }
 
 /// Score = Hauptrangindex·6 (+ Sub-Rang 1-6 bei "Rang N"/"Kurz N").

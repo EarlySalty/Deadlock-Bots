@@ -52,65 +52,6 @@ pub const EXCLUDED_CHANNEL_IDS: [u64; 6] = [
     1470126503252721845,
 ];
 
-/// Haupt-Rang-Rollen der Guild (ID → (Name, Tier)).
-pub fn major_rank_roles() -> HashMap<u64, (&'static str, i64)> {
-    HashMap::from([
-        (1331457571118387210, ("Initiate", 1)),
-        (1331457652877955072, ("Seeker", 2)),
-        (1331457699992436829, ("Alchemist", 3)),
-        (1331457724848017539, ("Arcanist", 4)),
-        (1331457879345070110, ("Ritualist", 5)),
-        (1331457898781474836, ("Emissary", 6)),
-        (1331457949654319114, ("Archon", 7)),
-        (1316966867033653338, ("Oracle", 8)),
-        (1331458016356208680, ("Phantom", 9)),
-        (1331458049637875785, ("Ascendant", 10)),
-        (1331458087349129296, ("Eternus", 11)),
-    ])
-}
-
-const RANK_VALUES: [(&str, i64); 12] = [
-    ("obscurus", 0),
-    ("initiate", 1),
-    ("seeker", 2),
-    ("alchemist", 3),
-    ("arcanist", 4),
-    ("ritualist", 5),
-    ("emissary", 6),
-    ("archon", 7),
-    ("oracle", 8),
-    ("phantom", 9),
-    ("ascendant", 10),
-    ("eternus", 11),
-];
-
-const SHORT_TO_RANK: [(&str, &str); 11] = [
-    ("ini", "Initiate"),
-    ("see", "Seeker"),
-    ("alc", "Alchemist"),
-    ("arc", "Arcanist"),
-    ("rit", "Ritualist"),
-    ("emi", "Emissary"),
-    ("arch", "Archon"),
-    ("ora", "Oracle"),
-    ("pha", "Phantom"),
-    ("asc", "Ascendant"),
-    ("ete", "Eternus"),
-];
-
-fn rank_value(name: &str) -> Option<i64> {
-    let n = name.to_lowercase();
-    RANK_VALUES.iter().find(|(r, _)| *r == n).map(|(_, v)| *v)
-}
-
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
-
 /// "Asc 3" / "Ascendant 3" → (Name, Tier, Sub) — SUBRANK_ROLE_RE-Pendant.
 pub fn parse_subrank_role(role_name: &str) -> Option<(String, i64, i64)> {
     let trimmed = role_name.trim();
@@ -119,40 +60,17 @@ pub fn parse_subrank_role(role_name: &str) -> Option<(String, i64, i64)> {
     if !(1..=6).contains(&sub) {
         return None;
     }
-    let lower = name_part.trim().to_lowercase();
-    if let Some(value) = rank_value(&lower) {
-        return Some((capitalize(&lower), value, sub));
-    }
-    SHORT_TO_RANK
-        .iter()
-        .find(|(short, _)| *short == lower)
-        .and_then(|(_, full)| rank_value(&full.to_lowercase()).map(|v| (full.to_string(), v, sub)))
+    dl_core::ranks::by_role_word(name_part).map(|rank| (rank.name.to_string(), rank.tier, sub))
 }
 
-/// Höchster Rang aus Rollen: Sub-Rang-Rollen schlagen Haupt-Rollen gleichen
-/// Tiers (Score tier·6+sub vs. tier·6).
 pub fn user_rank_from_roles(roles: &[(u64, String)]) -> (String, i64, Option<i64>) {
-    let majors = major_rank_roles();
-    let mut best = ("Obscurus".to_string(), 0i64, None);
-    let mut best_score = -1i64;
-    for (role_id, role_name) in roles {
-        if let Some((name, value, sub)) = parse_subrank_role(role_name) {
-            let score = value * 6 + sub;
-            if score > best_score {
-                best_score = score;
-                best = (name, value, Some(sub));
-            }
-            continue;
-        }
-        if let Some((name, value)) = majors.get(role_id) {
-            let score = value * 6;
-            if score > best_score {
-                best_score = score;
-                best = (name.to_string(), *value, None);
-            }
-        }
-    }
-    best
+    roles
+        .iter()
+        .filter_map(|(_, name)| parse_subrank_role(name))
+        .max_by_key(|(_, value, sub)| value * 6 + sub)
+        .map_or(("Obscurus".to_string(), 0, None), |(name, value, sub)| {
+            (name, value, Some(sub))
+        })
 }
 
 /// Score-Fenster + grobe Tier-Grenzen (Referenzwerte aus CPython im Test).
@@ -211,11 +129,8 @@ pub fn desired_channel_name(
 /// Rang-Name nach Tier-Wert (Port von `get_rank_name_from_value`):
 /// unbekannt → "Obscurus".
 pub fn rank_name_from_value(value: i64) -> String {
-    RANK_VALUES
-        .iter()
-        .find(|(_, v)| *v == value)
-        .map(|(name, _)| capitalize(name))
-        .unwrap_or_else(|| "Obscurus".to_string())
+    dl_core::ranks::by_tier(value)
+        .map_or_else(|| "Obscurus".to_string(), |rank| rank.name.to_string())
 }
 
 // ── Persistenz (voice_channel_anchors / voice_channel_settings) ────────────
@@ -528,6 +443,18 @@ impl RankVoiceManager {
         Ok(())
     }
 
+    pub async fn report_missing_rank_roles(&self, guild_id: u64) {
+        let roles = self.port.guild_roles(guild_id).await;
+        let missing =
+            dl_core::ranks::ranks_without_role(roles.iter().map(|(_, name)| name.as_str()));
+        if !missing.is_empty() {
+            tracing::error!(
+                ?missing,
+                "RankVoice: Rangstufen ohne passende Guild-Rolle, Rang-Tabelle prüfen"
+            );
+        }
+    }
+
     pub async fn startup_reconcile(self: &Arc<Self>, guild_id: u64) {
         let channels = self
             .port
@@ -691,7 +618,6 @@ impl RankVoiceManager {
         // Rechte: erlaubte Sub-Rang-Rollen im Fenster, alle anderen Rang-Rollen raus
         let guild_roles = self.port.guild_roles(guild_id).await;
         let allowed = allowed_subrank_roles(&guild_roles, score_min, score_max);
-        let majors: HashSet<u64> = major_rank_roles().keys().copied().collect();
         let current: HashSet<u64> = self
             .port
             .current_role_overwrites(guild_id, channel_id)
@@ -702,10 +628,9 @@ impl RankVoiceManager {
             .iter()
             .copied()
             .filter(|role_id| {
-                let is_rank_role = majors.contains(role_id)
-                    || guild_roles
-                        .iter()
-                        .any(|(id, name)| id == role_id && parse_subrank_role(name).is_some());
+                let is_rank_role = guild_roles
+                    .iter()
+                    .any(|(id, name)| id == role_id && parse_subrank_role(name).is_some());
                 is_rank_role && !allowed.contains(role_id)
             })
             .collect();
@@ -816,7 +741,6 @@ impl RankVoiceManager {
     /// Entfernt alle Rang-Rollen-Overwrites (Haupt- + Sub-Rang) vom Kanal.
     async fn clear_rank_overwrites(&self, guild_id: u64, channel_id: u64) -> bool {
         let guild_roles = self.port.guild_roles(guild_id).await;
-        let majors: HashSet<u64> = major_rank_roles().keys().copied().collect();
         let current: HashSet<u64> = self
             .port
             .current_role_overwrites(guild_id, channel_id)
@@ -826,10 +750,9 @@ impl RankVoiceManager {
         let removes: HashSet<u64> = current
             .into_iter()
             .filter(|role_id| {
-                majors.contains(role_id)
-                    || guild_roles
-                        .iter()
-                        .any(|(id, name)| id == role_id && parse_subrank_role(name).is_some())
+                guild_roles
+                    .iter()
+                    .any(|(id, name)| id == role_id && parse_subrank_role(name).is_some())
             })
             .collect();
         if removes.is_empty() {
@@ -937,6 +860,7 @@ pub fn spawn(
     tokio::spawn(async move {
         manager.rehydrate().await;
         wait_for_cache_ready(&mut gateway_events, MAIN_GUILD_ID).await;
+        manager.report_missing_rank_roles(MAIN_GUILD_ID).await;
         manager.startup_reconcile(MAIN_GUILD_ID).await;
         loop {
             match events.recv().await {
@@ -1286,13 +1210,11 @@ impl RankCommands {
             return RankReply::text("❌ Benutzer nicht gefunden.");
         };
         let roles = self.manager.port.member_roles(guild_id, user_id).await;
-        let majors = major_rank_roles();
         let found: Vec<String> = roles
             .iter()
             .filter_map(|(rid, rname)| {
-                majors
-                    .get(rid)
-                    .map(|(name, value)| format!("**{rname}** (ID {rid}) -> {name} ({value})"))
+                parse_subrank_role(rname)
+                    .map(|(name, value, _)| format!("**{rname}** (ID {rid}) -> {name} ({value})"))
             })
             .collect();
         let (rn, rv, rs) = user_rank_from_roles(&roles);
@@ -1366,41 +1288,37 @@ impl RankCommands {
         }
     }
 
-    /// `rollen` — konfigurierte Rang-Rollen + Mitgliederzahl.
+    /// `rollen` — Rang-Rollen je Stufe + Mitgliederzahl.
     async fn tracked_roles(&self, guild_id: u64) -> RankReply {
-        // Stabile Reihenfolge nach Tier-Wert (HashMap ist ungeordnet).
-        let mut majors: Vec<(u64, &'static str, i64)> = major_rank_roles()
-            .into_iter()
-            .map(|(id, (name, value))| (id, name, value))
-            .collect();
-        majors.sort_by_key(|(_, _, value)| *value);
+        let guild_roles = self.manager.port.guild_roles(guild_id).await;
         let mut lines: Vec<String> = Vec::new();
-        for (role_id, name, value) in majors {
-            let count = self.manager.port.role_member_count(guild_id, role_id).await;
-            if count > 0 || self.role_exists(guild_id, role_id).await {
-                lines.push(format!(
-                    "**{name}** ({value}): <@&{role_id}> – {count} Mitglieder"
-                ));
-            } else {
-                lines.push(format!(
-                    "**{name}** ({value}): ❌ Rolle nicht gefunden (ID {role_id})"
-                ));
+        for rank in dl_core::ranks::LADDER {
+            let mut roles = 0;
+            let mut members = 0;
+            for (role_id, name) in &guild_roles {
+                if parse_subrank_role(name).is_some_and(|(_, tier, _)| tier == rank.tier) {
+                    roles += 1;
+                    members += self
+                        .manager
+                        .port
+                        .role_member_count(guild_id, *role_id)
+                        .await;
+                }
             }
+            lines.push(if roles == 0 {
+                format!("**{}** ({}): ❌ keine Rolle gefunden", rank.name, rank.tier)
+            } else {
+                format!(
+                    "**{}** ({}): {roles} Rollen, {members} Mitglieder",
+                    rank.name, rank.tier
+                )
+            });
         }
         RankReply::embed(json!({
             "title": "🎭 Überwachte Rang-Rollen",
             "description": lines.join("\n"),
             "color": 0xF1C40F,
         }))
-    }
-
-    async fn role_exists(&self, guild_id: u64, role_id: u64) -> bool {
-        self.manager
-            .port
-            .guild_roles(guild_id)
-            .await
-            .iter()
-            .any(|(id, _)| *id == role_id)
     }
 
     /// `kanäle` — überwachte/ausgeschlossene Kanäle.
@@ -1462,6 +1380,14 @@ impl RankCommands {
         let roles = self.manager.port.member_roles(guild_id, caller_id).await;
         let (rn, rv, rs) = user_rank_from_roles(&roles);
         let sub_txt = rs.map(|s| format!(" {s}")).unwrap_or_default();
+        let subrank_role_count = self
+            .manager
+            .port
+            .guild_roles(guild_id)
+            .await
+            .iter()
+            .filter(|(_, name)| parse_subrank_role(name).is_some())
+            .count();
         RankReply::embed(json!({
             "title": "📊 System-Status",
             "description": "Rollen-Berechtigungen Voice Manager",
@@ -1470,7 +1396,7 @@ impl RankCommands {
                 { "name": "🔧 Version", "value": "Sanftes Anker-System v4.0 (DB-persistiert)", "inline": false },
                 {
                     "name": "📁 Überwachung",
-                    "value": format!("Kategorie: {MONITORED_CATEGORY_ID}\nAusgeschlossen: {}\nRollen: {}", EXCLUDED_CHANNEL_IDS.len(), major_rank_roles().len()),
+                    "value": format!("Kategorie: {MONITORED_CATEGORY_ID}\nAusgeschlossen: {}\nRollen: {}", EXCLUDED_CHANNEL_IDS.len(), subrank_role_count),
                     "inline": true,
                 },
                 { "name": "💾 State", "value": format!("Anker: {anchor_count}"), "inline": true },
@@ -1611,7 +1537,7 @@ mod tests {
         );
         assert_eq!(
             parse_subrank_role("arch 2"),
-            Some(("Archon".to_string(), 7, 2))
+            Some(("Emissary".to_string(), 7, 2))
         );
         assert_eq!(parse_subrank_role("Phantom 7"), None);
         assert_eq!(parse_subrank_role("Moderator"), None);
@@ -1619,7 +1545,7 @@ mod tests {
 
     #[test]
     fn rang_aus_rollen() {
-        // Sub-Rang-Rolle (Score 63) schlägt Haupt-Rolle Phantom (Score 54)
+        // Sub-Rang-Rolle zählt, Rolle ohne Sub-Rang nicht
         let roles = vec![
             (1331458016356208680u64, "Phantom".to_string()),
             (99, "Asc 3".to_string()),
@@ -1628,11 +1554,10 @@ mod tests {
             user_rank_from_roles(&roles),
             ("Ascendant".to_string(), 10, Some(3))
         );
-        // Nur Haupt-Rolle → Subrank unbekannt (kommt aus DB)
         let roles = vec![(1331458016356208680u64, "Phantom".to_string())];
         assert_eq!(
             user_rank_from_roles(&roles),
-            ("Phantom".to_string(), 9, None)
+            ("Obscurus".to_string(), 0, None)
         );
         assert_eq!(
             user_rank_from_roles(&[(5, "Mod".to_string())]),
@@ -1913,7 +1838,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let mut port = monitored_port();
         port.guild_member_roles
-            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom 3")]));
         let (_db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
         port.fail_rename.store(true, Ordering::SeqCst);
 
@@ -1930,7 +1855,7 @@ mod tests {
     async fn rank_rename_within_the_cooldown_is_applied_later() {
         let mut port = monitored_port();
         port.guild_member_roles
-            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom 3")]));
         let (_db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
 
         assert!(manager.reconcile_channel(1, 500).await.expect("reconcile"));
@@ -1961,7 +1886,7 @@ mod tests {
     async fn unreadable_subrank_leaves_anchor_rights_and_name() {
         let mut port = monitored_port();
         port.guild_member_roles
-            .insert(9, Some(vec![role(1331458016356208680, "Phantom")]));
+            .insert(9, Some(vec![role(1331458016356208680, "Phantom 3")]));
         let (db, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 9)).await;
         sqlx::query(
             "ALTER TABLE core.steam_links RENAME COLUMN deadlock_subrank TO subrank_unreadable",
@@ -2033,7 +1958,7 @@ mod tests {
     #[tokio::test]
     async fn debug_erkennt_rang_aus_rollen() {
         let mut port = monitored_port();
-        port.target_roles = vec![(1331458016356208680, "Phantom".to_string())];
+        port.target_roles = vec![(1331458016356208680, "Phantom 3".to_string())];
         let (_dir, cmds, _m, _p) = rank_setup(port).await;
         let reply = cmds.reply_for("!rrang debug", 1, 9).await.unwrap();
         let fields = reply.embeds[0]["fields"].as_array().unwrap();
@@ -2063,16 +1988,16 @@ mod tests {
     #[tokio::test]
     async fn reconcile_channel_loest_erstbesitzer_gildenweit_auf() {
         let mut port = monitored_port();
-        port.channel_members = vec![(7, vec![role(1331458016356208680, "Phantom")])];
+        port.channel_members = vec![(7, vec![role(1331458016356208680, "Phantom 3")])];
         port.guild_member_roles
-            .insert(42, Some(vec![role(1331457949654319114, "Archon")]));
+            .insert(42, Some(vec![role(1331457949654319114, "Emissary 3")]));
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
         manager.reconcile_channel(1, 500).await.expect("reconcile");
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 42);
-        assert_eq!(anchor.rank_name, "Archon");
+        assert_eq!(anchor.rank_name, "Emissary");
         assert_eq!(anchor.rank_value, 7);
         assert_eq!(
             *port.guild_member_role_calls.lock().expect("lock"),
@@ -2084,11 +2009,11 @@ mod tests {
     async fn reconcile_channel_priorisiert_owner_vor_fallback() {
         let mut port = monitored_port();
         port.channel_members = vec![
-            (42, vec![role(1331457652877955072, "Seeker")]),
-            (7, vec![role(1331458087349129296, "Eternus")]),
+            (42, vec![role(1331457652877955072, "Seeker 3")]),
+            (7, vec![role(1331458087349129296, "Eternus 3")]),
         ];
         port.guild_member_roles
-            .insert(42, Some(vec![role(1331458087349129296, "Eternus")]));
+            .insert(42, Some(vec![role(1331458087349129296, "Eternus 3")]));
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
         manager.reconcile_channel(1, 500).await.expect("reconcile");
@@ -2105,7 +2030,7 @@ mod tests {
         let mut port = monitored_port();
         port.channel_members = vec![
             (8, vec![role(999, "Moderator")]),
-            (9, vec![role(1331458016356208680, "Phantom")]),
+            (9, vec![role(1331458016356208680, "Phantom 3")]),
         ];
         let (_dir, _cmds, manager, _port) = rank_setup(port).await;
 
@@ -2119,7 +2044,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_channel_ignoriert_bot_und_ungerankten_owner() {
         let mut port = monitored_port();
-        port.channel_members = vec![(7, vec![role(1331458016356208680, "Phantom")])];
+        port.channel_members = vec![(7, vec![role(1331458016356208680, "Phantom 3")])];
         port.guild_member_roles.insert(42, None);
         let (_dir, _cmds, manager, port) = rank_setup_with_owner(port, owner_for(500, 42)).await;
 
@@ -2134,7 +2059,7 @@ mod tests {
         );
 
         let mut port = monitored_port();
-        port.channel_members = vec![(8, vec![role(1331457949654319114, "Archon")])];
+        port.channel_members = vec![(8, vec![role(1331457949654319114, "Emissary 3")])];
         port.guild_member_roles
             .insert(43, Some(vec![role(999, "Moderator")]));
         let (_dir, _cmds, manager, _port) = rank_setup_with_owner(port, owner_for(500, 43)).await;
@@ -2143,6 +2068,6 @@ mod tests {
 
         let anchor = manager.anchor_for(500).await.expect("anchor");
         assert_eq!(anchor.user_id, 8);
-        assert_eq!(anchor.rank_name, "Archon");
+        assert_eq!(anchor.rank_name, "Emissary");
     }
 }

@@ -1,5 +1,6 @@
 //! Discord-Glue für dl-moderation (ModPort + aimod:*-Review-Buttons).
 
+use dl_core::ranks::{self, Rank};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -5506,71 +5507,9 @@ const LFG_STAGINGS: [u64; 3] = [
 ];
 const JUICE_KAMMER_ID: u64 = 1493690350580138114;
 const OFFTOPIC_NAME_SUBSTRING: &str = "off topic voice";
-const DISCORD_RANK_ROLES: [(u64, &str, i64); 12] = [
-    (1331457571118387210, "Initiate", 1),
-    (1331457652877955072, "Seeker", 2),
-    (1331457699992436829, "Alchemist", 3),
-    (1331457724848017539, "Arcanist", 4),
-    (1331457879345070110, "Ritualist", 5),
-    (1331457898781474836, "Emissary", 6),
-    (1331457949654319114, "Archon", 7),
-    (1316966867033653338, "Oracle", 8),
-    (1331458016356208680, "Phantom", 9),
-    (1331458049637875785, "Ascendant", 10),
-    (1331458087349129296, "Eternus", 11),
-    (1397687886580547745, "Unbekannt", 0),
-];
-pub(crate) const UNVERIFIED_RANK_ROLES: [(u64, &str, i64); 11] = [
-    (1492959003700101180, "Eternus", 11),
-    (1491935935414276198, "Ascendant", 10),
-    (1492959474468655134, "Phantom", 9),
-    (1492959889767534602, "Oracle", 8),
-    (1492959936513052672, "Archon", 7),
-    (1492960184920834110, "Emissary", 6),
-    (1492960262184239178, "Ritualist", 5),
-    (1492960274096066831, "Arcanist", 4),
-    (1492960350755225730, "Alchemist", 3),
-    (1492959966284218611, "Seeker", 2),
-    (1492960891619250408, "Initiate", 1),
-];
-const RANK_SHORT_NAMES: [(&str, &str); 11] = [
-    ("ini", "Initiate"),
-    ("see", "Seeker"),
-    ("alc", "Alchemist"),
-    ("arc", "Arcanist"),
-    ("rit", "Ritualist"),
-    ("emi", "Emissary"),
-    ("arch", "Archon"),
-    ("ora", "Oracle"),
-    ("pha", "Phantom"),
-    ("asc", "Ascendant"),
-    ("ete", "Eternus"),
-];
-
-fn rank_value_by_name(name: &str) -> Option<(&'static str, i64)> {
-    let lower = name.trim().to_lowercase();
-    dl_activity::lfg::RANK_NAMES
-        .iter()
-        .find(|(rank, _)| *rank == lower)
-        .map(|(rank, value)| match *rank {
-            "initiate" => ("Initiate", *value),
-            "seeker" => ("Seeker", *value),
-            "alchemist" => ("Alchemist", *value),
-            "arcanist" => ("Arcanist", *value),
-            "ritualist" => ("Ritualist", *value),
-            "emissary" => ("Emissary", *value),
-            "archon" => ("Archon", *value),
-            "oracle" => ("Oracle", *value),
-            "phantom" => ("Phantom", *value),
-            "ascendant" => ("Ascendant", *value),
-            "eternus" => ("Eternus", *value),
-            _ => ("Unbekannt", 0),
-        })
-}
-
-fn parse_subrank_role_name(role_name: &str) -> Option<(&'static str, i64, i64)> {
+fn parse_subrank_role_name(role_name: &str) -> Option<(&'static Rank, i64)> {
     let mut parts = role_name.split_whitespace();
-    let rank_raw = parts.next()?;
+    let word = parts.next()?;
     let sub = parts
         .next()
         .and_then(|raw| raw.trim_end_matches('+').parse::<i64>().ok())
@@ -5578,14 +5517,17 @@ fn parse_subrank_role_name(role_name: &str) -> Option<(&'static str, i64, i64)> 
     if parts.next().is_some() {
         return None;
     }
-    let rank_lower = rank_raw.to_lowercase();
-    let rank_name = RANK_SHORT_NAMES
-        .iter()
-        .find(|(short, _)| *short == rank_lower)
-        .map(|(_, full)| *full)
-        .unwrap_or(rank_raw);
-    let (name, value) = rank_value_by_name(rank_name)?;
-    Some((name, value, sub))
+    ranks::by_role_word(word).map(|rank| (rank, sub))
+}
+
+fn unverified_rank(role_id: u64, role_name: &str) -> Option<&'static Rank> {
+    ranks::by_unverified_role(role_id).or_else(|| {
+        let (prefix, rest) = role_name.trim().split_once(char::is_whitespace)?;
+        prefix
+            .eq_ignore_ascii_case("unverifiziert")
+            .then(|| ranks::by_name(rest))
+            .flatten()
+    })
 }
 
 fn is_lfg_offtopic_channel(name: &str) -> bool {
@@ -5619,51 +5561,16 @@ fn visible_lfg_member_ids(members: &[(u64, bool)]) -> Vec<u64> {
 }
 
 fn rank_from_roles(roles: &[(u64, String)]) -> (String, i64, Option<i64>) {
-    let mut best: (String, i64, Option<i64>, i64) = (String::new(), 0, None, -1);
-    for (role_id, name) in roles {
-        let mut candidate: Option<(&str, i64, Option<i64>, i64)> = None;
-        if let Some((rank_name, value, sub)) = parse_subrank_role_name(name) {
-            candidate = Some((rank_name, value, Some(sub), value * 10 + sub));
-        }
-        if candidate.is_none() {
-            if let Some((_, rank_name, value)) =
-                DISCORD_RANK_ROLES.iter().find(|(id, _, _)| id == role_id)
-            {
-                candidate = Some((*rank_name, *value, None, value * 10 + 5));
-            }
-        }
-        if candidate.is_none() {
-            if let Some((_, rank_name, value)) = UNVERIFIED_RANK_ROLES
-                .iter()
-                .find(|(id, _, _)| id == role_id)
-            {
-                candidate = Some((*rank_name, *value, Some(3), value * 10 + 3));
-            }
-        }
-        if candidate.is_none() {
-            let trimmed = name.trim();
-            let lower = trimmed.to_lowercase();
-            if lower.starts_with("unverifiziert ") {
-                let rank_name = trimmed
-                    .split_once(char::is_whitespace)
-                    .map(|(_, rest)| rest.trim())
-                    .unwrap_or_default();
-                if let Some((rank_name, value)) = rank_value_by_name(rank_name) {
-                    candidate = Some((rank_name, value, Some(3), value * 10 + 3));
-                }
-            }
-        }
-        let Some((rank_name, value, sub, score)) = candidate else {
-            continue;
-        };
-        if score > best.3 {
-            best = (rank_name.to_string(), value, sub, score);
-        }
-    }
-    if best.1 == 0 {
-        ("Unbekannt".to_string(), 0, None)
-    } else {
-        (best.0, best.1, best.2)
+    let best = roles
+        .iter()
+        .filter_map(|(role_id, name)| {
+            parse_subrank_role_name(name)
+                .or_else(|| unverified_rank(*role_id, name).map(|rank| (rank, 3)))
+        })
+        .max_by_key(|(rank, sub)| rank.tier * 10 + sub);
+    match best {
+        Some((rank, sub)) => (rank.name.to_string(), rank.tier, Some(sub)),
+        None => ("Unbekannt".to_string(), 0, None),
     }
 }
 
@@ -5744,15 +5651,9 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
                 "Leer".to_string()
             } else {
                 let tier = (avg.round() as i64).clamp(1, 11);
-                let mut name = dl_activity::lfg::RANK_NAMES
-                    .iter()
-                    .find(|(_, value)| *value == tier)
-                    .map(|(rank, _)| rank.to_string())
-                    .unwrap_or_else(|| "Unbekannt".to_string());
-                if let Some(head) = name.get_mut(0..1) {
-                    head.make_ascii_uppercase();
-                }
-                name
+                ranks::by_tier(tier)
+                    .map_or("Unbekannt", |rank| rank.name)
+                    .to_string()
             };
             let mut limit = match channel.user_limit {
                 Some(0) | None => 99,
@@ -12338,8 +12239,8 @@ mod tests {
     #[test]
     fn lfg_rankrollen_erkennen_ids_subranks_und_unverifiziert() {
         assert_eq!(
-            rank_from_roles(&[(1331458016356208680, "irgendein name".to_string())]),
-            ("Phantom".to_string(), 9, None)
+            rank_from_roles(&[(0, "Acolyte 2".to_string()), (0, "Emissary 1".to_string())]),
+            ("Emissary".to_string(), 7, Some(1))
         );
         assert_eq!(
             rank_from_roles(&[(0, "Asc 3".to_string())]),
@@ -12351,7 +12252,7 @@ mod tests {
         );
         assert_eq!(
             rank_from_roles(&[(0, "Unverifiziert Emissary".to_string())]),
-            ("Emissary".to_string(), 6, Some(3))
+            ("Emissary".to_string(), 7, Some(3))
         );
     }
 

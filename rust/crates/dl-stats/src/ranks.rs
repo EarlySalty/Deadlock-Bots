@@ -10,36 +10,10 @@ use std::collections::{HashMap, HashSet};
 
 use sqlx::PgPool;
 
-pub const RANK_ORDER: [&str; 11] = [
-    "initiate",
-    "seeker",
-    "alchemist",
-    "arcanist",
-    "ritualist",
-    "emissary",
-    "archon",
-    "oracle",
-    "phantom",
-    "ascendant",
-    "eternus",
-];
-
-pub const RANK_COLORS: [(&str, &str); 11] = [
-    ("initiate", "#8fa4b4"),
-    ("seeker", "#72aa5a"),
-    ("alchemist", "#3dbb44"),
-    ("arcanist", "#18bba8"),
-    ("ritualist", "#2288ee"),
-    ("emissary", "#5055ee"),
-    ("archon", "#8833dd"),
-    ("oracle", "#cc33bb"),
-    ("phantom", "#dd3344"),
-    ("ascendant", "#ee9922"),
-    ("eternus", "#f5cc11"),
-];
+pub const RANK_ORDER: [&str; 11] = dl_core::ranks::KEYS;
 
 /// `_get_user_rank`: verifizierter Steam-Link, primärer Account zuerst,
-/// Name muss in RANK_ORDER liegen.
+/// Stufe muss in der Rang-Tabelle liegen.
 pub async fn load_ranks(
     pool: &PgPool,
     user_ids: HashSet<i64>,
@@ -48,16 +22,16 @@ pub async fn load_ranks(
         return Ok(HashMap::new());
     }
     let user_ids: Vec<i64> = user_ids.into_iter().collect();
-    let rows = sqlx::query_as::<_, (i64, String)>(
+    let rows = sqlx::query_as::<_, (i64, i32)>(
         r#"
-        SELECT requested.user_id, link.deadlock_rank_name
+        SELECT requested.user_id, link.deadlock_rank
         FROM UNNEST($1::BIGINT[]) AS requested(user_id)
         CROSS JOIN LATERAL (
-            SELECT deadlock_rank_name
+            SELECT deadlock_rank
             FROM core.steam_links
             WHERE discord_id = requested.user_id
               AND verified = TRUE
-              AND deadlock_rank_name IS NOT NULL
+              AND deadlock_rank IS NOT NULL
             ORDER BY primary_account DESC, deadlock_rank_updated_at DESC NULLS LAST
             LIMIT 1
         ) link
@@ -69,10 +43,8 @@ pub async fn load_ranks(
 
     Ok(rows
         .into_iter()
-        .filter_map(|(user_id, name)| {
-            let name = name.to_lowercase();
-            let rank = RANK_ORDER.iter().find(|rank| **rank == name).copied()?;
-            Some((user_id, rank))
+        .filter_map(|(user_id, tier)| {
+            dl_core::ranks::by_tier(i64::from(tier)).map(|rank| (user_id, rank.key))
         })
         .collect())
 }
