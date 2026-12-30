@@ -141,14 +141,20 @@ const RETIRED_NAMES: [(&str, i64); 3] = [("alchemist", 3), ("arcanist", 4), ("ar
 
 const RETIRED_SHORTS: [(&str, i64); 3] = [("alc", 3), ("arc", 4), ("arch", 7)];
 
-const CHAT_WORDS: [(&str, i64); 16] = [
+const CHAT_WORDS: [(&str, i64); 22] = [
     ("ini", 1),
     ("seek", 2),
     ("alchemist", 3),
     ("alch", 3),
+    ("aco", 3),
+    ("acoly", 3),
     ("arcanist", 4),
     ("arkanist", 4),
     ("arc", 4),
+    ("sen", 4),
+    ("senti", 4),
+    ("mys", 5),
+    ("myst", 5),
     ("rit", 6),
     ("emi", 7),
     ("emiss", 7),
@@ -249,6 +255,9 @@ mod tests {
         assert_eq!(by_role_word("arch").map(|r| r.name), Some("Emissary"));
         assert_eq!(by_chat_word("arkanist").map(|r| r.name), Some("Sentinel"));
         assert_eq!(by_chat_word("see"), None);
+        for (short, name) in [("aco", "Acolyte"), ("sen", "Sentinel"), ("mys", "Mystic")] {
+            assert_eq!(by_chat_word(short).map(|r| r.name), Some(name));
+        }
     }
 
     #[test]
