@@ -5,8 +5,10 @@ use sqlx::PgPool;
 
 const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
+const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 11] = [
+const ROLLBACKS: [&str; 12] = [
+    include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
     include_str!("../../rollbacks/20261230173300_guild_registry_owners_rollback.sql"),
     include_str!("../../rollbacks/20261230173200_guild_operator_tables_rollback.sql"),
     include_str!("../../rollbacks/20261230173100_guild_row_columns_rollback.sql"),
@@ -311,6 +313,32 @@ async fn migrate_all(pool: &PgPool) {
         .run(pool)
         .await
         .expect("new migrations on existing data");
+}
+
+async fn optout_objects(pool: &PgPool) -> (String, i64) {
+    sqlx::query_as(
+        "SELECT pg_get_functiondef('core.dm_optout_active_source(bigint)'::regprocedure),
+                (SELECT count(*) FROM pg_trigger
+                  WHERE tgname = 'dm_optout_sync' AND NOT tgisinternal)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("opt-out objects")
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
+    upgrade_from(BEFORE_OPTOUT, |pool| async move {
+        let before = optout_objects(&pool).await;
+        migrate_all(&pool).await;
+        assert_ne!(optout_objects(&pool).await, before);
+        for rollback in ROLLBACKS {
+            execute(&pool, rollback).await;
+        }
+        assert_eq!(optout_objects(&pool).await, before);
+    })
+    .await;
 }
 
 #[tokio::test]

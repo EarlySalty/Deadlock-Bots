@@ -8,6 +8,8 @@ use std::{
 use dl_central_db::connect_pool;
 use sqlx::PgPool;
 
+#[path = "fresh_migrations_schema/guild_optout.rs"]
+mod guild_optout;
 #[path = "fresh_migrations_schema/guild_registry.rs"]
 mod guild_registry;
 #[path = "fresh_migrations_schema/guild_rollbacks.rs"]
