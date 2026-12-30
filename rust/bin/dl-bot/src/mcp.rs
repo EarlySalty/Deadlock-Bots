@@ -57,6 +57,9 @@ impl McpState {
         config: &StartOptions,
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(Duration::from_secs(60))
             .build()
             .context("MCP: reqwest-Client")?;
