@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use dl_discord::{
-    BridgeAttachment, BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler,
-    InteractionRouter,
+    BridgeAttachment, BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer,
+    InteractionHandler, InteractionRouter,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -13,6 +13,7 @@ use crate::privacy_export_parts::pack_export;
 
 const PRIVACY_INTRO_TEXT: &str = "Mit dem Button unten löschst du die personenbezogenen Daten, die über diesen Ablauf erfasst wurden. Zusätzlich setzen wir einen globalen Vermerk, dass du keine Speicherung mehr willst. Systeme, die diesen Vermerk auswerten, speichern dann nichts Neues mehr zu dir. Wenn du wissen willst, was das konkret abdeckt, melde dich beim Datenschutz-Support, dort antwortet dir ein Mensch.";
 const OPTIN_SUCCESS_TEXT: &str = "Dein Vermerk ist aufgehoben, Systeme, die ihn beachten, können wieder Daten zu dir speichern. Mit /datenschutz setzt du ihn jederzeit erneut.";
+const OPTIN_SAVED_TEXT: &str = "Deine erneute Einwilligung ist gespeichert. Ob sie schon bei der Twitch-Community-Brücke angekommen ist, können wir gerade nicht prüfen. Führ `/datenschutz-optin` später einfach noch einmal aus, dann schauen wir erneut nach.";
 const OPTIN_ERROR_TEXT: &str = "Beim `/datenschutz-optin` gab es einen Datenbankfehler, deshalb können wir gerade nicht zuverlässig sagen, ob deine Änderung gespeichert wurde oder nicht. Führ den Befehl einfach nochmal aus, ein zweiter Durchlauf ändert nichts am Ergebnis, und wenn der Fehler bleibt, melde dich beim Support.";
 const DELETE_SUCCESS_TAIL: &str = "Dein globaler Vermerk ist aktiv, Systeme, die ihn beachten, speichern nichts Neues mehr zu dir. Mit /datenschutz-optin hebst du ihn wieder auf, für den genauen Umfang wende dich an den Datenschutz-Support, eine absolute Garantie über alle Systeme hinweg gibt es nicht.";
 
@@ -75,7 +76,7 @@ impl InteractionHandler for PrivacyHandler {
                         "SELECT EXISTS(SELECT 1 FROM community.scout_privacy_outbox WHERE discord_id = $1)",
                     ).bind(uid).fetch_one(&self.pool).await {
                         Ok(pending) => pending,
-                        Err(_) => return BridgeReply::ephemeral_text(OPTIN_ERROR_TEXT),
+                        Err(err) => return logged_reply(&err, "optin_outbox", OPTIN_SAVED_TEXT),
                     };
                     if !pending {
                         return BridgeReply::ephemeral_text(OPTIN_SUCCESS_TEXT);
@@ -96,7 +97,7 @@ impl InteractionHandler for PrivacyHandler {
                 match delete_user_data(&self.pool, uid, "slash_datenschutz".to_string(), now).await {
                     Ok(s) => {
                         (self.clear_runtime_state)(interaction.user_id);
-                        if interaction.guild_id > 0 {
+                        if interaction.guild_id > 0 && !s.already_erased {
                             if let Err(err) = dl_activity::journey::record_privacy_opt_out_aggregate(
                                 &self.pool,
                                 interaction.guild_id,
@@ -127,8 +128,10 @@ impl InteractionHandler for PrivacyHandler {
                              {DELETE_SUCCESS_TAIL}"
                         ))
                     }
-                    Err(_) => BridgeReply::ephemeral_text(
-                        "⚠️ Konnte die Datenlöschung nicht abschließen. Bitte später erneut versuchen.",
+                    Err(err) => logged_reply(
+                        &err,
+                        "delete",
+                        "⚠️ Konnte die Datenlöschung nicht abschließen oder nicht bestätigen. Bitte später erneut versuchen.",
                     ),
                 }
             }
@@ -140,12 +143,19 @@ impl InteractionHandler for PrivacyHandler {
                     };
                     export_reply(value, remote)
                 }
-                Err(_) => BridgeReply::ephemeral_text(
+                Err(err) => logged_reply(
+                    &err,
+                    "export",
                     "⚠️ Konnte den Datenexport nicht erstellen. Bitte später erneut versuchen.",
                 ),
             },
         }
     }
+}
+
+fn logged_reply(err: &dyn std::fmt::Display, step: &str, text: &str) -> BridgeReply {
+    tracing::warn!(%err, step, "Datenschutz-Schritt fehlgeschlagen");
+    BridgeReply::ephemeral_text(text)
 }
 
 fn first_part_text(incomplete: bool, total: usize) -> String {
@@ -275,12 +285,13 @@ pub fn register_with_scout_receipts(
             clear_runtime_state: clear_runtime_state.clone(),
         }),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "datenschutz-optin",
         command_spec(
             "datenschutz-optin",
             "Reaktiviere Speicherung nach einem Opt-out.",
         ),
+        ImmediateDefer::Ephemeral,
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
@@ -327,6 +338,20 @@ mod tests {
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_millis(10))
             .connect_lazy_with(options)
+    }
+
+    #[tokio::test]
+    async fn only_the_slow_privacy_command_requests_an_immediate_defer() {
+        let mut router = InteractionRouter::new();
+        register(&mut router, unavailable_pool(), Arc::new(|_| {}));
+        assert_eq!(
+            router.command_immediate_defer("datenschutz-optin"),
+            ImmediateDefer::Ephemeral
+        );
+        assert_eq!(
+            router.command_immediate_defer("datenschutz"),
+            ImmediateDefer::None
+        );
     }
 
     fn unpack(bytes: &[u8]) -> serde_json::Value {
@@ -510,6 +535,72 @@ mod tests {
             .fetch_one(db.pool()).await.expect("Gespeicherter Retryauftrag");
         assert_eq!(queued, 1);
         assert!(!crate::privacy::is_opted_out(db.pool(), 42).await);
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn optin_mit_unlesbarem_auftragsstand_meldet_gespeicherte_einwilligung() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test pool");
+        sqlx::query("ALTER TABLE community.scout_privacy_outbox RENAME TO scout_outbox_weg")
+            .execute(db.pool())
+            .await
+            .expect("Outbox unlesbar");
+        let handler = PrivacyHandler {
+            scout_client: None,
+            receipt_keys: None,
+            pool: db.pool().clone(),
+            action: Action::OptIn,
+            clear_runtime_state: Arc::new(|_| {}),
+        };
+
+        let reply = handler
+            .handle(BridgeInteraction {
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+
+        assert_eq!(reply.content.as_deref(), Some(OPTIN_SAVED_TEXT));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn doppelte_loeschung_zaehlt_den_opt_out_nur_einmal() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test pool");
+        let handler = PrivacyHandler {
+            scout_client: None,
+            receipt_keys: None,
+            pool: db.pool().clone(),
+            action: Action::Confirm,
+            clear_runtime_state: Arc::new(|_| {}),
+        };
+
+        for _ in 0..2 {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    user_id: 42,
+                    guild_id: 7,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert!(reply
+                .content
+                .expect("sichtbare Antwort")
+                .contains("wurden gelöscht"));
+        }
+
+        let counted: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(event_count), 0)::bigint FROM activity.journey_daily_aggregates
+              WHERE guild_id = 7 AND event_type = 'opt_out'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("Tagesaggregat");
+        assert_eq!(counted, 1);
     }
 
     #[tokio::test]

@@ -16,6 +16,45 @@ use crate::config::{AccessLevel, DashboardConfig};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
+const REASON_OWNER: &str = "owner_override";
+const REASON_GUILD_ADMIN: &str = "guild_admin";
+const REASON_MODERATOR_ROLE: &str = "moderator_role";
+const REASON_ACCESS_ROLE: &str = "dashboard_access_role";
+const COMMUNITY_GUILD_ID: u64 = dl_squads::lagebild::MAIN_GUILD_ID;
+
+pub(crate) fn may_moderate(stored_reason: &str) -> bool {
+    stored_reason != REASON_ACCESS_ROLE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moderation {
+    Granted,
+    Refused,
+    Unknown,
+}
+
+pub(crate) async fn moderation(
+    lookup: &dyn MemberLookup,
+    cfg: &DashboardConfig,
+    user_id: u64,
+) -> Moderation {
+    if user_id == cfg.owner_user_id {
+        return Moderation::Granted;
+    }
+    let Some(info) = lookup
+        .member_access(Some(COMMUNITY_GUILD_ID), user_id)
+        .await
+    else {
+        return Moderation::Unknown;
+    };
+    let reason = decide_access(cfg, user_id, &info).reason;
+    if [REASON_GUILD_ADMIN, REASON_MODERATOR_ROLE].contains(&reason) {
+        Moderation::Granted
+    } else {
+        Moderation::Refused
+    }
+}
+
 /// Rohe Zugriffs-Fakten eines Mitglieds (wie der Broker sie liefert).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemberAccessInfo {
@@ -64,20 +103,20 @@ pub fn decide_access(
     info: &MemberAccessInfo,
 ) -> AccessOutcome {
     if user_id == cfg.owner_user_id {
-        return AccessOutcome::granted(AccessLevel::Full, "owner_override");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_OWNER);
     }
     if info.is_administrator {
-        return AccessOutcome::granted(AccessLevel::Full, "guild_admin");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_GUILD_ADMIN);
     }
     if info.role_ids.contains(&cfg.moderator_role_id) {
-        return AccessOutcome::granted(AccessLevel::Full, "moderator_role");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_MODERATOR_ROLE);
     }
     if info
         .role_ids
         .iter()
         .any(|role| cfg.access_role_ids.contains(role))
     {
-        return AccessOutcome::granted(AccessLevel::Full, "dashboard_access_role");
+        return AccessOutcome::granted(AccessLevel::Full, REASON_ACCESS_ROLE);
     }
     AccessOutcome {
         level: None,
