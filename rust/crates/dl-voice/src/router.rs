@@ -45,6 +45,10 @@ use crate::router_lobby_fill::{
 use crate::tempvoice::store::DefaultPresetRecord;
 use crate::tempvoice::TempVoiceEngine;
 
+mod open_panel;
+use crate::voice_surfaces::{describes_lane_panels, SurfaceMaintainer, VoiceSurface};
+pub use open_panel::{open_panel_body, open_panel_components, MY_LANE_CUSTOM_ID};
+
 pub const ROUTER_VC_ID: u64 = 1513468587195633674;
 pub const ROUTER_GUILD_ID: u64 = 1289721245281292288;
 pub const ROUTER_TEXT_CHANNEL_ID: u64 = 1513468476365209670;
@@ -67,19 +71,11 @@ pub const NON_LANE_CHANNEL_IDS: [u64; 6] = [
 ];
 pub const ROUTER_PANEL_KV_NS: &str = "tempvoice_router";
 pub const ROUTER_PANEL_MESSAGE_KEY: &str = "components_v2_message_id";
-pub const ROUTER_LEGACY_GUIDE_MESSAGE_KEY: &str = "guide_message_id";
-pub const ROUTER_LEGACY_INTERFACE_MESSAGE_KEY: &str = "interface_message_id";
-const ROUTER_LEGACY_MESSAGE_KEYS: [&str; 2] = [
-    ROUTER_LEGACY_GUIDE_MESSAGE_KEY,
-    ROUTER_LEGACY_INTERFACE_MESSAGE_KEY,
-];
 pub const ROUTER_PAYLOAD_FORMAT_KEY: &str = "payload_format";
 pub const ROUTER_PAYLOAD_FORMAT: &str = "components_v2";
 pub const ROUTER_COMPONENTS_V2_FLAG: u64 = 1 << 15;
 pub const ROUTER_ACCENT_GOLD: u64 = 0xC8A86B;
 pub const ROUTER_BANNER_DIR: &str = "assets/welcome-banners";
-pub const ROUTER_CREATE_BANNER_FILENAME: &str = "divider-lane-erstellen.png";
-pub const ROUTER_MANAGE_BANNER_FILENAME: &str = "divider-lane-verwalten.png";
 pub const ROUTER_GUIDE_BANNER_FILENAME: &str = "divider-anleitung.png";
 /// Modus für die Lane, die ein Router-Join ohne gespeicherten Standard bekommt.
 pub const ROUTER_FALLBACK_MODE: &str = "casual";
@@ -88,8 +84,6 @@ pub const ROUTER_FLOOD_MAX_CREATES: usize = 4;
 const ROUTER_INTRO_DM_TIMEOUT: Duration = Duration::from_secs(3);
 const ROUTER_INTRO_DM_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 pub const ROUTER_SELECT_MODE_BEFORE_AUTOJOIN: &str = "Wähle zuerst einen Spielmodus.";
-pub const ROUTER_PANEL_INTRO: &str =
-    "Wähle deinen Modus — der Bot erstellt dir eine eigene Voice-Lane in der passenden Kategorie und zieht dich direkt rüber. Dafür musst du in einem Sprachkanal sitzen, zum Beispiel im Deadlock Router.";
 pub const ROUTER_PANEL_MANAGE_INTRO: &str =
     "Die Buttons wirken auf die Lane, in der du gerade sitzt. Verwalten kann sie nur ihr Owner — ist der weg, holst du sie dir mit <:dl_crown:1522518265421631538> Owner übernehmen.";
 pub const ROUTER_BUTTON_CASUAL: &str = "Casual";
@@ -98,7 +92,6 @@ pub const ROUTER_BUTTON_STREET_BRAWL: &str = "Street Brawl";
 pub const ROUTER_BUTTON_CLAIM: &str = "Owner übernehmen";
 pub const ROUTER_BUTTON_LIMIT: &str = "Limit setzen";
 pub const ROUTER_BUTTON_RENAME: &str = "Umbenennen";
-pub const ROUTER_BUTTON_RANK_GATE: &str = "Rang-Gate";
 pub const ROUTER_BUTTON_KICK: &str = "Kick";
 pub const ROUTER_BUTTON_BAN: &str = "Ban";
 pub const ROUTER_BUTTON_UNBAN: &str = "Unban";
@@ -151,14 +144,14 @@ pub fn dm_headline((emoji_name, emoji_id): (&str, &str), title: &str) -> String 
     format!("## <:{emoji_name}:{emoji_id}> {title}")
 }
 
-const ROUTER_PANEL_MODE_HINT: &str = "-# Ranked ist offen für alle.";
-const ROUTER_PANEL_MODE_HINT_RANK_GATE: &str =
-    "-# Ranked ist offen; Rang-Gates setzt der Lane-Owner.";
 pub const ROUTER_PANEL_LANE_CAPTION: &str = "-# Deine Lane";
 pub const ROUTER_PANEL_MOD_CAPTION: &str = "-# Moderation";
 pub const ROUTER_PANEL_GUIDE_CREATE: &str = "**Lane erstellen**\nKlick auf einen der drei Modus-Buttons — der Bot erstellt dir eine eigene Lane und zieht dich automatisch rüber. Du musst dafür in einem Sprachkanal sitzen; der Deadlock-Router-VC ist genau dafür da.";
 pub const ROUTER_PANEL_GUIDE_OWNER: &str = "**Deine Lane gehört dir**\nWer die Lane erstellt, ist ihr Owner: Nur der Owner kann umbenennen, das Limit setzen oder Leute rauswerfen. Verlässt der Owner die Lane, holt sie sich jemand anderes mit <:dl_crown:1522518265421631538> Owner übernehmen. Leere Lanes räumt der Bot automatisch weg.";
 pub const ROUTER_PANEL_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Owner übernehmen** — macht dich zum Owner, wenn der bisherige weg ist\n<:dl_rename:1522518272497418250> **Umbenennen** — gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit setzen** — legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus wechseln** — ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Unban** — wirft Störer raus bzw. sperrt und entsperrt sie für deine Lane";
+const ROUTER_OPEN_GUIDE_OWNER: &str = "**Deine Lane gehört dir**\nWer die Lane erstellt, ist ihr Owner: Nur der Owner kann umbenennen, das Limit setzen oder Leute rauswerfen. Verlässt der Owner die Lane, wird automatisch Owner, wer am längsten drin ist. Leere Lanes räumt der Bot automatisch weg.";
+const ROUTER_OPEN_GUIDE_CONTROLS: &str = "**Wo du deine Lane steuerst**\nDie Buttons deiner Lane stehen im Textchat deines Sprachkanals. „Mein Kanal“ im zentralen Panel bringt dich hin.";
+const ROUTER_OPEN_GUIDE_BUTTONS: &str = "**Die Buttons im Detail**\n<:dl_crown:1522518265421631538> **Übernehmen**: Die Nachfolge läuft automatisch. Der Button hilft nur, wenn der Owner weg ist und niemand nachgerückt ist\n<:dl_rename:1522518272497418250> **Umbenennen**: gibt deiner Lane einen eigenen Namen\n<:dl_limit:1522518268345192588> **Limit**: legt fest, wie viele Leute in die Lane passen\n<:dl_mode:1522518269456547962> **Modus**: ändert den Modus deiner Lane (Casual / Ranked / Street Brawl / Off Topic)\n<:dl_kick:1522518266298368073> **Kick** / <:dl_ban:1522518261290369034> **Ban** / <:dl_unban:1522518273827143751> **Entbannen**: wirft Störer raus bzw. sperrt und entsperrt sie. Eine Sperre gilt für alle Lanes des Owners, bis sie aufgehoben wird";
 const ROUTER_GUIDE_RANK_GATE_HINT: &str = " Der Lane-Owner kann per 🔓 Rang-Gate optional nur verifizierte Ränge reinlassen (Steam verknüpfen in <#1398021105339334666>).";
 const ROUTER_PANEL_GUIDE_RANK_GATE: &str = "\n🔓 **Rang-Gate** *(nur Ranked, nur Owner)* — macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (Standard: dein Rang ±1,5). Niemand fliegt raus, wirkt nur auf neue Joins; nochmal drücken schaltet es aus";
 pub const ROUTER_REPLY_NOT_IN_VOICE: &str =
@@ -170,6 +163,8 @@ pub const ROUTER_REPLY_NOT_CREATED: &str =
     "Das hat gerade nicht geklappt — versuch es in ein paar Sekunden nochmal.";
 pub const ROUTER_REPLY_ALREADY_OWN_LANE: &str =
     "Du hast schon eine eigene Lane. Modus oder Name änderst du über <:dl_mode:1522518269456547962> Modus wechseln und <:dl_rename:1522518272497418250> Umbenennen:";
+pub const ROUTER_REPLY_ALREADY_OWN_LANE_PANEL: &str =
+    "Du hast schon eine eigene Lane. Modus oder Name änderst du über <:dl_mode:1522518269456547962> Modus und <:dl_rename:1522518272497418250> Umbenennen:";
 pub const ROUTER_REPLY_FLOOD_GUARD: &str =
     "Ganz schön viele Lanes auf einmal 😄 — warte kurz, dann geht's weiter.";
 pub const ROUTER_REPLY_DEFAULT_SAVED: &str = "Als dein Standard gespeichert — ändern über ⚙️";
@@ -225,14 +220,6 @@ pub struct RouterApplyOutput {
     pub payload: Value,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RouterPanelAttachment {
-    pub id: u8,
-    pub filename: String,
-    #[serde(skip)]
-    pub relative_path: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterPanelMessage {
     pub message_id: u64,
@@ -278,18 +265,6 @@ fn release_root_of(executable: &std::path::Path) -> PathBuf {
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default()
-}
-
-pub fn router_panel_attachments() -> Vec<RouterPanelAttachment> {
-    [ROUTER_CREATE_BANNER_FILENAME, ROUTER_MANAGE_BANNER_FILENAME]
-        .into_iter()
-        .enumerate()
-        .map(|(id, filename)| RouterPanelAttachment {
-            id: u8::try_from(id).unwrap_or(u8::MAX),
-            filename: filename.to_string(),
-            relative_path: format!("{ROUTER_BANNER_DIR}/{filename}"),
-        })
-        .collect()
 }
 
 pub fn router_mode(mode: &str) -> Option<RouterMode> {
@@ -464,99 +439,6 @@ fn log_auto_move_error(
     );
 }
 
-pub fn router_panel_body(rank_gate_enabled: bool) -> Map<String, Value> {
-    let attachments = router_panel_attachments();
-    router_panel_body_for_attachments(&attachments, rank_gate_enabled)
-}
-
-fn router_lane_buttons(rank_gate_enabled: bool) -> Vec<Value> {
-    let mut buttons = vec![
-        router_emoji_button(ROUTER_BUTTON_CLAIM, 3, "tv_owner_claim", ROUTER_EMOJI_CROWN),
-        router_emoji_button(
-            ROUTER_BUTTON_RENAME,
-            2,
-            "tv_rename_btn",
-            ROUTER_EMOJI_RENAME,
-        ),
-        router_emoji_button(ROUTER_BUTTON_LIMIT, 2, "tv_limit_btn", ROUTER_EMOJI_LIMIT),
-        router_emoji_button(
-            ROUTER_BUTTON_MODE,
-            2,
-            "tv_mode_switch_btn",
-            ROUTER_EMOJI_MODE,
-        ),
-    ];
-    if rank_gate_enabled {
-        buttons.push(json!({
-            "type": 2,
-            "style": 2,
-            "label": ROUTER_BUTTON_RANK_GATE,
-            "custom_id": "tv_rank_gate",
-            "emoji": { "name": "🔓" },
-        }));
-    }
-    buttons
-}
-
-fn router_panel_body_for_attachments(
-    attachments: &[RouterPanelAttachment],
-    rank_gate_enabled: bool,
-) -> Map<String, Value> {
-    let mode_hint = if rank_gate_enabled {
-        ROUTER_PANEL_MODE_HINT_RANK_GATE
-    } else {
-        ROUTER_PANEL_MODE_HINT
-    };
-    let mut body = Map::new();
-    body.insert("flags".to_string(), json!(ROUTER_COMPONENTS_V2_FLAG));
-    body.insert(
-        "allowed_mentions".to_string(),
-        json!({ "parse": Vec::<String>::new() }),
-    );
-    body.insert(
-        "components".to_string(),
-        json!([router_container(vec![
-            router_media_gallery(ROUTER_CREATE_BANNER_FILENAME),
-            router_text_display(ROUTER_PANEL_INTRO.to_string()),
-            router_action_row(
-                ROUTER_MODES
-                    .iter()
-                    .map(|mode| {
-                        router_emoji_button(
-                            mode.label,
-                            mode.style,
-                            &format!("router_spawn_{}", mode.id),
-                            mode.emoji,
-                        )
-                    })
-                    .collect(),
-            ),
-            router_text_display(mode_hint.to_string()),
-            router_separator(false, 2),
-            router_media_gallery(ROUTER_MANAGE_BANNER_FILENAME),
-            router_text_display(ROUTER_PANEL_MANAGE_INTRO.to_string()),
-            router_text_display(ROUTER_PANEL_LANE_CAPTION.to_string()),
-            router_action_row(router_lane_buttons(rank_gate_enabled)),
-            router_text_display(ROUTER_PANEL_MOD_CAPTION.to_string()),
-            router_action_row(vec![
-                router_emoji_button(ROUTER_BUTTON_KICK, 4, "tv_kick", ROUTER_EMOJI_KICK),
-                router_emoji_button(ROUTER_BUTTON_BAN, 4, "tv_ban", ROUTER_EMOJI_BAN),
-                router_emoji_button(ROUTER_BUTTON_UNBAN, 2, "tv_unban", ROUTER_EMOJI_UNBAN),
-            ]),
-        ])]),
-    );
-    body.insert("attachments".to_string(), json!(attachments));
-    body
-}
-
-fn router_separator(divider: bool, spacing: u8) -> Value {
-    json!({
-        "type": 14,
-        "divider": divider,
-        "spacing": spacing,
-    })
-}
-
 fn router_container(components: Vec<Value>) -> Value {
     json!({
         "type": 17,
@@ -583,25 +465,12 @@ fn router_media_gallery(filename: &str) -> Value {
     })
 }
 
-fn router_action_row(components: Vec<Value>) -> Value {
-    json!({
-        "type": 1,
-        "components": components,
-    })
-}
-
-fn router_emoji_button(label: &str, style: u8, custom_id: &str, emoji: (&str, &str)) -> Value {
-    json!({
-        "type": 2,
-        "style": style,
-        "label": label,
-        "custom_id": custom_id,
-        "emoji": { "name": emoji.0, "id": emoji.1 },
-    })
-}
-
-pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: bool) -> String {
-    let (gate_hint, gate_button) = if rank_gate_enabled {
+pub fn voice_guide_detail_text_for(
+    lobby_fill_enabled: bool,
+    rank_gate_enabled: bool,
+    open_panel: bool,
+) -> String {
+    let (gate_hint, gate_button) = if rank_gate_enabled && !open_panel {
         (ROUTER_GUIDE_RANK_GATE_HINT, ROUTER_PANEL_GUIDE_RANK_GATE)
     } else {
         ("", "")
@@ -616,20 +485,37 @@ pub fn voice_guide_detail_text_for(lobby_fill_enabled: bool, rank_gate_enabled: 
     } else {
         "Router-VC-Join: Der Bot erstellt dir direkt eine eigene Lane in deinem gespeicherten Modus (Standard: Casual)."
     };
+    let (owner, controls, buttons, preset_memory, search) = if open_panel {
+        (
+            ROUTER_OPEN_GUIDE_OWNER,
+            format!("\n{ROUTER_OPEN_GUIDE_CONTROLS}"),
+            ROUTER_OPEN_GUIDE_BUTTONS,
+            String::new(),
+            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 im Info-Post dort benachrichtigt dich bei passenden Gesuchen.",
+        )
+    } else {
+        (
+            ROUTER_PANEL_GUIDE_OWNER,
+            String::new(),
+            ROUTER_PANEL_GUIDE_BUTTONS,
+            format!(" 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf."),
+            "Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        )
+    };
     format!(
-        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}\n{}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane. 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf.\n**Mitspieler finden:** Gesuch per Klick (Modus, Rang, Wann), erscheint in <#1522769149208821881>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+        "**📖 Voice-Lanes im Detail**\n{}\n{}\nRanked ist offen für alle.{gate_hint}\n{}{controls}\n{buttons}{gate_button}\n**⚙️ Voreinstellungen:** {preset_limits} jederzeit festlegen, auch ohne in einer Lane zu sein. Gilt danach für jede neue Lane.{preset_memory}\n**Mitspieler finden:** {search}",
         ROUTER_PANEL_GUIDE_CREATE,
         router_join_line,
-        ROUTER_PANEL_GUIDE_OWNER,
-        ROUTER_PANEL_GUIDE_BUTTONS,
+        owner,
     )
 }
 
 pub fn voice_guide_detail_reply_for(
     lobby_fill_enabled: bool,
     rank_gate_enabled: bool,
+    open_panel: bool,
 ) -> BridgeReply {
-    let text = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+    let text = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled, open_panel);
     let banner_path = router_repo_root()
         .join(ROUTER_BANNER_DIR)
         .join(ROUTER_GUIDE_BANNER_FILENAME);
@@ -707,24 +593,12 @@ pub trait RouterPort: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait RouterInterfacePort: Send + Sync {
-    async fn post_rich(
-        &self,
-        channel_id: u64,
-        body: Map<String, Value>,
-        attachments: &[RouterPanelAttachment],
-    ) -> Result<u64, String>;
+    async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String>;
     async fn edit_rich(
         &self,
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-        attachments: &[RouterPanelAttachment],
-    ) -> Result<(), String>;
-    async fn delete_message(
-        &self,
-        channel_id: u64,
-        message_id: u64,
-        reason: &str,
     ) -> Result<(), String>;
     async fn recent_bot_messages(
         &self,
@@ -736,175 +610,31 @@ pub trait RouterInterfacePort: Send + Sync {
 pub struct RouterInterface {
     pool: PgPool,
     port: Arc<dyn RouterInterfacePort>,
+    open_panel: bool,
 }
 
 impl RouterInterface {
-    pub fn new(pool: PgPool, port: Arc<dyn RouterInterfacePort>) -> Arc<Self> {
-        Arc::new(Self { pool, port })
+    pub fn with_open_panel(
+        pool: PgPool,
+        port: Arc<dyn RouterInterfacePort>,
+        open_panel: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            port,
+            open_panel,
+        })
     }
 
     pub async fn ensure_panel(&self) {
-        if let Err(err) = self.apply_panel(true).await {
+        if VoiceSurface::ManageChannel.maintainer(self.open_panel)
+            != SurfaceMaintainer::BotOpenPanel
+        {
+            return;
+        }
+        if let Err(err) = self.apply_open_panel(true).await {
             tracing::warn!(%err, "RouterInterface: Panel konnte nicht angewendet werden");
         }
-    }
-
-    pub async fn apply_panel(&self, confirm: bool) -> Result<RouterApplyOutput, String> {
-        let attachments = router_panel_attachments();
-        let body =
-            router_panel_body_for_attachments(&attachments, crate::tempvoice::RANK_GATE_ENABLED);
-        let recent = match self
-            .port
-            .recent_bot_messages(ROUTER_TEXT_CHANNEL_ID, 15)
-            .await
-        {
-            Ok(messages) => Some(messages),
-            Err(err) => {
-                tracing::warn!(%err, "RouterInterface: History-Scan fehlgeschlagen");
-                None
-            }
-        };
-        let history_checked = recent.is_some();
-        let history_message_id = recent.as_deref().and_then(find_existing_router_v2_panel);
-        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await?;
-        let mut warnings = Vec::new();
-        let stored_payload_format = match self.panel_payload_format().await {
-            Ok(format) => format,
-            Err(err) => {
-                warnings.push(err);
-                None
-            }
-        };
-        let planned_message_id = kv_message_id.or(history_message_id);
-        let planned_action = if planned_message_id.is_some() {
-            "planned_edit"
-        } else {
-            "planned_post"
-        };
-        let mut output = RouterApplyOutput {
-            guild_id: self.guild_id(),
-            channel_id: ROUTER_TEXT_CHANNEL_ID,
-            dry_run: !confirm,
-            payload_format: ROUTER_PAYLOAD_FORMAT.to_string(),
-            stored_payload_format,
-            stored_message_id: kv_message_id,
-            action: planned_action.to_string(),
-            message_id: planned_message_id,
-            warnings,
-            payload: Value::Object(body.clone()),
-        };
-        if !confirm {
-            if !history_checked {
-                output.warnings.push(
-                    "Router-Panel: History-Scan fehlgeschlagen; Dry-Run ohne Adoption.".to_string(),
-                );
-            }
-            self.add_legacy_cleanup_dry_run_warnings(planned_message_id, &mut output)
-                .await;
-            return Ok(output);
-        }
-
-        validate_router_panel_attachments(&attachments)?;
-
-        let mut ignored_history_message_id = None;
-        if let Some(message_id) = kv_message_id {
-            match self
-                .port
-                .edit_rich(
-                    ROUTER_TEXT_CHANNEL_ID,
-                    message_id,
-                    body.clone(),
-                    &attachments,
-                )
-                .await
-            {
-                Ok(()) => {
-                    self.store_panel_metadata(message_id).await?;
-                    output.dry_run = false;
-                    output.action = "edited".to_string();
-                    output.message_id = Some(message_id);
-                    self.cleanup_legacy_panels(message_id, &mut output).await;
-                    return Ok(output);
-                }
-                Err(err) if is_not_found_error(&err) => {
-                    self.delete_panel_message_id().await?;
-                    ignored_history_message_id = Some(message_id);
-                    output.warnings.push(format!(
-                        "Router-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "RouterInterface: vorhandenes Panel {message_id} konnte nicht editiert werden: {err}"
-                    ));
-                }
-            }
-        }
-
-        if !history_checked {
-            return Err(
-                "RouterInterface: ohne erfolgreichen History-Scan wird kein neues Panel gepostet"
-                    .to_string(),
-            );
-        }
-
-        if let Some(message_id) =
-            history_message_id.filter(|message_id| Some(*message_id) != ignored_history_message_id)
-        {
-            match self
-                .port
-                .edit_rich(
-                    ROUTER_TEXT_CHANNEL_ID,
-                    message_id,
-                    body.clone(),
-                    &attachments,
-                )
-                .await
-            {
-                Ok(()) => {
-                    self.store_panel_metadata(message_id).await?;
-                    output.dry_run = false;
-                    output.action = "adopted_edit".to_string();
-                    output.message_id = Some(message_id);
-                    self.cleanup_legacy_panels(message_id, &mut output).await;
-                    return Ok(output);
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "RouterInterface: adoptiertes Panel {message_id} konnte nicht editiert werden: {err}"
-                    ));
-                }
-            }
-        }
-
-        match self
-            .port
-            .post_rich(ROUTER_TEXT_CHANNEL_ID, body, &attachments)
-            .await
-        {
-            Ok(message_id) => {
-                self.store_panel_metadata(message_id)
-                    .await
-                    .map_err(|err| format!("Router-Panel: gepostet, aber {err}"))?;
-                output.dry_run = false;
-                output.action = "posted".to_string();
-                output.message_id = Some(message_id);
-                self.cleanup_legacy_panels(message_id, &mut output).await;
-                Ok(output)
-            }
-            Err(err) => Err(format!(
-                "RouterInterface: Panel konnte nicht gepostet werden: {err}"
-            )),
-        }
-    }
-
-    async fn panel_message_id(&self, key: &str) -> Result<Option<u64>, String> {
-        let stored = kv::get(&self.pool, ROUTER_PANEL_KV_NS, key)
-            .await
-            .map_err(|err| {
-                format!("Router-Panel: gespeicherte Nachricht aus {key} nicht lesbar: {err}")
-            })?;
-        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
     async fn panel_payload_format(&self) -> Result<Option<String>, String> {
@@ -935,103 +665,9 @@ impl RouterInterface {
         Ok(())
     }
 
-    async fn delete_panel_message_id(&self) -> Result<(), String> {
-        kv::delete(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
-            .await
-            .map(|_| ())
-            .map_err(|err| format!("Router-Panel: stale Message-ID nicht geloescht: {err}"))
-    }
-
-    async fn legacy_panel_message_ids(
-        &self,
-        warnings: &mut Vec<String>,
-    ) -> Vec<(&'static str, u64)> {
-        let mut ids = Vec::new();
-        for key in ROUTER_LEGACY_MESSAGE_KEYS {
-            match self.panel_message_id(key).await {
-                Ok(Some(message_id)) => ids.push((key, message_id)),
-                Ok(None) => {}
-                Err(err) => warnings.push(err),
-            }
-        }
-        ids
-    }
-
-    async fn add_legacy_cleanup_dry_run_warnings(
-        &self,
-        current_message_id: Option<u64>,
-        output: &mut RouterApplyOutput,
-    ) {
-        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
-            if Some(message_id) == current_message_id {
-                output.warnings.push(format!(
-                    "Router-Panel: Legacy-KV-Key {key} zeigt auf aktuelles Panel {message_id}; Dry-Run würde nur den Key entfernen."
-                ));
-            } else {
-                output.warnings.push(format!(
-                    "Router-Panel: Legacy-Message {message_id} aus {key} würde gelöscht."
-                ));
-            }
-        }
-    }
-
-    async fn cleanup_legacy_panels(&self, current_message_id: u64, output: &mut RouterApplyOutput) {
-        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
-            if message_id != current_message_id {
-                if let Err(err) = self
-                    .port
-                    .delete_message(
-                        ROUTER_TEXT_CHANNEL_ID,
-                        message_id,
-                        "Router: Legacy-Panel nach Components-V2-Cutover bereinigen",
-                    )
-                    .await
-                {
-                    output.warnings.push(format!(
-                        "Router-Panel: Legacy-Message {message_id} aus {key} konnte nicht gelöscht werden: {err}"
-                    ));
-                }
-            }
-            if let Err(err) = kv::delete(&self.pool, ROUTER_PANEL_KV_NS, key).await {
-                output.warnings.push(format!(
-                    "Router-Panel: Legacy-KV-Key {key} konnte nicht entfernt werden: {err}"
-                ));
-            }
-        }
-    }
-
     fn guild_id(&self) -> u64 {
         ROUTER_GUILD_ID
     }
-}
-
-fn validate_router_panel_attachments(attachments: &[RouterPanelAttachment]) -> Result<(), String> {
-    let repo_root = router_repo_root();
-    for attachment in attachments {
-        let path = repo_root.join(&attachment.relative_path);
-        if !path.is_file() {
-            return Err(format!(
-                "Router-Banner `{}` fehlt; Router-Panel wird nicht gepostet/editiert",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn find_existing_router_v2_panel(messages: &[RouterPanelMessage]) -> Option<u64> {
-    messages
-        .iter()
-        .rev()
-        .find(|message| {
-            !message.has_embeds
-                && message.has_components
-                && message
-                    .custom_ids
-                    .iter()
-                    .any(|custom_id| custom_id.starts_with("router_spawn_"))
-        })
-        .map(|message| message.message_id)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2475,9 +2111,18 @@ fn router_dm_done_reply(outcome: &RouterSpawnOutcome, lobby_fill_enabled: bool) 
     }
 }
 
+fn already_own_lane_text(lane_panel_enabled: bool) -> &'static str {
+    if VoiceSurface::LaneChats.maintainer(lane_panel_enabled) == SurfaceMaintainer::BotLanePanels {
+        ROUTER_REPLY_ALREADY_OWN_LANE_PANEL
+    } else {
+        ROUTER_REPLY_ALREADY_OWN_LANE
+    }
+}
+
 /// Panel-Buttons: router_mode_{mode} + router_autojoin_toggle.
 struct RouterPanelHandler {
     router: Arc<LaneRouter>,
+    open_panel: bool,
 }
 
 #[async_trait::async_trait]
@@ -2487,6 +2132,7 @@ impl InteractionHandler for RouterPanelHandler {
             return voice_guide_detail_reply_for(
                 self.router.auto_move.lobby_fill_enabled,
                 crate::tempvoice::RANK_GATE_ENABLED,
+                describes_lane_panels(interaction.channel_id, self.open_panel),
             );
         }
         if interaction.custom_id == ROUTER_FEEDBACK_START_CUSTOM_ID {
@@ -2581,7 +2227,7 @@ impl InteractionHandler for RouterPanelHandler {
                 }
                 RouterSpawnOutcome::AlreadyOwnLane { lane_id } => {
                     BridgeReply::ephemeral_text(router_reply_with_default_hint(
-                        format!("{ROUTER_REPLY_ALREADY_OWN_LANE} <#{lane_id}>"),
+                        format!("{} <#{lane_id}>", already_own_lane_text(self.open_panel)),
                         default_saved,
                     ))
                 }
@@ -2689,8 +2335,8 @@ impl InteractionHandler for RouterPanelHandler {
     }
 }
 
-pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>) {
-    let handler = Arc::new(RouterPanelHandler { router });
+pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>, open_panel: bool) {
+    let handler = Arc::new(RouterPanelHandler { router, open_panel });
     router_panel.on_prefix("router_spawn_", handler.clone());
     router_panel.on_prefix("router_mode_", handler.clone());
     router_panel.on_custom_id("router_autojoin_toggle", handler.clone());
@@ -2914,111 +2560,12 @@ mod tests {
     }
 
     #[test]
-    fn router_panel_body_ist_components_v2_mit_router_und_tv_buttons() {
-        for rank_gate_enabled in [false, true] {
-            let body = router_panel_body(rank_gate_enabled);
-            assert_eq!(body.get("flags"), Some(&json!(ROUTER_COMPONENTS_V2_FLAG)));
-            assert!(body
-                .get("allowed_mentions")
-                .and_then(|value| value["parse"].as_array())
-                .expect("allowed mentions")
-                .is_empty());
-            assert!(body.get("embeds").is_none());
-            let container = &body
-                .get("components")
-                .and_then(serde_json::Value::as_array)
-                .expect("components")[0];
-            assert_eq!(container["type"], 17);
-            assert_eq!(container["accent_color"], ROUTER_ACCENT_GOLD);
-            let container_components = container["components"]
-                .as_array()
-                .expect("container components");
-            let media_urls: Vec<&str> = container_components
-                .iter()
-                .filter(|component| component["type"] == 12)
-                .filter_map(|component| component["items"][0]["media"]["url"].as_str())
-                .collect();
-            assert_eq!(
-                media_urls,
-                vec![
-                    "attachment://divider-lane-erstellen.png",
-                    "attachment://divider-lane-verwalten.png",
-                ]
-            );
-            let text_displays: Vec<&str> = container_components
-                .iter()
-                .filter(|component| component["type"] == 10)
-                .filter_map(|component| component["content"].as_str())
-                .collect();
-            assert_eq!(
-                text_displays,
-                vec![
-                    ROUTER_PANEL_INTRO,
-                    if rank_gate_enabled {
-                        ROUTER_PANEL_MODE_HINT_RANK_GATE
-                    } else {
-                        ROUTER_PANEL_MODE_HINT
-                    },
-                    ROUTER_PANEL_MANAGE_INTRO,
-                    ROUTER_PANEL_LANE_CAPTION,
-                    ROUTER_PANEL_MOD_CAPTION,
-                ]
-            );
-            assert_eq!(
-                container_components
-                    .iter()
-                    .filter(|component| component["type"] == 14)
-                    .count(),
-                1
-            );
-            assert_eq!(
-                body.get("attachments").expect("attachments"),
-                &json!([
-                    {"id": 0, "filename": "divider-lane-erstellen.png"},
-                    {"id": 1, "filename": "divider-lane-verwalten.png"},
-                ])
-            );
-            let custom_ids: Vec<&str> = container_components
-                .iter()
-                .flat_map(|row| row["components"].as_array().into_iter().flatten())
-                .filter_map(|component| component["custom_id"].as_str())
-                .collect();
-            assert!(!custom_ids.contains(&"tv_tag_filter"));
-            let mut expected_ids = vec![
-                "router_spawn_casual",
-                "router_spawn_ranked",
-                "router_spawn_street_brawl",
-                "tv_owner_claim",
-                "tv_rename_btn",
-                "tv_limit_btn",
-                "tv_mode_switch_btn",
-            ];
-            if rank_gate_enabled {
-                expected_ids.push("tv_rank_gate");
-            }
-            expected_ids.extend(["tv_kick", "tv_ban", "tv_unban"]);
-            assert_eq!(custom_ids, expected_ids);
-            let mode_styles: Vec<u64> = container_components
-                .iter()
-                .flat_map(|row| row["components"].as_array().into_iter().flatten())
-                .filter(|component| {
-                    component["custom_id"]
-                        .as_str()
-                        .is_some_and(|id| id.starts_with("router_spawn_"))
-                })
-                .filter_map(|component| component["style"].as_u64())
-                .collect();
-            assert_eq!(mode_styles, vec![2, 2, 2]);
-        }
-    }
-
-    #[test]
     fn voice_guide_detail_reply_ist_v2_mit_banner() {
         for (lobby_fill_enabled, rank_gate_enabled) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
-            let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled);
-            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled);
+            let reply = voice_guide_detail_reply_for(lobby_fill_enabled, rank_gate_enabled, false);
+            let guide = voice_guide_detail_text_for(lobby_fill_enabled, rank_gate_enabled, false);
             for rank_promise in ["Rang-Gate", "Rang-Bereich", "Plätze und Rang"] {
                 assert_eq!(guide.contains(rank_promise), rank_gate_enabled, "{guide}");
             }
@@ -3055,22 +2602,8 @@ mod tests {
 
     #[derive(Default)]
     struct MockRouterInterfacePort {
-        posts: StdMutex<
-            Vec<(
-                u64,
-                Map<String, serde_json::Value>,
-                Vec<RouterPanelAttachment>,
-            )>,
-        >,
-        edits: StdMutex<
-            Vec<(
-                u64,
-                u64,
-                Map<String, serde_json::Value>,
-                Vec<RouterPanelAttachment>,
-            )>,
-        >,
-        deletes: StdMutex<Vec<(u64, u64, String)>>,
+        posts: StdMutex<Vec<(u64, Map<String, serde_json::Value>)>>,
+        edits: StdMutex<Vec<(u64, u64, Map<String, serde_json::Value>)>>,
         edit_error: StdMutex<Option<&'static str>>,
         fail_recent: StdMutex<bool>,
         recent: StdMutex<Vec<RouterPanelMessage>>,
@@ -3082,12 +2615,8 @@ mod tests {
             &self,
             channel_id: u64,
             body: Map<String, serde_json::Value>,
-            attachments: &[RouterPanelAttachment],
         ) -> Result<u64, String> {
-            self.posts
-                .lock()
-                .expect("posts")
-                .push((channel_id, body, attachments.to_vec()));
+            self.posts.lock().expect("posts").push((channel_id, body));
             Ok(9000 + self.posts.lock().expect("posts").len() as u64)
         }
 
@@ -3096,31 +2625,14 @@ mod tests {
             channel_id: u64,
             message_id: u64,
             body: Map<String, serde_json::Value>,
-            attachments: &[RouterPanelAttachment],
         ) -> Result<(), String> {
             if let Some(err) = *self.edit_error.lock().expect("edit error") {
                 return Err(err.to_string());
             }
-            self.edits.lock().expect("edits").push((
-                channel_id,
-                message_id,
-                body,
-                attachments.to_vec(),
-            ));
-            Ok(())
-        }
-
-        async fn delete_message(
-            &self,
-            channel_id: u64,
-            message_id: u64,
-            reason: &str,
-        ) -> Result<(), String> {
-            self.deletes.lock().expect("deletes").push((
-                channel_id,
-                message_id,
-                reason.to_string(),
-            ));
+            self.edits
+                .lock()
+                .expect("edits")
+                .push((channel_id, message_id, body));
             Ok(())
         }
 
@@ -3134,6 +2646,301 @@ mod tests {
             }
             Ok(self.recent.lock().expect("recent").clone())
         }
+    }
+
+    #[tokio::test]
+    async fn open_panel_prefers_the_stored_message_over_an_older_candidate() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = [12_u64, 11]
+            .map(|message_id| RouterPanelMessage {
+                message_id,
+                has_embeds: false,
+                has_components: true,
+                custom_ids: vec!["tv_guide".to_string()],
+            })
+            .to_vec();
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_open_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(12));
+        assert_eq!(output.warnings.len(), 1);
+        assert!(output.warnings[0].contains("11"));
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+    }
+
+    #[tokio::test]
+    async fn open_panel_edits_the_stored_message_even_outside_the_history() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = vec![RouterPanelMessage {
+            message_id: 11,
+            has_embeds: false,
+            has_components: true,
+            custom_ids: vec!["router_spawn_casual".to_string()],
+        }];
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_open_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(12));
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+        assert!(port.posts.lock().expect("posts").is_empty());
+        assert!(output.warnings[0].contains("11"));
+    }
+
+    #[tokio::test]
+    async fn open_panel_never_adopts_an_announcement_with_only_a_guide_button() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = vec![RouterPanelMessage {
+            message_id: 11,
+            has_embeds: false,
+            has_components: true,
+            custom_ids: vec!["tv_guide".to_string()],
+        }];
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_open_panel(true).await.expect("apply");
+
+        assert_eq!(output.action, "posted");
+        assert!(port.edits.lock().expect("edits").is_empty());
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+        assert!(output.warnings[0].contains("11"));
+    }
+
+    #[tokio::test]
+    async fn open_panel_is_not_posted_without_a_readable_history() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.fail_recent.lock().expect("fail recent") = true;
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let result = interface.apply_open_panel(true).await;
+
+        assert!(result.is_err());
+        assert!(port.posts.lock().expect("posts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_panel_keeps_the_stored_message_when_the_edit_fails() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 500: kaputt");
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let result = interface.apply_open_panel(true).await;
+
+        assert!(result.is_err());
+        assert!(port.posts.lock().expect("posts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_panel_replaces_the_stored_message_only_when_discord_lost_it() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 404: Unknown Message");
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_open_panel(true).await.expect("apply");
+
+        assert_eq!(output.action, "posted");
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn open_panel_writes_nothing_when_the_stored_id_is_unreadable() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::with_open_panel(pool.clone(), port.clone(), true);
+
+        pool.close().await;
+
+        let err = interface
+            .apply_open_panel(true)
+            .await
+            .expect_err("unreadable");
+        assert!(err.contains("nicht lesbar"));
+        assert!(port.posts.lock().expect("posts").is_empty());
+        assert!(port.edits.lock().expect("edits").is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_panel_reports_an_unsaved_message_id_as_an_error() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "CREATE FUNCTION bot.refuse_kv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        )
+        .execute(&pool)
+        .await
+        .expect("function");
+        sqlx::query(
+            "CREATE TRIGGER refuse_kv BEFORE INSERT ON bot.kv_store FOR EACH ROW EXECUTE FUNCTION bot.refuse_kv()",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::with_open_panel(pool.clone(), port.clone(), true);
+
+        let err = interface.apply_open_panel(true).await.expect_err("unsaved");
+
+        assert!(err.contains("gepostet, aber"));
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+    }
+
+    #[test]
+    fn voice_guide_follows_the_panel_switch() {
+        let live = voice_guide_detail_text_for(false, false, false);
+        assert!(live.contains("Speichern") && live.contains("Laden"));
+        assert!(live.contains("**Limit setzen**"));
+        assert!(!live.contains("Textchat"));
+
+        let open = voice_guide_detail_text_for(true, true, true);
+        for gone in [
+            "Speichern",
+            "Laden",
+            "Rang-Gate",
+            "**Limit setzen**",
+            "**Unban**",
+        ] {
+            assert!(!open.contains(gone), "{gone}");
+        }
+        for present in ["Textchat", "Mein Kanal", "Gesuch posten", "**Entbannen**"] {
+            assert!(open.contains(present), "{present}");
+        }
+        for text in [
+            voice_guide_detail_text_for(true, true, false),
+            open,
+            ROUTER_PANEL_MANAGE_INTRO.to_string(),
+        ] {
+            assert!(text.chars().count() < 4000, "{}", text.chars().count());
+        }
+    }
+
+    #[tokio::test]
+    async fn open_panel_edits_the_existing_message_and_only_reports_the_surplus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        *port.recent.lock().expect("recent") = [12_u64, 11]
+            .map(|message_id| RouterPanelMessage {
+                message_id,
+                has_embeds: false,
+                has_components: true,
+                custom_ids: vec!["router_spawn_casual".to_string()],
+            })
+            .to_vec();
+        let interface = RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true);
+
+        let output = interface.apply_open_panel(true).await.expect("apply");
+
+        assert_eq!(output.message_id, Some(11));
+        assert_eq!(output.warnings.len(), 1);
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 11);
+        assert!(port.posts.lock().expect("posts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn switch_off_leaves_the_central_panel_to_serversync() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        dl_central_db::kv::set(
+            db.pool(),
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            "12",
+        )
+        .await
+        .expect("stored id");
+        let port = Arc::new(MockRouterInterfacePort::default());
+
+        RouterInterface::with_open_panel(db.pool().clone(), port.clone(), false)
+            .ensure_panel()
+            .await;
+
+        assert!(port.edits.lock().expect("edits").is_empty());
+        assert!(port.posts.lock().expect("posts").is_empty());
+
+        RouterInterface::with_open_panel(db.pool().clone(), port.clone(), true)
+            .ensure_panel()
+            .await;
+
+        assert_eq!(port.edits.lock().expect("edits")[0].1, 12);
+    }
+
+    #[test]
+    fn open_panel_is_grey_complete_and_within_limits() {
+        let components = open_panel_components();
+        dl_discord::components_v2::validate_limits(&components).expect("limits");
+        let text = serde_json::to_string(&components).expect("json");
+        for custom_id in [
+            "router_spawn_casual",
+            "router_spawn_ranked",
+            "router_spawn_street_brawl",
+            "tv_prefs_open",
+            "voice:guide:detail",
+            "tv_panel_post",
+        ] {
+            assert!(text.contains(custom_id), "{custom_id}");
+        }
+        assert_eq!(text.matches("\"style\":").count(), 6);
+        assert_eq!(text.matches("\"style\":2").count(), 6);
     }
 
     struct NoopRouterPort;
@@ -3557,323 +3364,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("DB-Lock-Wait fuer {query_fragment} nicht sichtbar"));
     }
 
-    #[tokio::test]
-    async fn router_interface_panel_wird_idempotent_ueber_kv_gepflegt() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        let port = Arc::new(MockRouterInterfacePort::default());
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        interface.ensure_panel().await;
-        {
-            let posts = port.posts.lock().expect("posts");
-            assert_eq!(posts.len(), 1);
-            assert_eq!(posts[0].2, router_panel_attachments());
-        }
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
-                .await
-                .expect("kv")
-                .as_deref(),
-            Some("9001")
-        );
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_PAYLOAD_FORMAT_KEY)
-                .await
-                .expect("kv")
-                .as_deref(),
-            Some(ROUTER_PAYLOAD_FORMAT)
-        );
-
-        interface.ensure_panel().await;
-        assert_eq!(port.posts.lock().expect("posts").len(), 1);
-        {
-            let edits = port.edits.lock().expect("edits");
-            assert_eq!(edits.len(), 1);
-            assert_eq!(edits[0].3, router_panel_attachments());
-        }
-
-        *port.edit_error.lock().expect("edit error") =
-            Some("Discord PATCH fehlgeschlagen: HTTP 500: kaputt");
-        assert!(interface.apply_panel(true).await.is_err());
-        assert_eq!(port.posts.lock().expect("posts").len(), 1);
-
-        *port.edit_error.lock().expect("edit error") =
-            Some("Discord PATCH fehlgeschlagen: HTTP 404: Unknown Message");
-        let output = interface.apply_panel(true).await.expect("apply");
-        assert_eq!(output.action, "posted");
-        assert_eq!(output.message_id, Some(9002));
-        assert_eq!(port.posts.lock().expect("posts").len(), 2);
-    }
-
-    #[tokio::test]
-    async fn router_interface_postet_nichts_wenn_die_panel_id_nicht_lesbar_ist() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        let port = Arc::new(MockRouterInterfacePort::default());
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        pool.close().await;
-
-        let err = interface.apply_panel(true).await.expect_err("unreadable");
-        assert!(err.contains("nicht lesbar"));
-        assert_eq!(port.posts.lock().expect("posts").len(), 0);
-        assert_eq!(port.edits.lock().expect("edits").len(), 0);
-    }
-
-    #[tokio::test]
-    async fn router_interface_meldet_eine_nicht_gespeicherte_panel_id_als_fehler() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        sqlx::query(
-            "CREATE FUNCTION bot.refuse_kv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
-        )
-        .execute(&pool)
-        .await
-        .expect("function");
-        sqlx::query(
-            "CREATE TRIGGER refuse_kv BEFORE INSERT ON bot.kv_store FOR EACH ROW EXECUTE FUNCTION bot.refuse_kv()",
-        )
-        .execute(&pool)
-        .await
-        .expect("trigger");
-        let port = Arc::new(MockRouterInterfacePort::default());
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        let err = interface.apply_panel(true).await.expect_err("unsaved");
-
-        assert!(err.contains("gepostet, aber"));
-        assert_eq!(port.posts.lock().expect("posts").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn router_interface_adoptiert_v2_panel_aus_history_bei_leerer_kv() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        let port = Arc::new(MockRouterInterfacePort::default());
-        *port.recent.lock().expect("recent") = vec![
-            RouterPanelMessage {
-                message_id: 7002,
-                has_embeds: false,
-                has_components: true,
-                custom_ids: vec!["router_spawn_casual".to_string()],
-            },
-            RouterPanelMessage {
-                message_id: 7004,
-                has_embeds: false,
-                has_components: true,
-                custom_ids: vec!["router_spawn_ranked".to_string()],
-            },
-        ];
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        interface.ensure_panel().await;
-
-        assert_eq!(port.posts.lock().expect("posts").len(), 0);
-        let edits = port.edits.lock().expect("edits");
-        assert_eq!(edits.len(), 1);
-        assert_eq!(edits[0].1, 7004);
-        assert_eq!(edits[0].3, router_panel_attachments());
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
-                .await
-                .expect("kv")
-                .as_deref(),
-            Some("7004")
-        );
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_PAYLOAD_FORMAT_KEY)
-                .await
-                .expect("kv")
-                .as_deref(),
-            Some(ROUTER_PAYLOAD_FORMAT)
-        );
-    }
-
-    #[tokio::test]
-    async fn router_interface_adoptiert_nur_panel_mit_router_spawn_custom_id() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        let port = Arc::new(MockRouterInterfacePort::default());
-        *port.recent.lock().expect("recent") = vec![
-            RouterPanelMessage {
-                message_id: 7002,
-                has_embeds: false,
-                has_components: true,
-                custom_ids: vec!["tv_owner_claim".to_string()],
-            },
-            RouterPanelMessage {
-                message_id: 7003,
-                has_embeds: true,
-                has_components: true,
-                custom_ids: vec!["router_mode_casual".to_string()],
-            },
-        ];
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        interface.ensure_panel().await;
-
-        assert_eq!(port.edits.lock().expect("edits").len(), 0);
-        {
-            let posts = port.posts.lock().expect("posts");
-            assert_eq!(posts.len(), 1);
-            assert_eq!(posts[0].2, router_panel_attachments());
-        }
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
-                .await
-                .expect("kv")
-                .as_deref(),
-            Some("9001")
-        );
-    }
-
-    #[tokio::test]
-    async fn router_interface_cleanup_loescht_legacy_panels_und_kv_nach_apply() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        dl_central_db::kv::set(
-            &pool,
-            ROUTER_PANEL_KV_NS,
-            ROUTER_LEGACY_GUIDE_MESSAGE_KEY,
-            "7101",
-        )
-        .await
-        .expect("guide kv");
-        dl_central_db::kv::set(
-            &pool,
-            ROUTER_PANEL_KV_NS,
-            ROUTER_LEGACY_INTERFACE_MESSAGE_KEY,
-            "7102",
-        )
-        .await
-        .expect("interface kv");
-        let port = Arc::new(MockRouterInterfacePort::default());
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        let output = interface.apply_panel(true).await.expect("apply");
-
-        assert_eq!(output.action, "posted");
-        assert!(output.warnings.is_empty());
-        assert_eq!(
-            port.deletes.lock().expect("deletes").clone(),
-            vec![
-                (
-                    ROUTER_TEXT_CHANNEL_ID,
-                    7101,
-                    "Router: Legacy-Panel nach Components-V2-Cutover bereinigen".to_string(),
-                ),
-                (
-                    ROUTER_TEXT_CHANNEL_ID,
-                    7102,
-                    "Router: Legacy-Panel nach Components-V2-Cutover bereinigen".to_string(),
-                ),
-            ]
-        );
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_LEGACY_GUIDE_MESSAGE_KEY)
-                .await
-                .expect("guide kv"),
-            None
-        );
-        assert_eq!(
-            dl_central_db::kv::get(
-                &pool,
-                ROUTER_PANEL_KV_NS,
-                ROUTER_LEGACY_INTERFACE_MESSAGE_KEY,
-            )
-            .await
-            .expect("interface kv"),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn router_interface_dry_run_kuendigt_legacy_cleanup_an_ohne_zu_loeschen() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let pool = db.pool().clone();
-        dl_central_db::kv::set(
-            &pool,
-            ROUTER_PANEL_KV_NS,
-            ROUTER_LEGACY_GUIDE_MESSAGE_KEY,
-            "7201",
-        )
-        .await
-        .expect("guide kv");
-        dl_central_db::kv::set(
-            &pool,
-            ROUTER_PANEL_KV_NS,
-            ROUTER_LEGACY_INTERFACE_MESSAGE_KEY,
-            "7202",
-        )
-        .await
-        .expect("interface kv");
-        let port = Arc::new(MockRouterInterfacePort::default());
-        let interface = RouterInterface::new(pool.clone(), port.clone());
-
-        let output = interface.apply_panel(false).await.expect("dry run");
-
-        assert!(output.dry_run);
-        assert_eq!(port.posts.lock().expect("posts").len(), 0);
-        assert_eq!(port.edits.lock().expect("edits").len(), 0);
-        assert_eq!(port.deletes.lock().expect("deletes").len(), 0);
-        assert!(output
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Legacy-Message 7201")));
-        assert!(output
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("Legacy-Message 7202")));
-        assert_eq!(
-            dl_central_db::kv::get(&pool, ROUTER_PANEL_KV_NS, ROUTER_LEGACY_GUIDE_MESSAGE_KEY)
-                .await
-                .expect("guide kv")
-                .as_deref(),
-            Some("7201")
-        );
-        assert_eq!(
-            dl_central_db::kv::get(
-                &pool,
-                ROUTER_PANEL_KV_NS,
-                ROUTER_LEGACY_INTERFACE_MESSAGE_KEY,
-            )
-            .await
-            .expect("interface kv")
-            .as_deref(),
-            Some("7202")
-        );
-    }
-
-    #[tokio::test]
-    async fn router_interface_postet_nicht_blind_wenn_history_scan_fehlgeschlagen_ist() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let port = Arc::new(MockRouterInterfacePort::default());
-        *port.fail_recent.lock().expect("fail recent") = true;
-        let interface = RouterInterface::new(db.pool().clone(), port.clone());
-
-        interface.ensure_panel().await;
-
-        assert_eq!(port.posts.lock().expect("posts").len(), 0);
-        assert_eq!(port.edits.lock().expect("edits").len(), 0);
-    }
-
     #[test]
     fn release_root_ist_verzeichnis_des_laufenden_binarys() {
         let root = release_root_of(std::path::Path::new(
@@ -3881,20 +3371,6 @@ mod tests {
         ));
         assert_eq!(root, PathBuf::from("/opt/deadlock/bots/releases/abc"));
         assert_eq!(release_root_of(std::path::Path::new("/")), PathBuf::new());
-    }
-
-    #[test]
-    fn router_panel_attachment_validation_meldet_fehlende_banner_datei() {
-        let err = validate_router_panel_attachments(&[RouterPanelAttachment {
-            id: 0,
-            filename: "fehlt.png".to_string(),
-            relative_path: format!("{ROUTER_BANNER_DIR}/fehlt.png"),
-        }])
-        .expect_err("missing banner");
-
-        assert!(err.contains("Router-Banner"));
-        assert!(err.contains("fehlt.png"));
-        assert!(err.contains("nicht gepostet/editiert"));
     }
 
     #[tokio::test]
@@ -3996,7 +3472,10 @@ mod tests {
             test_engine(pool),
             None,
         );
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -4034,7 +3513,10 @@ mod tests {
         *port.voice_channel.lock().expect("voice") = Some(555);
         let engine = test_engine(pool.clone());
         let router = LaneRouter::new(pool, port, engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -4075,7 +3557,10 @@ mod tests {
         *port.voice_channel.lock().expect("voice") = Some(555);
         let engine = test_engine(pool.clone());
         let router = LaneRouter::new(pool, port, engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -5064,7 +4549,10 @@ mod tests {
         let port = Arc::new(LobbyFillMockPort::default());
         port.voice_channels.lock().expect("vc").insert(42, 8700);
         let router = LaneRouter::new(pool, port.clone(), engine.clone(), None);
-        let handler = RouterPanelHandler { router };
+        let handler = RouterPanelHandler {
+            router,
+            open_panel: false,
+        };
 
         let reply = handler
             .handle(BridgeInteraction {
@@ -5235,8 +4723,12 @@ mod tests {
             .iter()
             .any(|l| l.channel_id == 9001 && l.owner_id == 43));
 
-        assert!(!voice_guide_detail_text_for(false, false).contains("offenen Lane"));
-        assert!(voice_guide_detail_text_for(true, false).contains("offenen Lane"));
+        port.voice_channels.lock().expect("vc").insert(44, 7777);
+        assert!(!router.smart_route(1, 44, "casual").await);
+        assert_eq!(engine.store.all_lanes().await.expect("lanes").len(), 3);
+
+        assert!(!voice_guide_detail_text_for(false, false, false).contains("offenen Lane"));
+        assert!(voice_guide_detail_text_for(true, false, false).contains("offenen Lane"));
     }
 
     #[tokio::test]

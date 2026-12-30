@@ -1,0 +1,48 @@
+[claude-opus-5-6] BLOCK: Gate-Deckel. 3 Runden ohne ALLOW und keine offene Freigabe des Gate-Managers; er entscheidet jetzt.
+LOW: rust/crates/dl-voice/src/tempvoice/engine.rs:2014 | Code-Kommentar | return true; // wie Original ohne TagService-Cog
+Bericht des Gate-Managers:
+Decision: stop. The gate rounds for `discord-neukonzept/voice-panel-split` end here and the branch is split. The one permitted manager round is used and it ended without ALLOW at head `c84969f67694`.
+
+I could not read the findings of that last round, so this report cannot say which of them are real. When I queried the gate after the round, it returned no stored findings, no last verdict, and an empty ledger for this branch. The split below therefore rests on rounds 2 and 3, which I read before the history disappeared, not on the round that just failed.
+
+**Gate record does not match the earlier one**
+
+The gate now reports different facts for the same branch than it did when I permitted the round:
+
+- **Worktree:** now `/home/nathanael/.t3/worktrees/Deadlock-Bots/discord-neukonzept-acco-6458848b32e057e6`, before `.../discord-neukonzept-voic-00ca826356f36adb`.
+- **Base:** now `f64b56c9`, before `b0f9f661`.
+- **Gate rounds without ALLOW:** now 0, before 3.
+- **Ledger:** now "no ledger entries for this branch", before it held rounds 2 and 3.
+
+Only the manager counter (1 of 1) survived. I do not know why. The branch may have been rebased and reviewed from a second worktree with the history keyed to the old one, or the round may have ended without a stored verdict (usage limit or tool failure), which by the rules would not count as a round. Someone needs to check this before the split, because the rules forbid resetting counters and a lost run changes what is owed.
+
+**What was tried**
+
+- **Rounds 1 to 3:** BLOCK each time. Round 2 had 10 findings and round 3 had 2 blocking, all of one class: a failed read or write treated as success or as a default.
+- **Manager round:** I permitted a rebuild of two parts instead of another patch:
+  - `cleanup_lurker_on_leave` in `rust/crates/dl-voice/src/tempvoice/engine.rs`: independent steps for role, seat and nickname, plus a retry path through `reconcile.rs`.
+  - `config()` in `rust/crates/dl-voice/src/tracker.rs`: return a `Result`, so the admin command in `stats.rs` no longer writes defaults over the stored configuration.
+
+**Open findings**
+
+- **Last round (head `c84969f6`):** unknown, nothing stored. The fixer's report and the gate run output are the only sources.
+- **Round 3 blockers:** the two parts above were real and serious. Whether the rebuild closed them is unverified.
+- **Trivia from round 3, none of which should block a merge:**
+  - unused `dl-core` dependency in `rust/crates/dl-voice/Cargo.toml:17`
+  - uncalled `StatusGlue::resolved_base_name` in `glue.rs:1866`
+  - cache mutex held across DB reads in `dl-community/src/tags.rs:124`
+  - in-memory-only marker in `lane_panel/service.rs:305-309`
+  - three doc lines in `SWEEP-voice-panel-split.md:163` and `REPORT-voice-panel.md:379` and `:633`
+
+**Split**
+
+1. **Lane panel feature, own branch.** This is `rust/crates/dl-voice/src/tempvoice/lane_panel*`, its switch in `config/bot.toml` (off), and the onboarding builder in `rust/crates/dl-bot/src/serversync/onboarding_build.rs`. No blocking finding in rounds 2 or 3 sat in this code except the lane panel refresh, which was fixed in round 3. It should carry only the wiring it needs in `engine.rs` and `interface.rs`.
+2. **Error-handling rework, separate task and branch.** This covers the lurker paths and mode switching in `engine.rs`, `tracker.rs` with `stats.rs`, `status.rs`, `router.rs` and `dl-community/src/tags.rs`. It keeps the rebuild work from the manager round and is reviewed on its own, where the diff is small enough to read whole.
+
+The 600 KB diff is itself part of the cause: neither the reviewer nor I could cover it in one pass, and each round found one more twin of the same class.
+
+**Decisions for you**
+
+- **Does the last round count?** If the run at `c84969f6` produced no verdict, it was not a round by your rules, and the rebuild has not actually been judged. I would still split, because the diff size alone justifies it.
+- **Lurker changes in branch 1 or branch 2?** If the lane panel depends on the new lurker cleanup, branch 1 cannot merge first without it. I could not verify that dependency from the diff. My recommendation is to keep the lurker rework in branch 2 and let branch 1 use the merge-base lurker behaviour, which attempted all three steps independently.
+GATE: Der Gate-Manager hat die Runden beendet. Kein Merge ohne ALLOW. Nicht weiter flicken: das Paket wie im Bericht aufteilen oder den genannten Teil neu bauen. Danach oeffnet `python3 /home/nathanael/Documents/.claude/gate/gate_hook.py --nutzer-weiter --repo <worktree> --grund "<was entschieden oder geaendert wurde>"` genau eine weitere Runde; auch der Agent darf das.
