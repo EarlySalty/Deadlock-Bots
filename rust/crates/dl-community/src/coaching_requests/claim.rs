@@ -1,4 +1,3 @@
-use super::flow::text_body;
 use super::*;
 use crate::coaching_rework::cycle;
 use crate::coaching_rework::suggestion_log::LogKind;
@@ -51,6 +50,18 @@ struct ThreadFacts {
     player_id: u64,
     player: String,
     hero: Option<String>,
+}
+
+pub(super) async fn recorded_thread_id<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    session_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT discord_thread_id FROM coaching.sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(executor)
+    .await
 }
 
 impl CoachingRequests {
@@ -615,18 +626,17 @@ impl CoachingRequests {
         session: &ActiveSession,
     ) -> Result<(), String> {
         let session_id = session.id.as_str();
+        let Some((request, ..)) = self.load_request(i64::from(request_id)).await? else {
+            return Err(format!("Coaching-Anfrage {request_id} fehlt"));
+        };
         let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         advisory_lock(&mut tx, panel_lock_key(request_id))
             .await
             .map_err(db_err)?;
-        let recorded = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT discord_thread_id FROM coaching.sessions WHERE id = $1",
-        )
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let recorded = recorded_thread_id(&mut *tx, session_id)
+            .await
+            .map_err(db_err)?;
         if recorded == Some(thread_i64) {
             return Ok(());
         }
@@ -637,7 +647,7 @@ impl CoachingRequests {
             .await?
             .is_none()
         {
-            self.post_thread_panel(request_id, thread_id, coach_id, player_id, session)
+            self.post_thread_panel(&request, thread_id, coach_id, player_id, session)
                 .await?;
         }
         sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")
@@ -651,30 +661,26 @@ impl CoachingRequests {
 
     async fn post_thread_panel(
         &self,
-        request_id: i32,
+        request: &RequestData,
         thread_id: u64,
         coach_id: u64,
         player_id: u64,
         session: &ActiveSession,
     ) -> Result<(), String> {
         let session_id = session.id.as_str();
-        let body = text_body(
-            texts::thread_panel(&format!("<@{coach_id}>"), &format!("<@{player_id}>")),
-            Some(thread_panel_components(
-                session_id,
-                i64::from(request_id),
-                player_id,
-            )),
+        let body = thread_card::opening_card(
+            request,
+            coach_id,
+            thread_panel_components(session_id, request.id, player_id),
         );
         let sent = self
-            .port
-            .post_message(thread_id, body, vec![coach_id, player_id])
+            .post_thread_card(thread_id, body, vec![coach_id, player_id])
             .await?;
         if sent == ChannelTextOutcome::Sent {
             return Ok(());
         }
         tracing::warn!(
-            request_id,
+            request_id = request.id,
             thread_id,
             "Coaching-Thread-Panel: Zustellung unklar, Thread wird gelesen"
         );
