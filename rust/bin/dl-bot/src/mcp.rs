@@ -574,6 +574,30 @@ fn tool_definitions() -> Value {
 
 // ───────────────────────────── Discord-REST-Kern ─────────────────────────────
 
+#[derive(Debug)]
+struct DiscordError {
+    status: reqwest::StatusCode,
+    code: Option<u64>,
+    message: String,
+}
+
+impl std::fmt::Display for DiscordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DiscordError {}
+
+const DISCORD_WRONG_CHANNEL_TYPE: u64 = 50024;
+
+fn archived_listing_unavailable(error: &anyhow::Error, kind: &str) -> bool {
+    error.downcast_ref::<DiscordError>().is_some_and(|error| {
+        error.code == Some(DISCORD_WRONG_CHANNEL_TYPE)
+            || (kind == "private" && error.status == reqwest::StatusCode::FORBIDDEN)
+    })
+}
+
 async fn discord_call(
     st: &McpState,
     method: &str,
@@ -622,8 +646,11 @@ async fn discord_call(
             if attempt > 8 {
                 bail!("Rate-Limit: zu viele Versuche ({url})");
             }
+            let Some(wait) = rate_limit_wait(retry) else {
+                bail!("Rate-Limit: Discord verlangt {retry:.0}s Wartezeit ({method} {path})");
+            };
             tracing::warn!(path, retry, attempt, "MCP: Discord 429, warte");
-            tokio::time::sleep(Duration::from_millis((retry * 1000.0) as u64 + 100)).await;
+            tokio::time::sleep(wait).await;
             continue;
         }
         if status.is_server_error() && attempt <= 3 {
@@ -631,18 +658,45 @@ async fn discord_call(
             tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
             continue;
         }
-        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!(
+            let text = resp.text().await.unwrap_or_default();
+            let code = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|body| body["code"].as_u64());
+            let message = format!(
                 "Discord {status}: {} ({method} {path})",
                 truncate_str(&text, 600)
             );
+            return Err(DiscordError {
+                status,
+                code,
+                message,
+            }
+            .into());
         }
+        let text = match resp.text().await {
+            Ok(text) => text,
+            Err(error) if method == "GET" => {
+                return Err(error).context("Discord-Antwort unvollständig")
+            }
+            Err(error) => {
+                tracing::warn!(path, %error, "MCP: Antwort nach Erfolg unvollständig");
+                String::new()
+            }
+        };
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
         return serde_json::from_str(&text).context("Discord-Antwort kein JSON");
     }
+}
+
+const MAX_RATE_LIMIT_WAIT_SECS: f64 = 60.0;
+
+fn rate_limit_wait(retry_after: f64) -> Option<Duration> {
+    (0.0..=MAX_RATE_LIMIT_WAIT_SECS)
+        .contains(&retry_after)
+        .then(|| Duration::from_millis((retry_after * 1000.0) as u64 + 100))
 }
 
 fn truncate_str(s: &str, max: usize) -> String {
@@ -832,31 +886,19 @@ async fn fetch_messages(
     Ok(collected)
 }
 
-/// Aktive + archivierte Threads eines Channels.
 async fn fetch_threads(st: &McpState, guild_id: &str, channel_id: &str) -> Result<Vec<Value>> {
     let mut threads: Vec<Value> = Vec::new();
 
-    // Aktive Threads (guild-weit, nach parent gefiltert)
-    if let Ok(active) = discord_call(
-        st,
-        "GET",
-        &format!("/guilds/{guild_id}/threads/active"),
-        &[],
-        None,
-        None,
-    )
-    .await
-    {
-        if let Some(arr) = active.get("threads").and_then(|t| t.as_array()) {
-            threads.extend(
-                arr.iter()
-                    .filter(|t| t["parent_id"].as_str() == Some(channel_id))
-                    .cloned(),
-            );
-        }
+    let path = format!("/guilds/{guild_id}/threads/active");
+    let active = discord_call(st, "GET", &path, &[], None, None).await?;
+    if let Some(arr) = active.get("threads").and_then(|t| t.as_array()) {
+        threads.extend(
+            arr.iter()
+                .filter(|t| t["parent_id"].as_str() == Some(channel_id))
+                .cloned(),
+        );
     }
 
-    // Archivierte Threads (öffentlich; privat falls berechtigt), paginiert
     for kind in ["public", "private"] {
         let mut before: Option<String> = None;
         loop {
@@ -867,11 +909,11 @@ async fn fetch_threads(st: &McpState, guild_id: &str, channel_id: &str) -> Resul
             let path = format!("/channels/{channel_id}/threads/archived/{kind}");
             let page = match discord_call(st, "GET", &path, &query, None, None).await {
                 Ok(p) => p,
-                Err(e) => {
-                    // private ggf. ohne Berechtigung — still überspringen
-                    tracing::debug!(kind, channel_id, error = %e, "MCP: archived threads übersprungen");
+                Err(error) if archived_listing_unavailable(&error, kind) => {
+                    tracing::debug!(kind, channel_id, %error, "MCP: archivierte Threads übersprungen");
                     break;
                 }
+                Err(error) => return Err(error),
             };
             let arr = page
                 .get("threads")
@@ -1715,6 +1757,78 @@ mod tests {
             token.map(str::to_owned),
             &StartOptions::default(),
         )
+    }
+
+    #[test]
+    fn rate_limit_wartezeit_ist_begrenzt() {
+        assert_eq!(
+            super::rate_limit_wait(0.5),
+            Some(Duration::from_millis(600))
+        );
+        assert!(super::rate_limit_wait(60.0).is_some());
+        assert!(super::rate_limit_wait(61.0).is_none());
+        assert!(super::rate_limit_wait(-1.0).is_none());
+        assert!(super::rate_limit_wait(f64::NAN).is_none());
+    }
+
+    #[tokio::test]
+    async fn thread_listing_toleriert_nur_fehlendes_recht_und_falschen_kanaltyp() {
+        let mock = Router::new().fallback(|request: axum::extract::Request| async move {
+            let thread = |id: &str| json!({"threads":[{"id":id,"parent_id":"10"}]});
+            let limited = || {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(json!({"retry_after":120.0})),
+                )
+                    .into_response()
+            };
+            match request.uri().path() {
+                "/guilds/1/threads/active" => axum::Json(thread("100")).into_response(),
+                "/guilds/2/threads/active" => limited(),
+                "/guilds/3/threads/active" => StatusCode::FORBIDDEN.into_response(),
+                "/channels/10/threads/archived/public" => axum::Json(thread("101")).into_response(),
+                "/channels/10/threads/archived/private" => StatusCode::FORBIDDEN.into_response(),
+                "/channels/11/threads/archived/public" => limited(),
+                "/channels/14/threads/archived/public" => StatusCode::FORBIDDEN.into_response(),
+                "/channels/15/threads/archived/public" => StatusCode::NOT_FOUND.into_response(),
+                path if path.starts_with("/channels/12/") => {
+                    (StatusCode::BAD_REQUEST, axum::Json(json!({"code":50024}))).into_response()
+                }
+                _ => (StatusCode::BAD_REQUEST, axum::Json(json!({"code":50035}))).into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Testlistener");
+        let addr = listener.local_addr().expect("Testadresse");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("Testserver");
+        });
+        let mut st = state(Some("synthetic")).expect("Teststate");
+        st.discord_api = format!("http://{addr}");
+
+        let threads = super::fetch_threads(&st, "1", "10")
+            .await
+            .expect("Teilliste ohne private Threads");
+        assert_eq!(threads.len(), 2);
+        assert!(super::fetch_threads(&st, "1", "12")
+            .await
+            .expect("Kanal ohne Threads")
+            .is_empty());
+        for (guild, channel) in [
+            ("1", "11"),
+            ("2", "10"),
+            ("3", "10"),
+            ("1", "13"),
+            ("1", "14"),
+            ("1", "15"),
+        ] {
+            assert!(
+                super::fetch_threads(&st, guild, channel).await.is_err(),
+                "{guild} {channel}"
+            );
+        }
+        task.abort();
     }
 
     #[test]
