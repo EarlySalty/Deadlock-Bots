@@ -30,9 +30,20 @@ UPDATE bot.kv_store
    AND v ~* '"(rank_from|rank_to)":"(alchemist|arcanist|ritualist|emissary|archon)"';
 
 UPDATE scrim.participants
+   SET rank = regexp_replace(regexp_replace(regexp_replace(rank, 'alchemist', 'Acolyte', 'gi'), 'arcanist', 'Sentinel', 'gi'), 'archon', 'Emissary', 'gi')
+ WHERE created_at >= TIMESTAMPTZ '2026-07-30 00:00:00+00'
+   AND rank ~* '(alchemist|arcanist|archon)';
+
+UPDATE scrim.participants
    SET rank = regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(rank, 'alchemist', 'Acolyte', 'gi'), 'arcanist', 'Sentinel', 'gi'), 'ritualist', 'Mystic', 'gi'), 'emissary', 'Ritualist', 'gi'), 'archon', 'Emissary', 'gi')
- WHERE updated_at < TIMESTAMPTZ '2026-07-30 00:00:00+00'
+ WHERE created_at < TIMESTAMPTZ '2026-07-30 00:00:00+00'
    AND rank ~* '(alchemist|arcanist|ritualist|emissary|archon)';
+
+UPDATE coaching.requests
+   SET rank = regexp_replace(regexp_replace(regexp_replace(rank, 'alchemist', 'Acolyte', 'gi'), 'arcanist', 'Sentinel', 'gi'), 'archon', 'Emissary', 'gi')
+ WHERE status <> 'completed'
+   AND created_at >= TIMESTAMPTZ '2026-10-03 00:00:00+00'
+   AND rank ~* '(alchemist|arcanist|archon)';
 
 UPDATE coaching.requests
    SET rank = regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(rank, 'alchemist', 'Acolyte', 'gi'), 'arcanist', 'Sentinel', 'gi'), 'ritualist', 'Mystic', 'gi'), 'emissary', 'Ritualist', 'gi'), 'archon', 'Emissary', 'gi')
