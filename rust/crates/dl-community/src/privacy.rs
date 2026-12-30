@@ -1267,6 +1267,146 @@ const USER_TABLES: &[TableSpec] = &[
         "user_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "guild_voice_stats",
+        "user_id",
+        "voice.guild_voice_stats",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_text_stats",
+        "user_id",
+        "activity.guild_text_stats",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_activity_patterns",
+        "user_id",
+        "activity.guild_activity_patterns",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_retention_tracking",
+        "user_id",
+        "activity.guild_retention_tracking",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_concierge_profiles",
+        "user_id",
+        "bot.guild_concierge_profiles",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_feedback",
+        "user_id",
+        "voice.guild_router_feedback",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_prefs",
+        "user_id",
+        "voice.guild_router_prefs",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_intro",
+        "user_id",
+        "voice.guild_router_intro",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_bans",
+        "owner_id",
+        "voice.guild_lane_bans",
+        "owner_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_bans",
+        "banned_id",
+        "voice.guild_lane_bans",
+        "banned_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_owner_prefs",
+        "owner_id",
+        "voice.guild_lane_owner_prefs",
+        "owner_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_rank_prefs",
+        "user_id",
+        "voice.guild_lane_rank_prefs",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_presets",
+        "user_id",
+        "voice.guild_lane_presets",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_user_tags",
+        "user_id",
+        "core.guild_user_tags",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_user_mod_tags",
+        "user_id",
+        "core.guild_user_mod_tags",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_nudge_state",
+        "user_id",
+        "steam.guild_nudge_state",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_beta_invite_tickets",
+        "discord_id",
+        "steam.guild_beta_invite_tickets",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_beta_invite_poll",
+        "discord_id",
+        "steam.guild_beta_invite_poll",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_dm_response_tracking",
+        "user_id",
+        "bot.guild_dm_response_tracking",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_pending_verify",
+        "user_id",
+        "bot.guild_pending_verify",
+        "user_id",
+        ColumnType::I64,
+    ),
 ];
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
@@ -1424,6 +1564,20 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "approved_by",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "guild_user_mod_tags",
+        "set_by",
+        "core.guild_user_mod_tags",
+        "set_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_config_owner_change_log",
+        "actor_id",
+        "guild_config.owner_change_log",
+        "actor_id",
+        ColumnType::I64,
+    ),
 ];
 
 const STEAM_SIDE_TABLES: &[TableSpec] = &[
@@ -1499,6 +1653,13 @@ const STEAM_SIDE_TABLES: &[TableSpec] = &[
         "steam.bot_event_log",
         "steam_id",
         ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_voice_watch",
+        "steam_id",
+        "voice.guild_voice_watch",
+        "steam_id",
+        ColumnType::Text,
     ),
 ];
 
@@ -1627,6 +1788,40 @@ const REDACTED_TEXT_USER_COLUMNS: &[RedactionSpec] = &[
 const USER_CO_PLAYERS_REL: &str = "activity.user_co_players";
 const KV_REL: &str = "bot.kv_store";
 const BRAIN_DAILY_USAGE_REL: &str = "bot.brain_daily_usage";
+const GUILD_CO_PLAYERS_REL: &str = "activity.guild_co_players";
+const GUILD_BRAIN_DAILY_USAGE_REL: &str = "bot.guild_brain_daily_usage";
+
+const CO_PLAYER_TABLES: [(&str, &str, &str); 2] = [
+    (
+        "user_co_players",
+        USER_CO_PLAYERS_REL,
+        "DELETE FROM activity.user_co_players WHERE user_id = $1 OR co_player_id = $1",
+    ),
+    (
+        "guild_co_players",
+        GUILD_CO_PLAYERS_REL,
+        "DELETE FROM activity.guild_co_players WHERE user_id = $1 OR co_player_id = $1",
+    ),
+];
+
+const BRAIN_USAGE_TABLES: [(&str, &str, &str, &str); 2] = [
+    (
+        "brain_daily_usage.subject_id",
+        BRAIN_DAILY_USAGE_REL,
+        "DELETE FROM bot.brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.day), '[]'::jsonb)
+           FROM bot.brain_daily_usage AS usage
+          WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
+    ),
+    (
+        "guild_brain_daily_usage.subject_id",
+        GUILD_BRAIN_DAILY_USAGE_REL,
+        "DELETE FROM bot.guild_brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.guild_id, usage.day), '[]'::jsonb)
+           FROM bot.guild_brain_daily_usage AS usage
+          WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
+    ),
+];
 const STREAMER_LINK_STATE_REL: &str = "bot.streamer_link_state";
 const KV_NATIVE_ONBOARDING_COMPLETED_NS: &str = "native_onboarding:completed";
 const KV_CONCIERGE_T0_NS: &str = "concierge:t0";
@@ -2130,6 +2325,8 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_CO_PLAYERS_REL,
             KV_REL,
             BRAIN_DAILY_USAGE_REL,
+            GUILD_CO_PLAYERS_REL,
+            GUILD_BRAIN_DAILY_USAGE_REL,
             STREAMER_LINK_STATE_REL,
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
@@ -3830,11 +4027,806 @@ fn redact_co_players(rows: Vec<Value>, uid: i64) -> Vec<Value> {
     out
 }
 
-fn redact_other_id(rows: &mut [Value], uid: i64, redact_field: &str) {
-    for row in rows.iter_mut() {
-        if let Value::Object(obj) = row {
-            if obj.contains_key(redact_field) && field_or(obj, redact_field, 0) != uid {
-                obj.insert(redact_field.into(), Value::from("redacted"));
+#[derive(Debug, Clone, Copy)]
+struct Party {
+    owner: &'static str,
+    fields: &'static [&'static str],
+}
+
+const fn party(owner: &'static str, fields: &'static [&'static str]) -> Party {
+    Party { owner, fields }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExportPrivacy {
+    relation: &'static str,
+    parties: &'static [Party],
+    lists: &'static [&'static str],
+    cleared: &'static [&'static str],
+    notes: &'static [(&'static str, Option<&'static str>)],
+    json: &'static [&'static str],
+    setting_values: &'static [&'static str],
+}
+
+impl ExportPrivacy {
+    const NONE: Self = Self {
+        relation: "",
+        parties: &[],
+        lists: &[],
+        cleared: &[],
+        notes: &[],
+        json: &[],
+        setting_values: &[],
+    };
+}
+
+const EXPORT_PRIVACY: &[ExportPrivacy] = &[
+    ExportPrivacy {
+        relation: "core.dev_access_grants",
+        parties: &[party(
+            "target_user_id",
+            &["target_user_id", "github_login", "github_user_id"],
+        )],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "core.dev_access_requests",
+        parties: &[
+            party("requested_by", &["requested_by"]),
+            party(
+                "target_user_id",
+                &["target_user_id", "github_login", "github_user_id"],
+            ),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "core.user_mod_tags",
+        parties: &[
+            party("user_id", &["user_id", "reason"]),
+            party("set_by", &["set_by"]),
+        ],
+        notes: &[("reason", Some("set_by"))],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "core.guild_user_mod_tags",
+        parties: &[
+            party("user_id", &["user_id", "reason"]),
+            party("set_by", &["set_by"]),
+        ],
+        notes: &[("reason", Some("set_by"))],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "core.guild_installs",
+        parties: &[
+            party("owner_id", &["owner_id"]),
+            party("installed_by", &["installed_by"]),
+            party("deletion_requested_by", &["deletion_requested_by"]),
+        ],
+        notes: &[("owner_pause_reason", None), ("owner_stop_reason", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "guild_config.change_log",
+        setting_values: &["old_value", "new_value"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "guild_config.owner_change_log",
+        setting_values: &["old_value", "new_value"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.voice_mate_ratings",
+        parties: &[
+            party("rater_user_id", &["rater_user_id", "comment"]),
+            party("mate_user_id", &["mate_user_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.voice_session_log",
+        cleared: &["co_player_ids"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.voice_feedback_requests",
+        lists: &["co_player_names"],
+        notes: &[("error_message", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.text_conversation_log",
+        lists: &["co_participant_ids"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.journey_events",
+        json: &["metadata"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.journey_user_state",
+        json: &["metadata"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "activity.member_events",
+        json: &["metadata"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "community_points.ledger",
+        json: &["meta"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.steam_beta_invites",
+        parties: &[party("discord_id", &["discord_id"])],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.beta_invite_audit",
+        parties: &[party("discord_id", &["discord_id", "discord_name"])],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.bot_event_log",
+        parties: &[party("discord_id", &["discord_id"])],
+        notes: &[("reason", None)],
+        json: &["detail"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.invite_requests",
+        parties: &[
+            party("admin_id", &["admin_id"]),
+            party("target_discord_id", &["target_discord_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "steam.steam_friendship_miss_tracker",
+        parties: &[party("user_id", &["user_id"])],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.claimed_threads",
+        parties: &[
+            party("assigned_user_id", &["assigned_user_id"]),
+            party("claimed_by_id", &["claimed_by_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.concierge_patenschaften",
+        parties: &[
+            party("user_id", &["user_id"]),
+            party("pate_id", &["pate_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.concierge_pate_requests",
+        parties: &[
+            party("user_id", &["user_id"]),
+            party("pate_id", &["pate_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.action_outbox",
+        parties: &[party("user_id", &["user_id"])],
+        notes: &[("anchor", None), ("error", None)],
+        json: &["payload"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.ai_decision_ledger",
+        notes: &[
+            ("input_summary", None),
+            ("reason", None),
+            ("action_taken", None),
+            ("outcome", None),
+        ],
+        json: &["payload"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "bot.server_faq_logs",
+        json: &["metadata"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "voice.tempvoice_bans",
+        parties: &[
+            party("owner_id", &["owner_id"]),
+            party("banned_id", &["banned_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "voice.guild_lane_bans",
+        parties: &[
+            party("owner_id", &["owner_id"]),
+            party("banned_id", &["banned_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "voice.tempvoice_lanes",
+        parties: &[
+            party("owner_id", &["owner_id"]),
+            party("initial_owner_id", &["initial_owner_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "coaching.sessions",
+        parties: &[
+            party(
+                "discord_user_id",
+                &["discord_user_id", "discord_username", "coachee_id"],
+            ),
+            party("coach_id", &["coach_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "coaching.requests",
+        parties: &[
+            party(
+                "discord_user_id",
+                &[
+                    "discord_user_id",
+                    "discord_username",
+                    "coachee_id",
+                    "rank",
+                    "subrank",
+                    "hero",
+                    "games_played",
+                    "hours_played",
+                    "availability",
+                    "current_problems",
+                    "ai_summary",
+                    "ai_insights_json",
+                    "scheduled_slot",
+                    "experience_key",
+                    "time_keys",
+                ],
+            ),
+            party(
+                "assigned_coach_id",
+                &["assigned_coach_id", "assigned_coach_username"],
+            ),
+            party("preferred_coach_id", &["preferred_coach_id"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "coaching.coach_applications",
+        parties: &[party("reviewed_by", &["reviewed_by"])],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "coaching.coachees",
+        notes: &[("notes", None), ("current_focus", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "coaching.bans",
+        notes: &[("reason", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "moderation.ai_moderation_cases",
+        parties: &[party("mod_id", &["mod_id"])],
+        notes: &[
+            ("mod_deny_reason", Some("mod_id")),
+            ("ai_reason", None),
+            ("messages_fact", None),
+            ("ban_fact", None),
+            ("timeout_fact", None),
+        ],
+        json: &["ai_raw"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "moderation.security_guard_incidents",
+        notes: &[("reason", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "community.team_applications",
+        parties: &[
+            party(
+                "applicant_user_id",
+                &["applicant_user_id", "applicant_name", "answers"],
+            ),
+            party("reviewer_user_id", &["reviewer_user_id"]),
+        ],
+        notes: &[("status_note", Some("reviewer_user_id"))],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "turnier.pug_requests",
+        parties: &[
+            party("requested_by", &["requested_by", "requested_name"]),
+            party("decided_by", &["decided_by"]),
+        ],
+        notes: &[("decline_reason", Some("decided_by"))],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "turnier.captain_pick_pool",
+        parties: &[
+            party(
+                "discord_id",
+                &["discord_id", "signup_id", "score", "signup_order"],
+            ),
+            party("picked_by", &["picked_by"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "turnier.match_casters",
+        parties: &[
+            party("discord_id", &["discord_id"]),
+            party("assigned_by", &["assigned_by"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "turnier.tournament_casters",
+        parties: &[
+            party("discord_id", &["discord_id"]),
+            party("assigned_by", &["assigned_by"]),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "turnier.audit_log",
+        json: &["details"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "scrim.participants",
+        notes: &[("notes", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "scrim.matches",
+        parties: &[
+            party(
+                "lobby_code_source_user_id",
+                &[
+                    "lobby_code_source_user_id",
+                    "lobby_code_source_display_name",
+                    "lobby_code_corrections",
+                ],
+            ),
+            party(
+                "coach_spectator_discord_id",
+                &["coach_spectator_discord_id"],
+            ),
+        ],
+        lists: &["when_text", "result_json"],
+        json: &["lobby_code_corrections"],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "scrim.match_request_reminders",
+        lists: &["target_discord_user_ids", "target_participant_ids"],
+        notes: &[("last_error", None)],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "scrim.match_result_refs",
+        parties: &[
+            party("source_user_id", &["source_user_id", "source_display_name"]),
+            party(
+                "selected_by_user_id",
+                &["selected_by_user_id", "selection_reason", "void_reason"],
+            ),
+        ],
+        ..ExportPrivacy::NONE
+    },
+    ExportPrivacy {
+        relation: "scrim.replacement_needs",
+        parties: &[party(
+            "created_by_user_id",
+            &["created_by_user_id", "created_by_display_name"],
+        )],
+        notes: &[("reason", Some("created_by_user_id"))],
+        ..ExportPrivacy::NONE
+    },
+];
+
+const MASKED_KEY_COLUMNS: [&str; 7] = [
+    "block_key",
+    "correlation_id",
+    "idempotency_key",
+    "operation_id",
+    "request_id",
+    "source_event_id",
+    "workflow_key",
+];
+
+const MODULE_EXPORT_PREFIXES: [&str; 2] = ["invite_privacy.", "clip_studio."];
+
+const SPECIAL_EXPORT_KEYS: &[(&str, &str)] = &[
+    (
+        "scout_privacy_epochs.subject_hash",
+        "community.scout_privacy_epochs",
+    ),
+    (
+        "scout_privacy_outbox.discord_id",
+        "community.scout_privacy_outbox",
+    ),
+    (
+        "scrim_audit_actor_pseudonyms.actor_ref",
+        SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
+    ),
+    (
+        "scrim_replacement_needs.participant_id",
+        "scrim.replacement_needs",
+    ),
+    (
+        "scrim_replacement_candidates.user_identity",
+        "scrim.replacement_candidates",
+    ),
+    (
+        "scrim_replacement_requests.user_identity",
+        "scrim.replacement_requests",
+    ),
+    (
+        "scrim_match_result_selection_events.actor_pseudonym",
+        "scrim.match_result_selection_events",
+    ),
+    ("streamer_link_state.record", STREAMER_LINK_STATE_REL),
+    ("action_outbox.payload.requester_id", "bot.action_outbox"),
+    ("faq_chat_messages.session_id", "bot.faq_chat_messages"),
+    ("coaching_launch_steps.step", LAUNCH_STEPS_REL),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportSource {
+    Rows(&'static str),
+    Projected,
+    Module,
+}
+
+fn export_key_source(key: &str) -> Option<ExportSource> {
+    if MODULE_EXPORT_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+    {
+        return Some(ExportSource::Module);
+    }
+    if JSON_USER_COLUMNS.iter().any(|spec| spec.count_key() == key) {
+        return Some(ExportSource::Projected);
+    }
+    if let Some((table, _)) = key.split_once(':') {
+        return STEAM_SIDE_TABLES
+            .iter()
+            .find(|spec| spec.key_table == table)
+            .map(|spec| ExportSource::Rows(spec.relation));
+    }
+    USER_TABLES
+        .iter()
+        .chain(NULLABLE_USER_COLUMNS.iter())
+        .find(|spec| spec.count_key() == key)
+        .map(|spec| spec.relation)
+        .or_else(|| {
+            REDACTED_TEXT_USER_COLUMNS
+                .iter()
+                .find(|spec| spec.count_key() == key)
+                .map(|spec| spec.relation)
+        })
+        .or_else(|| {
+            TEXT_USER_REF_COLUMNS
+                .iter()
+                .find(|spec| spec.count_key() == key)
+                .map(|spec| spec.relation)
+        })
+        .or_else(|| {
+            CO_PLAYER_TABLES
+                .iter()
+                .find(|(name, _, _)| *name == key)
+                .map(|(_, relation, _)| *relation)
+        })
+        .or_else(|| {
+            BRAIN_USAGE_TABLES
+                .iter()
+                .find(|(name, _, _, _)| *name == key)
+                .map(|(_, relation, _, _)| *relation)
+        })
+        .or_else(|| {
+            SPECIAL_EXPORT_KEYS
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, relation)| *relation)
+        })
+        .map(ExportSource::Rows)
+}
+
+fn export_privacy_for(relation: &str) -> Option<&'static ExportPrivacy> {
+    EXPORT_PRIVACY.iter().find(|rule| rule.relation == relation)
+}
+
+fn redacted() -> Value {
+    Value::String("redacted".to_string())
+}
+
+fn is_hash_proof(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.contains_key("md5"))
+}
+
+fn is_withholdable(value: &Value) -> bool {
+    !value.is_null() && !is_hash_proof(value)
+}
+
+fn is_person_ref_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "user_id"
+            | "discord_id"
+            | "steam_id"
+            | "steam_id64"
+            | "account_id"
+            | "requester_id"
+            | "inviter_id"
+            | "inviter"
+            | "inviter_name"
+            | "pate_id"
+            | "pate_name"
+            | "coach_id"
+            | "coach_username"
+            | "coachee_id"
+            | "mod_id"
+            | "moderator_id"
+            | "moderator"
+            | "admin_id"
+            | "actor_id"
+            | "author_id"
+            | "author"
+            | "target_id"
+            | "owner_id"
+            | "banned_id"
+            | "co_player_id"
+            | "co_player_ids"
+            | "member_ids"
+            | "participant_ids"
+    ) || [
+        "_user_id",
+        "_user_ids",
+        "_discord_id",
+        "_discord_ids",
+        "_player_ids",
+        "_by",
+        "_by_id",
+        "_by_name",
+        "_username",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+fn is_companion_text_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "details"
+            | "content"
+            | "message"
+            | "text"
+            | "note"
+            | "comment"
+            | "reason"
+            | "name"
+            | "display_name"
+            | "global_name"
+            | "username"
+            | "user_name"
+            | "user_tag"
+            | "source_message_id"
+    )
+}
+
+fn is_place_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "guild_id",
+        "channel_id",
+        "message_id",
+        "role_id",
+        "thread_id",
+        "guild_ids",
+        "channel_ids",
+        "message_ids",
+        "role_ids",
+        "thread_ids",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+fn mask_foreign_refs(text: &str, refs: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|ch: char| ch.is_ascii_digit()) {
+        let (head, tail) = rest.split_at(start);
+        let end = tail
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let (run, after) = tail.split_at(end);
+        out.push_str(head);
+        let mentioned = out.ends_with("<@") || out.ends_with("<@!");
+        let standalone = !out.ends_with(|ch: char| ch.is_alphabetic())
+            && !after.starts_with(|ch: char| ch.is_alphabetic());
+        let snowflake = standalone && (17..=20).contains(&run.len());
+        if (mentioned || snowflake) && !refs.iter().any(|own| own == run) {
+            out.push_str("redacted");
+        } else {
+            out.push_str(run);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_foreign_scalars(value: &Value, refs: &[String]) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_foreign_scalars(item, refs))
+                .collect(),
+        ),
+        Value::Object(_) if !is_hash_proof(value) => redact_non_target_subtree(value),
+        Value::String(_) | Value::Number(_) if !scalar_matches_any_target(value, refs) => {
+            redacted()
+        }
+        _ => value.clone(),
+    }
+}
+
+fn redact_person_refs(value: &Value, refs: &[String], mask_text: bool) -> Value {
+    match value {
+        Value::Object(map) => {
+            let foreign = map.iter().any(|(key, child)| {
+                is_person_ref_key(key) && redact_foreign_scalars(child, refs) != *child
+            });
+            let mut out = serde_json::Map::new();
+            for (index, (key, child)) in map.iter().enumerate() {
+                let child = if is_person_ref_key(key) {
+                    redact_foreign_scalars(child, refs)
+                } else if foreign && is_companion_text_key(key) && !child.is_null() {
+                    redacted()
+                } else if is_place_key(key) {
+                    child.clone()
+                } else {
+                    redact_person_refs(child, refs, mask_text)
+                };
+                let key = if key.len() >= 17 && mask_foreign_refs(key, refs) != *key {
+                    format!("redacted_key_{index}")
+                } else {
+                    key.clone()
+                };
+                out.insert(key, child);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_person_refs(item, refs, mask_text))
+                .collect(),
+        ),
+        Value::String(text) if mask_text => Value::String(mask_foreign_refs(text, refs)),
+        Value::Number(number) if mask_text => {
+            let text = number.to_string();
+            if mask_foreign_refs(&text, refs) == text {
+                value.clone()
+            } else {
+                redacted()
+            }
+        }
+        _ => value.clone(),
+    }
+}
+
+impl ExportPrivacy {
+    fn apply(&self, row: &mut serde_json::Map<String, Value>, user_key: &str, refs: &[String]) {
+        let is_own = |row: &serde_json::Map<String, Value>, column: &str| {
+            row.get(column).and_then(scalar_text).as_deref() == Some(user_key)
+        };
+        let foreign_fields = self
+            .parties
+            .iter()
+            .filter(|party| !is_own(row, party.owner))
+            .flat_map(|party| party.fields.iter().copied())
+            .collect::<Vec<_>>();
+        let masked = self
+            .notes
+            .iter()
+            .filter(|(_, author)| !author.is_some_and(|author| is_own(row, author)))
+            .map(|(column, _)| *column)
+            .collect::<Vec<_>>();
+        let person_setting = row
+            .get("setting")
+            .and_then(Value::as_str)
+            .is_some_and(is_person_ref_key);
+
+        for column in masked {
+            if let Some(Value::String(text)) = row.get_mut(column) {
+                *text = mask_foreign_refs(text, refs);
+            }
+        }
+        for &column in self.json {
+            if let Some(value) = row.get_mut(column) {
+                *value = redact_person_refs(value, refs, true);
+            }
+        }
+        for &column in self.setting_values {
+            if let Some(value) = row.get_mut(column) {
+                *value = if person_setting {
+                    redact_foreign_scalars(value, refs)
+                } else {
+                    redact_person_refs(value, refs, false)
+                };
+            }
+        }
+        for &column in self.lists {
+            if let Some(value) = row.get_mut(column) {
+                if is_withholdable(value) {
+                    *value = redact_foreign_scalars(value, refs);
+                }
+            }
+        }
+        for &column in self.cleared {
+            if let Some(value) = row.get_mut(column) {
+                *value = Value::Null;
+            }
+        }
+        for column in foreign_fields {
+            if let Some(value) = row.get_mut(column) {
+                if is_withholdable(value) {
+                    *value = redacted();
+                }
+            }
+        }
+    }
+}
+
+fn apply_export_privacy(
+    tables: &mut serde_json::Map<String, Value>,
+    user_key: &str,
+    refs: &[String],
+) {
+    for (key, value) in tables.iter_mut() {
+        let rule = match export_key_source(key) {
+            Some(ExportSource::Rows(relation)) => export_privacy_for(relation),
+            _ => None,
+        };
+        let Value::Array(rows) = value else {
+            continue;
+        };
+        for row in rows {
+            if let Value::Object(row) = row {
+                for column in MASKED_KEY_COLUMNS {
+                    if let Some(Value::String(text)) = row.get_mut(column) {
+                        *text = mask_foreign_refs(text, refs);
+                    }
+                }
+                if let Some(rule) = rule {
+                    rule.apply(row, user_key, refs);
+                }
             }
         }
     }
@@ -4358,18 +5350,16 @@ pub async fn delete_user_data(
         counts.insert(spec.count_key(), n);
     }
 
-    if relations.contains(BRAIN_DAILY_USAGE_REL) {
-        let deleted = sqlx::query(
-            "DELETE FROM bot.brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        counts.insert(
-            "brain_daily_usage.subject_id".to_string(),
-            rows_to_i64(deleted),
-        );
+    for (key, relation, delete_sql, _) in BRAIN_USAGE_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let deleted = sqlx::query(delete_sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        counts.insert(key.to_string(), rows_to_i64(deleted));
     }
 
     if relations.contains(STREAMER_LINK_STATE_REL) {
@@ -4397,17 +5387,15 @@ pub async fn delete_user_data(
         counts.insert(spec.count_key(), n);
     }
 
-    if relations.contains(USER_CO_PLAYERS_REL) {
-        let result = sqlx::query(
-            "DELETE FROM activity.user_co_players WHERE user_id = $1 OR co_player_id = $1",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        counts.insert(
-            "user_co_players".to_string(),
-            rows_to_i64(result.rows_affected()),
-        );
+    for (key, relation, delete_sql) in CO_PLAYER_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let result = sqlx::query(delete_sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        counts.insert(key.to_string(), rows_to_i64(result.rows_affected()));
     }
 
     for sid in &steam_ids {
@@ -4643,16 +5631,15 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         tbl.insert(key, value);
     }
 
-    if relations.contains(BRAIN_DAILY_USAGE_REL) {
-        let rows: Value = sqlx::query_scalar(
-            "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.day), '[]'::jsonb)
-               FROM bot.brain_daily_usage AS usage
-              WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
-        )
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-        tbl.insert("brain_daily_usage.subject_id".into(), rows);
+    for (key, relation, _, select_sql) in BRAIN_USAGE_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let rows: Value = sqlx::query_scalar(select_sql)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+        tbl.insert(key.into(), rows);
     }
 
     if relations.contains(STREAMER_LINK_STATE_REL) {
@@ -4714,37 +5701,30 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         tbl.insert("faq_chat_messages.session_id".into(), rows);
     }
 
-    if relations.contains(USER_CO_PLAYERS_REL) {
-        let rows = select_rows_i64(
+    for (key, relation, _) in CO_PLAYER_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let mut rows = select_rows_i64(
             pool,
-            TableSpec::new(
-                "user_co_players",
-                "user_id",
-                USER_CO_PLAYERS_REL,
-                "user_id",
-                ColumnType::I64,
-            ),
+            TableSpec::new(key, "user_id", relation, "user_id", ColumnType::I64),
             user_id,
         )
         .await?;
         let mut other_side = select_rows_i64(
             pool,
             TableSpec::new(
-                "user_co_players",
+                key,
                 "co_player_id",
-                USER_CO_PLAYERS_REL,
+                relation,
                 "co_player_id",
                 ColumnType::I64,
             ),
             user_id,
         )
         .await?;
-        let mut rows = rows;
         rows.append(&mut other_side);
-        tbl.insert(
-            "user_co_players".into(),
-            Value::Array(redact_co_players(rows, user_id)),
-        );
+        tbl.insert(key.into(), Value::Array(redact_co_players(rows, user_id)));
     }
 
     for sid in &steam_ids {
@@ -4763,27 +5743,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         }
     }
 
-    if let Some(Value::Array(rows)) = tbl.get_mut("voice_session_log.user_id") {
-        for row in rows.iter_mut() {
-            if let Value::Object(obj) = row {
-                if obj.contains_key("co_player_ids") {
-                    obj.insert("co_player_ids".into(), Value::Null);
-                }
-            }
-        }
-    }
-    if let Some(Value::Array(rows)) = tbl.get_mut("tempvoice_bans.owner_id") {
-        redact_other_id(rows, user_id, "banned_id");
-    }
-    if let Some(Value::Array(rows)) = tbl.get_mut("tempvoice_bans.banned_id") {
-        redact_other_id(rows, user_id, "owner_id");
-    }
-    if let Some(Value::Array(rows)) = tbl.get_mut("concierge_patenschaften_user.user_id") {
-        redact_other_id(rows, user_id, "pate_id");
-    }
-    if let Some(Value::Array(rows)) = tbl.get_mut("concierge_patenschaften_pate.pate_id") {
-        redact_other_id(rows, user_id, "user_id");
-    }
+    apply_export_privacy(&mut tbl, &user_key, &target_refs);
 
     let mut kv_out = serde_json::Map::new();
     if relations.contains(KV_REL) {
@@ -4981,6 +5941,7 @@ mod privacy_contract_tests {
             "actor_ref".to_string(),
         ));
         out.insert((USER_CO_PLAYERS_REL.to_string(), "user_id".to_string()));
+        out.insert((GUILD_CO_PLAYERS_REL.to_string(), "user_id".to_string()));
         // Eigene Export-/Erasurebehandlung mit DB-Regressionen in invite_privacy.
         out.extend(
             crate::invite_privacy::HANDLED_COLUMNS
@@ -5686,12 +6647,1379 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use dl_activity::journey::compact_raw_events;
     use dl_central_db::testing::{test_pool, TestDb};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     type SteamAccountRefRow = (String, Option<String>, Option<String>, Value, Option<Value>);
 
     async fn mk_db() -> TestDb {
         test_pool().await.expect("test_pool")
+    }
+
+    const SHARED_EXPORT_COLUMNS: &[(&str, &str)] = &[
+        (
+            "activity.guild_co_players",
+            "guild_id user_id co_player_id sessions_together total_minutes_together last_played_together user_display_name co_player_display_name",
+        ),
+        (
+            "activity.journey_events",
+            "id user_id guild_id event_type event_source actor_kind occurred_at channel_id message_id",
+        ),
+        (
+            "activity.journey_user_state",
+            "user_id guild_id joined_at screening_completed_at native_onboarding_completed_at weiche_choice steam_linked_at invite_friend_request_sent_at invite_friend_request_accepted_at invite_sent_at invite_accepted_at invite_actor_kind first_message_at first_voice_at first_match_at squad_joined_at first_interaction_at streamer_contact_activated_at opt_out_at last_event_at last_event_type updated_at",
+        ),
+        (
+            "activity.member_events",
+            "id user_id guild_id event_type occurred_at display_name account_created_at join_position",
+        ),
+        (
+            "activity.member_leave_surveys",
+            "id user_id guild_id left_at display_name user_bucket days_on_server survey_token dm_status reason_code follow_up_question follow_up_text extra_text responded_at web_submitted_at web_payload created_at",
+        ),
+        (
+            "activity.text_conversation_log",
+            "id user_id guild_id channel_id started_at ended_at message_count points had_interaction",
+        ),
+        (
+            "activity.user_co_players",
+            "user_id co_player_id sessions_together total_minutes_together last_played_together user_display_name co_player_display_name",
+        ),
+        (
+            "activity.voice_feedback_requests",
+            "id user_id guild_id channel_id channel_name duration_seconds request_type status prompt_message_id sent_at",
+        ),
+        (
+            "activity.voice_mate_ratings",
+            "id rating channel_id session_seconds created_at guild_id",
+        ),
+        (
+            "activity.voice_session_log",
+            "id user_id guild_id channel_id channel_name started_at ended_at duration_seconds points peak_users user_counts display_name",
+        ),
+        (
+            "bot.action_outbox",
+            "id action_type guild_id template_id priority scheduled_for status suppress_reason created_at sent_at",
+        ),
+        (
+            "bot.ai_decision_ledger",
+            "id decided_at source subject_user_id guild_id decision confidence outcome_at",
+        ),
+        (
+            "bot.claimed_threads",
+            "thread_id created_at guild_id",
+        ),
+        (
+            "bot.concierge_pate_requests",
+            "id guild_id channel_id message_id status created_at escalated_2h_at escalated_24h_at claimed_at closed_at updated_at dm_pending owner_alert_message_id",
+        ),
+        (
+            "bot.concierge_patenschaften",
+            "id guild_id channel_id created_at released_at last_human_message_at inactivity_notice_at ended_at end_reason end_message_at archived_at channel_deleted_at",
+        ),
+        (
+            "bot.customgames_tournament_signups",
+            "guild_id user_id registration_mode rank rank_value team_id assigned_by_admin created_at updated_at rank_subvalue display_name",
+        ),
+        (
+            "bot.faq_chat_sessions",
+            "session_id user_id user_name channel_id guild_id created_at expires_at status last_activity_at",
+        ),
+        (
+            "bot.server_faq_logs",
+            "id created_at guild_id channel_id user_id question answer model",
+        ),
+        (
+            "bot.streamer_link_intents",
+            "discord_id discord_name created_at expires_at status linked_login",
+        ),
+        (
+            "bot.turnier_auth_tokens",
+            "token user_id display_name expires_at",
+        ),
+        (
+            "coaching.bans",
+            "discord_user_id banned_at expires_at",
+        ),
+        (
+            "coaching.coach_applications",
+            "id discord_user_id discord_username display_name application_text experience_text rank specialties_json availability_json status reviewed_at created_at updated_at",
+        ),
+        (
+            "coaching.coachees",
+            "id discord_user_id discord_username display_name rank main_heroes_json created_at updated_at",
+        ),
+        (
+            "coaching.coaches",
+            "id discord_user_id discord_username display_name avatar_url bio specialties_json availability_json status avg_rating total_reviews total_sessions twitch_url website_coach_id created_at updated_at main_heroes wanted_heroes rank_min rank_max coach_experience time_keys vacation_from vacation_until",
+        ),
+        (
+            "coaching.requests",
+            "request_uid bot_request_id website_request_id status created_at updated_at reserved_until message_id channel_id role_assigned_at role_expires_at role_removed_at notify_discord_at card_channel_id card_message_id thread_id claimed_at first_claimed_at deadline_start_at reminder_14_sent_at handoff_21_at silent_closed_at legacy_migrated_at is_legacy cycle close_cleanup_done_at",
+        ),
+        (
+            "coaching.sessions",
+            "id request_uid bot_request_id website_request_id discord_channel_id discord_thread_id status role_assigned_at role_reminder_at role_expires_at voice_channel_id voice_started_at voice_last_seen_at survey_sent_at scheduled_at started_at completed_at created_at reward_role_expires_at reward_role_removed_at bot_session_id takeaway_link_sent_at takeaway_reminder_sent_at end_reason dashboard_posted_at player_dashboard_dm_at reward_role_granted_at claim_player_dm_at claim_channel_notice_at claim_player_dm_unclear_at claim_channel_notice_unclear_at cancel_player_dm_at cancel_channel_notice_at cancel_player_dm_unclear_at cancel_channel_notice_unclear_at",
+        ),
+        (
+            "coaching.suggestion_log",
+            "id bot_request_id coach_discord_id kind cycle sent_at channel reason reaction reacted_at respond_by",
+        ),
+        (
+            "community.streamer_suggestions",
+            "id discord_id twitch_login twitch_user_id reason status forward_attempts last_attempt_at created_at forwarded_at privacy_epoch",
+        ),
+        (
+            "community.team_applications",
+            "id guild_id kind status publication_started_at publication_last_attempt_at moderator_message_id status_version status_dm_claimed_at status_dm_dispatch_started_at status_dm_sent_at status_dm_audit_claimed_at status_dm_audited_at created_at updated_at",
+        ),
+        (
+            "community_points.ledger",
+            "id discord_id streamer_twitch_user_id source ref points occurred_at created_at",
+        ),
+        (
+            "community_points.twitch_streamer_daily",
+            "streamer_twitch_user_id day streamer_login discord_user_id viewer_minutes unique_viewers raids_to_partners source_updated_at synced_at",
+        ),
+        (
+            "community_points.twitch_viewer_daily",
+            "twitch_user_id channel_twitch_user_id day watch_minutes chat_messages points_watch points_chat points_discovery source_updated_at synced_at",
+        ),
+        (
+            "core.dev_access_grants",
+            "resource external_id link_sent_at prior_share_unknown granted_request_id granted_at revoked_request_id revoked_at link_uncertain_request_id",
+        ),
+        (
+            "core.dev_access_requests",
+            "id action guild_id channel_id source_message_id prompt_message_id status created_at expires_at confirmed_at claimed_at claim_seq finished_at",
+        ),
+        (
+            "core.discord_platform_connections",
+            "discord_id platform platform_user_id platform_login verified updated_at",
+        ),
+        (
+            "core.guild_installs",
+            "guild_id is_home status previous_status name member_count locale first_installed_at last_joined_at unavailable_since removed_at delete_after deletion_requested_at owner_paused_at owner_stopped_at",
+        ),
+        (
+            "core.guild_user_mod_tags",
+            "guild_id mod_tag set_at expires_at",
+        ),
+        (
+            "core.steam_links",
+            "discord_id steam_id64 verified linked_at steam_id steam_display_name primary_account updated_at legacy_ref migrated_at deadlock_rank deadlock_subrank deadlock_badge_level deadlock_rank_name deadlock_rank_updated_at is_steam_friend friend_bot_account_id unlink_reason refriend_attempted_at deadlock_rank_match_id deadlock_rank_match_started_at deadlock_rank_reused link_origin",
+        ),
+        (
+            "core.user_mod_tags",
+            "mod_tag set_at expires_at",
+        ),
+        (
+            "guild_config.change_log",
+            "id guild_id feature setting actor_id source revision changed_at",
+        ),
+        (
+            "guild_config.owner_change_log",
+            "id guild_id setting actor_id source changed_at",
+        ),
+        (
+            "moderation.ai_moderation_cases",
+            "case_id guild_id channel_id message_id user_id user_tag original_content attachments ai_category ai_confidence escalated_with_context action mod_action_at mod_review_message_id log_message_id created_at source trigger_type review_post review_channel_id settings_revision applied_rule",
+        ),
+        (
+            "moderation.security_guard_incidents",
+            "case_id guild_id user_id user_tag action channel_count message_count attachment_count keyword_hit messages created_at",
+        ),
+        (
+            "portal.sessions",
+            "session_hash user_id display_name avatar_hash csrf_hash created_at expires_at last_seen_at",
+        ),
+        (
+            "scrim.announcement_approvals",
+            "id draft_id decision decided_by_user_id decided_by_display_name decision_data decided_at",
+        ),
+        (
+            "scrim.announcement_drafts",
+            "id scope block_key title body payload payload_hash status idempotency_key idempotency_generation created_by_user_id created_by_display_name approved_by_user_id approved_by_display_name approved_at published_at remote_system remote_message_id created_at updated_at",
+        ),
+        (
+            "scrim.lagebild_corrections",
+            "id team_id snapshot_id role author_user_id author_display_name message created_at",
+        ),
+        (
+            "scrim.match_lineup_snapshots",
+            "id match_id snapshot_kind lineup_payload source request_id correlation_id created_by_user_id created_by_display_name created_at",
+        ),
+        (
+            "scrim.match_request_batches",
+            "id template deadline_at status created_by_user_id created_by_display_name created_at updated_at",
+        ),
+        (
+            "scrim.match_request_reminders",
+            "id action request_id team_id template target_kind target_role_id missing_count approved_by_user_id approved_by_display_name approved_at scheduled_for status discord_channel_id source_message_id discord_message_id posted_at created_at updated_at",
+        ),
+        (
+            "scrim.match_requests",
+            "id batch_id team_a_id team_b_id status slot_options created_at updated_at team_query_message_ids posted_at released_slot_index released_slot released_at released_by_user_id released_by_display_name override_reason team_status_message_ids status_message_state status_message_last_error status_message_posted_at status_message_updated_at",
+        ),
+        (
+            "scrim.match_result_clarifications",
+            "id result_ref_id clarification_kind status request_payload response_payload requested_by_user_id requested_by_display_name remote_system remote_message_id created_at resolved_at",
+        ),
+        (
+            "scrim.match_result_refs",
+            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id",
+        ),
+        (
+            "scrim.match_result_selections",
+            "match_id result_ref_id selected_at selected_by_user_id selected_by_display_name selection_reason created_at",
+        ),
+        (
+            "scrim.matches",
+            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids",
+        ),
+        (
+            "scrim.participants",
+            "id discord_id display_name rank rank_source rank_verified roles availability status source created_at updated_at availability_slots",
+        ),
+        (
+            "scrim.replacement_needs",
+            "id match_id team_id participant_id needed_role status request_id correlation_id created_at updated_at closed_at match_request_id slot_index",
+        ),
+        (
+            "scrim.replacement_requests",
+            "id need_id candidate_id participant_id discord_user_id status request_payload remote_system remote_message_id requested_by_user_id requested_by_display_name requested_at responded_at updated_at",
+        ),
+        (
+            "scrim.status_publication_approvals",
+            "id target_kind target_id status_kind payload payload_hash decision decided_by_user_id decided_by_display_name decision_data remote_system remote_message_id created_at decided_at",
+        ),
+        (
+            "steam.beta_invite_audit",
+            "id guild_id steam_id64 steam_profile invited_at",
+        ),
+        (
+            "steam.beta_invite_pending_payments",
+            "discord_id discord_name created_at token paid_at consumed_at",
+        ),
+        (
+            "steam.bot_event_log",
+            "id occurred_at event_type decision steam_id",
+        ),
+        (
+            "steam.invite_requests",
+            "steam_id64 account_id created_at last_check_at attempts dispatch_claimed_at invite_sent_at dispatch_task_id",
+        ),
+        (
+            "steam.steam_beta_invites",
+            "id steam_id64 account_id status last_error friend_requested_at friend_confirmed_at invite_sent_at last_notified_at created_at updated_at scheduled_invite_at dispatch_attempts",
+        ),
+        (
+            "steam.steam_friendship_miss_tracker",
+            "steam_id miss_count last_polled_at last_seen_friend_at last_miss_at last_action_at updated_at",
+        ),
+        (
+            "steam.steam_links_archive",
+            "user_id steam_id name verified primary_account deadlock_rank deadlock_rank_name deadlock_subrank deadlock_badge_level deadlock_rank_updated_at created_at updated_at left_at guild_id leave_reason display_name",
+        ),
+        (
+            "steam.steam_links_leave_archive",
+            "user_id steam_id name verified primary_account deadlock_rank deadlock_rank_name deadlock_subrank deadlock_badge_level deadlock_rank_updated_at created_at updated_at left_at guild_id leave_reason display_name",
+        ),
+        (
+            "turnier.audit_log",
+            "id action user_id created_at",
+        ),
+        (
+            "turnier.captain_pick_pool",
+            "tournament_id picked_turn picked_team_id pick_source picked_at",
+        ),
+        (
+            "turnier.match_casters",
+            "id match_id match_type assigned_at",
+        ),
+        (
+            "turnier.pug_requests",
+            "id preset_id start_at state decided_at tournament_id created_at updated_at",
+        ),
+        (
+            "turnier.sessions",
+            "token discord_id discord_name discord_avatar discord_roles expires_at created_at",
+        ),
+        (
+            "turnier.team_applications",
+            "id team_id discord_id discord_name status created_at as_bench",
+        ),
+        (
+            "turnier.team_members",
+            "id team_id discord_id discord_name steam_id rank rank_score role joined_at is_bench",
+        ),
+        (
+            "turnier.tournament_casters",
+            "id tournament_id assigned_at",
+        ),
+        (
+            "turnier.tournament_signups",
+            "id tournament_id discord_id steam_id rank rank_score team_id signed_up_at discord_name invited_by_team_id",
+        ),
+        (
+            "turnier.user_profiles",
+            "discord_id bio invite_auto_accept notify_discord_dm notify_browser updated_at display_name avatar_filename notify_match_start notify_checkin notify_team_invite notify_tournament_news notify_registration_reminder",
+        ),
+        (
+            "voice.guild_lane_bans",
+            "guild_id created_at",
+        ),
+        (
+            "voice.tempvoice_bans",
+            "created_at",
+        ),
+        (
+            "voice.tempvoice_lanes",
+            "channel_id guild_id base_name category_id created_at source_staging_id",
+        ),
+        (
+            "bot.brain_daily_usage",
+            "day scope subject_id used",
+        ),
+        (
+            "bot.guild_brain_daily_usage",
+            "day guild_id scope subject_id used",
+        ),
+        (
+            "community.scout_privacy_outbox",
+            "ack_key_version ack_subject_tag action activity_since attempts discord_id epoch next_attempt_at operation_id",
+        ),
+        (
+            "scrim.ai_runs",
+            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at",
+        ),
+        (
+            "scrim.audit_actor_pseudonyms",
+            "actor_pseudonym actor_ref actor_type created_at",
+        ),
+        (
+            "scrim.replacement_candidates",
+            "candidate_data created_at discord_user_id id need_id participant_id score_data status updated_at",
+        ),
+        (
+            "steam.v1_operations",
+            "aggregate_id aggregate_kind attempts contract_version created_at finished_at id idempotency_generation last_error_code last_error_hash lease_owner lease_until legacy_task_id next_attempt_at operation_id operation_type payload payload_hash result_payload started_at state subject_id subject_kind updated_at workflow_generation",
+        ),
+        (
+            "steam.v1_workflows",
+            "aggregate_id aggregate_kind contract_version created_at finished_at id payload state subject_id subject_kind updated_at workflow_generation workflow_type",
+        ),
+    ];
+
+    fn is_export_person_column(column: &str) -> bool {
+        matches!(
+            column,
+            "user_id"
+                | "discord_id"
+                | "owner_id"
+                | "pate_id"
+                | "banned_id"
+                | "coach_id"
+                | "coachee_id"
+                | "co_player_ids"
+                | "admin_id"
+                | "mod_id"
+                | "actor_id"
+                | "actor_ref"
+                | "author_id"
+                | "subject_id"
+                | "user_name"
+                | "display_name"
+                | "discord_name"
+                | "co_player_names"
+                | "assignee_id"
+                | "reporter_id"
+                | "reporter_name"
+                | "author"
+                | "author_name"
+                | "owner_name"
+        ) || [
+            "_coach_id",
+            "_owner_id",
+            "_by_id",
+            "_mod_id",
+            "_pate_id",
+            "_actor_id",
+            "_author_id",
+            "_admin_id",
+            "_member_id",
+            "_member_ids",
+            "_player_id",
+            "_user_id",
+            "_user_ids",
+            "_by",
+            "_discord_id",
+            "_participant_ids",
+            "_username",
+            "_display_name",
+        ]
+        .iter()
+        .any(|suffix| column.ends_with(suffix))
+    }
+
+    fn exported_relations() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
+        let mut relations: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
+        for spec in USER_TABLES
+            .iter()
+            .chain(NULLABLE_USER_COLUMNS.iter())
+            .chain(STEAM_SIDE_TABLES.iter())
+        {
+            relations.entry(spec.relation).or_default().insert(spec.col);
+        }
+        for spec in REDACTED_TEXT_USER_COLUMNS {
+            relations.entry(spec.relation).or_default().insert(spec.col);
+        }
+        for relation in CO_PLAYER_TABLES
+            .iter()
+            .map(|(_, relation, _)| *relation)
+            .chain(
+                BRAIN_USAGE_TABLES
+                    .iter()
+                    .map(|(_, relation, _, _)| *relation),
+            )
+            .chain(SPECIAL_EXPORT_KEYS.iter().map(|(_, relation)| *relation))
+            .chain(JSON_USER_COLUMNS.iter().map(|spec| spec.relation))
+            .chain(TEXT_USER_REF_COLUMNS.iter().map(|spec| spec.relation))
+        {
+            relations.entry(relation).or_default();
+        }
+        relations
+    }
+
+    fn rule_columns(rule: &ExportPrivacy) -> BTreeSet<&'static str> {
+        rule.parties
+            .iter()
+            .flat_map(|party| party.fields.iter().copied().chain([party.owner]))
+            .chain(rule.lists.iter().copied())
+            .chain(rule.cleared.iter().copied())
+            .chain(rule.notes.iter().map(|(column, _)| *column))
+            .chain(rule.json.iter().copied())
+            .chain(rule.setting_values.iter().copied())
+            .collect()
+    }
+
+    async fn relations_needing_classification(
+        pool: &PgPool,
+    ) -> Vec<(&'static str, BTreeSet<String>)> {
+        let mut out = Vec::new();
+        for (relation, keyed) in exported_relations() {
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name::text FROM information_schema.columns
+                  WHERE table_schema || '.' || table_name = $1",
+            )
+            .bind(relation)
+            .fetch_all(pool)
+            .await
+            .expect("privacy export fixture");
+            if columns.is_empty() {
+                continue;
+            }
+            let columns: BTreeSet<String> = columns.into_iter().collect();
+            let persons = columns
+                .iter()
+                .filter(|column| is_export_person_column(column))
+                .collect::<Vec<_>>();
+            if export_privacy_for(relation).is_some()
+                || persons.len() >= 2
+                || persons
+                    .iter()
+                    .any(|column| !keyed.contains(column.as_str()))
+            {
+                out.push((relation, columns));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn every_export_column_of_another_person_is_classified() {
+        let db = mk_db().await;
+        let relations = exported_relations();
+        for rule in EXPORT_PRIVACY {
+            for party in rule.parties {
+                assert!(
+                    is_export_person_column(party.owner),
+                    "owner column is not detected as a person column: {}.{}",
+                    rule.relation,
+                    party.owner
+                );
+            }
+            assert!(
+                relations.contains_key(rule.relation),
+                "rule for a relation that is not exported: {}",
+                rule.relation
+            );
+        }
+        let mut problems = Vec::new();
+        for (relation, columns) in relations_needing_classification(db.pool()).await {
+            let columns: BTreeSet<&str> = columns.iter().map(String::as_str).collect();
+            let mut classified = export_privacy_for(relation)
+                .map(rule_columns)
+                .unwrap_or_default();
+            classified.extend(
+                MASKED_KEY_COLUMNS
+                    .iter()
+                    .copied()
+                    .filter(|column| columns.contains(column)),
+            );
+            classified.extend(
+                SHARED_EXPORT_COLUMNS
+                    .iter()
+                    .filter(|(name, _)| *name == relation)
+                    .flat_map(|(_, shared)| shared.split_whitespace()),
+            );
+            for column in columns.difference(&classified) {
+                problems.push(format!("unclassified: {relation}.{column}"));
+            }
+            for column in classified.difference(&columns) {
+                problems.push(format!("stale: {relation}.{column}"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    async fn seed_row(conn: &mut sqlx::PgConnection, relation: &str, values: Value) {
+        let (schema, table) = relation.split_once('.').expect("privacy export fixture");
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name::text, data_type::text FROM information_schema.columns
+              WHERE table_schema = $1 AND table_name = $2
+                AND is_nullable = 'NO' AND column_default IS NULL
+                AND is_identity = 'NO' AND is_generated = 'NEVER'",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("privacy export fixture");
+        static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1000);
+        let mut row = values.as_object().cloned().expect("privacy export fixture");
+        for (column, data_type) in columns {
+            if row.contains_key(&column) {
+                continue;
+            }
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let value = match data_type.as_str() {
+                "bigint" | "integer" | "smallint" | "numeric" | "real" | "double precision" => {
+                    serde_json::json!(n)
+                }
+                "boolean" => serde_json::json!(false),
+                "jsonb" | "json" => serde_json::json!({}),
+                "ARRAY" => serde_json::json!([]),
+                "date" => serde_json::json!("2026-01-01"),
+                "uuid" => serde_json::json!(format!("00000000-0000-4000-8000-{n:012}")),
+                "bytea" => serde_json::json!("\\x00"),
+                kind if kind.starts_with("timestamp") => {
+                    serde_json::json!("2026-01-01T00:00:00Z")
+                }
+                _ => serde_json::json!(format!("v{n}")),
+            };
+            row.insert(column, value);
+        }
+        let names = row
+            .keys()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "INSERT INTO {relation} ({names}) OVERRIDING SYSTEM VALUE
+             SELECT {names} FROM jsonb_populate_record(NULL::{relation}, $1::jsonb)"
+        );
+        sqlx::query(&sql)
+            .bind(Value::Object(row).to_string())
+            .execute(&mut *conn)
+            .await
+            .unwrap_or_else(|err| panic!("seed {relation}: {err}"));
+    }
+
+    fn own_texts(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(text) if text.contains("Eigen") && !text.contains('<') => {
+                out.insert(text.clone());
+            }
+            Value::Array(items) => items.iter().for_each(|item| own_texts(item, out)),
+            Value::Object(map) => map.values().for_each(|item| own_texts(item, out)),
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn export_never_returns_another_persons_data() {
+        const ME: i64 = 111_111_111_111_111_111;
+        const THEM: i64 = 222_222_222_222_222_222;
+        const MY_STEAM: i64 = 76_561_198_000_000_111;
+        const THEIR_STEAM: i64 = 76_561_198_000_000_222;
+        const CHANNEL: i64 = 333_333_333_333_333_333;
+        let me = ME.to_string();
+        let them = THEM.to_string();
+        let mention = format!("<@{THEM}>");
+
+        let db = mk_db().await;
+        let pool = db.pool();
+        let mut conn = pool.acquire().await.expect("privacy export fixture");
+        sqlx::raw_sql(
+            "SET session_replication_role = replica;
+             DO $$ DECLARE item record; BEGIN
+               FOR item IN SELECT c.conrelid::regclass AS relation, c.conname
+                             FROM pg_constraint c
+                             JOIN pg_namespace n ON n.oid = c.connamespace
+                            WHERE c.contype = 'c' AND c.conrelid <> 0 AND c.coninhcount = 0
+                              AND n.nspname IN ('core','activity','steam','bot','voice','coaching',
+                                  'moderation','community','community_points','turnier','scrim',
+                                  'guild_config','portal')
+               LOOP
+                 EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.relation, item.conname);
+               END LOOP;
+             END $$;",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("privacy export fixture");
+
+        use serde_json::json;
+        let seeds = vec![
+            (
+                "core.steam_links",
+                json!({"discord_id": ME, "steam_id64": MY_STEAM, "steam_id": MY_STEAM.to_string()}),
+            ),
+            (
+                "core.dev_access_grants",
+                json!({"target_user_id": ME, "github_login": "Eigen-grant", "github_user_id": 111000111}),
+            ),
+            (
+                "core.dev_access_requests",
+                json!({"requested_by": THEM, "target_user_id": ME, "github_login": "Eigen-login", "github_user_id": 111000111}),
+            ),
+            (
+                "core.dev_access_requests",
+                json!({"requested_by": ME, "target_user_id": THEM, "github_login": "Fremd-login", "github_user_id": 987654321987_i64}),
+            ),
+            (
+                "core.user_mod_tags",
+                json!({"user_id": ME, "mod_tag": "a", "set_by": THEM, "reason": format!("Hinweis {mention}")}),
+            ),
+            (
+                "core.user_mod_tags",
+                json!({"user_id": THEM, "mod_tag": "b", "set_by": ME, "reason": "Fremd-grund"}),
+            ),
+            (
+                "core.guild_user_mod_tags",
+                json!({"guild_id": 1, "user_id": ME, "mod_tag": "a", "set_by": THEM, "reason": format!("Hinweis {mention}")}),
+            ),
+            (
+                "core.guild_user_mod_tags",
+                json!({"guild_id": 1, "user_id": THEM, "mod_tag": "b", "set_by": ME, "reason": "Fremd-grund"}),
+            ),
+            (
+                "core.guild_user_mod_tags",
+                json!({"guild_id": 2, "user_id": ME, "mod_tag": "c", "set_by": ME, "reason": "Eigen-selbst"}),
+            ),
+            (
+                "core.guild_installs",
+                json!({"guild_id": 11, "owner_id": ME, "installed_by": THEM, "deletion_requested_by": THEM, "owner_pause_reason": format!("Pause {mention}"), "owner_stop_reason": format!("Stopp {them}")}),
+            ),
+            (
+                "core.guild_installs",
+                json!({"guild_id": 12, "owner_id": THEM, "installed_by": ME, "deletion_requested_by": null}),
+            ),
+            (
+                "core.guild_installs",
+                json!({"guild_id": 13, "owner_id": THEM, "installed_by": null, "deletion_requested_by": ME}),
+            ),
+            (
+                "guild_config.change_log",
+                json!({"guild_id": 11, "actor_id": ME, "setting": "owner_user_id", "old_value": them, "new_value": me}),
+            ),
+            (
+                "guild_config.change_log",
+                json!({"guild_id": 11, "actor_id": ME, "setting": "welcome", "old_value": {"user_id": THEM}, "new_value": {"channel_id": CHANNEL}}),
+            ),
+            (
+                "guild_config.owner_change_log",
+                json!({"guild_id": 11, "actor_id": ME, "setting": "member_ids", "old_value": [them], "new_value": [me]}),
+            ),
+            (
+                "activity.voice_mate_ratings",
+                json!({"rater_user_id": ME, "mate_user_id": THEM, "comment": "Eigen-bewertung"}),
+            ),
+            (
+                "activity.voice_mate_ratings",
+                json!({"rater_user_id": THEM, "mate_user_id": ME, "comment": "Fremd-bewertung"}),
+            ),
+            (
+                "activity.voice_session_log",
+                json!({"user_id": ME, "display_name": "Eigen-anzeige", "co_player_ids": [THEM]}),
+            ),
+            (
+                "activity.voice_feedback_requests",
+                json!({"user_id": ME, "co_player_names": "Fremd-mitspieler", "error_message": format!("DM an {mention}")}),
+            ),
+            (
+                "activity.text_conversation_log",
+                json!({"user_id": ME, "co_participant_ids": [THEM, ME]}),
+            ),
+            (
+                "activity.journey_events",
+                json!({"user_id": ME, "metadata": {"inviter_id": them, "inviter_name": "Fremd-inviter", "channel_id": CHANNEL, "own": "Eigen-meta"}}),
+            ),
+            (
+                "activity.journey_user_state",
+                json!({"user_id": ME, "guild_id": 1, "metadata": {"pate_id": THEM, "note": "Fremd-notiz"}}),
+            ),
+            (
+                "activity.member_events",
+                json!({"user_id": ME, "display_name": "Eigen-mitglied", "metadata": {"moderator_id": THEM, "reason": "Fremd-reason", "unknown": THEM}}),
+            ),
+            (
+                "community_points.ledger",
+                json!({"discord_id": ME, "source": "clip_vote", "ref": "clip_vote:1:1", "meta": {"invited_user_id": them, "label": "Eigen-punkte"}}),
+            ),
+            (
+                "steam.steam_beta_invites",
+                json!({"discord_id": ME, "steam_id64": MY_STEAM + 10}),
+            ),
+            (
+                "steam.steam_beta_invites",
+                json!({"discord_id": THEM, "steam_id64": MY_STEAM}),
+            ),
+            (
+                "steam.beta_invite_audit",
+                json!({"discord_id": ME, "discord_name": "Eigen-audit", "steam_id64": THEIR_STEAM + 1}),
+            ),
+            (
+                "steam.beta_invite_audit",
+                json!({"discord_id": THEM, "discord_name": "Fremd-audit", "steam_id64": MY_STEAM}),
+            ),
+            (
+                "steam.bot_event_log",
+                json!({"discord_id": ME, "reason": format!("von {mention}"), "detail": {"admin_id": them}}),
+            ),
+            (
+                "steam.bot_event_log",
+                json!({"discord_id": THEM, "steam_id": MY_STEAM, "detail": {"requester_id": THEM}}),
+            ),
+            (
+                "steam.invite_requests",
+                json!({"steam_id64": MY_STEAM, "target_discord_id": ME, "admin_id": THEM}),
+            ),
+            (
+                "steam.steam_friendship_miss_tracker",
+                json!({"steam_id": MY_STEAM, "user_id": THEM}),
+            ),
+            (
+                "steam.steam_friendship_miss_tracker",
+                json!({"steam_id": MY_STEAM + 5, "user_id": ME}),
+            ),
+            (
+                "bot.claimed_threads",
+                json!({"assigned_user_id": ME, "claimed_by_id": THEM}),
+            ),
+            (
+                "bot.concierge_patenschaften",
+                json!({"user_id": ME, "pate_id": THEM}),
+            ),
+            (
+                "bot.concierge_patenschaften",
+                json!({"user_id": THEM, "pate_id": ME}),
+            ),
+            (
+                "bot.concierge_pate_requests",
+                json!({"user_id": ME, "pate_id": THEM}),
+            ),
+            (
+                "bot.concierge_pate_requests",
+                json!({"user_id": THEM, "pate_id": ME}),
+            ),
+            (
+                "bot.action_outbox",
+                json!({"user_id": ME, "idempotency_key": format!("lfg:1:{ME}"), "anchor": format!("für {mention}"), "payload": {"requester_id": them, "details": "Fremd-details", "source_message_id": 444}}),
+            ),
+            (
+                "bot.action_outbox",
+                json!({"user_id": THEM, "idempotency_key": format!("lfg:2:{THEM}"), "payload": {"requester_id": me, "details": "Eigen-details"}}),
+            ),
+            (
+                "bot.ai_decision_ledger",
+                json!({"subject_user_id": ME, "input_summary": format!("{mention} schrieb"), "reason": format!("Treffer {them}"), "payload": {"moderator_id": THEM}}),
+            ),
+            (
+                "bot.server_faq_logs",
+                json!({"user_id": ME, "question": "Eigen-frage", "metadata": {"mentioned_user_ids": [them]}}),
+            ),
+            (
+                "voice.tempvoice_bans",
+                json!({"owner_id": ME, "banned_id": THEM}),
+            ),
+            (
+                "voice.tempvoice_bans",
+                json!({"owner_id": THEM, "banned_id": ME}),
+            ),
+            (
+                "voice.guild_lane_bans",
+                json!({"guild_id": 1, "owner_id": ME, "banned_id": THEM}),
+            ),
+            (
+                "voice.guild_lane_bans",
+                json!({"guild_id": 1, "owner_id": THEM, "banned_id": ME}),
+            ),
+            (
+                "voice.tempvoice_lanes",
+                json!({"owner_id": ME, "initial_owner_id": THEM}),
+            ),
+            (
+                "coaching.sessions",
+                json!({"id": "s1", "discord_user_id": ME, "discord_username": "Eigen-spieler", "coach_id": them, "coachee_id": "Eigen-coachee"}),
+            ),
+            (
+                "coaching.sessions",
+                json!({"id": "s2", "discord_user_id": THEM, "discord_username": "Fremd-spieler", "coach_id": me, "coachee_id": "Fremd-coachee"}),
+            ),
+            (
+                "coaching.requests",
+                json!({"request_uid": "r1", "discord_user_id": ME, "current_problems": "Eigen-problem", "assigned_coach_id": them, "assigned_coach_username": "Fremd-coach", "preferred_coach_id": them}),
+            ),
+            (
+                "coaching.requests",
+                json!({"request_uid": "r2", "discord_user_id": THEM, "discord_username": "Fremd-anfrage", "coachee_id": "Fremd-id", "current_problems": "Fremd-problem", "ai_summary": "Fremd-summary", "rank": "Fremd-rang", "assigned_coach_id": me, "assigned_coach_username": "Eigen-coachname", "preferred_coach_id": null}),
+            ),
+            (
+                "coaching.requests",
+                json!({"request_uid": "r3", "discord_user_id": THEM, "discord_username": "Fremd-wunsch", "current_problems": "Fremd-problem", "preferred_coach_id": me}),
+            ),
+            (
+                "coaching.coach_applications",
+                json!({"id": "a1", "discord_user_id": ME, "application_text": "Eigen-bewerbung", "reviewed_by": them}),
+            ),
+            (
+                "coaching.coachees",
+                json!({"discord_user_id": ME, "notes": format!("Notiz {mention}"), "current_focus": format!("Fokus mit {them}")}),
+            ),
+            (
+                "coaching.bans",
+                json!({"discord_user_id": ME, "reason": format!("gemeldet von {mention}")}),
+            ),
+            (
+                "moderation.ai_moderation_cases",
+                json!({"case_id": "c1", "user_id": ME, "mod_id": THEM, "user_tag": "Eigen-tag", "original_content": "Eigen-nachricht", "mod_deny_reason": format!("Nein, {mention}"), "ai_reason": format!("Streit mit {mention}"), "ai_raw": {"analysis": {"reason": format!("gegen {them}")}}}),
+            ),
+            (
+                "moderation.security_guard_incidents",
+                json!({"case_id": "g1", "user_id": ME, "reason": format!("Meldung von {mention}")}),
+            ),
+            (
+                "community.team_applications",
+                json!({"applicant_user_id": ME, "reviewer_user_id": THEM, "applicant_name": "Eigen-bewerber", "answers": {"a": "Eigen-antwort"}, "status_note": format!("frag {mention}")}),
+            ),
+            (
+                "community.team_applications",
+                json!({"applicant_user_id": THEM, "reviewer_user_id": ME, "applicant_name": "Fremd-bewerber", "answers": {"a": "Fremd-antwort"}, "status_note": "Eigen-notiz"}),
+            ),
+            (
+                "turnier.pug_requests",
+                json!({"requested_by": ME, "decided_by": THEM, "requested_name": "Eigen-pug", "decline_reason": format!("melde dich bei {mention}")}),
+            ),
+            (
+                "turnier.pug_requests",
+                json!({"requested_by": THEM, "decided_by": ME, "requested_name": "Fremd-pug", "decline_reason": "Eigen-ablehnung"}),
+            ),
+            (
+                "turnier.captain_pick_pool",
+                json!({"tournament_id": 1, "discord_id": ME, "picked_by": THEM}),
+            ),
+            (
+                "turnier.captain_pick_pool",
+                json!({"tournament_id": 2, "discord_id": THEM, "picked_by": ME, "signup_id": 987654, "score": 424242, "signup_order": 31337}),
+            ),
+            (
+                "turnier.captain_pick_pool",
+                json!({"tournament_id": 3, "discord_id": ME, "picked_by": ME}),
+            ),
+            (
+                "turnier.match_casters",
+                json!({"discord_id": ME, "assigned_by": THEM}),
+            ),
+            (
+                "turnier.tournament_casters",
+                json!({"discord_id": ME, "assigned_by": THEM}),
+            ),
+            (
+                "turnier.audit_log",
+                json!({"user_id": ME, "details": {"target_user_id": THEM, "label": "Eigen-audit-detail"}}),
+            ),
+            (
+                "scrim.participants",
+                json!({"id": 5000, "discord_id": me, "display_name": "Eigen-teilnehmer", "notes": format!("Duo mit {mention}")}),
+            ),
+            (
+                "scrim.matches",
+                json!({"id": 6001, "lobby_code_source_user_id": me, "lobby_code_source_display_name": "Eigen-lobby", "coach_spectator_discord_id": THEM, "when_text": "Fremd-termin", "result_json": {"mvp": "Fremd-mvp"}}),
+            ),
+            (
+                "scrim.matches",
+                json!({"id": 6002, "lobby_code_source_user_id": them, "lobby_code_source_display_name": "Fremd-lobby", "coach_spectator_discord_id": ME, "when_text": "Fremd-termin", "result_json": {"mvp": "Fremd-mvp"}, "lobby_code_corrections": [{"by_user_id": them, "note": "Fremd-korrektur"}]}),
+            ),
+            (
+                "scrim.match_request_reminders",
+                json!({"approved_by_user_id": me, "target_discord_user_ids": [them, me], "target_participant_ids": [424242], "last_error": format!("DM an {mention}")}),
+            ),
+            (
+                "scrim.match_result_refs",
+                json!({"id": 7001, "source_user_id": me, "source_display_name": "Eigen-quelle", "selected_by_user_id": them, "selection_reason": "Fremd-auswahl", "void_reason": "Fremd-storno"}),
+            ),
+            (
+                "scrim.match_result_refs",
+                json!({"id": 7002, "source_user_id": them, "source_display_name": "Fremd-quelle", "selected_by_user_id": me, "selection_reason": "Eigen-auswahl"}),
+            ),
+            (
+                "scrim.replacement_needs",
+                json!({"id": 8001, "participant_id": 5000, "created_by_user_id": them, "created_by_display_name": "Fremd-ersteller", "reason": format!("Ausfall {mention}")}),
+            ),
+            (
+                "scrim.replacement_needs",
+                json!({"id": 8002, "participant_id": 5001, "created_by_user_id": me, "created_by_display_name": "Eigen-ersteller", "reason": "Eigen-ausfall"}),
+            ),
+            (
+                "scrim.ai_runs",
+                json!({"subject_kind": "discord_user", "subject_id": me, "idempotency_key": format!("ai:{them}"), "correlation_id": format!("corr:{them}"), "request_id": them, "decision_ref_id": THEM}),
+            ),
+            (
+                "steam.v1_workflows",
+                json!({"aggregate_kind": "player", "aggregate_id": MY_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": them, "workflow_key": format!("friend:{them}:{THEIR_STEAM}"), "payload": {"requester_id": them, "name": "Fremd-ablauf"}}),
+            ),
+            (
+                "steam.v1_workflows",
+                json!({"aggregate_kind": "player", "aggregate_id": THEIR_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": me, "workflow_key": format!("link:{them}:{THEIR_STEAM}"), "payload": {"discord_user_id": me, "note": "Eigen-ablauf", "target_id": them}}),
+            ),
+            (
+                "steam.v1_operations",
+                json!({"aggregate_kind": "player", "aggregate_id": MY_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": them, "workflow_key": format!("invite:{them}"), "idempotency_key": format!("invite:{them}:{THEIR_STEAM}"), "payload": {"requester_id": them, "display_name": "Fremd-auftrag"}, "result_payload": {"requester_id": them}}),
+            ),
+            (
+                "steam.v1_operations",
+                json!({"aggregate_kind": "player", "aggregate_id": THEIR_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": me, "workflow_key": format!("invite:{THEIR_STEAM}"), "idempotency_key": format!("invite:{them}"), "payload": {"discord_user_id": me, "note": "Eigen-auftrag", "target_id": them}, "result_payload": {"discord_user_id": me, "inviter_id": them}}),
+            ),
+            (
+                "activity.user_co_players",
+                json!({"user_id": ME, "co_player_id": THEM, "user_display_name": "Eigen-ich-user", "co_player_display_name": "Fremd-mitspieler-user"}),
+            ),
+            (
+                "activity.user_co_players",
+                json!({"user_id": THEM, "co_player_id": ME, "user_display_name": "Fremd-anderer-user", "co_player_display_name": "Eigen-co-user"}),
+            ),
+            (
+                "activity.guild_co_players",
+                json!({"user_id": ME, "co_player_id": THEM, "user_display_name": "Eigen-ich-guild", "co_player_display_name": "Fremd-mitspieler-guild"}),
+            ),
+            (
+                "activity.guild_co_players",
+                json!({"user_id": THEM, "co_player_id": ME, "user_display_name": "Fremd-anderer-guild", "co_player_display_name": "Eigen-co-guild"}),
+            ),
+            (
+                "scrim.announcement_drafts",
+                json!({"scope": "block", "block_key": format!("block:{THEM}"), "idempotency_key": format!("announce:{THEM}"), "created_by_user_id": me, "created_by_display_name": "Eigen-ersteller", "approved_by_user_id": them, "approved_by_display_name": "Fremd-freigeber"}),
+            ),
+            (
+                "scrim.announcement_drafts",
+                json!({"scope": "block", "block_key": format!("block:freigabe:{THEM}"), "idempotency_key": format!("approve:{THEM}"), "created_by_user_id": them, "created_by_display_name": "Fremd-ersteller", "approved_by_user_id": me, "approved_by_display_name": "Eigen-freigeber"}),
+            ),
+            (
+                "activity.member_leave_surveys",
+                json!({"user_id": ME, "display_name": "Eigen-austritt"}),
+            ),
+            (
+                "activity.member_leave_surveys",
+                json!({"user_id": THEM, "display_name": "Fremd-austritt"}),
+            ),
+            (
+                "bot.brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": me}),
+            ),
+            (
+                "bot.brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": them}),
+            ),
+            (
+                "bot.guild_brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": me}),
+            ),
+            (
+                "bot.guild_brain_daily_usage",
+                json!({"day": "2026-01-01", "scope": "discord_user", "subject_id": them}),
+            ),
+            (
+                "bot.customgames_tournament_signups",
+                json!({"user_id": ME, "display_name": "Eigen-custom"}),
+            ),
+            (
+                "bot.customgames_tournament_signups",
+                json!({"user_id": THEM, "display_name": "Fremd-custom"}),
+            ),
+            (
+                "bot.faq_chat_sessions",
+                json!({"user_id": ME, "user_name": "Eigen-faq"}),
+            ),
+            (
+                "bot.faq_chat_sessions",
+                json!({"user_id": THEM, "user_name": "Fremd-faq"}),
+            ),
+            (
+                "bot.streamer_link_intents",
+                json!({"discord_id": ME, "discord_name": "Eigen-link"}),
+            ),
+            (
+                "bot.streamer_link_intents",
+                json!({"discord_id": THEM, "discord_name": "Fremd-link"}),
+            ),
+            (
+                "bot.turnier_auth_tokens",
+                json!({"user_id": ME, "display_name": "Eigen-token"}),
+            ),
+            (
+                "bot.turnier_auth_tokens",
+                json!({"user_id": THEM, "display_name": "Fremd-token"}),
+            ),
+            (
+                "coaching.coaches",
+                json!({"discord_user_id": ME, "display_name": "Eigen-coach"}),
+            ),
+            (
+                "coaching.coaches",
+                json!({"discord_user_id": THEM, "display_name": "Fremd-coach"}),
+            ),
+            (
+                "coaching.suggestion_log",
+                json!({"coach_discord_id": me, "reason": "Eigen-vorschlag"}),
+            ),
+            (
+                "coaching.suggestion_log",
+                json!({"coach_discord_id": them, "reason": "Fremd-vorschlag"}),
+            ),
+            ("community.scout_privacy_outbox", json!({"discord_id": ME})),
+            (
+                "community.scout_privacy_outbox",
+                json!({"discord_id": THEM}),
+            ),
+            (
+                "community.streamer_suggestions",
+                json!({"discord_id": ME, "reason": "Eigen-tipp"}),
+            ),
+            (
+                "community.streamer_suggestions",
+                json!({"discord_id": THEM, "reason": "Fremd-tipp"}),
+            ),
+            (
+                "community_points.twitch_streamer_daily",
+                json!({"discord_user_id": ME, "day": "2026-01-01", "streamer_login": "Eigen-stream"}),
+            ),
+            (
+                "community_points.twitch_streamer_daily",
+                json!({"discord_user_id": THEM, "day": "2026-01-01", "streamer_login": "Fremd-stream"}),
+            ),
+            (
+                "core.discord_platform_connections",
+                json!({"discord_id": ME, "platform": "twitch", "platform_user_id": "555000111", "platform_login": "Eigen-twitch"}),
+            ),
+            (
+                "core.discord_platform_connections",
+                json!({"discord_id": THEM, "platform": "twitch", "platform_user_id": "555000222", "platform_login": "Fremd-twitch"}),
+            ),
+            (
+                "community_points.twitch_viewer_daily",
+                json!({"twitch_user_id": "555000111", "channel_twitch_user_id": "Eigen-kanal", "day": "2026-01-01"}),
+            ),
+            (
+                "community_points.twitch_viewer_daily",
+                json!({"twitch_user_id": "555000222", "channel_twitch_user_id": "Fremd-kanal", "day": "2026-01-01"}),
+            ),
+            (
+                "portal.sessions",
+                json!({"user_id": ME, "session_hash": "\\x01", "display_name": "Eigen-sitzung"}),
+            ),
+            (
+                "portal.sessions",
+                json!({"user_id": THEM, "session_hash": "\\x02", "display_name": "Fremd-sitzung"}),
+            ),
+            (
+                "steam.beta_invite_pending_payments",
+                json!({"discord_id": ME, "discord_name": "Eigen-zahlung"}),
+            ),
+            (
+                "steam.beta_invite_pending_payments",
+                json!({"discord_id": THEM, "discord_name": "Fremd-zahlung"}),
+            ),
+            (
+                "steam.steam_links_archive",
+                json!({"user_id": ME, "steam_id": MY_STEAM.to_string(), "name": "Eigen-archiv"}),
+            ),
+            (
+                "steam.steam_links_archive",
+                json!({"user_id": THEM, "steam_id": THEIR_STEAM.to_string(), "name": "Fremd-archiv"}),
+            ),
+            (
+                "steam.steam_links_leave_archive",
+                json!({"user_id": ME, "steam_id": MY_STEAM.to_string(), "name": "Eigen-weggang"}),
+            ),
+            (
+                "steam.steam_links_leave_archive",
+                json!({"user_id": THEM, "steam_id": THEIR_STEAM.to_string(), "name": "Fremd-weggang"}),
+            ),
+            (
+                "turnier.sessions",
+                json!({"discord_id": ME, "discord_name": "Eigen-login"}),
+            ),
+            (
+                "turnier.sessions",
+                json!({"discord_id": THEM, "discord_name": "Fremd-login"}),
+            ),
+            (
+                "turnier.team_applications",
+                json!({"discord_id": ME, "discord_name": "Eigen-bewerbung"}),
+            ),
+            (
+                "turnier.team_applications",
+                json!({"discord_id": THEM, "discord_name": "Fremd-bewerbung"}),
+            ),
+            (
+                "turnier.team_members",
+                json!({"discord_id": ME, "discord_name": "Eigen-mitglied", "steam_id": MY_STEAM.to_string()}),
+            ),
+            (
+                "turnier.team_members",
+                json!({"discord_id": THEM, "discord_name": "Fremd-mitglied", "steam_id": THEIR_STEAM.to_string()}),
+            ),
+            (
+                "turnier.tournament_signups",
+                json!({"discord_id": ME, "discord_name": "Eigen-anmeldung", "steam_id": MY_STEAM.to_string()}),
+            ),
+            (
+                "turnier.tournament_signups",
+                json!({"discord_id": THEM, "discord_name": "Fremd-anmeldung", "steam_id": THEIR_STEAM.to_string()}),
+            ),
+            (
+                "turnier.user_profiles",
+                json!({"discord_id": ME, "display_name": "Eigen-profil", "bio": "Eigen-bio"}),
+            ),
+            (
+                "turnier.user_profiles",
+                json!({"discord_id": THEM, "display_name": "Fremd-profil", "bio": "Fremd-bio"}),
+            ),
+            (
+                "scrim.announcement_approvals",
+                json!({"decided_by_user_id": me, "decided_by_display_name": "Eigen-entscheider", "decision_data": {"note": "Fremd-notiz", "discord_id": them}}),
+            ),
+            (
+                "scrim.announcement_approvals",
+                json!({"decided_by_user_id": them, "decided_by_display_name": "Fremd-entscheider"}),
+            ),
+            (
+                "scrim.status_publication_approvals",
+                json!({"target_kind": "team", "target_id": them, "decided_by_user_id": me, "decided_by_display_name": "Eigen-status", "payload": {"name": "Fremd-status", "discord_id": them}, "decision_data": {"note": "Fremd-status-notiz"}}),
+            ),
+            (
+                "scrim.status_publication_approvals",
+                json!({"target_kind": "team", "target_id": them, "decided_by_user_id": them, "decided_by_display_name": "Fremd-status-entscheider"}),
+            ),
+            (
+                "scrim.audit_actor_pseudonyms",
+                json!({"actor_ref": me, "actor_type": "user", "actor_pseudonym": "Eigen-pseudonym"}),
+            ),
+            (
+                "scrim.audit_actor_pseudonyms",
+                json!({"actor_ref": them, "actor_type": "user", "actor_pseudonym": "Fremd-pseudonym"}),
+            ),
+            (
+                "scrim.lagebild_corrections",
+                json!({"author_user_id": me, "author_display_name": "Eigen-autor", "message": "Eigen-korrektur"}),
+            ),
+            (
+                "scrim.lagebild_corrections",
+                json!({"author_user_id": them, "author_display_name": "Fremd-autor", "message": "Fremd-korrektur"}),
+            ),
+            (
+                "scrim.match_lineup_snapshots",
+                json!({"created_by_user_id": me, "created_by_display_name": "Aufsteller", "lineup_payload": {"players": [{"discord_id": them, "name": "Fremd-aufstellung"}]}}),
+            ),
+            (
+                "scrim.match_lineup_snapshots",
+                json!({"created_by_user_id": them, "created_by_display_name": "Fremd-aufsteller"}),
+            ),
+            (
+                "scrim.match_request_batches",
+                json!({"created_by_user_id": me, "created_by_display_name": "Eigen-batch", "template": "Eigen-vorlage"}),
+            ),
+            (
+                "scrim.match_request_batches",
+                json!({"created_by_user_id": them, "created_by_display_name": "Fremd-batch", "template": "Fremd-vorlage"}),
+            ),
+            (
+                "scrim.match_requests",
+                json!({"released_by_user_id": me, "released_by_display_name": "Eigen-release", "override_reason": "Fremd-override", "status_message_last_error": format!("DM an {mention}"), "team_query_message_ids": {"1": THEM}, "team_status_message_ids": {"1": THEM}}),
+            ),
+            (
+                "scrim.match_requests",
+                json!({"released_by_user_id": them, "released_by_display_name": "Fremd-release"}),
+            ),
+            (
+                "scrim.match_result_clarifications",
+                json!({"requested_by_user_id": me, "requested_by_display_name": "Eigen-klaerung", "request_payload": {"note": "Fremd-klaerung", "discord_id": them}, "response_payload": {"note": "Fremd-antwort"}}),
+            ),
+            (
+                "scrim.match_result_clarifications",
+                json!({"requested_by_user_id": them, "requested_by_display_name": "Fremd-klaerender"}),
+            ),
+            (
+                "scrim.match_result_selections",
+                json!({"selected_by_user_id": me, "selected_by_display_name": "Eigen-waehler", "selection_reason": "Eigen-wahlgrund"}),
+            ),
+            (
+                "scrim.match_result_selections",
+                json!({"selected_by_user_id": them, "selected_by_display_name": "Fremd-waehler", "selection_reason": "Fremd-wahlgrund"}),
+            ),
+            (
+                "scrim.replacement_candidates",
+                json!({"id": 8101, "need_id": 8001, "participant_id": 5001, "discord_user_id": THEM, "candidate_data": {"name": "Fremd-kandidat", "discord_id": them}, "score_data": {"note": "Fremd-score"}}),
+            ),
+            (
+                "scrim.replacement_candidates",
+                json!({"id": 8102, "need_id": 8002, "discord_user_id": ME, "candidate_data": {"note": "Fremd-fuer-mich", "discord_id": them}}),
+            ),
+            (
+                "scrim.replacement_requests",
+                json!({"need_id": 8001, "participant_id": 5001, "discord_user_id": THEM, "requested_by_user_id": them, "requested_by_display_name": "Fremd-anfrager", "request_payload": {"note": "Fremd-anfrage"}}),
+            ),
+            (
+                "scrim.replacement_requests",
+                json!({"need_id": 8002, "participant_id": 5001, "discord_user_id": THEM, "requested_by_user_id": me, "requested_by_display_name": "Eigen-anfrager", "request_payload": {"note": "Fremd-payload", "discord_id": them}}),
+            ),
+        ];
+
+        let mut own = BTreeSet::new();
+        let mut relations = BTreeSet::new();
+        for (relation, values) in seeds {
+            own_texts(&values, &mut own);
+            relations.insert(relation);
+            seed_row(&mut conn, relation, values).await;
+        }
+        drop(conn);
+        let mut expected = relations_needing_classification(pool)
+            .await
+            .into_iter()
+            .map(|(relation, _)| relation)
+            .collect::<BTreeSet<_>>();
+        expected.extend(TEXT_USER_REF_COLUMNS.iter().map(|spec| spec.relation));
+        expected.extend(EXPORT_PRIVACY.iter().map(|rule| rule.relation));
+        let unseeded = expected
+            .iter()
+            .filter(|relation| !relations.contains(*relation))
+            .collect::<Vec<_>>();
+        assert!(
+            unseeded.is_empty(),
+            "no second person seeded for {unseeded:#?}"
+        );
+
+        let export = export_user_data(pool, ME, Utc::now().timestamp())
+            .await
+            .expect("privacy export fixture");
+        let tables = export["tables"]
+            .as_object()
+            .expect("privacy export fixture");
+        for key in tables.keys() {
+            assert!(
+                export_key_source(key).is_some(),
+                "key without source: {key}"
+            );
+        }
+        for spec in USER_TABLES.iter().chain(NULLABLE_USER_COLUMNS.iter()) {
+            if export_privacy_for(spec.relation).is_some() {
+                let key = spec.count_key();
+                assert!(
+                    tables[&key].as_array().is_some_and(|rows| !rows.is_empty()),
+                    "no rows for {key}"
+                );
+            }
+        }
+
+        let text = export.to_string();
+        for foreign in [
+            them.clone(),
+            "Fremd".to_string(),
+            THEIR_STEAM.to_string(),
+            "987654321987".to_string(),
+            "987654".to_string(),
+            "424242".to_string(),
+            "31337".to_string(),
+        ] {
+            let leaks = tables
+                .iter()
+                .filter(|(_, rows)| rows.to_string().contains(&foreign))
+                .map(|(key, rows)| format!("{key}: {rows}"))
+                .collect::<Vec<_>>();
+            assert!(!text.contains(&foreign), "{foreign} leaked: {leaks:#?}");
+        }
+        for mine in own {
+            assert!(text.contains(&mine), "own data missing: {mine}");
+        }
+        assert!(text.contains(&me));
+        assert!(text.contains(&CHANNEL.to_string()));
+        assert!(text.contains("<@redacted>"));
+    }
+
+    #[tokio::test]
+    async fn per_server_tags_and_lane_bans_redact_the_other_member_and_erase() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query(
+            "INSERT INTO core.guild_user_mod_tags (guild_id, user_id, mod_tag, set_by, reason) VALUES
+                (1, 43, 'a', 42, 'Fremdgrund'), (1, 42, 'b', 43, 'Eigengrund')",
+        )
+        .execute(pool)
+        .await
+        .expect("tags");
+        sqlx::query(
+            "INSERT INTO voice.guild_lane_bans (guild_id, owner_id, banned_id) VALUES (1, 42, 43), (1, 44, 42)",
+        )
+        .execute(pool)
+        .await
+        .expect("bans");
+
+        let exported = export_user_data(pool, 42, 1_700_000_000)
+            .await
+            .expect("export");
+        let tables = &exported["tables"];
+        let set = &tables["guild_user_mod_tags.set_by"][0];
+        assert_eq!(set["user_id"], "redacted");
+        assert_eq!(set["reason"], "redacted");
+        let own = &tables["guild_user_mod_tags.user_id"][0];
+        assert_eq!(own["set_by"], "redacted");
+        assert_eq!(own["reason"], "Eigengrund");
+        assert_eq!(
+            tables["guild_lane_bans.owner_id"][0]["banned_id"],
+            "redacted"
+        );
+        assert_eq!(
+            tables["guild_lane_bans.banned_id"][0]["owner_id"],
+            "redacted"
+        );
+
+        delete_user_data(pool, 42, "test".to_string(), 1_700_000_000)
+            .await
+            .expect("erase");
+        let tags: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT user_id, set_by FROM core.guild_user_mod_tags WHERE guild_id = 1",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("remaining tags");
+        assert_eq!(tags, vec![(43, None)]);
+        let bans: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM voice.guild_lane_bans WHERE guild_id = 1")
+                .fetch_one(pool)
+                .await
+                .expect("remaining bans");
+        assert_eq!(bans, 0);
     }
 
     #[tokio::test]
