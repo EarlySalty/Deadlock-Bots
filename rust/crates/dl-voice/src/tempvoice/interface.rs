@@ -1344,7 +1344,7 @@ enum LaneApply {
 
 fn rename_queued_text(shown_name: &str) -> String {
     format!(
-        "#### Name wird geändert\nDein Kanal heißt gleich **{shown_name}**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."
+        "### Name wird geändert\nDein Kanal heißt gleich **{shown_name}**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."
     )
 }
 
@@ -2183,7 +2183,10 @@ impl InteractionHandler for PanelHandler {
                     .channel_user_limit(interaction.guild_id, lane)
                     .await
                 {
-                    Some(limit) => limit,
+                    Some(limit) => match engine.owner_limit(lane, limit).await {
+                        Ok(limit) => limit,
+                        Err(err) => return failed_reply(err, &interaction, TV_SAVE_FAILED),
+                    },
                     None => engine.default_limit_for_lane(lane).await,
                 };
                 let region = match engine.port.channel_region(lane).await {

@@ -123,10 +123,6 @@ impl TempVoiceEngine {
             return;
         }
         let guild_id = self.config.guild_id_hint;
-        let lanes: Vec<u64> = self.pending_seats.lock().await.keys().copied().collect();
-        for channel_id in lanes {
-            self.retry_pending_seat(guild_id, channel_id).await;
-        }
         let rows = match self.store.guild_lurkers(guild_id).await {
             Ok(rows) => rows,
             Err(err) => {
@@ -137,6 +133,17 @@ impl TempVoiceEngine {
         for row in rows {
             self.retry_lurker_cleanup(guild_id, row.channel_id, row.user_id)
                 .await;
+        }
+        let lanes = match self.store.seat_lanes().await {
+            Ok(lanes) => lanes,
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: offene Lurker-Plätze nicht lesbar, nächster Zyklus versucht erneut");
+                return;
+            }
+        };
+        for channel_id in lanes {
+            let _lurker = self.lurker_operations.lock().await;
+            self.settle_lane_seats(guild_id, channel_id).await;
         }
     }
 

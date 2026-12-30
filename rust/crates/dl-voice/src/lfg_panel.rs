@@ -120,6 +120,10 @@ pub const LFG_ERR_JOIN_MOVE_FEHLGESCHLAGEN: &str =
     "Konnte dich nicht verschieben — probier's nochmal oder join die Lane manuell.";
 pub const LFG_ERR_OPEN_NICHT_DEIN_POST: &str =
     "Nur wer das Gesuch erstellt hat, kann die Lane dazu aufmachen.";
+pub const LFG_ERR_PUBLISH_LANE_KEINE_LANE: &str =
+    "„Mitspieler suchen“ geht nur in einer Casual-, Ranked- oder Street-Brawl-Lane. Mach dir dafür über den Router eine Lane auf.";
+pub const LFG_ERR_PUBLISH_LANE_MODUS_GEAENDERT: &str =
+    "Der Modus deiner Lane hat sich inzwischen geändert. Starte dein Gesuch über „Mitspieler suchen“ neu.";
 pub const LFG_ERR_PUBLISH_LANE_NUR_OWNER: &str =
     "Ein Gesuch für diesen Kanal kann nur der Lane-Owner oder das Server-Team posten.";
 pub const LFG_ERR_OPEN_NICHT_IN_VOICE: &str =
@@ -725,7 +729,14 @@ impl LfgPanelInterface {
         let attachments = lfg_panel_attachments();
         let body = lfg_panel_body_for_attachments(&attachments);
         let stored_message_id = self.panel_message_id().await?;
-        let stored_payload_format = self.panel_payload_format().await;
+        let mut warnings = Vec::new();
+        let stored_payload_format = match self.panel_payload_format().await {
+            Ok(format) => format,
+            Err(err) => {
+                warnings.push(err);
+                None
+            }
+        };
         if !self.cutover_active {
             let mut output = LfgPanelApplyOutput {
                 guild_id: LFG_GUILD_ID,
@@ -737,7 +748,7 @@ impl LfgPanelInterface {
                 action: "blocked_cutover_disabled".to_string(),
                 message_id: stored_message_id,
                 blocked_reason: Some("cutover_disabled".to_string()),
-                warnings: Vec::new(),
+                warnings,
                 payload: Value::Object(body),
             };
             output
@@ -756,6 +767,7 @@ impl LfgPanelInterface {
             } else {
                 "blocked_missing_channel"
             };
+            warnings.push(format!("LFG-Panel: {reason}"));
             return Ok(LfgPanelApplyOutput {
                 guild_id: LFG_GUILD_ID,
                 channel_id: self.panel_channel_id,
@@ -766,7 +778,7 @@ impl LfgPanelInterface {
                 action: action.to_string(),
                 message_id: stored_message_id,
                 blocked_reason: Some(reason.clone()),
-                warnings: vec![format!("LFG-Panel: {reason}")],
+                warnings,
                 payload: Value::Object(body),
             });
         }
@@ -802,7 +814,7 @@ impl LfgPanelInterface {
                 .is_none()
                 .then(|| self.missing_panel_channel_reason.clone())
                 .flatten(),
-            warnings: Vec::new(),
+            warnings,
             payload: Value::Object(body.clone()),
         };
         if self.panel_channel_id.is_none() {
@@ -915,11 +927,10 @@ impl LfgPanelInterface {
         Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
-    async fn panel_payload_format(&self) -> Option<String> {
+    async fn panel_payload_format(&self) -> Result<Option<String>, String> {
         kv::get(&self.pool, LFG_PANEL_KV_NS, LFG_PAYLOAD_FORMAT_KEY)
             .await
-            .ok()
-            .flatten()
+            .map_err(|err| format!("LFG-Panel: Payload-Format nicht lesbar: {err}"))
     }
 
     async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
@@ -1073,7 +1084,7 @@ fn find_existing_lfg_v2_panel(messages: &[LfgPanelMessage]) -> Option<u64> {
         .map(|message| message.message_id)
 }
 
-fn is_not_found_error(err: &str) -> bool {
+pub(crate) fn is_not_found_error(err: &str) -> bool {
     err.contains("HTTP 404:") || err.contains("Unknown Channel")
 }
 
@@ -2180,11 +2191,12 @@ impl LfgPanelInterface {
             return BridgeReply::ephemeral_text(LFG_ERR_KEIN_RANKED_RANG);
         }
         let owner_id = if let Some(lane_id) = draft.lane_id {
-            let Ok(Some((owner_id, current_mode))) = self.lane_owner_and_mode(lane_id).await else {
-                return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+            let (owner_id, current_mode) = match self.searchable_lane(lane_id).await {
+                Ok(lane) => lane,
+                Err(refusal) => return BridgeReply::ephemeral_text(refusal),
             };
             if current_mode != mode {
-                return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+                return BridgeReply::ephemeral_text(LFG_ERR_PUBLISH_LANE_MODUS_GEAENDERT);
             }
             if !may_post_lane_search(
                 owner_id,
@@ -2681,6 +2693,17 @@ impl LfgPanelInterface {
         Ok(mode.map(|mode| (owner_id, mode)))
     }
 
+    async fn searchable_lane(&self, lane_id: u64) -> Result<(u64, LfgMode), &'static str> {
+        match self.lane_owner_and_mode(lane_id).await {
+            Ok(Some(lane)) => Ok(lane),
+            Ok(None) => Err(LFG_ERR_PUBLISH_LANE_KEINE_LANE),
+            Err(err) => {
+                tracing::warn!(%err, lane_id, "Lane für das Gesuch nicht lesbar");
+                Err(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN)
+            }
+        }
+    }
+
     pub async fn handle_publish_lane_start(
         &self,
         interaction: BridgeInteraction,
@@ -2694,8 +2717,9 @@ impl LfgPanelInterface {
         } else {
             interaction.guild_id
         };
-        let Ok(Some((owner_id, mode))) = self.lane_owner_and_mode(lane_id).await else {
-            return BridgeReply::ephemeral_text(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN);
+        let (owner_id, mode) = match self.searchable_lane(lane_id).await {
+            Ok(lane) => lane,
+            Err(refusal) => return BridgeReply::ephemeral_text(refusal),
         };
         if let Some(refusal) = self
             .lane_search_refusal(&interaction, lane_id, owner_id)
@@ -5386,6 +5410,33 @@ mod tests {
             assert!(entry.components.is_none());
             assert!(port.forum_posts.lock().expect("forum posts").is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn lane_publish_outside_a_lane_asks_for_a_lane_and_only_a_failed_read_says_retry() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockLfgPanelPort::default());
+        let interface = LfgPanelInterface::new(pool.clone(), port.clone(), Some(777));
+
+        let outside = interface
+            .handle_publish_lane_start(lfg_interaction("start", 42), 8888)
+            .await;
+        pool.close().await;
+        let unreadable = interface
+            .handle_publish_lane_start(lfg_interaction("start", 42), 8888)
+            .await;
+
+        assert_eq!(
+            outside.content.as_deref(),
+            Some(LFG_ERR_PUBLISH_LANE_KEINE_LANE)
+        );
+        assert_eq!(
+            unreadable.content.as_deref(),
+            Some(LFG_ERR_ERSTELLUNG_FEHLGESCHLAGEN)
+        );
     }
 
     #[tokio::test]

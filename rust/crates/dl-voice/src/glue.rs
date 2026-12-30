@@ -1395,7 +1395,19 @@ impl LanePort for CacheSnapshot {
             .map_err(cleanup_error)
     }
 
-    async fn lower_user_limit(
+    async fn fresh_user_limit(&self, _guild_id: u64, channel_id: u64) -> Result<i64, CleanupError> {
+        let channel = self
+            .adapter
+            .http
+            .get_channel(ChannelId::new(channel_id))
+            .await
+            .map_err(cleanup_error)?
+            .guild()
+            .ok_or(CleanupError::Gone)?;
+        Ok(channel.user_limit.map_or(0, |limit| limit as i64))
+    }
+
+    async fn write_user_limit(
         &self,
         channel_id: u64,
         limit: i64,

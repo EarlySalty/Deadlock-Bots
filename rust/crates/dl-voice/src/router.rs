@@ -31,6 +31,7 @@ use sqlx::PgPool;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::db::u64_to_i64;
+use crate::lfg_panel::is_not_found_error;
 use crate::router_feedback::{
     handle_feedback_modal_submit, handle_feedback_optout_button, handle_feedback_start_button,
     send_post_automove_feedback_dm, PendingAutoMoveFeedback, PendingFeedbackTracker,
@@ -765,8 +766,15 @@ impl RouterInterface {
         };
         let history_checked = recent.is_some();
         let history_message_id = recent.as_deref().and_then(find_existing_router_v2_panel);
-        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await;
-        let stored_payload_format = self.panel_payload_format().await;
+        let kv_message_id = self.panel_message_id(ROUTER_PANEL_MESSAGE_KEY).await?;
+        let mut warnings = Vec::new();
+        let stored_payload_format = match self.panel_payload_format().await {
+            Ok(format) => format,
+            Err(err) => {
+                warnings.push(err);
+                None
+            }
+        };
         let planned_message_id = kv_message_id.or(history_message_id);
         let planned_action = if planned_message_id.is_some() {
             "planned_edit"
@@ -782,7 +790,7 @@ impl RouterInterface {
             stored_message_id: kv_message_id,
             action: planned_action.to_string(),
             message_id: planned_message_id,
-            warnings: Vec::new(),
+            warnings,
             payload: Value::Object(body.clone()),
         };
         if !confirm {
@@ -798,40 +806,8 @@ impl RouterInterface {
 
         validate_router_panel_attachments(&attachments)?;
 
+        let mut ignored_history_message_id = None;
         if let Some(message_id) = kv_message_id {
-            if self
-                .port
-                .edit_rich(
-                    ROUTER_TEXT_CHANNEL_ID,
-                    message_id,
-                    body.clone(),
-                    &attachments,
-                )
-                .await
-                .is_ok()
-            {
-                self.store_panel_metadata(message_id).await;
-                output.dry_run = false;
-                output.action = "edited".to_string();
-                output.message_id = Some(message_id);
-                self.cleanup_legacy_panels(message_id, &mut output).await;
-                return Ok(output);
-            }
-            if history_message_id == Some(message_id) {
-                return Err(format!(
-                    "RouterInterface: vorhandenes Panel {message_id} konnte nicht editiert werden"
-                ));
-            }
-        }
-
-        if !history_checked {
-            return Err(
-                "RouterInterface: ohne erfolgreichen History-Scan wird kein neues Panel gepostet"
-                    .to_string(),
-            );
-        }
-
-        if let Some(message_id) = history_message_id {
             match self
                 .port
                 .edit_rich(
@@ -843,7 +819,50 @@ impl RouterInterface {
                 .await
             {
                 Ok(()) => {
-                    self.store_panel_metadata(message_id).await;
+                    self.store_panel_metadata(message_id).await?;
+                    output.dry_run = false;
+                    output.action = "edited".to_string();
+                    output.message_id = Some(message_id);
+                    self.cleanup_legacy_panels(message_id, &mut output).await;
+                    return Ok(output);
+                }
+                Err(err) if is_not_found_error(&err) => {
+                    self.delete_panel_message_id().await?;
+                    ignored_history_message_id = Some(message_id);
+                    output.warnings.push(format!(
+                        "Router-Panel: gespeicherte Message-ID {message_id} ist stale (404); KV wurde geloescht."
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "RouterInterface: vorhandenes Panel {message_id} konnte nicht editiert werden: {err}"
+                    ));
+                }
+            }
+        }
+
+        if !history_checked {
+            return Err(
+                "RouterInterface: ohne erfolgreichen History-Scan wird kein neues Panel gepostet"
+                    .to_string(),
+            );
+        }
+
+        if let Some(message_id) =
+            history_message_id.filter(|message_id| Some(*message_id) != ignored_history_message_id)
+        {
+            match self
+                .port
+                .edit_rich(
+                    ROUTER_TEXT_CHANNEL_ID,
+                    message_id,
+                    body.clone(),
+                    &attachments,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.store_panel_metadata(message_id).await?;
                     output.dry_run = false;
                     output.action = "adopted_edit".to_string();
                     output.message_id = Some(message_id);
@@ -864,7 +883,9 @@ impl RouterInterface {
             .await
         {
             Ok(message_id) => {
-                self.store_panel_metadata(message_id).await;
+                self.store_panel_metadata(message_id)
+                    .await
+                    .map_err(|err| format!("Router-Panel: gepostet, aber {err}"))?;
                 output.dry_run = false;
                 output.action = "posted".to_string();
                 output.message_id = Some(message_id);
@@ -877,24 +898,30 @@ impl RouterInterface {
         }
     }
 
-    async fn panel_message_id(&self, key: &str) -> Option<u64> {
-        kv::get(&self.pool, ROUTER_PANEL_KV_NS, key)
+    async fn panel_message_id(&self, key: &str) -> Result<Option<u64>, String> {
+        let stored = kv::get(&self.pool, ROUTER_PANEL_KV_NS, key)
             .await
-            .ok()
-            .flatten()
-            .and_then(|value| value.parse::<u64>().ok())
+            .map_err(|err| {
+                format!("Router-Panel: gespeicherte Nachricht aus {key} nicht lesbar: {err}")
+            })?;
+        Ok(stored.and_then(|value| value.parse::<u64>().ok()))
     }
 
-    async fn panel_payload_format(&self) -> Option<String> {
+    async fn panel_payload_format(&self) -> Result<Option<String>, String> {
         kv::get(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PAYLOAD_FORMAT_KEY)
             .await
-            .ok()
-            .flatten()
+            .map_err(|err| format!("Router-Panel: Payload-Format nicht lesbar: {err}"))
     }
 
-    async fn store_panel_metadata(&self, message_id: u64) {
-        self.store_panel_message_id(ROUTER_PANEL_MESSAGE_KEY, message_id)
-            .await;
+    async fn store_panel_metadata(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
+            &self.pool,
+            ROUTER_PANEL_KV_NS,
+            ROUTER_PANEL_MESSAGE_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        .map_err(|err| format!("Message-ID {message_id} nicht gespeichert: {err}"))?;
         if let Err(err) = kv::set(
             &self.pool,
             ROUTER_PANEL_KV_NS,
@@ -905,21 +932,26 @@ impl RouterInterface {
         {
             tracing::warn!(%err, "RouterInterface: Payload-Format konnte nicht gespeichert werden");
         }
+        Ok(())
     }
 
-    async fn store_panel_message_id(&self, key: &str, message_id: u64) {
-        if let Err(err) =
-            kv::set(&self.pool, ROUTER_PANEL_KV_NS, key, &message_id.to_string()).await
-        {
-            tracing::warn!(%err, key, "RouterInterface: Message-ID konnte nicht gespeichert werden");
-        }
+    async fn delete_panel_message_id(&self) -> Result<(), String> {
+        kv::delete(&self.pool, ROUTER_PANEL_KV_NS, ROUTER_PANEL_MESSAGE_KEY)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("Router-Panel: stale Message-ID nicht geloescht: {err}"))
     }
 
-    async fn legacy_panel_message_ids(&self) -> Vec<(&'static str, u64)> {
+    async fn legacy_panel_message_ids(
+        &self,
+        warnings: &mut Vec<String>,
+    ) -> Vec<(&'static str, u64)> {
         let mut ids = Vec::new();
         for key in ROUTER_LEGACY_MESSAGE_KEYS {
-            if let Some(message_id) = self.panel_message_id(key).await {
-                ids.push((key, message_id));
+            match self.panel_message_id(key).await {
+                Ok(Some(message_id)) => ids.push((key, message_id)),
+                Ok(None) => {}
+                Err(err) => warnings.push(err),
             }
         }
         ids
@@ -930,7 +962,7 @@ impl RouterInterface {
         current_message_id: Option<u64>,
         output: &mut RouterApplyOutput,
     ) {
-        for (key, message_id) in self.legacy_panel_message_ids().await {
+        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
             if Some(message_id) == current_message_id {
                 output.warnings.push(format!(
                     "Router-Panel: Legacy-KV-Key {key} zeigt auf aktuelles Panel {message_id}; Dry-Run würde nur den Key entfernen."
@@ -944,7 +976,7 @@ impl RouterInterface {
     }
 
     async fn cleanup_legacy_panels(&self, current_message_id: u64, output: &mut RouterApplyOutput) {
-        for (key, message_id) in self.legacy_panel_message_ids().await {
+        for (key, message_id) in self.legacy_panel_message_ids(&mut output.warnings).await {
             if message_id != current_message_id {
                 if let Err(err) = self
                     .port
@@ -3039,7 +3071,7 @@ mod tests {
             )>,
         >,
         deletes: StdMutex<Vec<(u64, u64, String)>>,
-        fail_edits: StdMutex<bool>,
+        edit_error: StdMutex<Option<&'static str>>,
         fail_recent: StdMutex<bool>,
         recent: StdMutex<Vec<RouterPanelMessage>>,
     }
@@ -3066,8 +3098,8 @@ mod tests {
             body: Map<String, serde_json::Value>,
             attachments: &[RouterPanelAttachment],
         ) -> Result<(), String> {
-            if *self.fail_edits.lock().expect("fail") {
-                return Err("missing".to_string());
+            if let Some(err) = *self.edit_error.lock().expect("edit error") {
+                return Err(err.to_string());
             }
             self.edits.lock().expect("edits").push((
                 channel_id,
@@ -3563,9 +3595,61 @@ mod tests {
             assert_eq!(edits[0].3, router_panel_attachments());
         }
 
-        *port.fail_edits.lock().expect("fail") = true;
-        interface.ensure_panel().await;
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 500: kaputt");
+        assert!(interface.apply_panel(true).await.is_err());
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
+
+        *port.edit_error.lock().expect("edit error") =
+            Some("Discord PATCH fehlgeschlagen: HTTP 404: Unknown Message");
+        let output = interface.apply_panel(true).await.expect("apply");
+        assert_eq!(output.action, "posted");
+        assert_eq!(output.message_id, Some(9002));
         assert_eq!(port.posts.lock().expect("posts").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn router_interface_postet_nichts_wenn_die_panel_id_nicht_lesbar_ist() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(pool.clone(), port.clone());
+
+        pool.close().await;
+
+        let err = interface.apply_panel(true).await.expect_err("unreadable");
+        assert!(err.contains("nicht lesbar"));
+        assert_eq!(port.posts.lock().expect("posts").len(), 0);
+        assert_eq!(port.edits.lock().expect("edits").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn router_interface_meldet_eine_nicht_gespeicherte_panel_id_als_fehler() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let pool = db.pool().clone();
+        sqlx::query(
+            "CREATE FUNCTION bot.refuse_kv() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        )
+        .execute(&pool)
+        .await
+        .expect("function");
+        sqlx::query(
+            "CREATE TRIGGER refuse_kv BEFORE INSERT ON bot.kv_store FOR EACH ROW EXECUTE FUNCTION bot.refuse_kv()",
+        )
+        .execute(&pool)
+        .await
+        .expect("trigger");
+        let port = Arc::new(MockRouterInterfacePort::default());
+        let interface = RouterInterface::new(pool.clone(), port.clone());
+
+        let err = interface.apply_panel(true).await.expect_err("unsaved");
+
+        assert!(err.contains("gepostet, aber"));
+        assert_eq!(port.posts.lock().expect("posts").len(), 1);
     }
 
     #[tokio::test]
