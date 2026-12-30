@@ -17,7 +17,7 @@ pub struct CacheVoiceGroups {
 impl VoiceGroups for CacheVoiceGroups {
     async fn channel_groups(&self) -> Vec<Vec<(u64, String)>> {
         let mut groups = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -53,7 +53,7 @@ pub struct StatsNames {
 impl NamePort for StatsNames {
     async fn resolve_names(&self, user_ids: &[u64]) -> HashMap<u64, String> {
         let mut out = HashMap::new();
-        let guilds = self.adapter.cache().guilds();
+        let guilds = self.adapter.scoped_guild_ids();
         for &user_id in user_ids {
             let target = UserId::new(user_id);
             for gid in &guilds {
