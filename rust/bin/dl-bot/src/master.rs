@@ -261,8 +261,8 @@ impl StatusPort for DiscordStatusPort {
     fn snapshot(&self) -> MasterStatusSnapshot {
         let mut users = HashSet::new();
         let guilds = self.adapter.cache().guilds();
-        for guild_id in &guilds {
-            if let Some(guild) = self.adapter.cache().guild(*guild_id) {
+        for guild_id in self.adapter.scoped_guild_ids() {
+            if let Some(guild) = self.adapter.cache().guild(guild_id) {
                 users.extend(guild.members.keys().map(|user_id| user_id.get()));
             }
         }
@@ -355,7 +355,7 @@ impl DiscordCommandSync {
         for guild_id in self.registration_targets(scope) {
             let target = guild_id.map_or_else(|| "global".to_string(), |id| format!("guild:{id}"));
             match dl_discord::dispatch::register_missing_commands(
-                &self.adapter.http,
+                &self.adapter,
                 &self.router,
                 guild_id,
             )
@@ -394,8 +394,7 @@ impl DiscordCommandSync {
         let mut successes = 0usize;
 
         if scope.includes_global() {
-            match dl_discord::dispatch::sync_commands(&self.adapter.http, &self.router, None).await
-            {
+            match dl_discord::dispatch::sync_commands(&self.adapter, &self.router, None).await {
                 Ok(count) => {
                     summary.global_count = count;
                     successes += 1;
@@ -409,7 +408,7 @@ impl DiscordCommandSync {
         if scope.includes_guild() {
             if let Some(guild_id) = self.guild_id {
                 match dl_discord::dispatch::sync_commands(
-                    &self.adapter.http,
+                    &self.adapter,
                     &self.router,
                     Some(guild_id),
                 )
@@ -536,6 +535,23 @@ pub fn spawn_control(
     })
 }
 
+async fn send_master_reply(
+    sender: &dyn ChannelSender,
+    channel_id: u64,
+    command: &'static str,
+    content: Option<&str>,
+    embeds: &[Value],
+) {
+    if let Err(err) = sender.send_to_channel(channel_id, content, embeds).await {
+        tracing::warn!(
+            %err,
+            channel_id,
+            command,
+            "Master-Antwort konnte nicht in den Discord-Kanal gesendet werden"
+        );
+    }
+}
+
 async fn handle_command(
     command: MasterCommand,
     event: &MessageEvent,
@@ -547,29 +563,40 @@ async fn handle_command(
     match command {
         MasterCommand::Status => {
             let embed = status_embed(&status.snapshot());
-            let _ = sender
-                .send_to_channel(event.channel_id, None, &[embed])
-                .await;
+            send_master_reply(sender, event.channel_id, "status", None, &[embed]).await;
         }
         MasterCommand::Restart => {
-            let _ = sender
-                .send_to_channel(event.channel_id, None, &[restart_embed()])
-                .await;
+            send_master_reply(
+                sender,
+                event.channel_id,
+                "restart",
+                None,
+                &[restart_embed()],
+            )
+            .await;
             let _ = action_tx.send(MasterAction::Restart);
         }
         MasterCommand::SyncCommands { scope, force } => {
-            let _ = sender
-                .send_to_channel(event.channel_id, None, &[sync_start_embed(scope, force)])
-                .await;
+            send_master_reply(
+                sender,
+                event.channel_id,
+                "sync_start",
+                None,
+                &[sync_start_embed(scope, force)],
+            )
+            .await;
             let summary = sync.sync_commands(scope).await;
-            let _ = sender
-                .send_to_channel(event.channel_id, None, &[sync_result_embed(&summary)])
-                .await;
+            send_master_reply(
+                sender,
+                event.channel_id,
+                "sync_result",
+                None,
+                &[sync_result_embed(&summary)],
+            )
+            .await;
         }
         MasterCommand::Invalid(message) => {
-            let _ = sender
-                .send_to_channel(event.channel_id, Some(message), &[])
-                .await;
+            send_master_reply(sender, event.channel_id, "invalid", Some(message), &[]).await;
         }
     }
 }
@@ -768,5 +795,92 @@ mod tests {
         assert!(matches!(second, Err(PidLockError::AlreadyRunning { .. })));
         drop(first);
         assert!(!path.exists());
+    }
+
+    struct FailingSender;
+
+    #[async_trait::async_trait]
+    impl ChannelSender for FailingSender {
+        async fn send_to_channel(
+            &self,
+            _channel_id: u64,
+            _content: Option<&str>,
+            _embeds: &[Value],
+        ) -> Result<u64, String> {
+            Err(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE.to_string())
+        }
+    }
+
+    struct DummySync;
+
+    #[async_trait::async_trait]
+    impl CommandSyncPort for DummySync {
+        async fn sync_commands(&self, scope: CommandSyncScope) -> SyncSummary {
+            SyncSummary::new(scope)
+        }
+    }
+
+    struct DummyStatus;
+
+    impl StatusPort for DummyStatus {
+        fn snapshot(&self) -> MasterStatusSnapshot {
+            MasterStatusSnapshot {
+                startup_text: "27.12.2026 12:00:00".to_string(),
+                guild_count: 1,
+                user_count: 1,
+                command_count: 1,
+                active_modules: vec!["broker".to_string()],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn control_loop_continues_and_restarts_when_channel_send_fails() {
+        let dispatcher = Dispatcher::new(dl_discord::GuildScope::new(1, []));
+        let (action_tx, mut action_rx) = mpsc::unbounded_channel();
+        let handle = spawn_control(
+            &dispatcher,
+            Arc::new(FailingSender),
+            Arc::new(DummySync),
+            Arc::new(DummyStatus),
+            Some(42),
+            action_tx,
+        );
+        let status_event = MessageEvent {
+            guild_id: Some(1),
+            channel_id: 99,
+            message_id: 1,
+            author_id: 42,
+            author_display_name: "owner".to_string(),
+            author_is_admin: true,
+            author_can_manage_messages: true,
+            author_can_manage_guild: true,
+            author_is_staff: true,
+            author_staff_status_known: true,
+            content: "!master status".to_string(),
+            message_created_at: chrono::Utc::now(),
+            is_reply: false,
+            reply_message_id: None,
+            reply_channel_id: None,
+            attachment_count: 0,
+            image_attachment_count: 0,
+            image_attachment_urls: Vec::new(),
+            attachments: Vec::new(),
+            author_created_at: 0,
+            author_joined_at: None,
+        };
+        let restart_event = MessageEvent {
+            message_id: 2,
+            content: "!master restart".to_string(),
+            ..status_event.clone()
+        };
+        dispatcher.publish_message(status_event);
+        dispatcher.publish_message(restart_event);
+        let wait_limit = std::time::Duration::from_secs(2);
+        let action = tokio::time::timeout(wait_limit, action_rx.recv())
+            .await
+            .expect("control loop did not stall");
+        handle.abort();
+        assert_eq!(action, Some(MasterAction::Restart));
     }
 }

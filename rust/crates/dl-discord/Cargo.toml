@@ -14,6 +14,7 @@ dl-broker.workspace = true
 dl-changelog.workspace = true
 dl-central-db.workspace = true
 dl-core.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serenity.workspace = true
@@ -25,7 +26,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 http.workspace = true
-reqwest.workspace = true
 
 [features]
 testing = ["dl-central-db/testing"]

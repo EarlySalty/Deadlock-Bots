@@ -6,7 +6,7 @@
 //! Checks wieder herausgefiltert wurden — sie war wirkungslos (stiller Bug).
 //! Der Port lässt sie weg; das Verhalten ist identisch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::PgPool;
 
@@ -38,49 +38,43 @@ pub const RANK_COLORS: [(&str, &str); 11] = [
     ("eternus", "#f5cc11"),
 ];
 
-/// Rank-Lookup mit Request-lokalem Cache. Das Original feuert dieselbe
-/// Query pro Session-Zeile neu (N+1) — der Cache ist verhaltensgleich,
-/// nur ohne die redundanten Roundtrips.
-pub struct RankResolver<'c> {
-    pool: &'c PgPool,
-    cache: HashMap<i64, Option<&'static str>>,
-}
-
-impl<'c> RankResolver<'c> {
-    pub fn new(pool: &'c PgPool) -> Self {
-        Self {
-            pool,
-            cache: HashMap::new(),
-        }
+/// `_get_user_rank`: verifizierter Steam-Link, primärer Account zuerst,
+/// Name muss in RANK_ORDER liegen.
+pub async fn load_ranks(
+    pool: &PgPool,
+    user_ids: HashSet<i64>,
+) -> Result<HashMap<i64, &'static str>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
     }
-
-    /// `_get_user_rank`: verifizierter Steam-Link, primärer Account zuerst,
-    /// Name muss in RANK_ORDER liegen.
-    pub async fn rank_of(&mut self, user_id: i64) -> Result<Option<&'static str>, sqlx::Error> {
-        if let Some(cached) = self.cache.get(&user_id) {
-            return Ok(*cached);
-        }
-        let raw = sqlx::query!(
-            r#"
+    let user_ids: Vec<i64> = user_ids.into_iter().collect();
+    let rows = sqlx::query_as::<_, (i64, String)>(
+        r#"
+        SELECT requested.user_id, link.deadlock_rank_name
+        FROM UNNEST($1::BIGINT[]) AS requested(user_id)
+        CROSS JOIN LATERAL (
             SELECT deadlock_rank_name
             FROM core.steam_links
-            WHERE discord_id = $1
+            WHERE discord_id = requested.user_id
               AND verified = TRUE
               AND deadlock_rank_name IS NOT NULL
             ORDER BY primary_account DESC, deadlock_rank_updated_at DESC NULLS LAST
             LIMIT 1
-            "#,
-            user_id,
-        )
-        .fetch_optional(self.pool)
-        .await?
-        .and_then(|row| row.deadlock_rank_name);
-        let resolved = raw
-            .map(|s| s.to_lowercase())
-            .and_then(|name| RANK_ORDER.iter().find(|r| **r == name).copied());
-        self.cache.insert(user_id, resolved);
-        Ok(resolved)
-    }
+        ) link
+        "#,
+    )
+    .bind(&user_ids)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|(user_id, name)| {
+            let name = name.to_lowercase();
+            let rank = RANK_ORDER.iter().find(|rank| **rank == name).copied()?;
+            Some((user_id, rank))
+        })
+        .collect())
 }
 
 /// `_detect_lane_from_name` — Reihenfolge der Checks ist Vertrag

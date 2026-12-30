@@ -14,20 +14,97 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler, InteractionRouter};
+use dl_core::runtime_config;
+use dl_discord::{
+    BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
+};
 use reqwest::Url;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
+use crate::card_action::{
+    disable_card_components, disabled_button_components, post_internal_json, sanitize_code_span,
+    ActionClaim, ActionGuardState, CardEditor, TwitchWriteHttpResult, MSG_CARD_UPDATE_FAILED,
+    MSG_NOT_CONFIGURED, MSG_UNAUTHORIZED,
+};
+use crate::matcher_store::MemberPrivacy;
+
 pub const TWITCH_INTERNAL_API_BASE_PATH: &str = "/internal/twitch/v1";
-pub const TRACKING_PREFIX: &str = "twitch-live:";
-pub const SPAM_LEARNING_PREFIX: &str = "spam-learning:";
-pub const CREW_BAN_PREFIX: &str = "crew_ban:";
+pub const TRACKING_PREFIX: &str = dl_discord::TWITCH_LIVE_TRACKING_PREFIX;
+pub const SPAM_LEARNING_PREFIX: &str = dl_discord::SPAM_LEARNING_PREFIX;
+pub const CREW_BAN_PREFIX: &str = dl_discord::CREW_BAN_PREFIX;
 const CREW_BAN_REASON: &str =
     "Abwerbe-/Diffamierungskampagne im Chat (Crew-Guard-Radar, manuell bestätigt)";
 const DEFAULT_BUTTON_LABEL: &str = "Auf Twitch ansehen";
+const SPAM_BUTTON_LABEL_SAFE: &str = "Korrigiert: als harmlos gelernt";
+const SPAM_BUTTON_LABEL_SPAM: &str = "Korrigiert: als Spam gelernt";
+const SPAM_BUTTON_LABEL_UNDO: &str = "Als Spam korrigieren";
+const SPAM_BUTTON_LABEL_LIFTED: &str = "Harmlos zurückgenommen";
+const SPAM_LEARN_REASON: &str = "Manuelle Korrektur (Discord)";
+const SPAM_SAFE_REASON: &str = "Manuelle Harmlos-Korrektur (Discord)";
+const CREW_BAN_BUTTON_LABEL_DONE: &str = "Auf Banliste gesetzt";
+
+const MSG_SPAM_DENIED: &str = "Keine Berechtigung.";
+const MSG_SPAM_INVALID_BUTTON: &str =
+    "Dieser Korrektur-Button ist ungültig. Es wurde nichts geändert.";
+const MSG_SPAM_LEGACY: &str = "Dieser Button stammt aus dem alten System. Der Bot lernt inzwischen automatisch, und Korrekturen laufen über die neuen Meldungen.";
+const MSG_SPAM_IN_FLIGHT: &str = "Diese Korrektur läuft bereits.";
+const MSG_SPAM_ALREADY_DONE: &str = "Diese Korrektur wurde bereits übernommen.";
+const MSG_SPAM_DONE_SAFE: &str = "Als harmlos gespeichert.";
+const MSG_SPAM_DONE_SPAM: &str = "Als Spam gelernt.";
+const MSG_SPAM_LIFTED: &str = "Die Harmlos-Korrektur ist zurückgenommen. Als Spam gelernt wurde nichts, weil das Muster zu allgemein ist.";
+const MSG_SPAM_ALREADY_REMOVED: &str = "Dieses Muster wurde bereits entfernt.";
+const MSG_SPAM_TOO_GENERIC: &str =
+    "Nicht gelernt: Das Muster ist zu allgemein und besteht nur aus Allerweltswörtern.";
+const MSG_SPAM_SAFE_NOT_RECORDED: &str = "Die Harmlos-Rückmeldung wurde nicht gespeichert.";
+const MSG_SPAM_REJECTED: &str =
+    "Die Korrektur wurde vom Twitch-Bot abgelehnt. Es wurde nichts geändert.";
+const MSG_SPAM_UNKNOWN: &str = "Ob es geklappt hat, ist nicht bekannt. Der Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe im Dashboard, ob die Korrektur übernommen wurde, bevor du es noch einmal versuchst.";
+
+const MSG_CREW_BAN_DENIED: &str = "Dafür fehlen dir die Rechte.";
+const MSG_CREW_BAN_INVALID_BUTTON: &str =
+    "Dieser Ban-Button ist ungültig. Es wurde nichts geändert.";
+const MSG_CREW_BAN_IN_FLIGHT: &str = "Dieser globale Ban läuft bereits.";
+const MSG_CREW_BAN_ALREADY_DONE: &str =
+    "Dieser Account wurde bereits auf die globale Banliste gesetzt.";
+const MSG_CREW_BAN_REJECTED: &str =
+    "Der globale Ban wurde vom Twitch-Bot abgelehnt. Der Account wurde nicht auf die Banliste gesetzt.";
+const MSG_CREW_BAN_UNKNOWN: &str = "Ob es geklappt hat, ist nicht bekannt. Der Twitch-Bot hat nicht rechtzeitig oder nicht lesbar geantwortet. Bitte prüfe die globale Banliste im Dashboard, bevor du es noch einmal versuchst.";
+
+const MSG_TRACKING_LOAD_FAILED: &str =
+    "Der Stream-Link konnte gerade nicht geladen werden. Bitte versuch es gleich noch einmal.";
 /// Backoff der Start-Rehydrierung (der Twitch-Bot kann später hochkommen).
 const RESTORE_RETRY_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordProfileLinkOutcome {
+    Done,
+    NotFound,
+    Unauthorized,
+    Rejected { status: u16, detail: String },
+    Unknown { detail: String },
+    OptedOut,
+    PrivacyUnavailable { detail: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkResolution {
+    Linked,
+    Blocked { until: i64 },
+    Untouched,
+    NotSent,
+}
+
+#[async_trait::async_trait]
+pub trait LinkResolver: Send + Sync {
+    async fn resolve_link(
+        &self,
+        outcome: &DiscordProfileLinkOutcome,
+        discord_user_id: u64,
+        login: &str,
+        now: i64,
+    ) -> LinkResolution;
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TwitchBridgeError {
@@ -73,9 +150,9 @@ pub fn build_custom_id(streamer_login: &str, tracking_token: &str) -> String {
 // ── API-Client ─────────────────────────────────────────────────────────────
 
 pub struct TwitchApiClient {
-    http: reqwest::Client,
-    base_url: String,
-    token: String,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base_url: String,
+    pub(crate) token: String,
 }
 
 impl TwitchApiClient {
@@ -123,13 +200,20 @@ impl TwitchApiClient {
     ) -> Result<Arc<Self>, TwitchBridgeError> {
         let base_url = normalize_internal_api_base_url(&base_url.into(), allow_non_loopback)
             .map_err(TwitchBridgeError::Api)?;
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(Duration::from_millis(
+                runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
+            .pool_idle_timeout(Duration::from_millis(
+                runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+            ))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| TwitchBridgeError::Api(err.to_string()))?;
         Ok(Arc::new(Self {
-            http: reqwest::Client::builder()
-                .timeout(timeout)
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default(),
+            http,
             base_url,
             token: token.into(),
         }))
@@ -167,11 +251,16 @@ impl TwitchApiClient {
             .await
             .map_err(|e| TwitchBridgeError::Api(e.to_string()))?;
         let status = response.status();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
         if status.is_success() {
-            Ok(body)
+            if status == reqwest::StatusCode::NO_CONTENT {
+                return Ok(Value::Null);
+            }
+            response
+                .json()
+                .await
+                .map_err(|e| TwitchBridgeError::Api(e.to_string()))
         } else {
-            // Fehlermeldung wie das Original aus error.message/message ziehen
+            let body: Value = response.json().await.unwrap_or(Value::Null);
             let message = body
                 .get("error")
                 .and_then(|e| e.get("message"))
@@ -185,7 +274,6 @@ impl TwitchApiClient {
         }
     }
 
-    /// Unverknüpfte Streamer für den Link-Matcher.
     pub async fn link_candidates(&self) -> Result<Vec<Value>, TwitchBridgeError> {
         let data = self
             .request(
@@ -195,32 +283,78 @@ impl TwitchApiClient {
                 None,
             )
             .await?;
-        Ok(data
+        let entries = data
             .get("entries")
             .and_then(Value::as_array)
-            .map(|entries| entries.iter().filter(|e| e.is_object()).cloned().collect())
-            .unwrap_or_default())
+            .ok_or_else(|| {
+                TwitchBridgeError::Api("link candidates payload is invalid".to_string())
+            })?;
+        Ok(entries.iter().filter(|e| e.is_object()).cloned().collect())
     }
 
-    /// Discord-Profil an einen Streamer hängen (Matcher: Auto-/Review-Link).
-    pub async fn link_discord_profile(
+    pub async fn link_discord_profile_checked<P: MemberPrivacy + ?Sized>(
         &self,
+        privacy: &P,
+        resolver: &dyn LinkResolver,
         login: &str,
         discord_user_id: u64,
         discord_display_name: &str,
-    ) -> Result<Value, TwitchBridgeError> {
-        let path = format!("/streamers/{}/discord-profile", login.to_lowercase());
-        self.request(
-            reqwest::Method::POST,
-            &path,
-            Some(&json!({
-                "discord_user_id": discord_user_id.to_string(),
-                "discord_display_name": discord_display_name,
-                "mark_member": true,
-            })),
-            None,
-        )
-        .await
+        now: i64,
+    ) -> (DiscordProfileLinkOutcome, LinkResolution) {
+        let login = login.to_lowercase();
+        let outcome = self
+            .post_discord_profile(privacy, &login, discord_user_id, discord_display_name)
+            .await;
+        let resolution = resolver
+            .resolve_link(&outcome, discord_user_id, &login, now)
+            .await;
+        (outcome, resolution)
+    }
+
+    async fn post_discord_profile<P: MemberPrivacy + ?Sized>(
+        &self,
+        privacy: &P,
+        login: &str,
+        discord_user_id: u64,
+        discord_display_name: &str,
+    ) -> DiscordProfileLinkOutcome {
+        match privacy.hidden_members(&[discord_user_id]).await {
+            Ok(hidden) if hidden.contains(&discord_user_id) => {
+                return DiscordProfileLinkOutcome::OptedOut;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return DiscordProfileLinkOutcome::PrivacyUnavailable {
+                    detail: err.to_string(),
+                };
+            }
+        }
+        let path = format!("/streamers/{login}/discord-profile");
+        let payload = json!({
+            "discord_user_id": discord_user_id.to_string(),
+            "discord_display_name": discord_display_name,
+            "mark_member": true,
+        });
+        match post_internal_json(&self.http, &self.base_url, &self.token, &path, &payload).await {
+            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "ok") {
+                Ok(true) => DiscordProfileLinkOutcome::Done,
+                Ok(false) => DiscordProfileLinkOutcome::Unknown {
+                    detail: "ok=false in 2xx response".to_string(),
+                },
+                Err(detail) => DiscordProfileLinkOutcome::Unknown { detail },
+            },
+            TwitchWriteHttpResult::NotFound => DiscordProfileLinkOutcome::NotFound,
+            TwitchWriteHttpResult::Unauthorized => DiscordProfileLinkOutcome::Unauthorized,
+            TwitchWriteHttpResult::Rejected { status, detail } => {
+                DiscordProfileLinkOutcome::Rejected { status, detail }
+            }
+            TwitchWriteHttpResult::ServiceUnavailable => DiscordProfileLinkOutcome::Unknown {
+                detail: "HTTP 503".to_string(),
+            },
+            TwitchWriteHttpResult::Unknown { detail } => {
+                DiscordProfileLinkOutcome::Unknown { detail }
+            }
+        }
     }
 
     pub async fn active_announcements(&self) -> Result<Vec<Announcement>, TwitchBridgeError> {
@@ -332,94 +466,119 @@ impl TwitchApiClient {
         .map(|_| ())
     }
 
-    /// „Als Spam korrigieren": lernt ein Muster als Spam-Phrase nach.
-    /// `Ok(false)` = das Distinktivitäts-Gate im Twitch-Bot hat abgelehnt.
-    pub async fn learn_spam_pattern(
-        &self,
-        pattern: &str,
-        reason: &str,
-    ) -> Result<bool, TwitchBridgeError> {
-        let body = self
-            .request(
-                reqwest::Method::POST,
-                "/spam-learning",
-                Some(&json!({
-                    "verdict": "spam",
-                    "pattern": pattern,
-                    "patternType": "phrase",
-                    "reason": reason,
-                })),
-                None,
-            )
-            .await?;
-        // Fehlendes/falsch typisiertes learned = API-/Rollout-Fehler, keine
-        // Gate-Ablehnung — sonst bekäme der Mod eine sachlich falsche Antwort.
-        body.get("learned").and_then(Value::as_bool).ok_or_else(|| {
-            TwitchBridgeError::Api("Antwort ohne learned-Feld (API-Version?)".to_string())
-        })
+    pub async fn learn_spam_pattern(&self, pattern: &str, reason: &str) -> SpamLearningApiOutcome {
+        self.post_spam_learn(json!({
+            "verdict": "spam",
+            "pattern": pattern,
+            "patternType": "phrase",
+            "reason": reason,
+        }))
+        .await
     }
 
-    /// Fallback für „Als harmlos korrigieren": legt die Nachricht als
-    /// manuelles aktives Safe-Pattern plus Clean-Audit ab.
+    pub async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome {
+        self.post_spam_learn(json!({
+            "verdict": "spam",
+            "review_id": review_id,
+            "reason": reason,
+        }))
+        .await
+    }
+
+    async fn post_spam_learn(&self, payload: Value) -> SpamLearningApiOutcome {
+        match post_internal_json(
+            &self.http,
+            &self.base_url,
+            &self.token,
+            "/spam-learning",
+            &payload,
+        )
+        .await
+        {
+            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "learned") {
+                Ok(true) => SpamLearningApiOutcome::Done,
+                Ok(false) if parse_bool_field(&body, "lifted") == Ok(true) => {
+                    SpamLearningApiOutcome::Lifted
+                }
+                Ok(false) => SpamLearningApiOutcome::Refused {
+                    reason: SpamLearningRefusal::PatternTooGeneric,
+                },
+                Err(detail) => SpamLearningApiOutcome::Unknown { detail },
+            },
+            other => map_spam_learning_http_error(other, false),
+        }
+    }
+
     pub async fn record_safe_spam_feedback(
         &self,
         pattern: &str,
         reason: &str,
-    ) -> Result<bool, TwitchBridgeError> {
-        let body = self
-            .request(
-                reqwest::Method::POST,
-                "/spam-learning/safe",
-                Some(&json!({
-                    "verdict": "clean",
-                    "pattern": pattern,
-                    "sourceChannel": "discord-correction",
-                    "reason": reason,
-                })),
-                None,
-            )
-            .await?;
-        body.get("recorded")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| {
-                TwitchBridgeError::Api("Antwort ohne recorded-Feld (API-Version?)".to_string())
-            })
+    ) -> SpamLearningApiOutcome {
+        self.post_safe_feedback(json!({
+            "verdict": "clean",
+            "pattern": pattern,
+            "sourceChannel": "discord-correction",
+            "reason": reason,
+        }))
+        .await
     }
 
-    /// „Als harmlos korrigieren": schreibt die Originalnachricht als Safe-
-    /// Pattern und entfernt das vom Judge gelernte Spam-Muster.
-    /// `Ok(None)` = Zeile existiert nicht mehr (bereits korrigiert).
+    pub async fn record_safe_spam_review(
+        &self,
+        review_id: i64,
+        reason: &str,
+    ) -> SpamLearningApiOutcome {
+        self.post_safe_feedback(json!({
+            "verdict": "clean",
+            "review_id": review_id,
+            "reason": reason,
+        }))
+        .await
+    }
+
+    async fn post_safe_feedback(&self, payload: Value) -> SpamLearningApiOutcome {
+        match post_internal_json(
+            &self.http,
+            &self.base_url,
+            &self.token,
+            "/spam-learning/safe",
+            &payload,
+        )
+        .await
+        {
+            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "recorded") {
+                Ok(true) => SpamLearningApiOutcome::Done,
+                Ok(false) => SpamLearningApiOutcome::Refused {
+                    reason: SpamLearningRefusal::SafeFeedbackNotRecorded,
+                },
+                Err(detail) => SpamLearningApiOutcome::Unknown { detail },
+            },
+            other => map_spam_learning_http_error(other, false),
+        }
+    }
+
     pub async fn correct_spam_pattern(
         &self,
         table: &str,
         id: i64,
-    ) -> Result<Option<String>, TwitchBridgeError> {
-        let url = format!(
-            "{}{TWITCH_INTERNAL_API_BASE_PATH}/spam-learning/correct",
-            self.base_url
-        );
-        let response = self
-            .http
-            .post(&url)
-            .header("X-Internal-Token", &self.token)
-            .json(&json!({ "table": table, "id": id }))
-            .send()
-            .await
-            .map_err(|e| TwitchBridgeError::Api(e.to_string()))?;
-        let status = response.status();
-        if status.as_u16() == 404 {
-            return Ok(None);
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome {
+        let mut payload = json!({ "table": table, "id": id });
+        if let Some(review_id) = review_id {
+            payload["review_id"] = json!(review_id);
         }
-        let body: Value = response.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            return Err(TwitchBridgeError::Status(status.as_u16()));
+        match post_internal_json(
+            &self.http,
+            &self.base_url,
+            &self.token,
+            "/spam-learning/correct",
+            &payload,
+        )
+        .await
+        {
+            TwitchWriteHttpResult::OkBody(body) => map_correct_response(&body),
+            other => map_spam_learning_http_error(other, review_id.is_none()),
         }
-        Ok(Some(
-            body.get("pattern")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        ))
     }
 
     /// Streamer-Vorschlag aus der Community weiterreichen
@@ -507,27 +666,187 @@ impl TwitchApiClient {
         login: &str,
         chatter_id: &str,
         reason: &str,
-    ) -> Result<(), TwitchBridgeError> {
-        let url = format!(
-            "{}{TWITCH_INTERNAL_API_BASE_PATH}/globalban/add",
-            self.base_url
-        );
-        let response = self
-            .http
-            .post(&url)
-            .header("X-Internal-Token", &self.token)
-            .json(&json!({
+    ) -> CrewBanApiOutcome {
+        match post_internal_json(
+            &self.http,
+            &self.base_url,
+            &self.token,
+            "/globalban/add",
+            &json!({
                 "login": login,
                 "chatter_id": chatter_id,
                 "reason": reason,
-            }))
-            .send()
-            .await
-            .map_err(|e| TwitchBridgeError::Api(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(TwitchBridgeError::Status(response.status().as_u16()));
+            }),
+        )
+        .await
+        {
+            TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "ok") {
+                Ok(true) => CrewBanApiOutcome::Banned,
+                Ok(false) => CrewBanApiOutcome::Unknown {
+                    detail: "ok=false in 2xx response".to_string(),
+                },
+                Err(detail) => CrewBanApiOutcome::Unknown { detail },
+            },
+            TwitchWriteHttpResult::Unauthorized => CrewBanApiOutcome::Unauthorized,
+            TwitchWriteHttpResult::NotFound => CrewBanApiOutcome::Rejected {
+                status: 404,
+                detail: "not_found".to_string(),
+            },
+            TwitchWriteHttpResult::Rejected { status, detail } => {
+                CrewBanApiOutcome::Rejected { status, detail }
+            }
+            TwitchWriteHttpResult::ServiceUnavailable => CrewBanApiOutcome::Unknown {
+                detail: "HTTP 503".to_string(),
+            },
+            TwitchWriteHttpResult::Unknown { detail } => CrewBanApiOutcome::Unknown { detail },
         }
-        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpamLearningRefusal {
+    PatternTooGeneric,
+    SafeFeedbackNotRecorded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpamLearningApiOutcome {
+    Done,
+    Lifted,
+    AlreadyRemoved,
+    Refused { reason: SpamLearningRefusal },
+    Unauthorized,
+    Rejected { status: u16, detail: String },
+    Unknown { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrewBanApiOutcome {
+    Banned,
+    Unauthorized,
+    Rejected { status: u16, detail: String },
+    Unknown { detail: String },
+}
+
+#[async_trait::async_trait]
+pub trait SpamLearningClient: Send + Sync {
+    async fn learn_spam_pattern(&self, pattern: &str, reason: &str) -> SpamLearningApiOutcome;
+    async fn record_safe_spam_feedback(
+        &self,
+        pattern: &str,
+        reason: &str,
+    ) -> SpamLearningApiOutcome;
+    async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome;
+    async fn record_safe_spam_review(&self, review_id: i64, reason: &str)
+        -> SpamLearningApiOutcome;
+    async fn correct_spam_pattern(
+        &self,
+        table: &str,
+        id: i64,
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome;
+}
+
+#[async_trait::async_trait]
+impl SpamLearningClient for TwitchApiClient {
+    async fn learn_spam_pattern(&self, pattern: &str, reason: &str) -> SpamLearningApiOutcome {
+        TwitchApiClient::learn_spam_pattern(self, pattern, reason).await
+    }
+
+    async fn record_safe_spam_feedback(
+        &self,
+        pattern: &str,
+        reason: &str,
+    ) -> SpamLearningApiOutcome {
+        TwitchApiClient::record_safe_spam_feedback(self, pattern, reason).await
+    }
+
+    async fn learn_spam_review(&self, review_id: i64, reason: &str) -> SpamLearningApiOutcome {
+        TwitchApiClient::learn_spam_review(self, review_id, reason).await
+    }
+
+    async fn record_safe_spam_review(
+        &self,
+        review_id: i64,
+        reason: &str,
+    ) -> SpamLearningApiOutcome {
+        TwitchApiClient::record_safe_spam_review(self, review_id, reason).await
+    }
+
+    async fn correct_spam_pattern(
+        &self,
+        table: &str,
+        id: i64,
+        review_id: Option<i64>,
+    ) -> SpamLearningApiOutcome {
+        TwitchApiClient::correct_spam_pattern(self, table, id, review_id).await
+    }
+}
+
+#[async_trait::async_trait]
+pub trait CrewBanClient: Send + Sync {
+    async fn add_global_ban(
+        &self,
+        login: &str,
+        chatter_id: &str,
+        reason: &str,
+    ) -> CrewBanApiOutcome;
+}
+
+#[async_trait::async_trait]
+impl CrewBanClient for TwitchApiClient {
+    async fn add_global_ban(
+        &self,
+        login: &str,
+        chatter_id: &str,
+        reason: &str,
+    ) -> CrewBanApiOutcome {
+        TwitchApiClient::add_global_ban(self, login, chatter_id, reason).await
+    }
+}
+
+fn parse_bool_field(body: &str, field: &str) -> Result<bool, String> {
+    let parsed: Value = serde_json::from_str(body).map_err(|err| format!("invalid json: {err}"))?;
+    parsed
+        .get(field)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("missing boolean field {field}"))
+}
+
+fn map_correct_response(body: &str) -> SpamLearningApiOutcome {
+    if parse_bool_field(body, "recorded") == Ok(true) {
+        return SpamLearningApiOutcome::Done;
+    }
+    match parse_bool_field(body, "deleted") {
+        Ok(true) => SpamLearningApiOutcome::Done,
+        Ok(false) => SpamLearningApiOutcome::AlreadyRemoved,
+        Err(detail) => SpamLearningApiOutcome::Unknown { detail },
+    }
+}
+
+fn map_spam_learning_http_error(
+    result: TwitchWriteHttpResult,
+    not_found_means_removed: bool,
+) -> SpamLearningApiOutcome {
+    match result {
+        TwitchWriteHttpResult::NotFound if not_found_means_removed => {
+            SpamLearningApiOutcome::AlreadyRemoved
+        }
+        TwitchWriteHttpResult::NotFound => SpamLearningApiOutcome::Rejected {
+            status: 404,
+            detail: "not_found".to_string(),
+        },
+        TwitchWriteHttpResult::Unauthorized => SpamLearningApiOutcome::Unauthorized,
+        TwitchWriteHttpResult::Rejected { status, detail } => {
+            SpamLearningApiOutcome::Rejected { status, detail }
+        }
+        TwitchWriteHttpResult::ServiceUnavailable => SpamLearningApiOutcome::Unknown {
+            detail: "HTTP 503".to_string(),
+        },
+        TwitchWriteHttpResult::Unknown { detail } => SpamLearningApiOutcome::Unknown { detail },
+        TwitchWriteHttpResult::OkBody(_) => SpamLearningApiOutcome::Unknown {
+            detail: "unexpected ok body in error mapper".to_string(),
+        },
     }
 }
 
@@ -661,7 +980,7 @@ pub fn spawn_restore(
 // ── Klick-Handler ──────────────────────────────────────────────────────────
 
 pub struct TrackingClickHandler {
-    pub client: Arc<TwitchApiClient>,
+    pub client: Option<Arc<TwitchApiClient>>,
     pub registry: Arc<TrackingRegistry>,
 }
 
@@ -672,9 +991,27 @@ impl InteractionHandler for TrackingClickHandler {
         // (robuster als Python, das nur registrierte Views kennt).
         let mut announcement = self.registry.get(&interaction.custom_id).await;
         if announcement.is_none() {
-            if let Ok(fresh) = self.client.active_announcements().await {
-                self.registry.replace_all(fresh).await;
-                announcement = self.registry.get(&interaction.custom_id).await;
+            let Some(client) = &self.client else {
+                tracing::error!(
+                    custom_id = %interaction.custom_id,
+                    result = "not_configured",
+                    "Twitch-Live-Klick ohne Twitch-API-Client"
+                );
+                return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
+            };
+            match client.active_announcements().await {
+                Ok(fresh) => {
+                    self.registry.replace_all(fresh).await;
+                    announcement = self.registry.get(&interaction.custom_id).await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        custom_id = %interaction.custom_id,
+                        "Twitch-Live-Ankündigungen konnten beim Klick nicht geladen werden"
+                    );
+                    return BridgeReply::ephemeral_text(MSG_TRACKING_LOAD_FAILED);
+                }
             }
         }
         let Some(announcement) = announcement else {
@@ -697,10 +1034,13 @@ impl InteractionHandler for TrackingClickHandler {
             announcement.channel_id
         };
         let message_id = interaction.message_id.unwrap_or(announcement.message_id);
-        if channel_id > 0 && message_id > 0 {
+        if let Some(client) = self
+            .client
+            .as_ref()
+            .filter(|_| channel_id > 0 && message_id > 0)
+        {
             let idempotency_key = format!("twitch-live-click-{}", interaction.interaction_id);
-            if let Err(err) = self
-                .client
+            if let Err(err) = client
                 .record_link_click(
                     &announcement,
                     interaction.user_id,
@@ -733,38 +1073,104 @@ impl InteractionHandler for TrackingClickHandler {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedSpamLearning {
+    button_label: &'static str,
+    undo_review_id: Option<i64>,
+}
+
 pub struct SpamLearningHandler {
-    pub client: Arc<TwitchApiClient>,
+    client: Option<Arc<dyn SpamLearningClient>>,
+    card_editor: Arc<dyn CardEditor>,
+    state: Arc<ActionGuardState<CardClickKey, CompletedSpamLearning>>,
 }
 
-struct CrewBanHandler {
-    client: Arc<TwitchApiClient>,
+impl SpamLearningHandler {
+    pub fn new(
+        client: Option<Arc<dyn SpamLearningClient>>,
+        card_editor: Arc<dyn CardEditor>,
+    ) -> Self {
+        Self {
+            client,
+            card_editor,
+            state: ActionGuardState::new(),
+        }
+    }
+}
+
+pub struct CrewBanHandler {
+    client: Option<Arc<dyn CrewBanClient>>,
+    card_editor: Arc<dyn CardEditor>,
     owner_id: Option<u64>,
+    state: Arc<ActionGuardState<CardClickKey, ()>>,
 }
 
-/// Aktion aus der custom_id — alle Button-Daten reisen im Button selbst,
-/// damit Korrekturen jeden dl-bot-Restart überleben (kein Store mehr).
+impl CrewBanHandler {
+    pub fn new(
+        client: Option<Arc<dyn CrewBanClient>>,
+        card_editor: Arc<dyn CardEditor>,
+        owner_id: Option<u64>,
+    ) -> Self {
+        Self {
+            client,
+            card_editor,
+            owner_id,
+            state: ActionGuardState::new(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SpamLearningAction<'a> {
-    /// `spam-learning:correct:<table>:<id>` — gelerntes Muster löschen.
-    Correct { table: &'a str, id: i64 },
-    /// `spam-learning:safe:<pattern>` — manuelles Safe-Pattern als Fallback speichern.
-    Safe { pattern: &'a str },
-    /// `spam-learning:learn:<pattern>` — Muster als Spam nachlernen.
-    Learn { pattern: &'a str },
-    /// Token-basierte v1-Buttons aus alten Nachrichten (Store abgeschafft).
+    Correct {
+        table: &'a str,
+        id: i64,
+        review_id: Option<i64>,
+    },
+    Safe {
+        pattern: &'a str,
+    },
+    Learn {
+        pattern: &'a str,
+    },
+    SafeReview {
+        review_id: i64,
+    },
+    LearnReview {
+        review_id: i64,
+    },
     Legacy,
+}
+
+fn parse_positive_id(raw: &str) -> Option<i64> {
+    raw.parse().ok().filter(|id| *id > 0)
 }
 
 fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'_>> {
     let rest = custom_id.strip_prefix(SPAM_LEARNING_PREFIX)?;
     if let Some(rest) = rest.strip_prefix("correct:") {
-        let (table, id) = rest.split_once(':')?;
+        let (table, ids) = rest.split_once(':')?;
         if table != "spam" {
             return None;
         }
-        let id: i64 = id.parse().ok()?;
-        return (id > 0).then_some(SpamLearningAction::Correct { table, id });
+        let (id, review_id) = match ids.split_once(':') {
+            Some((id, review_id)) => (id, Some(parse_positive_id(review_id)?)),
+            None => (ids, None),
+        };
+        let id = parse_positive_id(id)?;
+        return Some(SpamLearningAction::Correct {
+            table,
+            id,
+            review_id,
+        });
+    }
+    if let Some(review_id) = rest.strip_prefix("safe-review:") {
+        let review_id = parse_positive_id(review_id)?;
+        return Some(SpamLearningAction::SafeReview { review_id });
+    }
+    if let Some(review_id) = rest.strip_prefix("learn-review:") {
+        let review_id = parse_positive_id(review_id)?;
+        return Some(SpamLearningAction::LearnReview { review_id });
     }
     if let Some(pattern) = rest.strip_prefix("safe:") {
         return (pattern.trim().chars().count() >= 4)
@@ -777,106 +1183,264 @@ fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'
     Some(SpamLearningAction::Legacy)
 }
 
-fn corrected_components(label: &str) -> Value {
-    json!([{
-        "type": 1,
-        "components": [{
+type CardClickKey = (Option<u64>, String);
+
+fn card_click_key(interaction: &BridgeInteraction) -> CardClickKey {
+    (interaction.message_id, interaction.custom_id.clone())
+}
+
+fn corrected_components(done: &CompletedSpamLearning) -> Value {
+    let mut components = disabled_button_components(2, done.button_label, "spam-learning:done");
+    if let (Some(review_id), Some(buttons)) = (
+        done.undo_review_id,
+        components[0]["components"].as_array_mut(),
+    ) {
+        buttons.push(json!({
             "type": 2,
-            "style": 2,
-            "label": label,
-            "custom_id": "spam-learning:done",
-            "disabled": true,
-        }],
-    }])
+            "style": 4,
+            "label": SPAM_BUTTON_LABEL_UNDO,
+            "custom_id": format!("{SPAM_LEARNING_PREFIX}learn-review:{review_id}"),
+        }));
+    }
+    components
 }
 
 fn parse_crew_ban_custom_id(custom_id: &str) -> Option<(&str, &str)> {
     let (chatter_id, login) = custom_id.strip_prefix(CREW_BAN_PREFIX)?.split_once(':')?;
-    (!chatter_id.is_empty() && !login.is_empty()).then_some((chatter_id, login))
+    (!chatter_id.trim().is_empty() && !login.trim().is_empty()).then_some((chatter_id, login))
 }
 
 fn completed_crew_ban_components(custom_id: &str) -> Value {
-    json!([{
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "style": 4,
-            "label": "Auf Banliste gesetzt",
-            "custom_id": custom_id,
-            "disabled": true,
-        }],
-    }])
+    disabled_button_components(4, CREW_BAN_BUTTON_LABEL_DONE, custom_id)
 }
 
 #[async_trait::async_trait]
 impl InteractionHandler for SpamLearningHandler {
     async fn handle(&self, interaction: BridgeInteraction) -> BridgeReply {
         if !interaction.author_can_manage_messages && !interaction.author_can_manage_guild {
-            return BridgeReply::ephemeral_text("Keine Berechtigung.");
+            tracing::warn!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "denied",
+                "Spam-Learning-Klick"
+            );
+            return BridgeReply::ephemeral_text(MSG_SPAM_DENIED);
         }
 
-        match parse_spam_learning_custom_id(&interaction.custom_id) {
-            Some(SpamLearningAction::Correct { table, id }) => {
-                match self.client.correct_spam_pattern(table, id).await {
-                    Ok(Some(_pattern)) => BridgeReply {
-                        components: Some(corrected_components("Korrigiert — als harmlos gelernt")),
-                        update_message: true,
-                        ..BridgeReply::default()
-                    },
-                    Ok(None) => {
-                        BridgeReply::ephemeral_text("Dieses Muster wurde bereits entfernt.")
-                    }
-                    Err(err) => {
-                        tracing::error!(%err, table, id, "Spam-Korrektur fehlgeschlagen");
-                        BridgeReply::ephemeral_text("Korrektur fehlgeschlagen.")
-                    }
-                }
+        let Some(action) = parse_spam_learning_custom_id(&interaction.custom_id) else {
+            tracing::warn!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "invalid_custom_id",
+                "Spam-Learning-Klick"
+            );
+            return BridgeReply::ephemeral_text(MSG_SPAM_INVALID_BUTTON);
+        };
+
+        if action == SpamLearningAction::Legacy {
+            tracing::info!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "legacy",
+                "Spam-Learning-Klick"
+            );
+            return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY);
+        }
+
+        let Some(client) = &self.client else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "not_configured",
+                "Spam-Learning-Klick ohne Twitch-API-Client"
+            );
+            return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
+        };
+
+        let action_key = card_click_key(&interaction);
+        let mut claim_guard = match self.state.try_claim(action_key.clone()) {
+            ActionClaim::Acquired(guard) => guard,
+            ActionClaim::AlreadyInFlight => {
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "already_in_flight",
+                    "Spam-Learning-Klick"
+                );
+                return BridgeReply::ephemeral_text(MSG_SPAM_IN_FLIGHT);
             }
-            Some(SpamLearningAction::Safe { pattern }) => {
-                match self
-                    .client
-                    .record_safe_spam_feedback(pattern, "Manuelle Harmlos-Korrektur (Discord)")
+            ActionClaim::AlreadyCompleted(done) => {
+                if done.needs_card_update(interaction.message_id)
+                    && disable_card_components(
+                        &*self.card_editor,
+                        &interaction,
+                        corrected_components(&done.value),
+                        "spam_learning",
+                    )
                     .await
                 {
-                    Ok(true) => BridgeReply {
-                        components: Some(corrected_components("Korrigiert — als harmlos gelernt")),
-                        update_message: true,
-                        ..BridgeReply::default()
-                    },
-                    Ok(false) => {
-                        BridgeReply::ephemeral_text("Harmlos-Feedback wurde nicht gespeichert.")
-                    }
-                    Err(err) => {
-                        tracing::error!(%err, pattern, "Harmlos-Feedback fehlgeschlagen");
-                        BridgeReply::ephemeral_text("Harmlos-Feedback fehlgeschlagen.")
-                    }
+                    self.state
+                        .mark_card_updated(&action_key, interaction.message_id);
                 }
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "already_completed",
+                    "Spam-Learning-Klick"
+                );
+                return BridgeReply::ephemeral_text(MSG_SPAM_ALREADY_DONE);
             }
-            Some(SpamLearningAction::Learn { pattern }) => {
-                match self
-                    .client
-                    .learn_spam_pattern(pattern, "Manuelle Korrektur (Discord)")
-                    .await
-                {
-                    Ok(true) => BridgeReply {
-                        components: Some(corrected_components("Korrigiert — als Spam gelernt")),
-                        update_message: true,
-                        ..BridgeReply::default()
-                    },
-                    Ok(false) => BridgeReply::ephemeral_text(
-                        "Nicht gelernt: Muster ist zu generisch (nur Allerweltswörter).",
-                    ),
-                    Err(err) => {
-                        tracing::error!(%err, pattern, "Spam-Nachlernen fehlgeschlagen");
-                        BridgeReply::ephemeral_text("Korrektur fehlgeschlagen.")
-                    }
-                }
-            }
-            Some(SpamLearningAction::Legacy) => BridgeReply::ephemeral_text(
-                "Veralteter Lernfall aus dem alten System — der Bot lernt inzwischen \
-                 automatisch, Korrekturen laufen über die neuen Alerts.",
+        };
+
+        let (outcome, button_label, done_text, undo_review_id) = match action {
+            SpamLearningAction::Correct {
+                table,
+                id,
+                review_id,
+            } => (
+                client.correct_spam_pattern(table, id, review_id).await,
+                SPAM_BUTTON_LABEL_SAFE,
+                MSG_SPAM_DONE_SAFE,
+                review_id,
             ),
-            None => BridgeReply::ephemeral_text("Korrektur fehlgeschlagen."),
+            SpamLearningAction::Safe { pattern } => (
+                client
+                    .record_safe_spam_feedback(pattern, SPAM_SAFE_REASON)
+                    .await,
+                SPAM_BUTTON_LABEL_SAFE,
+                MSG_SPAM_DONE_SAFE,
+                None,
+            ),
+            SpamLearningAction::SafeReview { review_id } => (
+                client
+                    .record_safe_spam_review(review_id, SPAM_SAFE_REASON)
+                    .await,
+                SPAM_BUTTON_LABEL_SAFE,
+                MSG_SPAM_DONE_SAFE,
+                Some(review_id),
+            ),
+            SpamLearningAction::Learn { pattern } => (
+                client.learn_spam_pattern(pattern, SPAM_LEARN_REASON).await,
+                SPAM_BUTTON_LABEL_SPAM,
+                MSG_SPAM_DONE_SPAM,
+                None,
+            ),
+            SpamLearningAction::LearnReview { review_id } => (
+                client.learn_spam_review(review_id, SPAM_LEARN_REASON).await,
+                SPAM_BUTTON_LABEL_SPAM,
+                MSG_SPAM_DONE_SPAM,
+                None,
+            ),
+            SpamLearningAction::Legacy => return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY),
+        };
+
+        let (button_label, done_text) = match outcome {
+            SpamLearningApiOutcome::Lifted => (SPAM_BUTTON_LABEL_LIFTED, MSG_SPAM_LIFTED),
+            _ => (button_label, done_text),
+        };
+
+        match outcome {
+            SpamLearningApiOutcome::Done | SpamLearningApiOutcome::Lifted => {
+                let done = CompletedSpamLearning {
+                    button_label,
+                    undo_review_id,
+                };
+                let components = corrected_components(&done);
+                claim_guard.mark_completed(done);
+                let card_updated = disable_card_components(
+                    &*self.card_editor,
+                    &interaction,
+                    components,
+                    "spam_learning",
+                )
+                .await;
+                let mut text = done_text.to_string();
+                if card_updated {
+                    self.state
+                        .mark_card_updated(&action_key, interaction.message_id);
+                } else {
+                    text.push('\n');
+                    text.push_str(MSG_CARD_UPDATE_FAILED);
+                }
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    card_updated,
+                    result = "done",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(text)
+            }
+            SpamLearningApiOutcome::AlreadyRemoved => {
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "already_removed",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_SPAM_ALREADY_REMOVED)
+            }
+            SpamLearningApiOutcome::Refused {
+                reason: SpamLearningRefusal::PatternTooGeneric,
+            } => {
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "refused_too_generic",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_SPAM_TOO_GENERIC)
+            }
+            SpamLearningApiOutcome::Refused {
+                reason: SpamLearningRefusal::SafeFeedbackNotRecorded,
+            } => {
+                tracing::warn!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "refused_not_recorded",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_SPAM_SAFE_NOT_RECORDED)
+            }
+            SpamLearningApiOutcome::Unauthorized => {
+                tracing::error!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    result = "unauthorized",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_UNAUTHORIZED)
+            }
+            SpamLearningApiOutcome::Rejected { status, detail } => {
+                tracing::error!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    status,
+                    %detail,
+                    result = "rejected",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_SPAM_REJECTED)
+            }
+            SpamLearningApiOutcome::Unknown { detail } => {
+                tracing::error!(
+                    actor_id = interaction.user_id,
+                    custom_id = %interaction.custom_id,
+                    message_id = interaction.message_id,
+                    %detail,
+                    result = "unknown",
+                    "Spam-Learning-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_SPAM_UNKNOWN)
+            }
         }
     }
 }
@@ -899,7 +1463,7 @@ impl InteractionHandler for CrewBanHandler {
                 result = "denied",
                 "Crew-Radar-Ban-Klick"
             );
-            return BridgeReply::ephemeral_text("Dafür fehlen dir die Rechte.");
+            return BridgeReply::ephemeral_text(MSG_CREW_BAN_DENIED);
         }
         let Some((chatter_id, login)) = target else {
             tracing::error!(
@@ -909,61 +1473,140 @@ impl InteractionHandler for CrewBanHandler {
                 result = "invalid_custom_id",
                 "Crew-Radar-Ban-Klick"
             );
-            return BridgeReply::ephemeral_text("Platzhalter");
+            return BridgeReply::ephemeral_text(MSG_CREW_BAN_INVALID_BUTTON);
         };
 
-        match self
-            .client
-            .add_global_ban(login, chatter_id, CREW_BAN_REASON)
-            .await
-        {
-            Ok(()) => {
+        let Some(client) = &self.client else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                actor = %interaction.author_name,
+                chatter_id,
+                login,
+                result = "not_configured",
+                "Crew-Radar-Ban-Klick ohne Twitch-API-Client"
+            );
+            return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
+        };
+
+        let action_key = card_click_key(&interaction);
+        let mut claim_guard = match self.state.try_claim(action_key.clone()) {
+            ActionClaim::Acquired(guard) => guard,
+            ActionClaim::AlreadyInFlight => {
                 tracing::info!(
                     actor_id = interaction.user_id,
                     actor = %interaction.author_name,
                     chatter_id,
                     login,
+                    result = "already_in_flight",
+                    "Crew-Radar-Ban-Klick"
+                );
+                return BridgeReply::ephemeral_text(MSG_CREW_BAN_IN_FLIGHT);
+            }
+            ActionClaim::AlreadyCompleted(done) => {
+                if done.needs_card_update(interaction.message_id)
+                    && disable_card_components(
+                        &*self.card_editor,
+                        &interaction,
+                        completed_crew_ban_components(&interaction.custom_id),
+                        "crew_ban",
+                    )
+                    .await
+                {
+                    self.state
+                        .mark_card_updated(&action_key, interaction.message_id);
+                }
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    actor = %interaction.author_name,
+                    chatter_id,
+                    login,
+                    result = "already_completed",
+                    "Crew-Radar-Ban-Klick"
+                );
+                return BridgeReply::ephemeral_text(MSG_CREW_BAN_ALREADY_DONE);
+            }
+        };
+
+        match client
+            .add_global_ban(login, chatter_id, CREW_BAN_REASON)
+            .await
+        {
+            CrewBanApiOutcome::Banned => {
+                claim_guard.mark_completed(());
+                let card_updated = disable_card_components(
+                    &*self.card_editor,
+                    &interaction,
+                    completed_crew_ban_components(&interaction.custom_id),
+                    "crew_ban",
+                )
+                .await;
+                let safe_login = sanitize_code_span(login);
+                let mut text = if safe_login.is_empty() {
+                    "Der Account wurde auf die globale Banliste gesetzt.".to_string()
+                } else {
+                    format!("Der Account `{safe_login}` wurde auf die globale Banliste gesetzt.")
+                };
+                if card_updated {
+                    self.state
+                        .mark_card_updated(&action_key, interaction.message_id);
+                } else {
+                    text.push('\n');
+                    text.push_str(MSG_CARD_UPDATE_FAILED);
+                }
+                tracing::info!(
+                    actor_id = interaction.user_id,
+                    actor = %interaction.author_name,
+                    chatter_id,
+                    login,
+                    card_updated,
                     result = "success",
                     "Crew-Radar-Ban-Klick"
                 );
-                BridgeReply {
-                    components: Some(completed_crew_ban_components(&interaction.custom_id)),
-                    update_message: true,
-                    ..BridgeReply::default()
-                }
+                BridgeReply::ephemeral_text(text)
             }
-            Err(TwitchBridgeError::Status(status)) => {
+            CrewBanApiOutcome::Unauthorized => {
+                tracing::error!(
+                    actor_id = interaction.user_id,
+                    actor = %interaction.author_name,
+                    chatter_id,
+                    login,
+                    result = "unauthorized",
+                    "Crew-Radar-Ban-Klick"
+                );
+                BridgeReply::ephemeral_text(MSG_UNAUTHORIZED)
+            }
+            CrewBanApiOutcome::Rejected { status, detail } => {
                 tracing::error!(
                     actor_id = interaction.user_id,
                     actor = %interaction.author_name,
                     chatter_id,
                     login,
                     status,
-                    result = "http_error",
+                    %detail,
+                    result = "rejected",
                     "Crew-Radar-Ban-Klick"
                 );
-                BridgeReply::ephemeral_text(format!("Platzhalter (HTTP-Status {status})"))
+                BridgeReply::ephemeral_text(MSG_CREW_BAN_REJECTED)
             }
-            Err(err) => {
+            CrewBanApiOutcome::Unknown { detail } => {
                 tracing::error!(
                     actor_id = interaction.user_id,
                     actor = %interaction.author_name,
                     chatter_id,
                     login,
-                    %err,
-                    result = "request_error",
+                    %detail,
+                    result = "unknown",
                     "Crew-Radar-Ban-Klick"
                 );
-                BridgeReply::ephemeral_text("Platzhalter")
+                BridgeReply::ephemeral_text(MSG_CREW_BAN_UNKNOWN)
             }
         }
     }
 }
 
-/// Registriert die Twitch-Live-Routen am Router.
 pub fn register(
     router: &mut InteractionRouter,
-    client: Arc<TwitchApiClient>,
+    client: Option<Arc<TwitchApiClient>>,
     registry: Arc<TrackingRegistry>,
 ) {
     router.on_prefix(
@@ -972,21 +1615,32 @@ pub fn register(
     );
 }
 
-pub fn register_spam_learning(router: &mut InteractionRouter, client: Arc<TwitchApiClient>) {
+pub fn register_spam_learning(
+    router: &mut InteractionRouter,
+    client: Option<Arc<TwitchApiClient>>,
+    adapter: Arc<DiscordAdapter>,
+) {
+    let client: Option<Arc<dyn SpamLearningClient>> =
+        client.map(|inner| inner as Arc<dyn SpamLearningClient>);
+    let card_editor: Arc<dyn CardEditor> = adapter;
     router.on_prefix(
         SPAM_LEARNING_PREFIX,
-        Arc::new(SpamLearningHandler { client }),
+        Arc::new(SpamLearningHandler::new(client, card_editor)),
     );
 }
 
 pub fn register_crew_ban(
     router: &mut InteractionRouter,
-    client: Arc<TwitchApiClient>,
+    client: Option<Arc<TwitchApiClient>>,
+    adapter: Arc<DiscordAdapter>,
     owner_id: Option<u64>,
 ) {
+    let client: Option<Arc<dyn CrewBanClient>> =
+        client.map(|inner| inner as Arc<dyn CrewBanClient>);
+    let card_editor: Arc<dyn CardEditor> = adapter;
     router.on_prefix(
         CREW_BAN_PREFIX,
-        Arc::new(CrewBanHandler { client, owner_id }),
+        Arc::new(CrewBanHandler::new(client, card_editor, owner_id)),
     );
 }
 
@@ -1016,7 +1670,213 @@ mod tests {
 
     use super::*;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct RecordingEditor {
+        edits: Mutex<Vec<(u64, u64, Value)>>,
+        fail: Mutex<bool>,
+    }
+
+    impl RecordingEditor {
+        fn set_fail(&self, fail: bool) {
+            *self.fail.lock().expect("lock") = fail;
+        }
+
+        fn edits(&self) -> Vec<(u64, u64, Value)> {
+            self.edits.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CardEditor for RecordingEditor {
+        async fn update_components(
+            &self,
+            channel_id: u64,
+            message_id: u64,
+            components: Value,
+        ) -> Result<(), String> {
+            if *self.fail.lock().expect("lock") {
+                return Err("discord edit failed".to_string());
+            }
+            self.edits
+                .lock()
+                .expect("lock")
+                .push((channel_id, message_id, components));
+            Ok(())
+        }
+    }
+
+    struct BlockingSpamClient {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl BlockingSpamClient {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                entered: Notify::new(),
+                release: Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpamLearningClient for BlockingSpamClient {
+        async fn learn_spam_pattern(
+            &self,
+            _pattern: &str,
+            _reason: &str,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn record_safe_spam_feedback(
+            &self,
+            _pattern: &str,
+            _reason: &str,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn correct_spam_pattern(
+            &self,
+            _table: &str,
+            _id: i64,
+            _review_id: Option<i64>,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn learn_spam_review(
+            &self,
+            _review_id: i64,
+            _reason: &str,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+
+        async fn record_safe_spam_review(
+            &self,
+            _review_id: i64,
+            _reason: &str,
+        ) -> SpamLearningApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            SpamLearningApiOutcome::Done
+        }
+    }
+
+    struct BlockingCrewBanClient {
+        calls: AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl BlockingCrewBanClient {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                entered: Notify::new(),
+                release: Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CrewBanClient for BlockingCrewBanClient {
+        async fn add_global_ban(
+            &self,
+            _login: &str,
+            _chatter_id: &str,
+            _reason: &str,
+        ) -> CrewBanApiOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            CrewBanApiOutcome::Banned
+        }
+    }
+
+    fn spam_mod_click(custom_id: &str) -> BridgeInteraction {
+        BridgeInteraction {
+            custom_id: custom_id.to_string(),
+            user_id: 99,
+            channel_id: 500,
+            message_id: Some(700),
+            author_can_manage_messages: true,
+            ..BridgeInteraction::default()
+        }
+    }
+
+    fn crew_owner_click(custom_id: &str) -> BridgeInteraction {
+        BridgeInteraction {
+            custom_id: custom_id.to_string(),
+            user_id: 42,
+            author_name: "nani".to_string(),
+            channel_id: 500,
+            message_id: Some(700),
+            ..BridgeInteraction::default()
+        }
+    }
+
+    async fn mock_raw_post_server(
+        path: &'static str,
+        status: axum::http::StatusCode,
+        body: String,
+        delay: Duration,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let received: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec = received.clone();
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(move |headers: axum::http::HeaderMap, raw: String| {
+                let rec = rec.clone();
+                let body = body.clone();
+                async move {
+                    let token = headers
+                        .get("X-Internal-Token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    rec.lock().expect("lock").push((token, raw));
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), received, handle)
+    }
 
     async fn mock_twitch_bot(
         announcements: Value,
@@ -1215,9 +2075,33 @@ mod tests {
             parse_spam_learning_custom_id("spam-learning:correct:spam:123"),
             Some(SpamLearningAction::Correct {
                 table: "spam",
-                id: 123
+                id: 123,
+                review_id: None
             })
         );
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:correct:spam:123:456"),
+            Some(SpamLearningAction::Correct {
+                table: "spam",
+                id: 123,
+                review_id: Some(456)
+            })
+        );
+        for broken in [
+            "123:",
+            "123:0",
+            "123:-1",
+            "123:abc",
+            "123:456:7",
+            ":456",
+            "0:456",
+        ] {
+            assert!(
+                parse_spam_learning_custom_id(&format!("spam-learning:correct:spam:{broken}"))
+                    .is_none(),
+                "{broken}"
+            );
+        }
         assert_eq!(
             parse_spam_learning_custom_id("spam-learning:learn:eballo.com kaufen"),
             Some(SpamLearningAction::Learn {
@@ -1311,7 +2195,10 @@ mod tests {
             .replace_all(client.active_announcements().await.expect("announcements"))
             .await;
 
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:dragskope:tok123".to_string(),
@@ -1353,72 +2240,397 @@ mod tests {
     #[tokio::test]
     async fn korrektur_klick_loescht_muster_und_deaktiviert_button() {
         let (url, received, server) = mock_spam_learning_bot(true, 200).await;
-        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
 
-        let handler = SpamLearningHandler { client };
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:correct:spam:123".to_string(),
-                author_can_manage_messages: true,
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click("spam-learning:correct:spam:123"))
             .await;
 
-        assert!(reply.update_message);
-        let components = reply.components.expect("components");
-        assert_eq!(
-            components[0]["components"][0]["label"],
-            "Korrigiert — als harmlos gelernt"
-        );
-        assert_eq!(components[0]["components"][0]["disabled"], true);
+        assert!(reply.ephemeral);
+        assert!(!reply.update_message);
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DONE_SAFE));
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, 500);
+        assert_eq!(edits[0].1, 700);
+        let button = &edits[0].2[0]["components"][0];
+        assert_eq!(button["label"], SPAM_BUTTON_LABEL_SAFE);
+        assert_eq!(button["custom_id"], "spam-learning:done");
+        assert_eq!(button["disabled"], true);
         let sent = received.lock().expect("lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "correct");
         assert_eq!(sent[0].1["table"], "spam");
         assert_eq!(sent[0].1["id"], 123);
+        assert!(sent[0].1.get("review_id").is_none());
         server.abort();
+    }
+
+    async fn click_correct_against(
+        custom_id: &str,
+        status: axum::http::StatusCode,
+        body: Value,
+    ) -> (Option<String>, usize, Vec<Value>) {
+        let (url, received, server) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/correct",
+            status,
+            body.to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+        let reply = handler.handle(spam_mod_click(custom_id)).await;
+        let sent = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(_, raw)| serde_json::from_str(raw).expect("json"))
+            .collect();
+        server.abort();
+        (reply.content, editor.edits().len(), sent)
+    }
+
+    #[tokio::test]
+    async fn korrektur_klick_wertet_recorded_und_deleted_aus() {
+        for (body, message, edits) in [
+            (
+                json!({"ok": true, "deleted": false, "recorded": true}),
+                MSG_SPAM_DONE_SAFE,
+                1,
+            ),
+            (json!({"ok": true, "deleted": true}), MSG_SPAM_DONE_SAFE, 1),
+            (
+                json!({"ok": true, "deleted": true, "recorded": false}),
+                MSG_SPAM_DONE_SAFE,
+                1,
+            ),
+            (
+                json!({"ok": true, "deleted": false}),
+                MSG_SPAM_ALREADY_REMOVED,
+                0,
+            ),
+        ] {
+            let (content, edited, sent) = click_correct_against(
+                "spam-learning:correct:spam:123:456",
+                axum::http::StatusCode::OK,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(content.as_deref(), Some(message), "{body}");
+            assert_eq!(edited, edits, "{body}");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["id"], 123);
+            assert_eq!(sent[0]["review_id"], 456);
+        }
+    }
+
+    #[tokio::test]
+    async fn korrektur_klick_mit_unbekannter_review_id_meldet_ablehnung() {
+        for status in [
+            axum::http::StatusCode::NOT_FOUND,
+            axum::http::StatusCode::BAD_REQUEST,
+        ] {
+            let (content, edited, _) = click_correct_against(
+                "spam-learning:correct:spam:123:456",
+                status,
+                json!({"ok": false}),
+            )
+            .await;
+            assert_eq!(content.as_deref(), Some(MSG_SPAM_REJECTED), "{status}");
+            assert_eq!(edited, 0);
+        }
+    }
+
+    #[test]
+    fn review_custom_ids_nehmen_nur_positive_ids() {
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:safe-review:456"),
+            Some(SpamLearningAction::SafeReview { review_id: 456 })
+        );
+        assert_eq!(
+            parse_spam_learning_custom_id("spam-learning:learn-review:456"),
+            Some(SpamLearningAction::LearnReview { review_id: 456 })
+        );
+        for prefix in ["safe-review", "learn-review"] {
+            for broken in ["", "0", "-1", "abc", "456:7"] {
+                let custom_id = format!("spam-learning:{prefix}:{broken}");
+                assert!(
+                    parse_spam_learning_custom_id(&custom_id).is_none(),
+                    "{custom_id}"
+                );
+            }
+        }
+    }
+
+    fn undo_row(review_id: i64) -> Value {
+        json!([{
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": SPAM_BUTTON_LABEL_SAFE,
+                    "custom_id": "spam-learning:done",
+                    "disabled": true,
+                },
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": SPAM_BUTTON_LABEL_UNDO,
+                    "custom_id": format!("spam-learning:learn-review:{review_id}"),
+                },
+            ],
+        }])
+    }
+
+    #[tokio::test]
+    async fn harmlos_klick_mit_review_id_laesst_sich_zuruecknehmen() {
+        for (custom_id, path) in [
+            (
+                "spam-learning:correct:spam:123:456",
+                "/internal/twitch/v1/spam-learning/correct",
+            ),
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::OK,
+                json!({"ok": true, "recorded": true}).to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            editor.set_fail(true);
+            handler.handle(spam_mod_click(custom_id)).await;
+            editor.set_fail(false);
+            let repeated = handler.handle(spam_mod_click(custom_id)).await;
+
+            assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+            let edits = editor.edits();
+            assert_eq!(edits.len(), 1, "{custom_id}");
+            assert_eq!(edits[0].2, undo_row(456), "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn harmlos_dann_zuruecknehmen_endet_im_spam_zustand() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        handler
+            .handle(spam_mod_click("spam-learning:correct:spam:123:456"))
+            .await;
+        handler
+            .handle(spam_mod_click("spam-learning:learn-review:456"))
+            .await;
+        let repeated = handler
+            .handle(spam_mod_click("spam-learning:learn-review:456"))
+            .await;
+
+        assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        let calls: Vec<String> = received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        assert_eq!(calls, ["correct", "learn"]);
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(
+            edits[1].2,
+            disabled_button_components(2, SPAM_BUTTON_LABEL_SPAM, "spam-learning:done")
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn review_klicks_senden_die_review_id_statt_eines_musters() {
+        for (custom_id, path, body, verdict, reason, components) in [
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+                json!({"ok": true, "recorded": true}),
+                "clean",
+                SPAM_SAFE_REASON,
+                undo_row(456),
+            ),
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+                json!({"ok": true, "learned": true}),
+                "spam",
+                SPAM_LEARN_REASON,
+                disabled_button_components(2, SPAM_BUTTON_LABEL_SPAM, "spam-learning:done"),
+            ),
+        ] {
+            let (url, received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::OK,
+                body.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            handler.handle(spam_mod_click(custom_id)).await;
+
+            let sent: Value =
+                serde_json::from_str(&received.lock().expect("lock")[0].1).expect("json");
+            assert_eq!(
+                sent,
+                json!({"verdict": verdict, "review_id": 456, "reason": reason})
+            );
+            assert_eq!(editor.edits()[0].2, components, "{custom_id}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn zuruecknahme_ohne_lernen_ist_ein_erfolg_nur_wenn_etwas_aufgehoben_wurde() {
+        for (body, message, card) in [
+            (
+                json!({"ok": true, "learned": false, "lifted": true}),
+                MSG_SPAM_LIFTED,
+                Some(SPAM_BUTTON_LABEL_LIFTED),
+            ),
+            (
+                json!({"ok": true, "learned": false, "lifted": false}),
+                MSG_SPAM_TOO_GENERIC,
+                None,
+            ),
+            (
+                json!({"ok": true, "learned": false}),
+                MSG_SPAM_TOO_GENERIC,
+                None,
+            ),
+            (
+                json!({"ok": true, "learned": true, "lifted": true}),
+                MSG_SPAM_DONE_SPAM,
+                Some(SPAM_BUTTON_LABEL_SPAM),
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                "/internal/twitch/v1/spam-learning",
+                axum::http::StatusCode::OK,
+                body.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            let reply = handler
+                .handle(spam_mod_click("spam-learning:learn-review:456"))
+                .await;
+
+            assert_eq!(reply.content.as_deref(), Some(message), "{body}");
+            let cards: Vec<Value> = editor.edits().into_iter().map(|edit| edit.2).collect();
+            let expected: Vec<Value> = card
+                .into_iter()
+                .map(|label| disabled_button_components(2, label, "spam-learning:done"))
+                .collect();
+            assert_eq!(cards, expected, "{body}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_klick_mit_unbekannter_id_meldet_ablehnung() {
+        for (custom_id, path) in [
+            (
+                "spam-learning:safe-review:456",
+                "/internal/twitch/v1/spam-learning/safe",
+            ),
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::CONFLICT,
+                json!({"ok": false}).to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            let reply = handler.handle(spam_mod_click(custom_id)).await;
+
+            assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_REJECTED));
+            assert!(editor.edits().is_empty());
+            server.abort();
+        }
     }
 
     #[tokio::test]
     async fn korrektur_klick_auf_geloeschtes_muster_gibt_hinweis() {
         let (url, _received, server) = mock_spam_learning_bot(true, 404).await;
-        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
 
-        let handler = SpamLearningHandler { client };
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:correct:spam:999".to_string(),
-                author_can_manage_messages: true,
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click("spam-learning:correct:spam:999"))
             .await;
 
         assert!(reply.ephemeral);
-        assert!(reply.content.expect("text").contains("bereits entfernt"));
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_ALREADY_REMOVED));
+        assert!(editor.edits().is_empty());
         server.abort();
     }
 
     #[tokio::test]
     async fn lern_klick_postet_muster_aus_custom_id() {
         let (url, received, server) = mock_spam_learning_bot(true, 200).await;
-        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
 
-        let handler = SpamLearningHandler { client };
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:learn:Best Viewers Eballo .com (remove the space)"
-                    .to_string(),
-                author_can_manage_messages: true,
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click(
+                "spam-learning:learn:Best Viewers Eballo .com (remove the space)",
+            ))
             .await;
 
-        assert!(reply.update_message);
-        let components = reply.components.expect("components");
+        assert!(reply.ephemeral);
+        assert!(!reply.update_message);
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DONE_SPAM));
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 1);
         assert_eq!(
-            components[0]["components"][0]["label"],
-            "Korrigiert — als Spam gelernt"
+            edits[0].2[0]["components"][0]["label"],
+            SPAM_BUTTON_LABEL_SPAM
         );
+        assert_eq!(edits[0].2[0]["components"][0]["disabled"], true);
         let sent = received.lock().expect("lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "learn");
@@ -1434,43 +2646,45 @@ mod tests {
     #[tokio::test]
     async fn lern_klick_mit_generischem_muster_meldet_gate_ablehnung() {
         let (url, _received, server) = mock_spam_learning_bot(false, 200).await;
-        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
 
-        let handler = SpamLearningHandler { client };
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:learn:best viewers".to_string(),
-                author_can_manage_messages: true,
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click("spam-learning:learn:best viewers"))
             .await;
 
         assert!(reply.ephemeral);
-        assert!(reply.content.expect("text").contains("zu generisch"));
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_TOO_GENERIC));
+        assert!(editor.edits().is_empty());
         server.abort();
     }
 
     #[tokio::test]
     async fn harmlos_klick_speichert_feedback_und_deaktiviert_button() {
         let (url, received, server) = mock_spam_learning_bot(true, 200).await;
-        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
 
-        let handler = SpamLearningHandler { client };
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:safe:aha, so sammelt man viewer".to_string(),
-                author_can_manage_messages: true,
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click(
+                "spam-learning:safe:aha, so sammelt man viewer",
+            ))
             .await;
 
-        assert!(reply.update_message);
-        let components = reply.components.expect("components");
+        assert!(reply.ephemeral);
+        assert!(!reply.update_message);
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DONE_SAFE));
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 1);
         assert_eq!(
-            components[0]["components"][0]["label"],
-            "Korrigiert — als harmlos gelernt"
+            edits[0].2[0]["components"][0]["label"],
+            SPAM_BUTTON_LABEL_SAFE
         );
-        assert_eq!(components[0]["components"][0]["disabled"], true);
+        assert_eq!(edits[0].2[0]["components"][0]["disabled"], true);
         let sent = received.lock().expect("lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "safe");
@@ -1481,105 +2695,379 @@ mod tests {
 
     #[tokio::test]
     async fn alter_v1_button_gibt_freundliche_antwort() {
-        let client = TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
-        let handler = SpamLearningHandler { client };
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+        let reply = handler
+            .handle(spam_mod_click("spam-learning:spam:deadbeef"))
+            .await;
+
+        assert!(reply.ephemeral);
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_LEGACY));
+        assert!(!reply.content.as_deref().unwrap_or("").contains('—'));
+        assert!(editor.edits().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spam_learning_klick_ohne_berechtigung_wird_abgelehnt() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
         let reply = handler
             .handle(BridgeInteraction {
-                custom_id: "spam-learning:spam:deadbeef".to_string(),
-                author_can_manage_messages: true,
+                custom_id: "spam-learning:correct:spam:1".to_string(),
+                channel_id: 500,
+                message_id: Some(700),
                 ..BridgeInteraction::default()
             })
             .await;
 
         assert!(reply.ephemeral);
-        assert!(reply.content.expect("text").contains("Veralteter Lernfall"));
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DENIED));
+        assert!(received.lock().expect("lock").is_empty());
+        assert!(editor.edits().is_empty());
+        server.abort();
     }
 
     #[tokio::test]
-    async fn spam_learning_klick_ohne_berechtigung_wird_abgelehnt() {
-        let client = TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
-        let handler = SpamLearningHandler { client };
+    async fn spam_learning_slow_answer_completes_and_edits_card() {
+        let (url, received, server) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/correct",
+            axum::http::StatusCode::OK,
+            json!({"ok": true, "deleted": true, "pattern": "eballo.com"}).to_string(),
+            Duration::from_millis(120),
+        )
+        .await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "spam-learning:correct:spam:1".to_string(),
-                ..BridgeInteraction::default()
-            })
+            .handle(spam_mod_click("spam-learning:correct:spam:77"))
             .await;
-        assert!(reply.content.expect("text").contains("Keine Berechtigung"));
+
+        assert!(reply.ephemeral);
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DONE_SAFE));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert_eq!(editor.edits().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn spam_learning_double_click_in_flight_and_after_completion_calls_twitch_only_once() {
+        let blocking = BlockingSpamClient::new();
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = Arc::new(SpamLearningHandler::new(
+            Some(blocking.clone()),
+            editor.clone(),
+        ));
+
+        let entered = blocking.entered.notified();
+        let first_handler = handler.clone();
+        let first_task = tokio::spawn(async move {
+            first_handler
+                .handle(spam_mod_click("spam-learning:correct:spam:105"))
+                .await
+        });
+        entered.await;
+
+        let mut second_mod = spam_mod_click("spam-learning:correct:spam:105");
+        second_mod.user_id = 100;
+        let concurrent = handler.handle(second_mod).await;
+        assert_eq!(concurrent.content.as_deref(), Some(MSG_SPAM_IN_FLIGHT));
+        assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
+
+        blocking.release.notify_waiters();
+        let first_reply = first_task.await.expect("first task");
+        assert_eq!(first_reply.content.as_deref(), Some(MSG_SPAM_DONE_SAFE));
+
+        let after_done = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:105"))
+            .await;
+        assert_eq!(after_done.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(editor.edits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_correction_on_a_new_card_is_sent_again() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        handler
+            .handle(spam_mod_click("spam-learning:learn:billige viewer kaufen"))
+            .await;
+        let mut later_card = spam_mod_click("spam-learning:learn:billige viewer kaufen");
+        later_card.message_id = Some(701);
+        let later = handler.handle(later_card).await;
+
+        assert_eq!(later.content.as_deref(), Some(MSG_SPAM_DONE_SPAM));
+        assert_eq!(received.lock().expect("lock").len(), 2);
+        assert_eq!(editor.edits().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn same_crew_ban_on_a_new_card_is_sent_again() {
+        let (url, received, server) = mock_global_ban_bot(200).await;
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+
+        handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        let mut later_card = crew_owner_click("crew_ban:1509530433:sieg_deutschland");
+        later_card.message_id = Some(701);
+        let later = handler.handle(later_card).await;
+
+        assert!(later
+            .content
+            .expect("later")
+            .contains("globale Banliste gesetzt"));
+        assert_eq!(received.lock().expect("lock").len(), 2);
+        assert_eq!(editor.edits().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn spam_learning_refused_and_not_done_leave_button_active_and_allow_retry() {
+        let (url_unauth, _, server_unauth) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/safe",
+            axum::http::StatusCode::UNAUTHORIZED,
+            json!({"error": "unauthorized"}).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_bad_req, rec_bad_req, server_bad_req) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/safe",
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({"error": {"message": "pattern too short"}}).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_not_recorded, _, server_not_recorded) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning/safe",
+            axum::http::StatusCode::OK,
+            json!({"ok": true, "recorded": false}).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+
+        let editor = Arc::new(RecordingEditor::default());
+        for (url, expected) in [
+            (url_unauth, MSG_UNAUTHORIZED),
+            (url_bad_req.clone(), MSG_SPAM_REJECTED),
+            (url_not_recorded, MSG_SPAM_SAFE_NOT_RECORDED),
+        ] {
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+            let reply = handler
+                .handle(spam_mod_click("spam-learning:safe:harmloser chat text"))
+                .await;
+            assert!(reply.ephemeral);
+            assert_eq!(reply.content.as_deref(), Some(expected));
+        }
+
+        let retry_client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url_bad_req, "tok", Duration::from_secs(5));
+        let retry_handler = SpamLearningHandler::new(Some(retry_client), editor.clone());
+        let _ = retry_handler
+            .handle(spam_mod_click("spam-learning:safe:harmloser chat text"))
+            .await;
+        let _ = retry_handler
+            .handle(spam_mod_click("spam-learning:safe:harmloser chat text"))
+            .await;
+        assert_eq!(rec_bad_req.lock().expect("lock").len(), 3);
+        assert!(editor.edits().is_empty());
+
+        server_unauth.abort();
+        server_bad_req.abort();
+        server_not_recorded.abort();
+    }
+
+    #[tokio::test]
+    async fn spam_learning_unknown_outcomes_report_unknown_without_disabling_button() {
+        let (url_timeout, _, server_timeout) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning",
+            axum::http::StatusCode::OK,
+            json!({"ok": true, "learned": true}).to_string(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let (url_500, _, server_500) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning",
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "boom".to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_503, _, server_503) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning",
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "busy".to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_bad_json, _, server_bad_json) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning",
+            axum::http::StatusCode::OK,
+            "not-json".to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_missing_field, _, server_missing_field) = mock_raw_post_server(
+            "/internal/twitch/v1/spam-learning",
+            axum::http::StatusCode::OK,
+            json!({"ok": true}).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+
+        let editor = Arc::new(RecordingEditor::default());
+        for (url, timeout) in [
+            (url_timeout, Duration::from_millis(50)),
+            (url_500, Duration::from_secs(2)),
+            (url_503, Duration::from_secs(2)),
+            (url_bad_json, Duration::from_secs(2)),
+            (url_missing_field, Duration::from_secs(2)),
+        ] {
+            let client: Arc<dyn SpamLearningClient> = TwitchApiClient::new(url, "tok", timeout);
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+            let reply = handler
+                .handle(spam_mod_click("spam-learning:learn:eballo.com spam text"))
+                .await;
+            assert!(reply.ephemeral);
+            let text = reply.content.expect("text");
+            assert_eq!(text, MSG_SPAM_UNKNOWN);
+            assert!(text.starts_with("Ob es geklappt hat, ist nicht bekannt."));
+            assert!(!text.contains("500") && !text.contains("503") && !text.contains("HTTP"));
+        }
+
+        assert!(editor.edits().is_empty());
+        server_timeout.abort();
+        server_500.abort();
+        server_503.abort();
+        server_bad_json.abort();
+        server_missing_field.abort();
+    }
+
+    #[tokio::test]
+    async fn spam_learning_card_edit_failure_retries_card_without_second_twitch_call() {
+        let (url, received, server) = mock_spam_learning_bot(true, 200).await;
+        let client: Arc<dyn SpamLearningClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        editor.set_fail(true);
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        let first = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:202"))
+            .await;
+        let first_text = first.content.expect("first");
+        assert!(first_text.contains(MSG_SPAM_DONE_SAFE));
+        assert!(first_text.contains(MSG_CARD_UPDATE_FAILED));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert!(editor.edits().is_empty());
+
+        editor.set_fail(false);
+        let second = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:202"))
+            .await;
+        assert_eq!(second.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert_eq!(editor.edits().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn spam_learning_missing_client_and_invalid_id_fail_cleanly() {
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(None, editor.clone());
+
+        let missing = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:55"))
+            .await;
+        assert_eq!(missing.content.as_deref(), Some(MSG_NOT_CONFIGURED));
+
+        let invalid = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:0"))
+            .await;
+        assert_eq!(invalid.content.as_deref(), Some(MSG_SPAM_INVALID_BUTTON));
+        assert!(editor.edits().is_empty());
     }
 
     #[tokio::test]
     async fn crew_ban_klick_von_fremder_user_id_ruft_api_nicht_auf() {
         let (url, received, server) = mock_global_ban_bot(200).await;
-        let handler = CrewBanHandler {
-            client: TwitchApiClient::new(url, "tok", Duration::from_secs(5)),
-            owner_id: Some(42),
-        };
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = CrewBanHandler::new(Some(client.clone()), editor.clone(), Some(42));
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "crew_ban:1509530433:sieg_deutschland".to_string(),
                 user_id: 7,
                 author_name: "fremd".to_string(),
+                channel_id: 500,
+                message_id: Some(700),
                 ..BridgeInteraction::default()
             })
             .await;
 
         assert!(reply.ephemeral);
-        assert_eq!(
-            reply.content.as_deref(),
-            Some("Dafür fehlen dir die Rechte.")
-        );
+        assert_eq!(reply.content.as_deref(), Some(MSG_CREW_BAN_DENIED));
+
+        for owner_id in [None, Some(0)] {
+            let no_owner_handler =
+                CrewBanHandler::new(Some(client.clone()), editor.clone(), owner_id);
+            let denied = no_owner_handler
+                .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+                .await;
+            assert_eq!(denied.content.as_deref(), Some(MSG_CREW_BAN_DENIED));
+        }
+
         assert!(received.lock().expect("lock").is_empty());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn crew_ban_non_2xx_laesst_button_aktiv_und_meldet_status() {
-        let (url, received, server) = mock_global_ban_bot(503).await;
-        let handler = CrewBanHandler {
-            client: TwitchApiClient::new(url, "tok", Duration::from_secs(5)),
-            owner_id: Some(42),
-        };
-        let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "crew_ban:1509530433:sieg_deutschland".to_string(),
-                user_id: 42,
-                author_name: "nani".to_string(),
-                ..BridgeInteraction::default()
-            })
-            .await;
-
-        assert!(reply.ephemeral);
-        assert_eq!(
-            reply.content.as_deref(),
-            Some("Platzhalter (HTTP-Status 503)")
-        );
-        assert!(!reply.update_message);
-        assert!(reply.components.is_none());
-        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert!(editor.edits().is_empty());
         server.abort();
     }
 
     #[tokio::test]
     async fn crew_ban_erfolg_postet_schema_und_deaktiviert_button() {
         let (url, received, server) = mock_global_ban_bot(200).await;
-        let handler = CrewBanHandler {
-            client: TwitchApiClient::new(url, "tok", Duration::from_secs(5)),
-            owner_id: Some(42),
-        };
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
         let reply = handler
-            .handle(BridgeInteraction {
-                custom_id: "crew_ban:1509530433:sieg_deutschland".to_string(),
-                user_id: 42,
-                author_name: "nani".to_string(),
-                ..BridgeInteraction::default()
-            })
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
             .await;
 
-        assert!(reply.update_message);
-        let button = &reply.components.expect("components")[0]["components"][0];
-        assert_eq!(button["label"], "Auf Banliste gesetzt");
+        assert!(reply.ephemeral);
+        assert!(!reply.update_message);
+        let text = reply.content.expect("text");
+        assert!(text.contains("`sieg_deutschland`"));
+        assert!(text.contains("globale Banliste"));
+
+        let edits = editor.edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, 500);
+        assert_eq!(edits[0].1, 700);
+        let button = &edits[0].2[0]["components"][0];
+        assert_eq!(button["label"], CREW_BAN_BUTTON_LABEL_DONE);
+        assert_eq!(button["style"], 4);
+        assert_eq!(button["custom_id"], "crew_ban:1509530433:sieg_deutschland");
         assert_eq!(button["disabled"], true);
+
         let sent = received.lock().expect("lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "tok");
@@ -1593,12 +3081,373 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crew_ban_slow_answer_completes_and_edits_card() {
+        let (url, received, server) = mock_raw_post_server(
+            "/internal/twitch/v1/globalban/add",
+            axum::http::StatusCode::OK,
+            json!({"ok": true, "login": "sieg_deutschland", "reason": CREW_BAN_REASON}).to_string(),
+            Duration::from_millis(120),
+        )
+        .await;
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+
+        let reply = handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+
+        assert!(reply.ephemeral);
+        assert!(reply.content.expect("text").contains("globale Banliste"));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert_eq!(editor.edits().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn crew_ban_double_click_in_flight_and_after_completion_calls_twitch_only_once() {
+        let blocking = BlockingCrewBanClient::new();
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = Arc::new(CrewBanHandler::new(
+            Some(blocking.clone()),
+            editor.clone(),
+            Some(42),
+        ));
+
+        let entered = blocking.entered.notified();
+        let first_handler = handler.clone();
+        let first_task = tokio::spawn(async move {
+            first_handler
+                .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+                .await
+        });
+        entered.await;
+
+        let concurrent = handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        assert_eq!(concurrent.content.as_deref(), Some(MSG_CREW_BAN_IN_FLIGHT));
+        assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
+
+        blocking.release.notify_waiters();
+        let first_reply = first_task.await.expect("first task");
+        assert!(first_reply
+            .content
+            .expect("first")
+            .contains("globale Banliste"));
+
+        let after_done = handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        assert_eq!(
+            after_done.content.as_deref(),
+            Some(MSG_CREW_BAN_ALREADY_DONE)
+        );
+        assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(editor.edits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn crew_ban_refused_and_invalid_never_return_platzhalter() {
+        let (url_unauth, _, server_unauth) = mock_global_ban_bot(401).await;
+        let (url_bad_req, rec_bad_req, server_bad_req) = mock_global_ban_bot(400).await;
+        let editor = Arc::new(RecordingEditor::default());
+
+        for (url, expected) in [
+            (url_unauth, MSG_UNAUTHORIZED),
+            (url_bad_req, MSG_CREW_BAN_REJECTED),
+        ] {
+            let client: Arc<dyn CrewBanClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+            let reply = handler
+                .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+                .await;
+            assert!(reply.ephemeral);
+            let text = reply.content.expect("text");
+            assert_eq!(text, expected);
+            assert!(!text.contains("Platzhalter"));
+            assert!(!text.contains("HTTP") && !text.contains("400") && !text.contains("401"));
+        }
+
+        let no_client_handler = CrewBanHandler::new(None, editor.clone(), Some(42));
+        let invalid = no_client_handler
+            .handle(crew_owner_click("crew_ban:onlyone"))
+            .await;
+        assert_eq!(
+            invalid.content.as_deref(),
+            Some(MSG_CREW_BAN_INVALID_BUTTON)
+        );
+        assert!(!invalid
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Platzhalter"));
+
+        let missing = no_client_handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        assert_eq!(missing.content.as_deref(), Some(MSG_NOT_CONFIGURED));
+
+        assert_eq!(rec_bad_req.lock().expect("lock").len(), 1);
+        assert!(editor.edits().is_empty());
+        server_unauth.abort();
+        server_bad_req.abort();
+    }
+
+    #[tokio::test]
+    async fn crew_ban_unknown_outcomes_report_unknown_without_platzhalter_or_http_numbers() {
+        let (url_timeout, _, server_timeout) = mock_raw_post_server(
+            "/internal/twitch/v1/globalban/add",
+            axum::http::StatusCode::OK,
+            json!({"ok": true}).to_string(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let (url_503, _, server_503) = mock_global_ban_bot(503).await;
+        let (url_500, _, server_500) = mock_global_ban_bot(500).await;
+        let (url_bad_json, _, server_bad_json) = mock_raw_post_server(
+            "/internal/twitch/v1/globalban/add",
+            axum::http::StatusCode::OK,
+            "<html>error</html>".to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let (url_ok_false, _, server_ok_false) = mock_raw_post_server(
+            "/internal/twitch/v1/globalban/add",
+            axum::http::StatusCode::OK,
+            json!({"ok": false}).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+
+        let editor = Arc::new(RecordingEditor::default());
+        for (url, timeout) in [
+            (url_timeout, Duration::from_millis(50)),
+            (url_503, Duration::from_secs(2)),
+            (url_500, Duration::from_secs(2)),
+            (url_bad_json, Duration::from_secs(2)),
+            (url_ok_false, Duration::from_secs(2)),
+        ] {
+            let client: Arc<dyn CrewBanClient> = TwitchApiClient::new(url, "tok", timeout);
+            let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+            let reply = handler
+                .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+                .await;
+            assert!(reply.ephemeral);
+            let text = reply.content.expect("text");
+            assert_eq!(text, MSG_CREW_BAN_UNKNOWN);
+            assert!(text.starts_with("Ob es geklappt hat, ist nicht bekannt."));
+            assert!(!text.contains("Platzhalter"));
+            assert!(!text.contains("503") && !text.contains("500") && !text.contains("HTTP"));
+        }
+
+        assert!(editor.edits().is_empty());
+        server_timeout.abort();
+        server_503.abort();
+        server_500.abort();
+        server_bad_json.abort();
+        server_ok_false.abort();
+    }
+
+    #[tokio::test]
+    async fn crew_ban_card_edit_failure_retries_card_without_second_twitch_call() {
+        let (url, received, server) = mock_global_ban_bot(200).await;
+        let client: Arc<dyn CrewBanClient> =
+            TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+        let editor = Arc::new(RecordingEditor::default());
+        editor.set_fail(true);
+        let handler = CrewBanHandler::new(Some(client), editor.clone(), Some(42));
+
+        let first = handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        let first_text = first.content.expect("first");
+        assert!(first_text.contains("globale Banliste"));
+        assert!(first_text.contains(MSG_CARD_UPDATE_FAILED));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert!(editor.edits().is_empty());
+
+        editor.set_fail(false);
+        let second = handler
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        assert_eq!(second.content.as_deref(), Some(MSG_CREW_BAN_ALREADY_DONE));
+        assert_eq!(received.lock().expect("lock").len(), 1);
+        assert_eq!(editor.edits().len(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_in_flight_clicks_release_guard_for_retry() {
+        let spam_client = BlockingSpamClient::new();
+        let spam_editor = Arc::new(RecordingEditor::default());
+        let spam_handler = Arc::new(SpamLearningHandler::new(
+            Some(spam_client.clone()),
+            spam_editor.clone(),
+        ));
+
+        let entered = spam_client.entered.notified();
+        let first_handler = spam_handler.clone();
+        let first_task = tokio::spawn(async move {
+            first_handler
+                .handle(spam_mod_click("spam-learning:correct:spam:505"))
+                .await
+        });
+        entered.await;
+        first_task.abort();
+        let _ = first_task.await;
+
+        let second_entered = spam_client.entered.notified();
+        let second_handler = spam_handler.clone();
+        let second_task = tokio::spawn(async move {
+            second_handler
+                .handle(spam_mod_click("spam-learning:correct:spam:505"))
+                .await
+        });
+        second_entered.await;
+        spam_client.release.notify_waiters();
+        let reply = second_task.await.expect("second task");
+        assert_eq!(reply.content.as_deref(), Some(MSG_SPAM_DONE_SAFE));
+        assert_eq!(spam_client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(spam_editor.edits().len(), 1);
+
+        let ban_client = BlockingCrewBanClient::new();
+        let ban_editor = Arc::new(RecordingEditor::default());
+        let ban_handler = Arc::new(CrewBanHandler::new(
+            Some(ban_client.clone()),
+            ban_editor.clone(),
+            Some(42),
+        ));
+
+        let ban_entered = ban_client.entered.notified();
+        let first_ban_handler = ban_handler.clone();
+        let first_ban_task = tokio::spawn(async move {
+            first_ban_handler
+                .handle(crew_owner_click("crew_ban:505:cancelled_user"))
+                .await
+        });
+        ban_entered.await;
+        first_ban_task.abort();
+        let _ = first_ban_task.await;
+
+        let second_ban_entered = ban_client.entered.notified();
+        let second_ban_handler = ban_handler.clone();
+        let second_ban_task = tokio::spawn(async move {
+            second_ban_handler
+                .handle(crew_owner_click("crew_ban:505:cancelled_user"))
+                .await
+        });
+        second_ban_entered.await;
+        ban_client.release.notify_waiters();
+        let ban_reply = second_ban_task.await.expect("second ban task");
+        assert!(ban_reply.content.expect("ban").contains("globale Banliste"));
+        assert_eq!(ban_client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ban_editor.edits().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_card_button_answers_without_twitch_client() {
+        let mut router = InteractionRouter::new();
+        let adapter = DiscordAdapter::new("synthetic-unused-token");
+        register_spam_learning(&mut router, None, adapter.clone());
+        register_crew_ban(&mut router, None, adapter, Some(42));
+        register(&mut router, None, TrackingRegistry::new());
+        crate::matcher::register(&mut router, None);
+
+        let spam = router
+            .resolve_component("spam-learning:correct:spam:1")
+            .expect("spam handler");
+        let spam_reply = spam
+            .handle(spam_mod_click("spam-learning:correct:spam:1"))
+            .await;
+        assert_eq!(spam_reply.content.as_deref(), Some(MSG_NOT_CONFIGURED));
+
+        let ban = router
+            .resolve_component("crew_ban:1509530433:sieg_deutschland")
+            .expect("crew ban handler");
+        let ban_reply = ban
+            .handle(crew_owner_click("crew_ban:1509530433:sieg_deutschland"))
+            .await;
+        assert_eq!(ban_reply.content.as_deref(), Some(MSG_NOT_CONFIGURED));
+
+        for custom_id in [
+            "twitch-live:dragskope:tok123",
+            "slm:link:token",
+            "slm:reject:token",
+            "slm:manual:dragskope",
+            "slm:manual_submit:dragskope",
+        ] {
+            let reply = router
+                .resolve_component(custom_id)
+                .expect(custom_id)
+                .handle(BridgeInteraction {
+                    author_can_manage_roles: true,
+                    ..spam_mod_click(custom_id)
+                })
+                .await;
+            assert!(reply.ephemeral, "{custom_id}");
+            assert!(reply.modal.is_none(), "{custom_id}");
+            assert_eq!(
+                reply.content.as_deref(),
+                Some(MSG_NOT_CONFIGURED),
+                "{custom_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tracking_click_reports_load_error_instead_of_inactive_when_refresh_fails() {
+        let client = TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry: TrackingRegistry::new(),
+        };
+        let reply = handler
+            .handle(BridgeInteraction {
+                custom_id: "twitch-live:dragskope:tok123".to_string(),
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(reply.ephemeral);
+        assert_eq!(reply.content.as_deref(), Some(MSG_TRACKING_LOAD_FAILED));
+        assert!(!reply
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("nicht mehr aktiv"));
+    }
+
+    #[tokio::test]
+    async fn link_candidates_rejects_malformed_2xx_response() {
+        let app = axum::Router::new().route(
+            "/internal/twitch/v1/streamers/link-candidates",
+            axum::routing::get(|| async { (axum::http::StatusCode::OK, "not-json") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr: SocketAddr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = TwitchApiClient::new(format!("http://{addr}"), "tok", Duration::from_secs(2));
+        assert!(client.link_candidates().await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unbekannter_klick_laedt_frisch_nach() {
         let (url, _received, server) =
             mock_twitch_bot(announcement_json(), json!({"ok": true})).await;
         let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
         let registry = TrackingRegistry::new(); // leer!
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:dragskope:tok123".to_string(),
@@ -1619,7 +3468,7 @@ mod tests {
         let (url, _received, server) = mock_twitch_bot(json!([]), json!({"ok": true})).await;
         let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
         let handler = TrackingClickHandler {
-            client,
+            client: Some(client),
             registry: TrackingRegistry::new(),
         };
         let reply = handler
@@ -1634,7 +3483,18 @@ mod tests {
 
     #[tokio::test]
     async fn klick_mit_defekter_referral_url_liefert_keinen_button() {
-        let client = TwitchApiClient::new("http://127.0.0.1:9", "tok", Duration::from_secs(1));
+        let (url, _received, server) = mock_twitch_bot(
+            json!([{
+                "streamer_login": "bad",
+                "message_id": "2",
+                "tracking_token": "tok",
+                "referral_url": "notaurl",
+                "channel_id": "1"
+            }]),
+            json!({"ok": true}),
+        )
+        .await;
+        let client = TwitchApiClient::new(url, "tok", Duration::from_secs(5));
         let registry = TrackingRegistry::new();
         registry
             .insert(Announcement {
@@ -1646,7 +3506,10 @@ mod tests {
                 message_id: 2,
             })
             .await;
-        let handler = TrackingClickHandler { client, registry };
+        let handler = TrackingClickHandler {
+            client: Some(client),
+            registry,
+        };
         let reply = handler
             .handle(BridgeInteraction {
                 custom_id: "twitch-live:bad:tok".to_string(),
@@ -1660,6 +3523,7 @@ mod tests {
 
         assert!(reply.content.expect("text").contains("nicht mehr aktiv"));
         assert!(reply.components.is_none());
+        server.abort();
     }
 
     #[tokio::test]

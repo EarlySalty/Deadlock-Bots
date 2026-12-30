@@ -237,7 +237,23 @@ impl InviteTracker {
     }
 
     async fn fetch(http: &Http, guild_id: u64) -> Option<HashMap<String, InviteSnap>> {
-        let invites = http.get_guild_invites(GuildId::new(guild_id)).await.ok()?;
+        Self::fetch_with_timeout(
+            http,
+            guild_id,
+            std::time::Duration::from_millis(dl_core::runtime_config::DISCORD_CALL_TIMEOUT_MS),
+        )
+        .await
+    }
+
+    async fn fetch_with_timeout(
+        http: &Http,
+        guild_id: u64,
+        limit: std::time::Duration,
+    ) -> Option<HashMap<String, InviteSnap>> {
+        let invites = tokio::time::timeout(limit, http.get_guild_invites(GuildId::new(guild_id)))
+            .await
+            .ok()?
+            .ok()?;
         let mut map = HashMap::new();
         for inv in invites {
             map.insert(
@@ -885,5 +901,31 @@ mod tests {
             "unknown",
             Some("ambiguous_invite_delta")
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_none_when_discord_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let http = serenity::http::HttpBuilder::new("fixture-only-not-a-token")
+            .proxy(format!("http://{addr}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let limit = std::time::Duration::from_millis(120);
+        let guard = std::time::Duration::from_secs(5);
+        let result =
+            tokio::time::timeout(guard, InviteTracker::fetch_with_timeout(&http, 1, limit))
+                .await
+                .expect("fetch ended within guard");
+        server.abort();
+        assert!(result.is_none());
     }
 }

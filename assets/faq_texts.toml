@@ -107,4 +107,4 @@ value = 'f15'
 label = 'Wo fange ich an, und wo kann ich fragen?'
 emoji = '🧭'
 answer = '''**🧭 Wo fange ich an, und wo kann ich fragen?**
-Folg einfach der Server-Guide-Checkliste oben im Kanalbaum: Sag Hallo in <#1426220702054355077>, verknüpf deinen Steam-Account, such dir Mitspieler. Am besten in dieser Reihenfolge, ohne Zeitdruck. Server-, Bot- und Concierge-Fragen stellst du in <#1491953161747955853>. Für offene Community-Fragen passt <#1426220702054355077>, für einen Deadlock-Invite <#1464736918951432222>.'''
+Folg einfach dem Server-Guide oben im Kanalbaum, Schritt für Schritt und ohne Zeitdruck. Server-, Bot- und Concierge-Fragen stellst du in <#1491953161747955853>. Für offene Community-Fragen passt <#1426220702054355077>, für einen Deadlock-Invite <#1464736918951432222>.'''

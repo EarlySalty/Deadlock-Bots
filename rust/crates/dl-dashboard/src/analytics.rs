@@ -72,8 +72,21 @@ pub(crate) async fn load_member_events(
             event_filter,
             limit,
         )
-        .fetch_all(pool)
-        .await?;
+        .fetch_all(pool);
+    let count_rows = sqlx::query!(
+        r#"
+            SELECT event_type, COUNT(*) AS "count!"
+              FROM activity.member_events
+             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
+               AND ($2::TEXT IS NULL OR event_type = $2)
+             GROUP BY event_type
+             ORDER BY COUNT(*) DESC
+            "#,
+        guild,
+        event_filter,
+    )
+    .fetch_all(pool);
+    let (rows, count_rows) = tokio::try_join!(rows, count_rows)?;
     let events: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -91,20 +104,6 @@ pub(crate) async fn load_member_events(
         })
         .collect();
 
-    let count_rows = sqlx::query!(
-        r#"
-            SELECT event_type, COUNT(*) AS "count!"
-              FROM activity.member_events
-             WHERE ($1::BIGINT IS NULL OR guild_id = $1)
-               AND ($2::TEXT IS NULL OR event_type = $2)
-             GROUP BY event_type
-             ORDER BY COUNT(*) DESC
-            "#,
-        guild,
-        event_filter,
-    )
-    .fetch_all(pool)
-    .await?;
     let mut counts = Map::new();
     for row in count_rows {
         counts.insert(row.event_type, json!(row.count));
@@ -122,8 +121,7 @@ pub(crate) async fn load_member_events(
         guild,
         cutoff,
     )
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
     let recent_leaves = sqlx::query_scalar!(
         r#"
             SELECT COUNT(*) AS "count!"
@@ -135,8 +133,8 @@ pub(crate) async fn load_member_events(
         guild,
         cutoff,
     )
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
+    let (recent_joins, recent_leaves) = tokio::try_join!(recent_joins, recent_leaves)?;
 
     Ok(json!({
         "events": events,
@@ -232,18 +230,7 @@ pub async fn message_activity(
             guild,
             limit,
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| MaRow {
-            user_id: row.user_id,
-            guild_id: Some(row.guild_id),
-            channel_id: row.channel_id,
-            message_count: row.message_count,
-            last_message_at: row.last_message_at,
-            first_message_at: row.first_message_at,
-        })
-        .collect::<Vec<_>>();
+        .fetch_all(app.pool());
 
         let summary = sqlx::query!(
             r#"
@@ -255,8 +242,19 @@ pub async fn message_activity(
             "#,
             guild,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
+        let (rows, summary) = tokio::try_join!(rows, summary)?;
+        let rows = rows
+            .into_iter()
+            .map(|row| MaRow {
+                user_id: row.user_id,
+                guild_id: Some(row.guild_id),
+                channel_id: row.channel_id,
+                message_count: row.message_count,
+                last_message_at: row.last_message_at,
+                first_message_at: row.first_message_at,
+            })
+            .collect::<Vec<_>>();
         Ok((
             rows,
             MaSummary {
@@ -341,8 +339,7 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
               FROM activity.member_leave_surveys
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
 
         let user_bucket_rows = sqlx::query!(
             r#"
@@ -353,12 +350,7 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
              ORDER BY 1 ASC
             "#
         )
-        .fetch_all(app.pool())
-        .await?;
-        let mut by_user_bucket = Map::new();
-        for row in user_bucket_rows {
-            by_user_bucket.insert(row.bucket, json!(row.count));
-        }
+        .fetch_all(app.pool());
 
         let dm_rows = sqlx::query!(
             r#"
@@ -369,8 +361,13 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
              ORDER BY 1 ASC
             "#
         )
-        .fetch_all(app.pool())
-        .await?;
+        .fetch_all(app.pool());
+        let (totals, user_bucket_rows, dm_rows) =
+            tokio::try_join!(totals, user_bucket_rows, dm_rows)?;
+        let mut by_user_bucket = Map::new();
+        for row in user_bucket_rows {
+            by_user_bucket.insert(row.bucket, json!(row.count));
+        }
         let mut by_dm_status = Map::new();
         for row in dm_rows {
             by_dm_status.insert(row.status, json!(row.count));
@@ -385,11 +382,7 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
              ORDER BY COUNT(*) DESC, 1 ASC
             "#
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
-        .collect::<Vec<_>>();
+        .fetch_all(app.pool());
 
         let recent = sqlx::query!(
             r#"
@@ -405,25 +398,30 @@ pub async fn leave_surveys(State(app): State<DashboardApp>, headers: HeaderMap) 
              LIMIT 30
             "#
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| {
-            json!({
-                "display_name": row.display_name,
-                "survey_token": row.survey_token,
-                "user_bucket": row.user_bucket,
-                "reason_code": row.reason_code,
-                "follow_up_question": row.follow_up_question,
-                "follow_up_text": row.follow_up_text,
-                "extra_text": row.extra_text,
-                "web_submitted_at": row.web_submitted_at,
-                "web_payload": parse_survey_json(row.web_payload),
-                "left_at": row.left_at,
-                "responded_at": row.responded_at,
+        .fetch_all(app.pool());
+        let (by_reason, recent) = tokio::try_join!(by_reason, recent)?;
+        let by_reason = by_reason
+            .into_iter()
+            .map(|row| json!({ "reason_code": row.reason_code, "count": row.count }))
+            .collect::<Vec<_>>();
+        let recent = recent
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "display_name": row.display_name,
+                    "survey_token": row.survey_token,
+                    "user_bucket": row.user_bucket,
+                    "reason_code": row.reason_code,
+                    "follow_up_question": row.follow_up_question,
+                    "follow_up_text": row.follow_up_text,
+                    "extra_text": row.extra_text,
+                    "web_submitted_at": row.web_submitted_at,
+                    "web_payload": parse_survey_json(row.web_payload),
+                    "left_at": row.left_at,
+                    "responded_at": row.responded_at,
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>();
 
             let total = totals.total;
             let responded = totals.responded;
@@ -703,7 +701,7 @@ WITH candidates AS (
           SELECT delivery_status, sent_at FROM activity.user_retention_messages m
            WHERE m.user_id = urt.user_id AND m.guild_id = urt.guild_id
              AND m.message_type = 'miss_you'
-           ORDER BY m.sent_at DESC LIMIT 1
+           ORDER BY m.sent_at DESC, m.id DESC LIMIT 1
       ) msg ON TRUE
       LEFT JOIN LATERAL (
           SELECT status, seen_at FROM (
@@ -750,7 +748,7 @@ struct VoiceStatsData {
     top_points: Vec<Value>,
 }
 
-async fn load_daily_voice(pool: &PgPool, cutoff: DateTime<Utc>) -> DashboardDbResult<Vec<VhDaily>> {
+async fn load_daily_voice(pool: &PgPool, cutoff: DateTime<Utc>) -> sqlx::Result<Vec<VhDaily>> {
     let daily = sqlx::query!(
         r#"
             SELECT (started_at AT TIME ZONE 'UTC')::date::text AS "day!",
@@ -856,7 +854,7 @@ pub async fn voice_history(
     let mode_sql = mode.clone();
 
     let read: DashboardDbResult<VhData> = async {
-        let daily = load_daily_voice(app.pool(), cutoff).await?;
+        let daily = load_daily_voice(app.pool(), cutoff);
 
         let top = sqlx::query!(
             r#"
@@ -875,17 +873,7 @@ pub async fn voice_history(
             user_id,
             top_limit,
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| VhTop {
-            user_id: row.user_id,
-            display_name: row.display_name,
-            total_seconds: row.total_seconds,
-            total_points: row.total_points,
-            sessions: row.sessions,
-        })
-        .collect();
+        .fetch_all(app.pool());
 
         let buckets = sqlx::query!(
             r#"
@@ -920,16 +908,27 @@ pub async fn voice_history(
             cutoff,
             user_id,
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|row| VhBucket {
-            bucket: Some(row.bucket),
-            total_seconds: row.total_seconds,
-            sessions: row.sessions,
-            sum_peak: row.sum_peak,
-        })
-        .collect();
+        .fetch_all(app.pool());
+        let (daily, top, buckets) = tokio::try_join!(daily, top, buckets)?;
+        let top = top
+            .into_iter()
+            .map(|row| VhTop {
+                user_id: row.user_id,
+                display_name: row.display_name,
+                total_seconds: row.total_seconds,
+                total_points: row.total_points,
+                sessions: row.sessions,
+            })
+            .collect();
+        let buckets = buckets
+            .into_iter()
+            .map(|row| VhBucket {
+                bucket: Some(row.bucket),
+                total_seconds: row.total_seconds,
+                sessions: row.sessions,
+                sum_peak: row.sum_peak,
+            })
+            .collect();
 
         let user = if let Some(uid) = user_id {
             let range_row = sqlx::query!(
@@ -947,16 +946,7 @@ pub async fn voice_history(
                 cutoff,
                 uid,
             )
-            .fetch_one(app.pool())
-            .await?;
-            let range = VhRange {
-                total_seconds: range_row.total_seconds,
-                total_points: range_row.total_points,
-                sessions: range_row.sessions,
-                sum_peak: range_row.sum_peak,
-                active_days: range_row.active_days,
-                last_session: range_row.last_session,
-            };
+            .fetch_one(app.pool());
             let lifetime = sqlx::query!(
                 r#"
                 SELECT total_seconds, total_points,
@@ -966,13 +956,22 @@ pub async fn voice_history(
                 "#,
                 uid,
             )
-            .fetch_optional(app.pool())
-            .await?
-            .map(|row| VhLifetime {
-                total_seconds: row.total_seconds,
-                total_points: row.total_points,
-                last_update: row.last_update,
-            });
+            .fetch_optional(app.pool());
+            let (range_row, lifetime) = tokio::try_join!(range_row, lifetime)?;
+            let range = VhRange {
+                total_seconds: range_row.total_seconds,
+                total_points: range_row.total_points,
+                sessions: range_row.sessions,
+                sum_peak: range_row.sum_peak,
+                active_days: range_row.active_days,
+                last_session: range_row.last_session,
+            };
+            let lifetime = lifetime
+                .map(|row| VhLifetime {
+                    total_seconds: row.total_seconds,
+                    total_points: row.total_points,
+                    last_update: row.last_update,
+                });
             let lifetime_row = sqlx::query!(
                 r#"
                 SELECT COUNT(*) AS "sessions!",
@@ -982,8 +981,7 @@ pub async fn voice_history(
                 "#,
                 uid,
             )
-            .fetch_one(app.pool())
-            .await?;
+            .fetch_one(app.pool());
             let recent = sqlx::query!(
                 r#"
                 SELECT id, guild_id, channel_id, channel_name,
@@ -1001,22 +999,23 @@ pub async fn voice_history(
                 uid,
                 recent_limit,
             )
-            .fetch_all(app.pool())
-            .await?
-            .into_iter()
-            .map(|row| VhRecent {
-                id: row.id,
-                guild_id: row.guild_id,
-                channel_id: row.channel_id,
-                channel_name: row.channel_name,
-                started_at: row.started_at,
-                ended_at: row.ended_at,
-                duration_seconds: row.duration_seconds,
-                points: row.points,
-                peak_users: row.peak_users,
-                co_player_ids: row.co_player_ids,
-            })
-            .collect();
+            .fetch_all(app.pool());
+            let (lifetime_row, recent) = tokio::try_join!(lifetime_row, recent)?;
+            let recent = recent
+                .into_iter()
+                .map(|row| VhRecent {
+                    id: row.id,
+                    guild_id: row.guild_id,
+                    channel_id: row.channel_id,
+                    channel_name: row.channel_name,
+                    started_at: row.started_at,
+                    ended_at: row.ended_at,
+                    duration_seconds: row.duration_seconds,
+                    points: row.points,
+                    peak_users: row.peak_users,
+                    co_player_ids: row.co_player_ids,
+                })
+                .collect();
             Some(VhUserData {
                 range,
                 lifetime,
@@ -1279,8 +1278,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
               FROM activity.user_retention_tracking
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let opted_out = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -1288,8 +1286,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
              WHERE opted_out = TRUE
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let regular_active = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -1300,8 +1297,9 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             MIN_WEEKLY,
             min_days,
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
+        let (total_tracked, opted_out, regular_active) =
+            tokio::try_join!(total_tracked, opted_out, regular_active)?;
         let miss_you_sent = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -1309,8 +1307,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
              WHERE message_type = 'miss_you'
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let feedback_received = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -1318,15 +1315,15 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
              WHERE message_type = 'feedback'
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
-        let mut cands = sqlx::query_scalar::<_, Value>(RETENTION_CANDIDATES_SQL)
+        .fetch_one(app.pool());
+        let cands = sqlx::query_scalar::<_, Value>(RETENTION_CANDIDATES_SQL)
             .bind(MIN_WEEKLY)
             .bind(min_days)
             .bind(inactive_cutoff)
             .bind(now)
-            .fetch_all(app.pool())
-            .await?;
+            .fetch_all(app.pool());
+        let (miss_you_sent, feedback_received, mut cands) =
+            tokio::try_join!(miss_you_sent, feedback_received, cands)?;
         let inactive_candidates = cands
             .first()
             .and_then(|c| c["present_candidates"].as_i64())
@@ -1416,8 +1413,7 @@ pub async fn voice_stats(
               FROM voice.voice_stats
             "#
         )
-        .fetch_one(app.pool())
-        .await?;
+        .fetch_one(app.pool());
         let top_time = sqlx::query!(
             r#"
             SELECT user_id, total_seconds, total_points,
@@ -1428,18 +1424,7 @@ pub async fn voice_stats(
             "#,
             limit,
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|r| {
-            json!({
-                "user_id": discord_id_json(r.user_id),
-                "total_seconds": r.total_seconds,
-                "total_points": r.total_points,
-                "last_update": r.last_update,
-            })
-        })
-        .collect::<Vec<_>>();
+        .fetch_all(app.pool());
         let top_points = sqlx::query!(
             r#"
             SELECT user_id, total_seconds, total_points,
@@ -1450,18 +1435,30 @@ pub async fn voice_stats(
             "#,
             limit,
         )
-        .fetch_all(app.pool())
-        .await?
-        .into_iter()
-        .map(|r| {
-            json!({
-                "user_id": discord_id_json(r.user_id),
-                "total_seconds": r.total_seconds,
-                "total_points": r.total_points,
-                "last_update": r.last_update,
+        .fetch_all(app.pool());
+        let (summary, top_time, top_points) = tokio::try_join!(summary, top_time, top_points)?;
+        let top_time = top_time
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "user_id": discord_id_json(r.user_id),
+                    "total_seconds": r.total_seconds,
+                    "total_points": r.total_points,
+                    "last_update": r.last_update,
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>();
+        let top_points = top_points
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "user_id": discord_id_json(r.user_id),
+                    "total_seconds": r.total_seconds,
+                    "total_points": r.total_points,
+                    "last_update": r.last_update,
+                })
+            })
+            .collect::<Vec<_>>();
         Ok(VoiceStatsData {
             tracked_users: summary.tracked_users,
             total_seconds: summary.total_seconds,
@@ -1578,6 +1575,64 @@ mod tests {
         assert!(rows[1..]
             .iter()
             .all(|row| row["membership_status"] == "left"));
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn retention_candidates_liest_uncertain_legacy_und_neuesten_versuch() {
+        let db = crate::db::test_pool().await.expect("Testdatenbank");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T12:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        let inactive = now - Duration::days(20);
+        sqlx::query(
+            "INSERT INTO activity.user_retention_tracking \
+             (user_id, guild_id, first_seen_at, last_active_at, total_active_days, avg_weekly_sessions, last_miss_you_sent_at, miss_you_count, opted_out, updated_at) \
+             VALUES \
+             (101, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2), \
+             (102, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2), \
+             (103, 1, $1, $1, 10, 2.0, $2, 1, FALSE, $2)",
+        )
+        .bind(inactive)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("seed tracking");
+        sqlx::query(
+            "INSERT INTO activity.user_retention_messages \
+             (id, user_id, guild_id, message_type, sent_at, delivery_status, error_message) \
+             VALUES \
+             (1, 101, 1, 'miss_you', $1, 'uncertain', NULL), \
+             (2, 103, 1, 'miss_you', $1, 'failed', 'HTTP 503'), \
+             (3, 103, 1, 'miss_you', $1, 'sent', NULL)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("seed messages");
+
+        let rows = sqlx::query_scalar::<_, Value>(RETENTION_CANDIDATES_SQL)
+            .bind(0.5_f64)
+            .bind(3_i32)
+            .bind(now - Duration::days(14))
+            .bind(now)
+            .fetch_all(db.pool())
+            .await
+            .expect("query candidates");
+
+        let status_of = |uid: &str| {
+            rows.iter()
+                .find(|r| r["user_id"] == uid)
+                .expect("user row")
+                .clone()
+        };
+        let row_101 = status_of("101");
+        assert_eq!(row_101["last_message_status"], "uncertain");
+        let row_102 = status_of("102");
+        assert!(row_102["last_message_status"].is_null());
+        assert!(row_102["last_miss_you_sent_at"].is_i64());
+        let row_103 = status_of("103");
+        assert_eq!(row_103["last_message_status"], "sent");
     }
 
     #[cfg(feature = "testing")]

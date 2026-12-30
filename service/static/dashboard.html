@@ -2940,6 +2940,7 @@
         </div>
         <div class="top-nav-left">
             <span id="auth-user-label" class="auth-user">{{AUTH_USER_LABEL}}</span>
+            <a id="mod-audit-link" href="/admin/mod-audit/" style="display:{{MOD_AUDIT_DISPLAY}}">Mod-Audit</a>
             <a id="auth-login-link" href="{{DISCORD_LOGIN_URL}}" rel="nofollow" style="display:{{AUTH_LOGIN_DISPLAY}}">Mit Discord anmelden</a>
             <a id="auth-logout-link" href="{{AUTH_LOGOUT_URL}}" rel="nofollow" style="display:{{AUTH_LOGOUT_DISPLAY}}">Abmelden</a>
             <a id="auth-agent-exit-link" href="https://deutsche-deadlock-community.de/agent-login" rel="nofollow" style="display:{{AUTH_AGENT_EXIT_DISPLAY}}">Agenten-Sitzung beenden</a>
@@ -8696,7 +8697,7 @@ function renderUserRetention(data) {
             { label: 'Keine Nachrichten gewünscht', value: Number(summary.opted_out) || 0, sub: 'Haben Nachrichten vom Bot abbestellt' },
             { label: 'Früher regelmäßig aktiv', value: Number(summary.regular_active) || 0, sub: 'Mindestens drei aktive Tage' },
             { label: 'Seit 14 Tagen inaktiv', value: Number(summary.inactive_candidates) || 0, sub: 'Länger nicht mehr aktiv' },
-            { label: 'Versandversuche', value: Number(summary.miss_you_sent) || 0, sub: 'Auch fehlgeschlagene Versuche' },
+            { label: 'Versandversuche', value: Number(summary.miss_you_sent) || 0, sub: 'Auch fehlgeschlagene und unklare Versuche' },
             { label: 'Feedback', value: Number(summary.feedback_received) || 0, sub: 'Rückmeldungen erhalten' },
         ];
 
@@ -8726,7 +8727,11 @@ function renderUserRetention(data) {
             const count = Number(row.miss_you_count) || 0;
             if (!status && !sentAt && !count) return 'Noch keine Nachricht';
             const delivered = status === 'sent' || (!status && Boolean(row.last_miss_you_sent_at));
-            const known = {blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen'}[status];
+            const known = {
+                blocked: 'Nicht zustellbar',
+                failed: 'Versand fehlgeschlagen',
+                uncertain: 'Versand unklar, wird nicht wiederholt',
+            }[status];
             const label = delivered ? 'Ja' : known ?? (status ? unknownLabel('Unbekannter Versandstand', status) : 'Nicht zugestellt');
             const parts = [label];
             if (sentAt) parts.push(formatTimestamp(sentAt));
@@ -8826,7 +8831,7 @@ function buildLeaveSurveyImageUrl(token, filename) {
 }
 
 const LEAVE_GROUPS = { A: 'Nur kurz da', B: 'Länger aktiv', C: 'Wenig aktiv' };
-const LEAVE_DELIVERY = { unknown: 'Unbekannt', sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen' };
+const LEAVE_DELIVERY = { unknown: 'Unbekannt', sent: 'Zugestellt', blocked: 'Nicht zustellbar', failed: 'Versand fehlgeschlagen', uncertain: 'Versand unklar' };
 
 const LEAVE_WEB_QUESTIONS = new Map([
     ['a1', 'Was genau ist beim Beitreten oder Einrichten schiefgelaufen?'],

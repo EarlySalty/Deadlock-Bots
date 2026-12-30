@@ -535,7 +535,7 @@ pub trait TeamApplicationPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-    ) -> Result<(), String>;
+    ) -> Result<(), ModeratorEditError>;
     async fn post_moderator_application(
         &self,
         channel_id: u64,
@@ -602,13 +602,17 @@ impl TeamApplications {
             .flatten()
             .and_then(|id| id.parse().ok());
         if let Some(message_id) = stored {
-            if self
+            match self
                 .port
                 .edit_panel(channel_id, message_id, body.clone())
                 .await
-                .is_ok()
             {
-                return;
+                Ok(()) => return,
+                Err(ModeratorEditError::NotFound) => {}
+                Err(ModeratorEditError::Other(error)) => {
+                    tracing::warn!(%error, message_id, "Team-Bewerbungs-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
+                    return;
+                }
             }
         }
         match self.port.post_panel(channel_id, body).await {
@@ -967,7 +971,7 @@ impl TeamApplications {
             )
             .await
         {
-            return reply;
+            return *reply;
         }
         safe_reply(
             "Danke! Deine Bewerbung ist bei uns angekommen. Wir melden uns per Discord-DM bei dir.",
@@ -982,7 +986,7 @@ impl TeamApplications {
         kind: ApplicationKind,
         answers: &Value,
         existing_message_id: Option<u64>,
-    ) -> Result<(), BridgeReply> {
+    ) -> Result<(), Box<BridgeReply>> {
         let message_id = if let Some(message_id) = existing_message_id {
             message_id
         } else {
@@ -996,7 +1000,7 @@ impl TeamApplications {
                 Ok(message_id) => message_id,
                 Err(error) => {
                     tracing::warn!(%error, id, "Neutraler Platzhalter für Team-Bewerbung konnte noch nicht veröffentlicht werden");
-                    return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein."));
+                    return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein.")));
                 }
             };
             match self.stage_publication_message(id, message_id).await {
@@ -1011,28 +1015,34 @@ impl TeamApplications {
                 message_id,
                 "Discord-Snowflake liegt außerhalb des DB-Bereichs"
             );
-            return Err(self.compensate_published_message(id, message_id).await);
+            return Err(Box::new(
+                self.compensate_published_message(id, message_id).await,
+            ));
         };
         let Ok(applicant_db_id) = i64::try_from(applicant_user_id) else {
-            return Err(self.compensate_published_message(id, message_id).await);
+            return Err(Box::new(
+                self.compensate_published_message(id, message_id).await,
+            ));
         };
         let mut tx = match self.pool.begin().await {
             Ok(tx) => tx,
             Err(error) => {
                 tracing::warn!(%error, id, "Datenschutztransaktion vor Team-Bewerbungs-Edit konnte nicht gestartet werden");
-                return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein.")));
             }
         };
         match dl_central_db::lock_user_privacy_and_is_opted_out(&mut tx, applicant_db_id).await {
             Ok(false) => {}
             Ok(true) => {
                 let _ = tx.rollback().await;
-                return Err(self.compensate_published_message(id, message_id).await);
+                return Err(Box::new(
+                    self.compensate_published_message(id, message_id).await,
+                ));
             }
             Err(error) => {
                 tracing::warn!(%error, id, "Datenschutzstatus vor Team-Bewerbungs-Edit konnte nicht geprüft werden");
                 let _ = tx.rollback().await;
-                return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein.")));
             }
         }
         let stored = sqlx::query_as::<_, (String, Option<i64>)>(
@@ -1056,12 +1066,14 @@ impl TeamApplications {
                 if status == "publishing" && stored_message_id == message_db_id => {}
             Ok(_) => {
                 let _ = tx.rollback().await;
-                return Err(self.compensate_published_message(id, message_id).await);
+                return Err(Box::new(
+                    self.compensate_published_message(id, message_id).await,
+                ));
             }
             Err(error) => {
                 tracing::warn!(%error, id, "Gespeicherte Team-Bewerbung konnte vor Discord-Edit nicht bestätigt werden");
                 let _ = tx.rollback().await;
-                return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein.")));
             }
         }
 
@@ -1112,12 +1124,12 @@ impl TeamApplications {
                         let _ = tx.rollback().await;
                     }
                 }
-                return Err(safe_reply("Der gelöschte Bewerbungsbeitrag wird automatisch neu angelegt. Bitte reiche deine Bewerbung nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Der gelöschte Bewerbungsbeitrag wird automatisch neu angelegt. Bitte reiche deine Bewerbung nicht noch einmal ein.")));
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, id, message_id, "Gespeicherter Team-Bewerbungsplatzhalter konnte noch nicht befüllt werden");
                 let _ = tx.rollback().await;
-                return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein.")));
             }
             Err(_) => {
                 tracing::warn!(
@@ -1126,7 +1138,7 @@ impl TeamApplications {
                     "Discord-Edit der Team-Bewerbung hat das Zeitlimit überschritten"
                 );
                 let _ = tx.rollback().await;
-                return Err(safe_reply("Discord antwortet gerade zu langsam. Deine Bewerbung bleibt sicher gespeichert und wird automatisch fertiggestellt."));
+                return Err(Box::new(safe_reply("Discord antwortet gerade zu langsam. Deine Bewerbung bleibt sicher gespeichert und wird automatisch fertiggestellt.")));
             }
         }
 
@@ -1141,17 +1153,19 @@ impl TeamApplications {
             Ok(result) if result.rows_affected() == 1 => {}
             Ok(_) => {
                 let _ = tx.rollback().await;
-                return Err(self.compensate_published_message(id, message_id).await);
+                return Err(Box::new(
+                    self.compensate_published_message(id, message_id).await,
+                ));
             }
             Err(error) => {
                 tracing::error!(%error, id, message_id, "Team-Bewerbung konnte nach Mod-Post nicht finalisiert werden");
                 let _ = tx.rollback().await;
-                return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein."));
+                return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein.")));
             }
         }
         if let Err(error) = tx.commit().await {
             tracing::error!(%error, id, message_id, "Team-Bewerbungsfinalisierung konnte nicht bestätigt werden");
-            return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein."));
+            return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch fertiggestellt. Bitte reiche sie nicht noch einmal ein.")));
         }
         Ok(())
     }
@@ -1160,7 +1174,7 @@ impl TeamApplications {
         &self,
         id: i64,
         message_id: u64,
-    ) -> Result<u64, BridgeReply> {
+    ) -> Result<u64, Box<BridgeReply>> {
         let Ok(message_db_id) = i64::try_from(message_id) else {
             tracing::error!(
                 id,
@@ -1171,7 +1185,7 @@ impl TeamApplications {
                 .port
                 .delete_moderator_application(TEAM_APPLICATION_NOTIFY_CHANNEL_ID, message_id)
                 .await;
-            return Err(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein."));
+            return Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert und wird automatisch an das Moderationsteam zugestellt. Bitte reiche sie nicht noch einmal ein.")));
         };
         let staged = sqlx::query(
             r#"UPDATE community.team_applications
@@ -1217,7 +1231,7 @@ impl TeamApplications {
             .port
             .delete_moderator_application(TEAM_APPLICATION_NOTIFY_CHANNEL_ID, message_id)
             .await;
-        Err(safe_reply("Deine Bewerbung ist sicher gespeichert, konnte aber noch nicht für das Moderationsteam vorbereitet werden. Bitte reiche sie nicht noch einmal ein."))
+        Err(Box::new(safe_reply("Deine Bewerbung ist sicher gespeichert, konnte aber noch nicht für das Moderationsteam vorbereitet werden. Bitte reiche sie nicht noch einmal ein.")))
     }
 
     async fn compensate_published_message(&self, id: i64, message_id: u64) -> BridgeReply {
@@ -1954,7 +1968,7 @@ mod tests {
             _channel_id: u64,
             _message_id: u64,
             _body: Map<String, Value>,
-        ) -> Result<(), String> {
+        ) -> Result<(), ModeratorEditError> {
             Ok(())
         }
         async fn post_moderator_application(

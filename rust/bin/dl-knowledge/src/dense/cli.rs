@@ -27,7 +27,11 @@ pub async fn run() -> Result<bool> {
         } else {
             Some(args[3].parse().context("Ungültiger erwarteter Stand")?)
         };
-        let pool = dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?;
+        let pool = dl_central_db::connect_pool_profile(
+            &dl_central_db::dsn_from_env()?,
+            &dl_central_db::PoolProfile::KNOWLEDGE_CLI,
+        )
+        .await?;
         store::activate(&pool, generation, expected).await?;
         println!(
             "{}",
@@ -70,7 +74,11 @@ pub async fn run() -> Result<bool> {
         );
         return Ok(true);
     }
-    let pool = dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?;
+    let pool = dl_central_db::connect_pool_profile(
+        &dl_central_db::dsn_from_env()?,
+        &dl_central_db::PoolProfile::KNOWLEDGE_CLI,
+    )
+    .await?;
     match command {
         "index" => {
             let knowledge =

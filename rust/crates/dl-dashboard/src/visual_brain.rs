@@ -370,6 +370,7 @@ fn graph_failure<E: std::fmt::Display>(message: &'static str) -> impl FnOnce(E) 
     }
 }
 
+static RETRIEVAL_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 static GRAPH_CACHE: OnceLock<Arc<Mutex<Option<Cached>>>> = OnceLock::new();
 
 async fn site_root(app: &DashboardApp) -> Result<PathBuf, Response> {
@@ -466,6 +467,35 @@ fn retrieval_response_valid(value: &RetrievalResponse) -> bool {
         })
 }
 
+fn retrieval_http() -> reqwest::Result<&'static reqwest::Client> {
+    if let Some(client) = RETRIEVAL_HTTP.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::BRAIN_RETRIEVAL_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::BRAIN_RETRIEVAL_TIMEOUT_MS,
+        ))
+        .build()?;
+    Ok(RETRIEVAL_HTTP.get_or_init(|| client))
+}
+
+async fn read_capped(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = upstream.chunk().await? {
+        if bytes.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
 pub(crate) async fn retrieve(
     State(app): State<DashboardApp>,
     headers: HeaderMap,
@@ -488,11 +518,7 @@ pub(crate) async fn retrieve(
     if question.is_empty() || question.chars().count() > 4000 {
         return private_response(err_text(400, "Die Suche benötigt 1 bis 4000 Zeichen."));
     }
-    let client = match reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(500))
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
+    let client = match retrieval_http() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "Client der Wissenssuche nicht baubar");
@@ -526,10 +552,13 @@ pub(crate) async fn retrieve(
             ));
         }
     };
-    let bytes = match upstream.bytes().await {
-        Ok(bytes) if bytes.len() <= MAX_RETRIEVAL_BYTES => bytes,
-        Ok(bytes) => {
-            tracing::error!(bytes = bytes.len(), "Antwort der Wissenssuche ist zu groß");
+    let bytes = match read_capped(upstream, MAX_RETRIEVAL_BYTES).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            tracing::error!(
+                limit = MAX_RETRIEVAL_BYTES,
+                "Antwort der Wissenssuche ist zu groß"
+            );
             return invalid_retrieval_response();
         }
         Err(error) => {
@@ -854,20 +883,36 @@ mod tests {
                 {"source":"neighbor", "target":"unrelated", "relation":"calls"}
             ]
         }))
-        .unwrap();
-        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).unwrap();
+        .expect("test setup");
+        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).expect("test setup");
         assert_eq!(graph.nodes.len(), 4);
         assert_eq!(graph.links.len(), 2);
         assert_eq!(graph.unlinked_documents, 1);
-        let document = graph.nodes.iter().find(|node| node.id == "doc").unwrap();
-        let code = graph.nodes.iter().find(|node| node.id == "code").unwrap();
+        let document = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == "doc")
+            .expect("test setup");
+        let code = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == "code")
+            .expect("test setup");
         assert_eq!(document.layer, "knowledge");
         assert_eq!(document.visibility, "internal");
         assert_eq!(code.layer, "evidence");
         assert_eq!(code.visibility, "internal");
-        let encoded = serde_json::to_string(&graph).unwrap();
+        let encoded = serde_json::to_string(&graph).expect("test setup");
         assert!(!encoded.contains("file://"));
         assert!(!encoded.contains("unrelated"));
+    }
+
+    #[tokio::test]
+    async fn read_capped_liefert_bis_zur_grenze_und_nicht_darueber() {
+        let response = || reqwest::Response::from(axum::http::Response::new("abcd"));
+        let exact = read_capped(response(), 4).await.expect("lesbar");
+        assert_eq!(exact.as_deref(), Some(b"abcd".as_slice()));
+        assert!(read_capped(response(), 3).await.expect("lesbar").is_none());
     }
 
     #[test]
@@ -913,8 +958,9 @@ mod tests {
             nodes.push(serde_json::json!({"id":format!("code-{index}")}));
             links.push(serde_json::json!({"source":"doc", "target":format!("code-{index}"), "relation":"documents"}));
         }
-        let raw = serde_json::from_value(serde_json::json!({"nodes":nodes,"links":links})).unwrap();
-        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).unwrap();
+        let raw = serde_json::from_value(serde_json::json!({"nodes":nodes,"links":links}))
+            .expect("test setup");
+        let graph = reduce_graph(raw, SystemTime::UNIX_EPOCH).expect("test setup");
         assert_eq!(graph.nodes.len(), MAX_NODES);
         assert_eq!(graph.omitted_nodes, 101);
         assert_eq!(graph.unlinked_documents, 0);
@@ -923,7 +969,7 @@ mod tests {
                 .nodes
                 .iter()
                 .find(|node| node.id == "doc")
-                .unwrap()
+                .expect("test setup")
                 .evidence_links,
             1600
         );
@@ -976,22 +1022,22 @@ mod tests {
 
     #[tokio::test]
     async fn cache_wird_beim_neuen_dateistand_erneuert() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("test setup");
         let path = dir.path().join("graph.json");
         std::fs::write(
             &path,
             r#"{"nodes":[{"id":"a","metadata":{"kind":"corpus"}}],"links":[]}"#,
         )
-        .unwrap();
-        let first = cached_graph(path.clone()).await.unwrap();
-        let same = cached_graph(path.clone()).await.unwrap();
+        .expect("test setup");
+        let first = cached_graph(path.clone()).await.expect("test setup");
+        let same = cached_graph(path.clone()).await.expect("test setup");
         assert_eq!(first.as_ptr(), same.as_ptr());
         std::fs::write(
             &path,
             r#"{"nodes":[{"id":"neuer-stand","metadata":{"kind":"corpus"}}],"links":[]}"#,
         )
-        .unwrap();
-        let updated = cached_graph(path).await.unwrap();
+        .expect("test setup");
+        let updated = cached_graph(path).await.expect("test setup");
         assert_ne!(first, updated);
         assert!(String::from_utf8_lossy(&updated).contains("neuer-stand"));
     }

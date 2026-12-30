@@ -463,7 +463,14 @@ impl CoachingRequests {
         }
         match outcome? {
             DmOutcome::Suppressed | DmOutcome::OptedOut => Err("DM not delivered".to_string()),
-            _ => Ok(true),
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    coach_id = coach,
+                    "Coaching-Launch-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                Ok(true)
+            }
+            DmOutcome::Sent | DmOutcome::Closed => Ok(true),
         }
     }
 

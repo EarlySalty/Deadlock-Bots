@@ -215,6 +215,7 @@ pub enum LlmUseCase {
     VerbinderKritik,
     AiOnboarding,
     BrainAntwort,
+    BrainFollowupAddressee,
     CoachingAnfrage,
     ModerationText,
     ModerationVerify,
@@ -234,6 +235,7 @@ impl LlmUseCase {
             Self::VerbinderKritik,
             Self::AiOnboarding,
             Self::BrainAntwort,
+            Self::BrainFollowupAddressee,
             Self::CoachingAnfrage,
             Self::ModerationText,
             Self::ModerationVerify,
@@ -253,6 +255,7 @@ impl LlmUseCase {
             Self::VerbinderKritik => "VERBINDER_KRITIK",
             Self::AiOnboarding => "AI_ONBOARDING",
             Self::BrainAntwort => "BRAIN_ANTWORT",
+            Self::BrainFollowupAddressee => "BRAIN_FOLLOWUP_ADDRESSEE",
             Self::CoachingAnfrage => "COACHING_ANFRAGE",
             Self::ModerationText => "MODERATION_TEXT",
             Self::ModerationVerify => "MODERATION_VERIFY",
@@ -272,6 +275,7 @@ impl LlmUseCase {
             Self::VerbinderKritik => "verbinder_kritik",
             Self::AiOnboarding => "ai_onboarding",
             Self::BrainAntwort => "brain_antwort",
+            Self::BrainFollowupAddressee => "brain_followup_addressee",
             Self::CoachingAnfrage => "coaching_anfrage",
             Self::ModerationText => "moderation_text",
             Self::ModerationVerify => "moderation_verify",
@@ -475,9 +479,12 @@ impl LlmProviderConfig {
                 retry,
             )?)) as Arc<dyn ChatProvider>,
         };
+        let tracked = crate::usage::wrap(overrides.wrap(built), format!("{use_case:?}"));
+        if !wraps_transparency(use_case) {
+            return Ok(tracked);
+        }
         Ok(crate::transparency::wrap_with_transparency(
-            crate::usage::wrap(overrides.wrap(built), format!("{use_case:?}")),
-            use_case,
+            tracked, use_case,
         ))
     }
 
@@ -585,12 +592,16 @@ pub fn request_timeout_for(
 }
 
 fn retry_for_use_case(use_case: LlmUseCase) -> RetryConfig {
-    RetryConfig {
-        request_timeout: match use_case {
-            LlmUseCase::BotPate => BOT_PATE_REQUEST_TIMEOUT,
-            _ => DEFAULT_REQUEST_TIMEOUT,
+    match use_case {
+        LlmUseCase::BotPate => RetryConfig {
+            request_timeout: BOT_PATE_REQUEST_TIMEOUT,
+            ..RetryConfig::default()
         },
-        ..RetryConfig::default()
+        LlmUseCase::BrainFollowupAddressee => RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        },
+        _ => RetryConfig::default(),
     }
 }
 
@@ -605,6 +616,10 @@ fn model_key_lookup(
         }
         lookup(key)
     }
+}
+
+fn wraps_transparency(use_case: LlmUseCase) -> bool {
+    use_case != LlmUseCase::BrainFollowupAddressee
 }
 
 fn default_provider_for(use_case: LlmUseCase) -> LlmProviderKind {
@@ -795,14 +810,15 @@ impl ChatProvider for OpenAiChatProvider {
         }
 
         let url = format!("{}/chat/completions", self.base_url);
-        let result = send_json_with_retry(self.provider_label, &self.retry, || {
+        let parse = parse_openai_chat_response;
+        let result = send_json_with_retry(self.provider_label, &model, &self.retry, parse, || {
             self.http
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.api_key))
                 .json(&payload)
         })
         .await?;
-        let response = parse_openai_chat_response(&result.body)?;
+        let response = result.response;
         log_chat_success(
             self.provider_label,
             result.status,
@@ -892,14 +908,15 @@ impl ChatProvider for MistralChatProvider {
         payload["max_tokens"] = json!(params.max_tokens.unwrap_or(DEFAULT_CHAT_MAX_TOKENS));
 
         let url = format!("{}/chat/completions", self.base_url);
-        let result = send_json_with_retry("mistral", &self.retry, || {
+        let parse = parse_openai_chat_response;
+        let result = send_json_with_retry("mistral", &model, &self.retry, parse, || {
             self.http
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.api_key))
                 .json(&payload)
         })
         .await?;
-        let response = parse_openai_chat_response(&result.body)?;
+        let response = result.response;
         log_chat_success("mistral", result.status, result.elapsed, &response.usage);
         Ok(response)
     }
@@ -1040,7 +1057,12 @@ impl ChatProvider for MiniMaxChatProvider {
             )
         };
 
-        let result = send_json_with_retry("minimax", &self.retry, || {
+        let parse = if self.token_plan {
+            parse_anthropic_chat_response
+        } else {
+            parse_openai_chat_response
+        };
+        let result = send_json_with_retry("minimax", &model, &self.retry, parse, || {
             let request = self.http.post(&url).json(&payload);
             match auth_header {
                 MiniMaxAuthHeader::TokenPlan => request
@@ -1053,11 +1075,7 @@ impl ChatProvider for MiniMaxChatProvider {
         })
         .await?;
 
-        let response = if self.token_plan {
-            parse_anthropic_chat_response(&result.body)?
-        } else {
-            parse_openai_chat_response(&result.body)?
-        };
+        let response = result.response;
         log_chat_success("minimax", result.status, result.elapsed, &response.usage);
         Ok(response)
     }
@@ -1088,7 +1106,7 @@ impl Default for RetryConfig {
 
 impl RetryConfig {
     fn http_client(&self) -> reqwest::Client {
-        reqwest::Client::builder()
+        crate::http_client_builder()
             .timeout(self.request_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1103,13 +1121,15 @@ impl RetryConfig {
 
 struct HttpJsonResult {
     status: StatusCode,
-    body: Value,
+    response: ChatResponse,
     elapsed: Duration,
 }
 
 async fn send_json_with_retry(
     provider: &'static str,
+    model: &str,
     retry: &RetryConfig,
+    parse_response: fn(&Value) -> Result<ChatResponse, ChatProviderError>,
     make_request: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<HttpJsonResult, ChatProviderError> {
     let started = Instant::now();
@@ -1122,7 +1142,7 @@ async fn send_json_with_retry(
                 .ok_or_else(|| ChatProviderError::Provider("Aufrufmetadaten fehlen".into()))?
                 .build()
                 .map_err(|_| ChatProviderError::Provider("Aufrufmetadaten ungültig".into()))?;
-            Some(crate::usage::Attempt::begin_before(&metadata, deadline).await?)
+            Some(crate::usage::Attempt::begin_before(metadata.url(), model, deadline).await?)
         } else {
             None
         };
@@ -1242,15 +1262,14 @@ async fn send_json_with_retry(
                 return Err(ChatProviderError::Provider("invalid JSON response".into()));
             }
         };
+        let parsed = parse_response(&body);
         if let Some(tracked) = tracked.take() {
-            let error = parse_openai_chat_response(&body)
-                .is_err()
-                .then_some("invalid_output");
+            let error = parsed.is_err().then_some("invalid_output");
             tracked.finish_before(Some(&body), error, deadline).await;
         }
         return Ok(HttpJsonResult {
             status,
-            body,
+            response: parsed?,
             elapsed: started.elapsed(),
         });
     }
@@ -1898,6 +1917,12 @@ mod tests {
         assert_eq!(
             default_provider_for(LlmUseCase::ModerationVerify),
             LlmProviderKind::Gateway
+        );
+        assert!(!wraps_transparency(LlmUseCase::BrainFollowupAddressee));
+        assert!(wraps_transparency(LlmUseCase::BrainAntwort));
+        assert_eq!(
+            retry_for_use_case(LlmUseCase::BrainFollowupAddressee).max_retries,
+            0
         );
     }
 

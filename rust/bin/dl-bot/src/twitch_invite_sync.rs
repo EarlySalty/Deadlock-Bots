@@ -26,11 +26,15 @@
 //! ihre Alt-Joins werden beim nächsten Lauf nachgezogen.
 //!
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use dl_activity::join_source::classify;
-use dl_core::bot_config::BotConfig;
+use dl_core::{bot_config::BotConfig, runtime_config};
 use dl_discord::DiscordAdapter;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -57,7 +61,7 @@ const WEBSITE_SLUGS: [&str; 6] = [
 #[derive(Debug, Deserialize)]
 struct InviteEntry {
     streamer_login: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "numeric_twitch_id")]
     twitch_user_id: Option<String>,
     #[serde(default)]
     channel_id: Option<i64>,
@@ -68,6 +72,21 @@ struct InviteEntry {
     created_at: Option<String>,
     #[serde(default)]
     last_sent_at: Option<String>,
+}
+
+fn numeric_twitch_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let id = raw.trim();
+    if !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Some(id.to_string()));
+    }
+    tracing::warn!("Twitch-Invite ohne gültige Twitch-ID übernommen");
+    Ok(None)
 }
 
 struct SyncSummary {
@@ -418,17 +437,34 @@ fn ensure_loopback_base(base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn sync_client() -> reqwest::Result<reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(
+            runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(Duration::from_millis(
+            runtime_config::TWITCH_INVITE_SYNC_TIMEOUT_MS,
+        ))
+        .pool_idle_timeout(Duration::from_millis(
+            runtime_config::HTTP_POOL_IDLE_TIMEOUT_MS,
+        ))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 async fn run_once(pool: &PgPool, base: &str, token: &str, dry_run: bool) -> anyhow::Result<()> {
     ensure_loopback_base(base)?;
     let url = format!(
         "{}/internal/twitch/v1/streamer-invites",
         base.trim_end_matches('/')
     );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()?;
+    let client = sync_client()?;
     let entries: Vec<InviteEntry> = client
         .get(&url)
         .header("X-Internal-Token", token)
@@ -524,6 +560,24 @@ pub fn spawn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invite_entries_keep_only_numeric_twitch_ids() {
+        for (raw, expected) in [
+            (r#""twitch_user_id":"918273645042","#, Some("918273645042")),
+            (r#""twitch_user_id":" 42 ","#, Some("42")),
+            (r#""twitch_user_id":"","#, None),
+            (r#""twitch_user_id":"name","#, None),
+            (r#""twitch_user_id":null,"#, None),
+            ("", None),
+        ] {
+            let json = format!(
+                r#"{{"streamer_login":"a",{raw}"guild_id":1,"invite_code":"c","invite_url":"u"}}"#
+            );
+            let entry: super::InviteEntry = serde_json::from_str(&json).expect("invite entry");
+            assert_eq!(entry.twitch_user_id.as_deref(), expected, "{raw}");
+        }
+    }
+
     use super::*;
     use sqlx::Row as _;
 

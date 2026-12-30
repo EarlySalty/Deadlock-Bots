@@ -10,7 +10,7 @@ use dl_discord::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::answer_support::acquire_stateful_support_turn;
 use crate::concierge_community as community;
@@ -1577,6 +1577,7 @@ enum SteckbriefPostOutcome {
 
 #[async_trait]
 pub trait ConciergePort: Send + Sync {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool;
     async fn readable_channel_ids(&self, guild_id: u64, user_id: u64) -> BTreeSet<u64>;
     async fn send_dm_v2(&self, user_id: u64, body: Map<String, Value>) -> ConciergeDmDelivery;
     async fn send_privacy_notice_dm(
@@ -1656,6 +1657,36 @@ async fn privacy_write_allowed(
     .fetch_one(&mut **tx)
     .await?;
     Ok(!opted_out)
+}
+
+async fn fallback_owner_on(
+    conn: &mut PgConnection,
+    channel_id: u64,
+) -> CommunityDbResult<Option<u64>> {
+    let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
+    let raw = sqlx::query_scalar::<_, i64>(
+        "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
+        .transpose()
+}
+
+fn fallback_owner_matches(
+    stored_owner: CommunityDbResult<Option<u64>>,
+    guild_id: u64,
+    channel_id: u64,
+    user_id: u64,
+) -> bool {
+    match stored_owner {
+        Ok(owner) => owner.is_none_or(|owner| owner == user_id),
+        Err(err) => {
+            tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
+            false
+        }
+    }
 }
 
 async fn upsert_profile(
@@ -3481,15 +3512,8 @@ impl ConciergeStore {
     }
 
     pub async fn fallback_owner(&self, channel_id: u64) -> CommunityDbResult<Option<u64>> {
-        let channel_id = u64_to_i64(channel_id, "concierge_profiles.fallback_channel_id")?;
-        let raw = sqlx::query_scalar::<_, i64>(
-            "SELECT user_id FROM bot.concierge_profiles WHERE fallback_channel_id = $1 LIMIT 1",
-        )
-        .bind(channel_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        raw.map(|value| pg_i64_to_u64(value, "concierge_profiles.user_id"))
-            .transpose()
+        let mut conn = self.pool.acquire().await?;
+        fallback_owner_on(&mut conn, channel_id).await
     }
 
     pub async fn save_fallback_channel(
@@ -5413,16 +5437,34 @@ impl Concierge {
         channel_id: u64,
         user_id: u64,
     ) -> bool {
-        let stored_owner = match self.store.fallback_owner(channel_id).await {
-            Ok(owner) => owner,
-            Err(err) => {
-                tracing::warn!(%err, guild_id, channel_id, user_id, "Concierge: Fallback-Ownership konnte nicht geprueft werden");
-                return false;
-            }
-        };
-        if stored_owner.is_some() && stored_owner != Some(user_id) {
-            return false;
-        }
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                self.store.fallback_owner(channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn verified_private_fallback_on(
+        &self,
+        conn: &mut PgConnection,
+        guild_id: u64,
+        channel_id: u64,
+        user_id: u64,
+    ) -> bool {
+        self.private_fallback_channel(guild_id, channel_id, user_id)
+            .await
+            && fallback_owner_matches(
+                fallback_owner_on(conn, channel_id).await,
+                guild_id,
+                channel_id,
+                user_id,
+            )
+    }
+
+    async fn private_fallback_channel(&self, guild_id: u64, channel_id: u64, user_id: u64) -> bool {
         self.port
             .private_channel_owned_by_user(
                 guild_id,
@@ -5438,6 +5480,20 @@ impl Concierge {
         self.port
             .readable_channel_ids(guild_id, binding.user_id)
             .await
+    }
+
+    fn member_message(&self, binding: &AnswerBinding<'_>) -> Option<dl_brain::DiscordMessage> {
+        binding.feedback.map(|feedback| {
+            dl_brain::MessagePlace {
+                guild_id: binding.guild_id,
+                channel_id: binding.channel_id,
+                message_id: feedback.message_id,
+            }
+            .asked_by(
+                self.port.author_is_admin(binding.guild_id, binding.user_id),
+                dl_brain::TextOrigin::AuthorOnly,
+            )
+        })
     }
 
     async fn answer_bound_decision(
@@ -5458,15 +5514,9 @@ impl Concierge {
                 readable_channel_ids,
             },
             images: binding.images.clone(),
+            message: self.member_message(&binding),
         };
-        let request = async {
-            if tokio::time::Instant::now() >= binding.deadline {
-                return None;
-            }
-            tokio::time::timeout_at(binding.deadline, self.brain.converse(&conversation))
-                .await
-                .ok()
-        };
+        let request = dl_brain::answered_by(binding.deadline, self.brain.converse(&conversation));
         let result = match binding.feedback {
             Some(feedback) => {
                 self.start_brain_feedback(binding.channel_id, feedback)
@@ -6372,7 +6422,12 @@ impl Concierge {
             Ok(ConciergeDmDelivery::CannotSend50007) => {
                 if let Some(channel_id) = profile.fallback_channel_id {
                     if !self
-                        .verified_private_fallback(profile.guild_id, channel_id, profile.user_id)
+                        .verified_private_fallback_on(
+                            &mut tx,
+                            profile.guild_id,
+                            channel_id,
+                            profile.user_id,
+                        )
                         .await
                     {
                         tracing::warn!(
@@ -7916,7 +7971,10 @@ impl InteractionHandler for ConciergeHandler {
                     )
                     .await;
                 let lobby_fill = self.concierge.config.router_lobby_fill_enabled;
-                v2_reply(tour_body_for(lobby_fill), &tour_fallback_text_for(lobby_fill))
+                v2_reply(
+                    tour_body_for(lobby_fill),
+                    &tour_fallback_text_for(lobby_fill),
+                )
             }
             community::TWITCH_LINK_CUSTOM_ID => {
                 let url = self
@@ -7932,9 +7990,9 @@ impl InteractionHandler for ConciergeHandler {
                 let (text, buttons) = community::twitch_link_reply(url.as_deref());
                 v2_reply(v2_body(text, buttons), text)
             }
-            "concierge:play" => {
-                text_reply(play_text_for(self.concierge.config.router_lobby_fill_enabled))
-            }
+            "concierge:play" => text_reply(play_text_for(
+                self.concierge.config.router_lobby_fill_enabled,
+            )),
             "concierge:later" => text_reply(LATER_TEXT),
             "concierge:steckbrief:draft" => {
                 match self
@@ -8340,6 +8398,7 @@ mod tests {
 
     use super::*;
     use crate::answer_support::test_brain::{evidence_reply, ScriptedBrain};
+    #[cfg(feature = "testing")]
     use std::sync::atomic::AtomicUsize;
 
     async fn knowledge_server(
@@ -8354,6 +8413,7 @@ mod tests {
         (brain, requests, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_knowledge_server(
         json: &'static str,
     ) -> (
@@ -8367,6 +8427,7 @@ mod tests {
         (brain, started, release, tokio::spawn(async {}))
     }
 
+    #[cfg(feature = "testing")]
     async fn gated_two_response_knowledge_server(
         first_json: &'static str,
         second_json: &'static str,
@@ -8536,6 +8597,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_member_messages_carry_their_identity() {
+        for (guild_id, user_id, message_id, admin) in [
+            (None, 42, Some(77), false),
+            (None, 4711, Some(78), true),
+            (Some(1), 4711, Some(79), true),
+            (Some(1), 42, None, false),
+        ] {
+            let brain = ScriptedBrain::answering("Antwort");
+            let concierge = Concierge::brain_only(
+                lazy_pool(),
+                mock_port(),
+                test_config(true, &[]),
+                brain.clone(),
+            );
+            let feedback = message_id.map(BrainFeedback::new);
+            concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id,
+                        channel_id: 10,
+                        guild_id,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_secs(5),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(
+                brain.requests.lock().unwrap()[0].message,
+                message_id.map(|message_id| dl_brain::DiscordMessage {
+                    guild_id,
+                    channel_id: 10,
+                    message_id,
+                    author_is_admin: admin,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_concierge_answer_gives_the_general_notice() {
+        for (message_id, scripted, expected) in [
+            (Some(77), None, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (None, None, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                Some(77),
+                Some(dl_brain::BrainError::OutcomeUnknown),
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
+            ),
+        ] {
+            let hanging = scripted.is_none();
+            let brain = ScriptedBrain::replying(scripted.map(Err).into_iter().collect());
+            let _gate = hanging.then(|| brain.gate_first_call());
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), test_config(true, &[]), brain);
+            let feedback = message_id.map(BrainFeedback::new);
+            let decision = concierge
+                .answer_bound_decision(
+                    AnswerBinding {
+                        user_id: 42,
+                        channel_id: 10,
+                        guild_id: None,
+                        feedback: feedback.as_ref(),
+                        images: &dl_brain::AttachedImages::default(),
+                        deadline: tokio::time::Instant::now() + StdDuration::from_millis(200),
+                    },
+                    "Veröffentliche mein Build",
+                    None,
+                    AnswerRoute::Concierge,
+                )
+                .await;
+            assert_eq!(decision.answer.reply, expected);
+            assert!(!decision.knowledge_hit);
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn a_receipt_reaches_the_concierge_message_unchanged() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("Concierge-Testdatenbank");
+        let receipt = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier: https://example.invalid/t @everyone\nSie ist aktiv und erscheint im Twitch-Chat.";
+        let text = format!("{}\n\n{receipt}", "ä".repeat(3600));
+        let port = mock_port();
+        let brain = ScriptedBrain::always(&text);
+        let concierge = Concierge::brain_only(
+            db.pool().clone(),
+            port.clone(),
+            test_config(true, &[]),
+            brain.clone(),
+        );
+        assert!(
+            concierge
+                .handle_user_message_locked(
+                    10,
+                    None,
+                    42,
+                    "Speicher die Ankündigung",
+                    Some(77),
+                    &dl_brain::AttachedImages::default(),
+                )
+                .await
+        );
+        assert_eq!(
+            brain.requests.lock().unwrap()[0]
+                .message
+                .map(|message| message.message_id),
+            Some(77)
+        );
+        let sent = port.sent_channel_v2.lock().expect("Nachrichtenrecorder");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent_v2_content(&sent[0]), text);
+        assert_eq!(sent[0]["allowed_mentions"]["parse"], json!([]));
+    }
+
+    #[tokio::test]
     async fn every_binding_carries_the_askers_readable_channels() {
         for (guild_id, expected) in [
             (None, BTreeSet::from([7, 8])),
@@ -8630,19 +8811,30 @@ mod tests {
             .expect("Concierge-Testdatenbank");
         let hanging = ScriptedBrain::always("Zu spät");
         let _gate = hanging.gate_first_call();
+        let answered = StdDuration::from_secs(60);
+        let abandoned = StdDuration::from_secs(5);
         let cases = [
-            (ScriptedBrain::always("Brain-Antwort"), "Brain-Antwort"),
+            (
+                ScriptedBrain::always("Brain-Antwort"),
+                "Brain-Antwort",
+                answered,
+            ),
             (
                 ScriptedBrain::replying(Vec::new()),
                 dl_brain::BRAIN_NO_ANSWER_TEXT,
+                answered,
             ),
-            (ScriptedBrain::failing(), dl_brain::BRAIN_UNAVAILABLE_TEXT),
-            (hanging, dl_brain::BRAIN_TIMEOUT_TEXT),
+            (
+                ScriptedBrain::failing(),
+                dl_brain::BRAIN_UNAVAILABLE_TEXT,
+                answered,
+            ),
+            (hanging, dl_brain::BRAIN_TIMEOUT_TEXT, abandoned),
         ];
-        for (brain, expected) in cases {
+        for (brain, expected, answer_timeout) in cases {
             let port = mock_port();
             let mut config = test_config(true, &[]);
-            config.answer_timeout = StdDuration::from_millis(200);
+            config.answer_timeout = answer_timeout;
             let concierge = Concierge::brain_only(db.pool().clone(), port.clone(), config, brain);
             assert!(
                 concierge
@@ -8857,6 +9049,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ConciergePort for MockConciergePort {
+        fn author_is_admin(&self, _: Option<u64>, user_id: u64) -> bool {
+            user_id == 4711
+        }
+
         async fn readable_channel_ids(&self, _: u64, _: u64) -> BTreeSet<u64> {
             self.readable_channels.lock().unwrap().clone()
         }
@@ -9248,6 +9444,7 @@ mod tests {
         Arc::new(MockConciergePort::default())
     }
 
+    #[cfg(feature = "testing")]
     fn block_next_port_call(
         port: &MockConciergePort,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -10096,12 +10293,8 @@ mod tests {
         for enabled in [false, true] {
             let mut config = test_config(true, &[]);
             config.router_lobby_fill_enabled = enabled;
-            let concierge = Concierge::brain_only(
-                lazy_pool(),
-                mock_port(),
-                config,
-                ScriptedBrain::failing(),
-            );
+            let concierge =
+                Concierge::brain_only(lazy_pool(), mock_port(), config, ScriptedBrain::failing());
             let reply = ConciergeHandler { concierge }
                 .handle(BridgeInteraction {
                     custom_id: "concierge:play".to_string(),
@@ -13275,6 +13468,59 @@ mod tests {
 
         assert_eq!(*port.sent_channel_ids.lock().unwrap(), vec![100]);
         assert!(port.deleted_messages.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn kadenz_fallback_kommt_mit_einer_verbindung_aus() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let store = ConciergeStore::new(db.pool().clone());
+        assert!(store
+            .ensure_profile(42, 1, Utc::now())
+            .await
+            .expect("profile"));
+        store
+            .save_fallback_channel(42, 100, Utc::now())
+            .await
+            .expect("fallback channel");
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(StdDuration::from_secs(2))
+            .connect_with((*db.pool().connect_options()).clone())
+            .await
+            .expect("single connection pool");
+        let port = Arc::new(MockConciergePort::default());
+        *port.dm_cannot_send.lock().expect("dm flag") = true;
+        let config = test_config(true, &[]);
+        port.private_channel_owners.lock().expect("owners").insert((
+            1,
+            100,
+            42,
+            config.fallback_category_id,
+        ));
+        let concierge = Concierge::new(single.clone(), port.clone(), config);
+        let mut profile = profile_at(Utc::now() - Duration::days(3));
+        profile.fallback_channel_id = Some(100);
+
+        assert!(
+            concierge
+                .send_cadence_message(
+                    &profile,
+                    v2_body(T7_TEXT, Vec::new()),
+                    "T7",
+                    CadenceAction::T7,
+                    Utc::now(),
+                )
+                .await
+        );
+
+        assert_eq!(
+            *port.sent_channel_ids.lock().expect("sent channels"),
+            vec![100]
+        );
+        single.close().await;
     }
 
     #[cfg(feature = "testing")]

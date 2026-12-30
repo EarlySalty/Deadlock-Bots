@@ -635,7 +635,7 @@ Scope: uncommitted Diff im Worktree `Deadlock-Bots-w34-router`. Keine Source-Aen
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-server-as-code welle34b_lfg -- --nocapture`
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot lfg_panel_apply_http_ist_dry_run_default_und_liefert_shell_payload -- --nocapture`
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-voice lfg_panel -- --nocapture`
-- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture`
+- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture` (Test inzwischen entfallen, der Server-Guide wurde im Onboarding-Umbau neu gebaut)
 - Gruen: `SQLX_OFFLINE=true cargo build --workspace`
 - Gruen: `git diff --check`
 - Rot: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored --nocapture` wegen fehlender neuer Spalte im Testvertrag.
@@ -657,7 +657,7 @@ Scope: uncommitted Diff im Worktree `Deadlock-Bots-w34-router`. Keine Source-Aen
 
 ## Rework-Verifikation
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored --nocapture`
-- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture`
+- Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot serverguide_builder_blockt_nur_bei_nicht_sendbarem_chat -- --nocapture` (Test inzwischen entfallen, der Server-Guide wurde im Onboarding-Umbau neu gebaut)
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-server-as-code welle34b_lfg -- --nocapture`
 - Gruen: `./scripts/central_test_db.sh env SQLX_OFFLINE=true cargo test -p dl-voice lfg_panel -- --nocapture`
 - Gruen: `SQLX_OFFLINE=true cargo test -p dl-bot --bin dl-bot lfg_panel_apply_http_ist_dry_run_default_und_liefert_shell_payload -- --nocapture`
@@ -848,12 +848,11 @@ Owner-Feedback fuer Welcome-Hub und Soll-Modell v2 umsetzen. Kein Commit/Push; A
 Rank-History-Migration und dl-stats-API fuer `/aktivitaet/api/*` implementieren. Kein Commit/Push und keine Git-Kommandos durch diesen Worker.
 
 ## Fortschritt
-- Rework nach Kritiker-Pass gestartet: Scope strikt auf `dl-stats` Rank-History, `dl-central-etl` Replay-Mapping, Migration/Fresh-Schema und SQLx-Cache. Keine Git-Kommandos, kein Commit/Push.
+- Rework nach Kritiker-Pass gestartet: Scope strikt auf `dl-stats` Rank-History, Migration/Fresh-Schema und SQLx-Cache. Keine Git-Kommandos, kein Commit/Push.
 - Rework umgesetzt: Membership ist jetzt exakt "neuestes Guild-member_event ist join"; `unban`/alle anderen neuesten Events zaehlen nicht. `days=0` ist dokumentiert und getestet als All-Time, Days werden bis 3650 geklemmt, negative/nicht-numerische Werte liefern 400.
 - Rework umgesetzt: Rank-Leaderboard filtert Sichtbarkeit zuerst und holt current/baseline per LATERAL aus SQL; History-Tie-Breaker nutzen konsistent `badge_level DESC` bei gleichem `captured_at`. Migration `2026070260_rank_history_visibility.sql` enthaelt den partial covering Index auf `steam.steam_rank_history`.
-- Rework umgesetzt: `dl-central-etl` Steam-Rank-History-Testplan mappt `badge_level` und bildet den Inventory-Typ `captured_at INTEGER -> timestamptz` ab; Ledger hatte `badge_level` bereits gemappt.
 - EXPLAIN-Beleg gegen Wegwerf-DB mit 105000 History-Zeilen: Leaderboard-Plan nutzt fuer current, oldest baseline und cutoff baseline jeweils `Index Only Scan using steam_rank_history_user_captured_visible_cover_idx`; kein Full-Read von `steam_rank_history` im sichtbaren Teil.
-- Rework-Verifikation gruen: `SQLX_OFFLINE=true cargo test -p dl-stats --features testing`; `./scripts/central_test_db.sh cargo test -p dl-stats --features testing -- --include-ignored`; `./scripts/central_test_db.sh cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored`; `cargo test -p dl-central-etl`; `cargo fmt -p dl-stats -p dl-central-etl -p dl-central-db -- --check`; `SQLX_OFFLINE=true cargo clippy -p dl-stats -p dl-central-db --all-targets --features testing -- -D warnings`; `SQLX_OFFLINE=true cargo clippy -p dl-central-etl --all-targets -- -D warnings`.
+- Rework-Verifikation gruen: `SQLX_OFFLINE=true cargo test -p dl-stats --features testing`; `./scripts/central_test_db.sh cargo test -p dl-stats --features testing -- --include-ignored`; `./scripts/central_test_db.sh cargo test -p dl-central-db --features testing --test fresh_migrations_schema -- --ignored`; `cargo fmt -p dl-stats -p dl-central-db -- --check`; `SQLX_OFFLINE=true cargo clippy -p dl-stats -p dl-central-db --all-targets --features testing -- -D warnings`.
 - Pflichtkontext gelesen: `dl-stats/src/lib.rs`, `me.rs`, `public.rs`, `ranks.rs`, zentrale Migrationen und `fresh_migrations_schema.rs`.
 - Befund: naechste freie Migration ist `2026070260`; Display-Namen werden wie Voice/Text-Leaderboards ueber `activity.member_events` aufgeloest.
 - Membership-Befund: keine dedizierte persistente Current-Member-Tabelle gefunden; `activity.member_events` enthaelt Join/Leave/Backfill-Events und wird als konservative DB-Quelle fuer aktuelle Mitgliedschaft geprueft/weiterverwendet, falls eindeutig genug.
@@ -1093,50 +1092,6 @@ Patchnotes T3-Blocker beheben: `patchnotes.changelog_posts.id` und `patchnotes.d
 - Fresh-Migration-Schema-Test auf Migration 12 erweitert.
 - Verifikation gruen: `cargo test -p dl-central-db`; `cargo clippy -p dl-central-db --all-targets -- -D warnings`; `cargo fmt --check -p dl-central-db`; `./scripts/central_test_db.sh cargo test -p dl-central-db --features testing --test patchnotes_identity -- --ignored`; `./scripts/central_fresh_schema.sh`; `./scripts/central_test_db.sh cargo test -p dl-central-db --features testing -- --include-ignored`; zusaetzlich `cargo clippy -p dl-central-db --features testing --all-targets -- -D warnings`.
 - Keine Live-DB-Migration ausgefuehrt; nur Wegwerf-Postgres aus dem vorhandenen Test-Wrapper genutzt.
-
-# T0 Reconciliation Baseline-Tooling (2026-07-01)
-
-## Ziel
-Nur Ticket T0 aus `rust/docs/plans/2026-07-01-central-db-final-reconciliation.md`: Live-ETL-Snapshot rekonstruieren und read-only Manifest-Tooling fuer Snapshot-Hashes/mtimes sowie Ledger-Tabellenklassifikation bauen. Kein Postgres-/SQLite-Schreibzugriff, kein Commit/Push.
-
-## Fortschritt
-- Branch/Arbeitsbaum geprueft; bestehende uncommitted `WORKFLOW.md`-Aenderung bleibt erhalten.
-- Snapshot-Artefakte gefunden: `data/central-etl-snapshots/p4-final-20260701-032848` mit Dateien um `2026-07-01 03:28:49 +0200`, direkt vor bekanntem Live-Start `2026-07-01 03:29:38 +0200`.
-- Journald- und Shell-History-Pruefung lieferten keine eindeutigen `dl-central-sync`-Runner-Zeilen; Dateisystem-Artefakt wird als beste rekonstruierbare Baseline verwendet, konservativer Plan-Cutoff bleibt Fallback.
-- Tooling umgesetzt: `dl-central-etl` hat nun das read-only Binary `dl-reconciliation-manifest` plus Manifest-Modul. Es liest nur die 11 T0-Ledger-Fragmente und Snapshot-Dateien, erzeugt SHA256/mtime-Metadaten und klassifiziert Tabellen als `clock_present`, `append_only`, `no_clock` oder `queue_state`.
-- Baseline-Manifest erzeugt: `rust/docs/_work/sp1/reconciliation/2026-07-01-t0-baseline-manifest.json`. Ausgewaehlter Cutoff ist `2026-07-01T01:28:48Z` (`2026-07-01 03:28:48 +0200`) aus `p4-final-20260701-032848`; Snapshot-Dateifenster `2026-07-01T01:28:49.480754435Z` bis `2026-07-01T01:28:49.504754299Z`.
-- Manifest-Zahlen: 3 Snapshot-Dateien, 11 Ledger-Fragmente, 103 Tabellen; Klassen: 43 append-only, 27 Uhr vorhanden, 9 ohne Uhr, 24 Queue/State.
-- Verifikation gruen: `cargo test -p dl-central-etl`; `cargo clippy -p dl-central-etl --all-targets -- -D warnings`; `cargo fmt --check -p dl-central-etl`; `git diff --check`; Manifest-Scan ohne `DEADLOCK_CENTRAL_DSN`/Postgres-URL.
-
-## Offen
-- T1-Empfehlung: Zeitfilter nur als Vorfilter verwenden; `no_clock` und `queue_state` vor Apply mit expliziten Tabellenpolicies behandeln. Kein T1-Code in diesem Schritt implementiert.
-
-# T1 Reconciliation Kandidaten-Erkennung (2026-07-01)
-
-## Ziel
-Ticket T1 aus `rust/docs/plans/2026-07-01-central-db-final-reconciliation.md`: read-only Kandidaten-Report in `dl-central-etl` fuer die aktiven SQLite-Quellen gegen den T0-Original-Snapshot und aktuelle PG-Targets. Kein Apply, kein Commit/Push, keine DSN-/Secret-Ausgabe.
-
-## Kritiker-Review
-- Unabhaengiger Review gestartet: uncommitted Diff, Plan T1/T2-Regeln und Kandidatenmodul werden geprueft. Keine Live-Daten/Postgres-Zugriffe, kein Commit.
-- Review abgeschlossen: Blocker gefunden. Report gibt nur aggregierte Tabellenzaehler aus, keine zeilenweisen Kandidaten/Hashes/Entscheidungen; Queue-/State-Klassifikation wird nicht konservativ gegatet; Patchnotes-URL-Konfliktregel fehlt.
-- Verifikation im Review: `cargo test -p dl-central-etl`; `cargo fmt --check -p dl-central-etl`; `cargo clippy -p dl-central-etl --all-targets -- -D warnings`; `git diff --check`.
-
-## Fortschritt
-- Branch/Arbeitsbaum geprueft; T0-Manifest und Plan gelesen.
-- Bestehende ETL-Konvertierung, Ledger-Mapping, Manifest-Struktur und Source-/Target-Reader gesichtet.
-- Umsetzungsentscheidung: Kandidaten werden per Vollvergleich aktueller SQLite-Quelle gegen Original-Snapshot erkannt; Zeitfilter bleibt nicht noetig fuer Korrektheit. Hashes entstehen nach bestehender ETL-Normalisierung in Zieltypen.
-- Implementiert: neues Modul `reconciliation_candidates` und Binary `dl-reconciliation-candidates`. Das Binary liest T0-Manifest, Ledger, Original-Snapshot, aktuelle SQLite-Quellen und PG-Targets read-only; Report enthaelt nur aggregierte Tabellenzaehler, keine Row-Nutzdaten und keine DSN.
-- Safe-Merge-Klassifikation umgesetzt: source_new/source_changed plus `insert_allowed`, `update_allowed`, `noop`, `conflict`; Tabellen ohne Target-PK werden als manual/skipped markiert.
-- Tests ergaenzt fuer Insert/Update/Noop/Conflict/Unchanged sowie kanonische JSON-Hash-Normalisierung.
-- Verifikation gruen: `cargo test -p dl-central-etl`; `cargo clippy -p dl-central-etl --all-targets -- -D warnings`; `cargo fmt --check -p dl-central-etl`; `git diff --check`.
-- Rework nach Kritiker-Befunden umgesetzt: Report enthaelt jetzt pro Kandidat Quelle, Ziel-PK, Source-Hash, optionalen Original-/Target-vorher-Hash, Aktion, Entscheidung und optionalen URL-Konflikt-PK/-Hash.
-- `classification=no_clock` und `classification=queue_state` werden fuer Kandidaten immer auf `manual` gesetzt; `bot.kv_store` ist im T1-Scope auf `ns='patchnotes_bot'` begrenzt.
-- Patchnotes-Tabellen erzwingen Konflikt bei gleicher `url` mit abweichender `id`, auch wenn die PK-basierte Entscheidung sonst Insert/Update/Noop waere.
-- Regressionstests ergaenzt fuer zeilenweisen Source/Original/Target-Fall, Queue-/NoClock-Manual-Policy, Patchnotes-URL-Konflikt und KV-Namespace-Trennung.
-- Rework-Verifikation gruen: `cargo test -p dl-central-etl`; `cargo clippy -p dl-central-etl --all-targets -- -D warnings`; `cargo fmt --check -p dl-central-etl`.
-
-## Offen
-- Kein Dry-Run gegen Live-PG ausgefuehrt, weil die geforderte Verifikation nur Build/Test/Lint/Format umfasst und keine Secret-/Infisical-Nutzung verlangt.
 
 # Central DB Final Reconciliation Plan (2026-07-01)
 

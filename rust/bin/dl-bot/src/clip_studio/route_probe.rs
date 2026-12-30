@@ -6,6 +6,8 @@ use reqwest::StatusCode;
 
 pub const LOGIN: &str = "/api/auth/discord/login";
 pub const JOIN: &str = "/beitreten/";
+pub const IMPRINT: &str = "/twitch/impressum";
+pub const PRIVACY: &str = "/twitch/datenschutz";
 pub const BRAND_TOKENS_CSS: &str = "/brand/tokens.css";
 pub const BRAND_NAV_CSS: &str = "/brand/nav.css";
 pub const BRAND_NAV_JS: &str = "/brand/nav.js";
@@ -98,6 +100,9 @@ fn matches(expect: Expect, status: StatusCode) -> bool {
 pub fn spawn(origin: String, timeout: Duration) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(timeout)
             .redirect(Policy::none())
             .build()

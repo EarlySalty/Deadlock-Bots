@@ -185,8 +185,7 @@ pub(crate) async fn fresh_channel(
     channel_id: u64,
 ) -> Result<GuildChannel, PortError> {
     adapter
-        .http
-        .get_channel(ChannelId::new(channel_id))
+        .rest(|http| http.get_channel(ChannelId::new(channel_id)))
         .await
         .map_err(|error| {
             if DiscordAdapter::is_http_404(&error) {
@@ -219,9 +218,9 @@ pub(crate) async fn create_voice_invite(
     channel_id: ChannelId,
     reason: &str,
 ) -> Result<Option<serenity::all::RichInvite>, PortError> {
+    let options = invite_options();
     match adapter
-        .http
-        .create_invite(channel_id, &invite_options(), Some(reason))
+        .rest(|http| http.create_invite(channel_id, &options, Some(reason)))
         .await
     {
         Ok(invite) => Ok(Some(invite)),
@@ -234,7 +233,10 @@ pub(crate) async fn current_invite(
     adapter: &DiscordAdapter,
     code: &str,
 ) -> Result<Option<serenity::all::Invite>, PortError> {
-    match adapter.http.get_invite(code, false, false, None).await {
+    match adapter
+        .rest(|http| http.get_invite(code, false, false, None))
+        .await
+    {
         Ok(invite) => Ok(Some(invite)),
         Err(error) if DiscordAdapter::is_http_404(&error) => Ok(None),
         Err(_) => Err(PortError::GuildUnavailable),
@@ -267,7 +269,10 @@ async fn read_after_edit_error(
 /// read-then-write rollback could overwrite a concurrent owner change.
 pub(crate) async fn discard_invite(adapter: &DiscordAdapter, code: &str, reason: &str) {
     if !code.is_empty() {
-        if let Err(error) = adapter.http.delete_invite(code, Some(reason)).await {
+        if let Err(error) = adapter
+            .rest(|http| http.delete_invite(code, Some(reason)))
+            .await
+        {
             tracing::error!(%error, reason, "Voice-Invite konnte nicht zurückgenommen werden");
         }
     }
@@ -372,9 +377,9 @@ pub(crate) async fn invite(
             }
             // This is the final mutating step. The REST response confirms the
             // target; a later read/rollback cannot be atomic with an owner edit.
+            let body = json!({"user_limit": target});
             match adapter
-                .http
-                .edit_channel(channel.id, &json!({"user_limit": target}), Some(REASON))
+                .rest(|http| http.edit_channel(channel.id, &body, Some(REASON)))
                 .await
             {
                 Ok(edited) if edited.id == channel.id && edited.user_limit.unwrap_or(0) == target => {}

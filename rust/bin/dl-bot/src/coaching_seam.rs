@@ -5,7 +5,7 @@ use std::time::Duration;
 use dl_community::coaching_requests::{
     CoachingDmIntent, CoachingRequests, DmOutcome, RequestAttachment, COACH_ROLE_ID,
 };
-use dl_discord::dm_gate::{DmDelivery, DmError, DmIntent};
+use dl_discord::dm_gate::{DmDelivery, DmError, DmFailureKind, DmIntent};
 use serde_json::{json, Map, Value};
 
 use crate::serversync::{discord_send_within_wait_budget, DiscordRestResponse, ServerSyncError};
@@ -115,7 +115,12 @@ pub fn with_card_nonce(mut body: Map<String, Value>, nonce: String) -> Map<Strin
 }
 
 pub fn upload_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder().timeout(timeout).build()
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
+        .timeout(timeout)
+        .build()
 }
 
 pub fn coaching_glue(
@@ -175,7 +180,13 @@ pub fn dm_outcome(result: Result<DmDelivery, DmError>) -> Result<DmOutcome, Stri
         Err(DmError::OptedOut) => Ok(DmOutcome::OptedOut),
         Err(err) => match err.discord().and_then(discord_code) {
             Some(code) if CLOSED_DM_CODES.contains(&code) => Ok(DmOutcome::Closed),
-            _ => Err(err.to_string()),
+            _ => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(%err, "Coaching-DM: Zustellung unklar, wird nicht wiederholt");
+                    Ok(DmOutcome::Uncertain)
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         },
     }
 }
@@ -491,6 +502,16 @@ mod tests {
     fn opted_out_dm_is_typed() {
         assert_eq!(dm_outcome(Err(DmError::OptedOut)), Ok(DmOutcome::OptedOut));
         assert!(dm_outcome(Err(DmError::GateUnavailable("x".into()))).is_err());
+        assert_eq!(
+            dm_outcome(Err(DmError::send_message(serenity::Error::Other(
+                dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE
+            )))),
+            Ok(DmOutcome::Uncertain)
+        );
+        assert!(dm_outcome(Err(DmError::open_channel(serenity::Error::Other(
+            dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE
+        ))))
+        .is_err());
     }
 
     #[test]
@@ -603,7 +624,7 @@ mod tests {
         };
         let glue = coaching_glue(adapter, &options, None, true).expect("glue");
         let coaching = CoachingRequests::new(db.pool().clone(), Arc::new(glue), None, 1, None);
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, [2]));
         let hook = spawn_coach_role_hook(coaching, &dispatcher);
         let gained = |guild_id, user_id, role_ids| dl_discord::RoleEvent::Gained {
             guild_id,

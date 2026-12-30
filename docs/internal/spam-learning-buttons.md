@@ -21,11 +21,18 @@ Der Twitch-Bot hängt an direkte Alert-Posts ein Feld `spam_learning`:
     "verdict": "spam",
     "ai_reason": "Viewer-Bot-Werbung",
     "learned": [{"table": "spam", "id": 123, "pattern": "eballo.com"}],
+    "review_id": 456,
     "learn_pattern": null,
     "safe_feedback_pattern": "@miracleground9 aha, so sammelt man also viewer kappa"
   }
 }
 ```
+
+`review_id` ist optional und benennt die Prüfentscheidung, die auf der Karte
+steht. Fehlt das Feld oder ist es `null`, entsteht der Button ohne diese Angabe.
+Ein anderer Wert, der keine positive Ganzzahl ist, verwirft die ganze
+`spam_learning`-Payload, dann gibt es keinen Button
+(`rust/crates/dl-changelog/src/lib.rs:176`, `:197-202`).
 
 Bei AI `safe` führt ein Klick aus:
 
@@ -39,8 +46,15 @@ Bei AI `spam` nutzt der Button mit der gelernten Spam-Row-ID:
 
 ```text
 POST …/spam-learning/correct
-Body: {"table":"spam","id":123}
+Body: {"table":"spam","id":123,"review_id":456}
 ```
+
+`review_id` steht im Body, wenn die Karte eine trägt
+(`rust/crates/dl-bridges/src/twitch.rs:526-529`). Als erledigt zählt eine Antwort
+mit `recorded: true` oder `deleted: true`. `deleted: false` ohne
+`recorded: true` meldet der Bot als bereits entfernt (`twitch.rs:760-768`).
+Ein 404 gilt ohne `review_id` als bereits entfernt, mit `review_id` als
+abgelehnt (`twitch.rs:540`, `:771-782`).
 
 Die API liest `source_message` aus der Spam-Row, schreibt daraus atomar ein
 manuelles Safe-Pattern mit `source_channel=discord-correction`, legt zusätzlich
@@ -59,9 +73,12 @@ Token-Auflösung: `TWITCH_INTERNAL_API_TOKEN` → `MASTER_BROKER_TOKEN` →
 `MAIN_BOT_INTERNAL_TOKEN`. Tokens werden nie geloggt.
 
 ## Live-Pfad
-Der Rust-Changelog-Empfaenger liest `spam_learning`, erzeugt die Buttons und haelt
-die zugehoerige Payload kurzzeitig im Speicher. Der Rust-Twitch-Bridge-Handler
-nimmt den Button-Klick entgegen und sendet das Urteil an die Twitch-API.
+Der Rust-Changelog-Empfänger liest `spam_learning` und erzeugt daraus den Button.
+Row-ID (samt `review_id`, falls vorhanden) oder Muster stehen in der `custom_id`
+(`rust/crates/dl-changelog/src/lib.rs:204-209`, `:244-290`). Der Rust-Twitch-Bridge-Handler
+nimmt den Button-Klick entgegen und sendet das Urteil an die Twitch-API. Im
+Speicher merkt er sich je Karte, welcher Klick läuft oder erledigt ist
+(`rust/crates/dl-bridges/src/twitch.rs:1025-1040`, `:1177-1212`).
 
 Die Python-Implementierung ist Legacy-Paritaet fuer alte Changelog-Pfade; live
 entscheidend ist der Rust-Bot.

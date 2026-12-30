@@ -3,10 +3,11 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
+    time::Duration,
 };
 
-use dl_discord::dm_gate::{attach_optout_button, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmFailureKind, DmIntent};
 use dl_discord::DiscordAdapter;
 use serde_json::{json, Map, Value};
 use serenity::all::{
@@ -39,6 +40,19 @@ const FORBIDDEN_INHERITED_ALLOW: u64 = Permissions::MUTE_MEMBERS.bits()
     | Permissions::PRIORITY_SPEAKER.bits();
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const SERENITY_429_RETRY_AFTER_FALLBACK_SECONDS: f64 = 1.0;
+
+fn gone_is_done(err: serenity::Error) -> Result<(), String> {
+    match err {
+        serenity::Error::Http(err)
+            if err
+                .status_code()
+                .is_some_and(|status| status.as_u16() == 404) =>
+        {
+            Ok(())
+        }
+        err => Err(err.to_string()),
+    }
+}
 
 pub fn merge_connect_overwrite(
     existing_allow: u64,
@@ -235,7 +249,7 @@ fn build_connect_batch_payload(
         ));
     }
 
-    for guild_id in adapter.cache().guilds() {
+    for guild_id in adapter.scoped_guild_ids() {
         let Some(guild) = adapter.cache().guild(guild_id) else {
             continue;
         };
@@ -327,6 +341,24 @@ fn raw_bot_messages_from_value(value: &Value, bot_id: u64) -> Vec<RawBotMessage>
     parsed
 }
 
+const DISCORD_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+const DISCORD_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
+fn discord_http() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(DISCORD_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(DISCORD_REQUEST_TIMEOUT_MS))
+        .pool_idle_timeout(Duration::from_millis(DISCORD_POOL_IDLE_TIMEOUT_MS))
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
 async fn recent_raw_bot_messages(
     adapter: &DiscordAdapter,
     channel_id: u64,
@@ -343,7 +375,7 @@ async fn recent_raw_bot_messages(
         "{DISCORD_API_BASE}/channels/{channel_id}/messages?limit={}",
         limit.min(100)
     );
-    let response = reqwest::Client::new()
+    let response = discord_http()?
         .get(url)
         .header(reqwest::header::AUTHORIZATION, adapter.http.token())
         .send()
@@ -484,7 +516,7 @@ async fn send_router_message_payload(
     files: Vec<RouterPanelFile>,
 ) -> Result<RouterDiscordResponse, String> {
     let payload_text = serde_json::to_string(&body).map_err(|err| err.to_string())?;
-    let client = reqwest::Client::new();
+    let client = discord_http()?;
     let request = match method {
         "POST" => client.post(url),
         "PATCH" => client.patch(url),
@@ -634,8 +666,7 @@ impl CacheSnapshot {
     fn channel_guild_id(&self, channel_id: u64) -> Option<u64> {
         let channel_id = ChannelId::new(channel_id);
         self.adapter
-            .cache()
-            .guilds()
+            .scoped_guild_ids()
             .into_iter()
             .find_map(|guild_id| {
                 self.adapter.cache().guild(guild_id).and_then(|guild| {
@@ -1611,7 +1642,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
 impl crate::stats::StatsPort for CacheSnapshot {
     async fn resolve_names(&self, user_ids: &[u64]) -> std::collections::HashMap<u64, String> {
         let mut out = std::collections::HashMap::new();
-        let guilds = self.adapter.cache().guilds();
+        let guilds = self.adapter.scoped_guild_ids();
         for &user_id in user_ids {
             let target = UserId::new(user_id);
             for gid in &guilds {
@@ -1662,9 +1693,9 @@ impl crate::nudge::NudgePort for NudgeGlue {
             .is_some()
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         self.adapter
-            .member_role_ids_or_fetch(guild_id, user_id)
+            .try_member_role_ids_or_fetch(guild_id, user_id)
             .await
     }
 
@@ -1673,16 +1704,26 @@ impl crate::nudge::NudgePort for NudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<crate::nudge::NudgeDmOutcome, String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!(embeds));
         body.insert("components".into(), components.clone());
-        let delivery = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("steam_link_nudge"), &body)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok((delivery.channel_id, delivery.message_id))
+        {
+            Ok(delivery) => Ok(crate::nudge::NudgeDmOutcome::Sent {
+                channel_id: delivery.channel_id,
+                message_id: delivery.message_id,
+            }),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    Ok(crate::nudge::NudgeDmOutcome::Uncertain(err.to_string()))
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
+        }
     }
 
     async fn send_log(&self, text: String) {
@@ -1758,7 +1799,7 @@ pub struct StatusGlue {
 impl crate::status::StatusPort for StatusGlue {
     async fn monitored_channels(&self) -> Vec<(u64, u64, String, Vec<u64>)> {
         let mut result = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1801,7 +1842,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_info(&self, channel_id: u64) -> Option<(u64, String, Vec<u64>)> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1823,7 +1864,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_status(&self, channel_id: u64) -> Option<String> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1851,22 +1892,6 @@ impl crate::status::StatusPort for StatusGlue {
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
-    }
-
-    async fn resolved_base_name(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-        fallback_base: &str,
-    ) -> Option<String> {
-        let Some(engine) = &self.tempvoice else {
-            return None;
-        };
-        engine
-            .status_base_name(guild_id, channel_id)
-            .await
-            .filter(|base| !base.trim().is_empty())
-            .or_else(|| Some(fallback_base.to_string()))
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
@@ -2070,7 +2095,7 @@ impl crate::rank::RankPort for RankGlue {
             )
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .or_else(gone_is_done)
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
@@ -2940,7 +2965,7 @@ pub struct RenameExecGlue {
 impl crate::rename_queue::RenameExec for RenameExecGlue {
     async fn current_name(&self, channel_id: u64) -> Option<String> {
         let cid = ChannelId::new(channel_id);
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };

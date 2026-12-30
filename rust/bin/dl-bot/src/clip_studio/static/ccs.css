@@ -255,6 +255,31 @@
   border-radius: 999px;
 }
 
+.ccs-foot {
+  border-top: 1px solid var(--line);
+}
+
+.ccs-foot-inner {
+  max-width: calc(var(--w-studio) + 2 * var(--ccs-start));
+  margin: 0 auto;
+  padding: 0.75rem var(--ccs-start) 1.25rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+}
+
+.ccs-foot-inner a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.ccs-foot-inner a:hover {
+  color: var(--brass-bright);
+}
+
 .ccs-main {
   max-width: calc(var(--w-page) + 2 * var(--ccs-start));
   margin: 0 auto;

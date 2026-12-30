@@ -24,12 +24,22 @@ pub const SUPPORTER_DEFAULT_MAX_REVOKES: u64 = 10;
 pub const SUPPORTER_DEFAULT_SYNC_INTERVAL_SECONDS: u64 = 300;
 pub const SUPPORTER_DEFAULT_FUNDING_GOAL_CENTS: i64 = 25_000;
 pub const SUPPORTER_DEFAULT_TIERS_EUR: &[u64] = &[5, 10, 20, 50];
+pub const STEAM_INVITE_TASK_WAIT_SECS: u64 = 90;
 pub const STEAM_BOT_STRIPE_TIMEOUT_MS: u64 = 10_000;
 pub const SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 const _: () = assert!(SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS > STEAM_BOT_STRIPE_TIMEOUT_MS);
 pub const SUPPORTER_REQUEST_TIMEOUT_MS_RANGE: RangeInclusive<u64> =
     SUPPORTER_DEFAULT_REQUEST_TIMEOUT_MS..=60_000;
 pub const DISCORD_REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub const DISCORD_CLIENT_TIMEOUT_MS: u64 = 60_000;
+pub const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
+pub const HTTP_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+pub const INTERNAL_API_CONNECT_TIMEOUT_MS: u64 = 3_000;
+pub const TURNIER_PROPOSAL_TIMEOUT_MS: u64 = 60_000;
+pub const TWITCH_INVITE_SYNC_TIMEOUT_MS: u64 = 15_000;
+pub const BRAIN_RETRIEVAL_CONNECT_TIMEOUT_MS: u64 = 500;
+pub const BRAIN_RETRIEVAL_TIMEOUT_MS: u64 = 5_000;
+pub const DASHBOARD_SESSION_FLUSH_TIMEOUT_MS: u64 = 5_000;
 pub const COACHING_DEFAULT_UPLOAD_TIMEOUT_MS: u64 = 60_000;
 pub const COACHING_UPLOAD_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 5_000..=120_000;
 pub const COACHING_DEFAULT_PRECHECK_TIMEOUT_MS: u64 = 3_000;
@@ -46,9 +56,12 @@ pub const BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
 pub const BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
+pub const BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=15_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
     DISCORD_REQUEST_TIMEOUT_MS + DISCORD_RATE_LIMIT_WAIT_BUDGET_MS;
+pub const DISCORD_UPLOAD_TIMEOUT_MS: u64 = 300_000;
 const _: () =
     assert!(DISCORD_CALL_TIMEOUT_MS < *SUPPORTER_SYNC_INTERVAL_SECONDS_RANGE.start() * 1_000);
 
@@ -117,6 +130,8 @@ pub mod supporter_wire {
     pub const TIER_FIELD: &str = "tier";
     pub const URL_FIELD: &str = "url";
     pub const ERROR_FIELD: &str = "error";
+    pub const STATUS_FIELD: &str = "status";
+    pub const STATUS_INCOMPLETE: &str = "incomplete";
     pub const FUNDING_CENTS_FIELD: &str = "monthly_cents_active";
     pub const NO_SUBSCRIPTION: &str = "no_subscription";
     pub const ALREADY_SUBSCRIBED: &str = "already_subscribed";
@@ -237,7 +252,6 @@ section!(BridgeOptions {
     matcher_fuzzy_floor: f64 => "STREAMER_LINK_FUZZY_FLOOR",
     matcher_max_ai_per_scan: u64 => "STREAMER_LINK_MAX_AI_PER_SCAN",
     matcher_scan_interval_hours: u64 => "STREAMER_LINK_SCAN_INTERVAL_HOURS",
-    matcher_state_path: PathBuf => "STREAMER_LINK_STATE_PATH",
     matcher_ai_provider: String => "STREAMER_LINK_AI_PROVIDER",
 });
 
@@ -257,6 +271,7 @@ section!(DashboardOptions {
     discord_redirect_uri: String => "MASTER_DASHBOARD_DISCORD_REDIRECT_URI",
     discord_api_base: String => "DISCORD_API_BASE",
     data_dir: PathBuf => "DEADLOCK_DB_DIR",
+    mod_audit_dir: PathBuf => "MOD_AUDIT_DIR",
     repostats_base: PathBuf => "REPOSTATS_BASE",
     repostats_out: PathBuf => "REPOSTATS_OUT",
     repostats_bin: PathBuf => "REPOSTATS_BIN",
@@ -372,10 +387,7 @@ section!(AiOptions {
     transparency_include_moderation: bool => "DL_AI_TRANSPARENCY_INCLUDE_MODERATION",
     transparency_error_repeat_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_REPEAT_SECONDS",
     transparency_error_followup_seconds: u64 => "DL_AI_TRANSPARENCY_ERROR_FOLLOWUP_SECONDS",
-    brain_bin: PathBuf => "BRAIN_BIN",
-    brain_retrieval_url: String => "DL_BRAIN_RETRIEVAL_URL",
     brain_command_enabled: bool => "BRAIN_CMD_ENABLED",
-    brain_open_test_mode: bool => "BRAIN_OPEN_TEST_MODE",
     brain_channels: Vec<u64> => "BRAIN_CHANNEL_ALLOWLIST",
     brain_daily_user_limit: usize => "BRAIN_DAILY_USER_LIMIT",
     brain_daily_role_limits: Vec<String> => "BRAIN_DAILY_ROLE_LIMITS",
@@ -389,13 +401,13 @@ section!(AiOptions {
     brain_image_jpeg_quality: u64 => "BRAIN_IMAGE_JPEG_QUALITY",
     brain_image_followup_seconds: u64 => "BRAIN_IMAGE_FOLLOWUP_SECONDS",
 } internal {
-    brain_discord_build_publish_enabled: bool,
     discord_scope_fetch_timeout_ms: u64,
     discord_scope_cache_ttl_ms: u64,
     discord_scope_failure_ttl_ms: u64,
     brain_notice_dm_timeout_ms: u64,
     brain_privacy_check_timeout_ms: u64,
     brain_daily_admission_timeout_ms: u64,
+    brain_followup_check_timeout_ms: u64,
     brain_voice: bool,
     brain_voice_channels: Vec<u64>,
     brain_serious_channels: Vec<u64>,
@@ -425,6 +437,44 @@ section!(ClipStudioOptions {
     post_max_age_seconds: u64 => "CLIP_STUDIO_POST_MAX_AGE_SECONDS",
 });
 
+#[derive(Clone, Copy)]
+pub(crate) enum PathKind {
+    File,
+    Directory,
+}
+
+impl PathKind {
+    pub(crate) fn accepts(self, path: &Path) -> bool {
+        let text = path.to_string_lossy();
+        !text.trim().is_empty()
+            && !text.chars().any(char::is_control)
+            && !(matches!(self, Self::File) && text.ends_with('/'))
+    }
+}
+
+macro_rules! path_settings {
+    ($config:ident, $($borrow:tt)+) => {
+        [
+            ($($borrow)+ $config.start.pid_file, PathKind::File),
+            ($($borrow)+ $config.start.mcp_export_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.data_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.mod_audit_dir, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_base, PathKind::Directory),
+            ($($borrow)+ $config.dashboard.repostats_out, PathKind::File),
+            ($($borrow)+ $config.dashboard.repostats_bin, PathKind::File),
+            ($($borrow)+ $config.dashboard.insights_archive_dir, PathKind::Directory),
+            ($($borrow)+ $config.web.static_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_state_dir, PathKind::Directory),
+            ($($borrow)+ $config.community.recording_rclone_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.storage_root, PathKind::Directory),
+            ($($borrow)+ $config.clip_studio.clamd_socket, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ytdlp_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffprobe_path, PathKind::File),
+            ($($borrow)+ $config.clip_studio.ffmpeg_path, PathKind::File),
+        ]
+    };
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -452,30 +502,12 @@ impl RuntimeConfig {
     }
 
     pub fn resolve_paths(&mut self, base: &Path) {
-        for path in [
-            &mut self.start.pid_file,
-            &mut self.start.mcp_export_dir,
-            &mut self.bridges.matcher_state_path,
-            &mut self.dashboard.data_dir,
-            &mut self.dashboard.repostats_base,
-            &mut self.dashboard.repostats_out,
-            &mut self.dashboard.repostats_bin,
-            &mut self.dashboard.insights_archive_dir,
-            &mut self.web.static_dir,
-            &mut self.community.recording_state_dir,
-            &mut self.community.recording_rclone_path,
-            &mut self.ai.brain_bin,
-            &mut self.clip_studio.storage_root,
-            &mut self.clip_studio.clamd_socket,
-            &mut self.clip_studio.ytdlp_path,
-            &mut self.clip_studio.ffprobe_path,
-            &mut self.clip_studio.ffmpeg_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.is_relative() {
-                *path = base.join(&*path);
+        let config = self;
+        for (path, _) in path_settings!(config, &mut) {
+            if let Some(path) = path {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
             }
         }
     }
@@ -598,6 +630,10 @@ impl RuntimeConfig {
                 .ai
                 .brain_daily_admission_timeout_ms
                 .is_some_and(|ms| !BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE.contains(&ms))
+            || self
+                .ai
+                .brain_followup_check_timeout_ms
+                .is_some_and(|ms| !BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE.contains(&ms))
             || (self.ai.brain_command_enabled == Some(true)
                 && self
                     .ai
@@ -855,22 +891,12 @@ impl RuntimeConfig {
                 return Err(invalid());
             }
         }
-        for path in [
-            &self.start.pid_file,
-            &self.start.mcp_export_dir,
-            &self.bridges.matcher_state_path,
-            &self.dashboard.data_dir,
-            &self.dashboard.insights_archive_dir,
-            &self.web.static_dir,
-            &self.community.recording_state_dir,
-            &self.community.recording_rclone_path,
-            &self.ai.brain_bin,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if path.as_os_str().is_empty() || path.to_string_lossy().chars().any(char::is_control) {
-                return Err(invalid());
+        let config = self;
+        for (path, kind) in path_settings!(config, &) {
+            if path.as_deref().is_some_and(|path| !kind.accepts(path)) {
+                return Err(BotConfigError::Validation(
+                    "Pfad in runtime ist leer, enthält Steuerzeichen oder zeigt auf einen Ordner statt auf eine Datei",
+                ));
             }
         }
         for (address, local) in [
@@ -980,6 +1006,7 @@ impl BotConfig {
                 "VERBINDER_KRITIK" => Some(UseCase::VerbinderKritik),
                 "AI_ONBOARDING" => Some(UseCase::AiOnboarding),
                 "BRAIN_ANTWORT" => Some(UseCase::BrainAntwort),
+                "BRAIN_FOLLOWUP_ADDRESSEE" => Some(UseCase::BrainFollowupAddressee),
                 "COACHING_ANFRAGE" => Some(UseCase::CoachingAnfrage),
                 "MODERATION_TEXT" => Some(UseCase::ModerationText),
                 "MODERATION_VERIFY" => Some(UseCase::ModerationVerify),
@@ -1189,22 +1216,12 @@ mod discord_brain_secret_tests {
     #[test]
     fn discord_brain_betriebsfelder_bleiben_geschuetzt_und_ohne_werteexport() {
         let config = crate::bot_config::BotConfig::parse(
-            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\nbrain_discord_build_publish_enabled=true\nbrain_retrieval_url='http://127.0.0.1:12345'\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
+            "schema_version=1\n[runtime.ai]\nbrain_api_endpoint='http://127.0.0.1:12345'\nbrain_api_timeout_ms=65000\n[runtime.community]\nbrain_help_channel_id=456\n[runtime.start]\nmcp_verified_role_id=123\n",
         ).expect("Normale Testkonfiguration");
-        assert_eq!(
-            super::AiOptions::default().brain_discord_build_publish_enabled,
-            None
-        );
-        assert_eq!(
-            config.runtime.ai.brain_discord_build_publish_enabled,
-            Some(true)
-        );
         let catalog = crate::admin_settings::catalog(&config);
         for path in [
             "runtime.ai.brain_api_endpoint",
             "runtime.ai.brain_api_timeout_ms",
-            "runtime.ai.brain_discord_build_publish_enabled",
-            "runtime.ai.brain_retrieval_url",
             "runtime.community.brain_help_channel_id",
             "runtime.start.mcp_verified_role_id",
         ] {
@@ -1218,6 +1235,9 @@ mod discord_brain_secret_tests {
         }
     }
 
+    const CHILD_TEST: &str =
+        "runtime_config::discord_brain_secret_tests::privater_discord_snapshot_im_kindprozess";
+
     #[test]
     fn beide_discord_zugaenge_stammen_getrennt_aus_dem_privaten_snapshot() {
         let directory = tempfile::tempdir().expect("Privater Testordner");
@@ -1227,10 +1247,12 @@ mod discord_brain_secret_tests {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exec 3<&0; exec \"$@\"", "private-fifo-test"])
             .arg(std::env::current_exe().expect("Testbinary"))
-            .args(["--ignored", "--exact", "runtime_config::discord_brain_secret_tests::privater_discord_snapshot_im_kindprozess"])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .stdin(Stdio::piped())
-            .spawn().expect("Isolierter Testprozess");
+            .spawn()
+            .expect("Isolierter Testprozess");
         child.stdin.take().expect("Testpipe").write_all(
             br#"{"DEADLOCK_CENTRAL_DSN":"synthetic-dsn","DISCORD_BRAIN_CLIENT_TOKEN":"fixture-consumer","DISCORD_PUBLIC_FACTS_TOKEN":"fixture-public-facts","TWITCH_INTERNAL_API_TOKEN":"fixture-general"}"#
         ).expect("Privater Testsnapshot");
@@ -1240,6 +1262,14 @@ mod discord_brain_secret_tests {
     #[test]
     #[ignore = "isolierter Kindprozess mit privater Testpipe"]
     fn privater_discord_snapshot_im_kindprozess() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: privater_discord_snapshot_im_kindprozess läuft als Kindprozess von beide_discord_zugaenge_stammen_getrennt_aus_dem_privaten_snapshot"
+            );
+            return;
+        }
         for key in ["DISCORD_BRAIN_CLIENT_TOKEN", "DISCORD_PUBLIC_FACTS_TOKEN"] {
             assert!(super::secret_value(key).is_none());
         }
@@ -1562,6 +1592,10 @@ mod supporter_bound_tests {
                 "brain_daily_admission_timeout_ms",
                 BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE,
             ),
+            (
+                "brain_followup_check_timeout_ms",
+                BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE,
+            ),
         ] {
             assert!(ai(&format!("{key}={}", range.start())), "{key}");
             assert!(ai(&format!("{key}={}", range.end())), "{key}");
@@ -1600,5 +1634,25 @@ mod supporter_bound_tests {
         assert!(parse("coaching_takeaway_reminder_enabled=true"));
         assert!(parse("coaching_takeaway_reminder_enabled=false"));
         assert!(!parse("coaching_takeaway_reminder_enabled=\"ja\""));
+    }
+
+    #[test]
+    fn brain_followup_addressee_use_case_is_exposed_via_runtime_value() {
+        let config = BotConfig::parse(
+            "schema_version = 1\n[llm.use_cases.brain_followup_addressee]\nmax_output_tokens = 64\ntemperature = 0.0\nrequest_timeout_seconds = 5\n",
+        )
+        .expect("BrainFollowupAddressee config");
+        assert_eq!(
+            config.runtime_value("DL_LLM_MAX_OUTPUT_TOKENS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("64".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_TEMPERATURE_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("0".into())
+        );
+        assert_eq!(
+            config.runtime_value("DL_LLM_REQUEST_TIMEOUT_SECONDS_BRAIN_FOLLOWUP_ADDRESSEE"),
+            Some("5".into())
+        );
     }
 }

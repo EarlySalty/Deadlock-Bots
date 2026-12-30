@@ -50,34 +50,27 @@ impl CoachingRequests {
         }
     }
 
-    pub(super) async fn interaction_is_coach(&self, interaction: &BridgeInteraction) -> bool {
+    pub(super) async fn interaction_is_coach(
+        &self,
+        interaction: &BridgeInteraction,
+    ) -> Result<bool, String> {
         if interaction.guild_id != 0 && interaction.role_ids.contains(&COACH_ROLE_ID) {
-            return true;
+            return Ok(true);
         }
-        match self
-            .port
+        self.port
             .member_role_ids(self.interaction_guild(interaction), interaction.user_id)
             .await
-        {
-            Ok(roles) => roles.contains(&COACH_ROLE_ID),
-            Err(err) => {
-                tracing::warn!(%err, user_id = interaction.user_id, "Coach-Rolle nicht lesbar");
-                false
-            }
-        }
+            .map(|roles| roles.contains(&COACH_ROLE_ID))
     }
 
-    pub(super) async fn uses_new_flow(&self, request_id: i64) -> bool {
+    pub(super) async fn uses_new_flow(&self, request_id: i64) -> Result<bool, String> {
         let Ok(request_id) = i64_to_i32(request_id, "request_id") else {
-            return true;
+            return Ok(false);
         };
-        if matches!(
-            self.request_delivery_allowed(i64::from(request_id)).await,
-            Ok(false)
-        ) {
-            return false;
+        if !self.request_delivery_allowed(i64::from(request_id)).await? {
+            return Ok(false);
         }
-        sqlx::query_scalar::<_, bool>(
+        let row = sqlx::query_scalar::<_, bool>(
             r#"
             SELECT deadline_start_at IS NOT NULL OR message_id IS NULL
               FROM coaching.requests
@@ -87,9 +80,8 @@ impl CoachingRequests {
         .bind(request_id)
         .fetch_optional(&self.pool)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(true)
+        .map_err(db_err)?;
+        Ok(row.unwrap_or(false))
     }
 
     pub(super) async fn active_session(
@@ -113,16 +105,18 @@ impl CoachingRequests {
         let Some(row) = row else {
             return Ok(None);
         };
-        let to_u64 = |column: &str| -> Option<u64> {
-            row.try_get::<Option<i64>, _>(column)
-                .ok()
-                .flatten()
-                .and_then(|value| pg_i64_to_u64(value, "coaching.sessions").ok())
+        let to_u64 = |column: &str| -> Result<Option<u64>, String> {
+            match row.try_get::<Option<i64>, _>(column).map_err(db_err)? {
+                Some(value) => pg_i64_to_u64(value, "coaching.sessions")
+                    .map(Some)
+                    .map_err(db_err),
+                None => Ok(None),
+            }
         };
         Ok(Some(ActiveSession {
             id: row.try_get("id").map_err(db_err)?,
-            coach_id: to_u64("coach_discord_id"),
-            thread_id: to_u64("discord_thread_id"),
+            coach_id: to_u64("coach_discord_id")?,
+            thread_id: to_u64("discord_thread_id")?,
         }))
     }
 
@@ -131,16 +125,27 @@ impl CoachingRequests {
         request_id: i32,
         coach_id: u64,
         mode: TakeMode,
-    ) -> Result<Option<i32>, String> {
+    ) -> Result<Option<i32>, DbWriteError> {
         let now = self.now();
         let coach = coach_id.to_string();
-        let channel_id = u64_to_i64(REQUEST_CHANNEL_ID, "REQUEST_CHANNEL_ID").map_err(db_err)?;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let session_id = new_session_id();
+        let channel_id = u64_to_i64(REQUEST_CHANNEL_ID, "REQUEST_CHANNEL_ID")
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
         let (status_filter, is_owner) = match mode {
             TakeMode::Click { is_owner } => ("status = 'analyzed'", is_owner),
             TakeMode::Transfer => {
-                if !abort_unstarted_sessions(&mut tx, request_id, now).await? {
-                    tx.rollback().await.map_err(db_err)?;
+                if !abort_unstarted_sessions(&mut tx, request_id, now)
+                    .await
+                    .map_err(DbWriteError::Refused)?
+                {
+                    tx.rollback()
+                        .await
+                        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
                     return Ok(None);
                 }
                 ("status IN ('analyzed', 'matched')", true)
@@ -178,9 +183,11 @@ impl CoachingRequests {
         .bind(&coach)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
         let Some(cycle) = cycle else {
-            tx.rollback().await.map_err(db_err)?;
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
             return Ok(None);
         };
         sqlx::query(
@@ -195,16 +202,77 @@ impl CoachingRequests {
              WHERE bot_request_id = $5
             "#,
         )
-        .bind(new_session_id())
+        .bind(&session_id)
         .bind(&coach)
         .bind(channel_id)
         .bind(now)
         .bind(request_id)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        if let Err(err) = tx.commit().await {
+            let classified = classify_write_error(err);
+            if let DbWriteError::Unknown(detail) = classified {
+                return self
+                    .verify_take_request_after_unknown(request_id, &session_id, detail)
+                    .await;
+            }
+            return Err(classified);
+        }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_new_flow_claim_reply
+            .swap(false, Ordering::SeqCst)
+        {
+            return self
+                .verify_take_request_after_unknown(
+                    request_id,
+                    &session_id,
+                    "simulated lost take_request commit reply".to_string(),
+                )
+                .await;
+        }
         Ok(Some(cycle))
+    }
+
+    async fn verify_take_request_after_unknown(
+        &self,
+        request_id: i32,
+        session_id: &str,
+        detail: String,
+    ) -> Result<Option<i32>, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, Ordering::SeqCst)
+        {
+            tracing::warn!(
+                request_id,
+                "Claim-Prüfung nach Commit-Fehler fehlgeschlagen"
+            );
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, i32>(
+            r#"
+            SELECT r.cycle
+              FROM coaching.sessions s
+              JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id
+             WHERE s.id = $1
+            "#,
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(committed_cycle)) => Ok(Some(committed_cycle)),
+            Ok(None) => Err(DbWriteError::Refused(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, request_id, "Claim-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
+            }
+        }
     }
 
     async fn after_take(&self, request_id: i32, coach_id: u64, coach_name: String) -> Option<u64> {
@@ -232,6 +300,37 @@ impl CoachingRequests {
         thread
     }
 
+    pub(super) async fn lost_claim_reply(&self, request_id: i32, coach_id: u64) -> BridgeReply {
+        match self.own_claim_thread(request_id, coach_id).await {
+            Ok(Some(thread)) => BridgeReply::ephemeral_text(texts::claim_success(thread)),
+            Ok(None) => BridgeReply::ephemeral_text(texts::already_claimed()),
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Eigener Coaching-Claim nicht prüfbar");
+                BridgeReply::ephemeral_text(
+                    "❌ Das konnte gerade nicht geladen werden. Bitte versuch es gleich nochmal.",
+                )
+            }
+        }
+    }
+
+    async fn own_claim_thread(
+        &self,
+        request_id: i32,
+        coach_id: u64,
+    ) -> Result<Option<Option<u64>>, String> {
+        let Some(session) = self.active_session(request_id).await? else {
+            return Ok(None);
+        };
+        if session.coach_id != Some(coach_id) {
+            return Ok(None);
+        }
+        if session.thread_id.is_some() {
+            return Ok(Some(session.thread_id));
+        }
+        let facts = self.thread_facts(request_id).await?;
+        Ok(Some(facts.and_then(|facts| facts.thread_id)))
+    }
+
     pub(super) async fn claim_new_flow(
         &self,
         request_id: i64,
@@ -239,7 +338,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
         let cycle = match self
@@ -247,11 +346,23 @@ impl CoachingRequests {
             .await
         {
             Ok(Some(cycle)) => cycle,
-            Ok(None) => return BridgeReply::ephemeral_text(texts::already_claimed()),
-            Err(err) => {
+            Ok(None) => return self.lost_claim_reply(request_id_i32, coach_id).await,
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Claim konnte nicht gespeichert werden");
                 return BridgeReply::ephemeral_text(
                     "❌ Der Claim konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
+                );
+            }
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Coaching-Claim blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
+                if self.redraw_card_from_db(request_id).await {
+                    return BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde. Schau bitte kurz im Coaching-Channel nach, bevor du es nochmal versuchst.",
+                    );
+                }
+                return BridgeReply::ephemeral_text(
+                    "⚠️ Ich konnte nicht sicher prüfen, ob deine Übernahme gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
                 );
             }
         };
@@ -264,15 +375,19 @@ impl CoachingRequests {
         BridgeReply::ephemeral_text(texts::claim_success(thread))
     }
 
-    pub async fn transfer_to_coach(
+    pub(super) async fn transfer_to_coach_checked(
         &self,
         request_id: i32,
         coach_id: u64,
         kind: LogKind,
-    ) -> Result<bool, String> {
-        if let Some(session) = self.active_session(request_id).await? {
+    ) -> Result<Option<Option<u64>>, DbWriteError> {
+        if let Some(session) = self
+            .active_session(request_id)
+            .await
+            .map_err(DbWriteError::Refused)?
+        {
             if session.coach_id == Some(coach_id) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
@@ -280,13 +395,16 @@ impl CoachingRequests {
             .take_request(request_id, coach_id, TakeMode::Transfer)
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        cycle::mark_claimed_kind(&self.pool, request_id, coach_id, kind, cycle, self.now())
-            .await
-            .map_err(db_err)?;
-        self.after_take(request_id, coach_id, coach_name).await;
-        Ok(true)
+        if let Err(err) =
+            cycle::mark_claimed_kind(&self.pool, request_id, coach_id, kind, cycle, self.now())
+                .await
+        {
+            tracing::warn!(%err, request_id, "Weitergabe-Claim im Vorschlagslog fehlt");
+        }
+        let thread = self.after_take(request_id, coach_id, coach_name).await;
+        Ok(Some(thread))
     }
 
     pub(super) async fn set_no_time_reaction(&self, request_id: i64, coach_id: u64, on: bool) {
@@ -439,7 +557,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let session = match self.active_session(request_id_i32).await {
             Ok(Some(session)) => session,
@@ -477,21 +595,45 @@ impl CoachingRequests {
                 {
                     tracing::warn!(%err, request_id, "Freigabe im Vorschlagslog fehlt");
                 }
-                if let Err(err) = self.post_card_for(request_id_i32).await {
-                    tracing::warn!(%err, request_id, "Coaching-Karte nach Freigabe fehlt");
-                }
+                let card_ok = match self.post_card_for(request_id_i32).await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(%err, request_id, "Coaching-Karte nach Freigabe fehlt");
+                        false
+                    }
+                };
                 self.mirror_to_website(MirrorOpts {
                     request_id,
                     ..MirrorOpts::default()
                 });
-                BridgeReply::ephemeral_text(texts::released_after_claim())
+                if card_ok {
+                    BridgeReply::ephemeral_text(texts::released_after_claim())
+                } else {
+                    BridgeReply::ephemeral_text(format!(
+                        "{} Die neue Coaching-Karte konnte gerade nicht gepostet werden, ich versuche es gleich nochmal.",
+                        texts::released_after_claim()
+                    ))
+                }
             }
             Ok(None) => BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen."),
-            Err(err) => {
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe konnte nicht gespeichert werden");
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
                 )
+            }
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
+                if self.redraw_card_from_db(request_id).await {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde, und der Coaching-Channel konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
             }
         }
     }
@@ -502,7 +644,7 @@ impl CoachingRequests {
         session_id: &str,
         coach_id: u64,
         message_id: u64,
-    ) {
+    ) -> Result<(), String> {
         let body = request_edit_body_v2(
             request,
             &RequestView {
@@ -522,7 +664,7 @@ impl CoachingRequests {
                 body,
                 request_banner_attachments(),
             )
-            .await;
+            .await
     }
 
     pub(super) async fn redraw_legacy_running_cards(&self) {
@@ -558,9 +700,13 @@ impl CoachingRequests {
     async fn redraw_legacy_running_card(&self, request_id: i32) {
         let key = i64::from(request_id);
         let _message_guard = self.lock_request_message(key).await;
-        let Some((request, status, _, _, Some(message_id), _)) = self.load_request(key).await
-        else {
-            return;
+        let (request, status, message_id) = match self.load_request(key).await {
+            Ok(Some((request, status, _, _, Some(message_id), _))) => (request, status, message_id),
+            Ok(_) => return,
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Coaching-Anfrage für Karten-Redraw nicht lesbar");
+                return;
+            }
         };
         if status != "matched" {
             return;
@@ -568,8 +714,12 @@ impl CoachingRequests {
         match self.active_session(request_id).await {
             Ok(Some(session)) => {
                 if let Some(coach_id) = session.coach_id {
-                    self.write_legacy_running_card(&request, &session.id, coach_id, message_id)
-                        .await;
+                    if let Err(err) = self
+                        .write_legacy_running_card(&request, &session.id, coach_id, message_id)
+                        .await
+                    {
+                        tracing::warn!(%err, request_id, "Laufende Coaching-Karte konnte nicht aktualisiert werden");
+                    }
                 }
             }
             Ok(None) => {}
@@ -586,7 +736,7 @@ impl CoachingRequests {
         is_owner: bool,
     ) -> BridgeReply {
         let Ok(request_id_i32) = i64_to_i32(request_id, "request_id") else {
-            return BridgeReply::ephemeral_text("❌ Request-ID ungültig.");
+            return BridgeReply::ephemeral_text("❌ Die Anfrage-Nummer ist ungültig.");
         };
         let session = match self.active_session(request_id_i32).await {
             Ok(Some(session)) => session,
@@ -607,34 +757,97 @@ impl CoachingRequests {
         }
         match self.reopen_legacy(request_id_i32, &session.id).await {
             Ok(Some(player_id)) => {
-                self.drop_legacy_session_role(request_id_i32, player_id)
+                let (card_ok, role_note) = self
+                    .run_legacy_release_followups(request_id, request_id_i32, player_id)
                     .await;
-                self.refresh_open_request_message(request_id).await;
-                self.mirror_to_website(MirrorOpts {
-                    request_id,
-                    ..MirrorOpts::default()
-                });
-                BridgeReply::ephemeral_text(
-                    "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.",
-                )
+                if card_ok {
+                    BridgeReply::ephemeral_text(format!(
+                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen.{role_note}"
+                    ))
+                } else {
+                    BridgeReply::ephemeral_text(format!(
+                        "✅ Coaching freigegeben, die Anfrage ist wieder für alle Coaches offen. Die Coaching-Karte konnte gerade nicht aktualisiert werden.{role_note}"
+                    ))
+                }
             }
             Ok(None) => BridgeReply::ephemeral_text("ℹ️ Diese Anfrage ist nicht mehr offen."),
-            Err(err) => {
+            Err(DbWriteError::Refused(err)) => {
                 tracing::warn!(%err, request_id, "Coaching-Freigabe konnte nicht gespeichert werden");
                 BridgeReply::ephemeral_text(
                     "❌ Das konnte gerade nicht gespeichert werden. Bitte versuch es in einem Moment erneut.",
                 )
             }
+            Err(DbWriteError::Unknown(err)) => {
+                tracing::warn!(%err, request_id, "Coaching-Freigabe blieb ohne Bestätigung");
+                self.mirror_request_from_db(request_id).await;
+                if self.redraw_card_from_db(request_id).await {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde. Schau bitte kurz im Coaching-Channel nach.",
+                    )
+                } else {
+                    BridgeReply::ephemeral_text(
+                        "⚠️ Ich konnte nicht sicher prüfen, ob die Freigabe gespeichert wurde, und die Coaching-Karte konnte gerade nicht aktualisiert werden. Versuch es gleich nochmal.",
+                    )
+                }
+            }
         }
+    }
+
+    pub(super) async fn run_legacy_release_followups(
+        &self,
+        request_id: i64,
+        request_id_i32: i32,
+        player_id: u64,
+    ) -> (bool, &'static str) {
+        let role_note = self
+            .drop_legacy_session_role(request_id_i32, player_id)
+            .await;
+        let card_ok = match self.refresh_open_request_message(request_id).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, request_id, "Coaching-Karte nach Freigabe nicht aktualisiert");
+                false
+            }
+        };
+        self.mirror_to_website(MirrorOpts {
+            request_id,
+            ..MirrorOpts::default()
+        });
+        (card_ok, role_note)
+    }
+
+    pub(super) async fn latest_session_was_legacy_release(
+        &self,
+        request_id: i32,
+    ) -> Result<bool, String> {
+        let released = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT status = 'aborted' AND end_reason = $2
+              FROM coaching.sessions
+             WHERE bot_request_id = $1
+             ORDER BY completed_at DESC NULLS LAST, created_at DESC
+             LIMIT 1
+            "#,
+        )
+        .bind(request_id)
+        .bind(RELEASED_END_REASON)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(released.unwrap_or(false))
     }
 
     async fn reopen_legacy(
         &self,
         request_id: i32,
         session_id: &str,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Option<u64>, DbWriteError> {
         let now = self.now();
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
         let player_id: Option<i64> = sqlx::query_scalar(
             r#"
             UPDATE coaching.sessions
@@ -651,9 +864,11 @@ impl CoachingRequests {
         .bind(RELEASED_END_REASON)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
         let Some(player_id) = player_id else {
-            tx.rollback().await.map_err(db_err)?;
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
             return Ok(None);
         };
         let reopened = sqlx::query(
@@ -671,40 +886,90 @@ impl CoachingRequests {
         .bind(request_id)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?
         .rows_affected();
         if reopened == 0 {
-            tx.rollback().await.map_err(db_err)?;
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
             return Ok(None);
         }
-        tx.commit().await.map_err(db_err)?;
+        if let Err(err) = tx.commit().await {
+            let classified = classify_write_error(err);
+            if let DbWriteError::Unknown(detail) = classified {
+                return self
+                    .verify_reopen_legacy_after_unknown(session_id, player_id, detail)
+                    .await;
+            }
+            return Err(classified);
+        }
+        #[cfg(test)]
+        if self
+            .test_faults
+            .drop_next_reopen_legacy_reply
+            .swap(false, Ordering::SeqCst)
+        {
+            return self
+                .verify_reopen_legacy_after_unknown(
+                    session_id,
+                    player_id,
+                    "simulated lost reopen_legacy commit reply".to_string(),
+                )
+                .await;
+        }
         pg_i64_to_u64(player_id, "discord_user_id")
             .map(Some)
-            .map_err(db_err)
+            .map_err(|err| DbWriteError::Refused(err.to_string()))
     }
 
-    async fn drop_legacy_session_role(&self, request_id: i32, player_id: u64) {
-        let Ok(player_key) = u64_to_i64(player_id, "discord_user_id") else {
-            return;
-        };
-        match self
-            .user_has_other_open_activity(player_key, request_id)
-            .await
+    async fn verify_reopen_legacy_after_unknown(
+        &self,
+        session_id: &str,
+        player_id: i64,
+        detail: String,
+    ) -> Result<Option<u64>, DbWriteError> {
+        #[cfg(test)]
+        if self
+            .test_faults
+            .fail_next_unknown_verify_read
+            .swap(false, Ordering::SeqCst)
         {
-            Ok(false) => {}
-            Ok(true) => return,
-            Err(err) => {
-                tracing::warn!(%err, player_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
-                return;
+            tracing::warn!(%session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
+            return Err(DbWriteError::Unknown(detail));
+        }
+        match sqlx::query_scalar::<_, Option<String>>(
+            "SELECT status FROM coaching.sessions WHERE id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(Some(status))) if status == "aborted" => {
+                pg_i64_to_u64(player_id, "discord_user_id")
+                    .map(Some)
+                    .map_err(|err| DbWriteError::Unknown(err.to_string()))
+            }
+            Ok(Some(_)) | Ok(None) => Err(DbWriteError::Refused(detail)),
+            Err(verify_err) => {
+                tracing::warn!(%verify_err, %session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
+                Err(DbWriteError::Unknown(detail))
             }
         }
-        self.remove_role_logged(
-            self.guild_id,
-            player_id,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching freigegeben",
-        )
-        .await;
+    }
+
+    pub(super) async fn drop_legacy_session_role(
+        &self,
+        request_id: i32,
+        player_id: u64,
+    ) -> &'static str {
+        match self
+            .drop_active_role_if_unused(player_id, i64::from(request_id), "Coaching freigegeben")
+            .await
+        {
+            ActiveRoleRemoval::CheckFailed(_) => ROLE_CHECK_FAILED_NOTE,
+            ActiveRoleRemoval::Failed(_) => ROLE_REMOVE_FAILED_NOTE,
+            ActiveRoleRemoval::Removed | ActiveRoleRemoval::Kept => "",
+        }
     }
 
     async fn reopen_released(
@@ -712,10 +977,15 @@ impl CoachingRequests {
         request_id: i32,
         session_id: &str,
         coach_id: u64,
-    ) -> Result<Option<i32>, String> {
+    ) -> Result<Option<i32>, DbWriteError> {
         let now = self.now();
-        let coach_i64 = u64_to_i64(coach_id, "coach_id").map_err(db_err)?;
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let coach_i64 = u64_to_i64(coach_id, "coach_id")
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
         let ended = sqlx::query(
             r#"
             UPDATE coaching.sessions
@@ -731,17 +1001,21 @@ impl CoachingRequests {
         .bind(RELEASED_END_REASON)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?
         .rows_affected();
         if ended == 0 {
-            tx.rollback().await.map_err(db_err)?;
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
             return Ok(None);
         }
         let Some(new_cycle) = cycle::reopen_after_release(&mut tx, request_id, now)
             .await
-            .map_err(db_err)?
+            .map_err(|err| DbWriteError::Refused(err.to_string()))?
         else {
-            tx.rollback().await.map_err(db_err)?;
+            tx.rollback()
+                .await
+                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
             return Ok(None);
         };
         sqlx::query(
@@ -756,8 +1030,27 @@ impl CoachingRequests {
         .bind(now)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
+        if let Err(err) = tx.commit().await {
+            let classified = classify_write_error(err);
+            if let DbWriteError::Unknown(detail) = classified {
+                match sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT status FROM coaching.sessions WHERE id = $1",
+                )
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                {
+                    Ok(Some(Some(status))) if status == "aborted" => return Ok(Some(new_cycle)),
+                    Ok(Some(_)) | Ok(None) => return Err(DbWriteError::Refused(detail)),
+                    Err(verify_err) => {
+                        tracing::warn!(%verify_err, %session_id, "Freigabe-Prüfung nach Commit-Fehler fehlgeschlagen");
+                        return Err(DbWriteError::Unknown(detail));
+                    }
+                }
+            }
+            return Err(classified);
+        }
         Ok(Some(new_cycle))
     }
 }

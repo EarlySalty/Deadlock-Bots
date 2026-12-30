@@ -4,35 +4,39 @@ use thiserror::Error;
 
 pub mod api_ingest;
 pub mod brain_api;
+mod deadline;
 pub mod dialog;
+mod identity;
 pub mod images;
 pub mod links;
+mod receipt;
 pub mod voice;
+
+const HTTP_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const HTTP_POOL_IDLE_TIMEOUT_MS: u64 = 90_000;
+
 pub use brain_client::{
     AnswerAction, AnswerContext, AnswerInputKind, DiscordAnswerCapability, DiscordAnswerContext,
     DiscordAnswerTask,
 };
 pub use brain_contracts::bot_conversation::{
-    BuildPublicationUpdate, DiscordBuildPublishMode, DiscordBuildPublishOrigin, MAX_CHAT_LINES,
-    MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
+    MAX_CHAT_LINES, MAX_CHAT_LINE_CHARS, MAX_TASK_TEXT_CHARS,
 };
-pub use brain_contracts::discord_build_publish::is_explicit_command as is_explicit_build_publish_command;
-
-pub fn build_publish_is_english(question: &str) -> bool {
-    brain_contracts::discord_build_publish::selection(question)
-        .is_some_and(|selection| selection.language == brain_contracts::language::Language::English)
-}
+pub use brain_contracts::discord_task::DiscordMessage;
 pub use brain_contracts::invite::{
     HandledChatLine, HandledSpeaker, InviteChatLine, InviteHandledCheck, InviteHandledOutcome,
     InviteIntent, InviteLoungeUpdate, InviteMemberState, InviteNotice, InviteProblem,
     InviteRequestPhase, InviteSpeaker, InviteStatus, InviteTurn, InviteTurnAction,
     InviteTurnDecision, NoticeTarget,
 };
+pub use deadline::answered_by;
 pub use dialog::UserDialog;
+pub use identity::{MessagePlace, TextOrigin};
 pub use images::{
     question_or_image_default, AttachedImages, ImageLimits, DOWNLOAD_BYTES_MIN, EDGE_RANGE,
     IMAGE_COUNT_RANGE, IMAGE_ONLY_QUESTION, JPEG_QUALITY_RANGE,
 };
+pub use receipt::{split_graphics, with_receipt};
 pub use voice::{BrainNotice, VoiceSwitch};
 
 #[derive(Clone)]
@@ -44,6 +48,7 @@ pub struct DiscordQueryContext {
     pub readable_channel_ids: BTreeSet<u64>,
     pub asked_in_channel_id: Option<u64>,
     pub voiced: bool,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,14 +76,6 @@ pub enum DiscordConversation {
         question: String,
         history: Vec<DialogEntry>,
         readable_channel_ids: BTreeSet<u64>,
-    },
-    PublishBuild {
-        question: String,
-        origin: DiscordBuildPublishOrigin,
-        deadline: tokio::time::Instant,
-    },
-    BuildPublishStatus {
-        origin: DiscordBuildPublishOrigin,
     },
     Faq {
         question: String,
@@ -111,6 +108,7 @@ pub struct DiscordConversationRequest {
     pub guild_id: Option<u64>,
     pub task: DiscordConversation,
     pub images: AttachedImages,
+    pub message: Option<DiscordMessage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,10 +116,6 @@ pub enum ConversationReply {
     Answered {
         text: String,
         actions: Vec<AnswerAction>,
-    },
-    BuildPublication {
-        text: String,
-        update: BuildPublicationUpdate,
     },
     Silent,
     Delivered {
@@ -147,6 +141,7 @@ impl ConversationReply {
 }
 
 pub const DISCORD_MESSAGE_LIMIT: usize = 2000;
+pub const FAQ_ANSWER_UNITS: usize = 1900;
 pub const BRAIN_NO_ANSWER_TEXT: &str =
     "Dazu habe ich keine belastbare Antwort gefunden. Versuch es gern mit einer genaueren Frage.";
 pub const BRAIN_UNAVAILABLE_TEXT: &str =
@@ -164,6 +159,7 @@ pub enum BrainOutcome {
     DailyLimit,
     OptedOut,
     Answer(String),
+    ActionAnswer { answer: String, receipt: String },
     OutOfDomain,
     NoAnswer,
     BackendError,
@@ -180,8 +176,8 @@ pub enum BrainError {
     Backend(String),
     #[error("brain withheld after privacy opt-out")]
     Withheld,
-    #[error("brain build publication outcome unknown")]
-    PublishOutcomeUnknown,
+    #[error("brain request outcome unknown")]
+    OutcomeUnknown,
 }
 
 #[async_trait::async_trait]
@@ -334,6 +330,7 @@ pub async fn answer_discord_query_with_read_access(
             readable_channel_ids: BTreeSet::new(),
             asked_in_channel_id: None,
             voiced: false,
+            message: None,
         },
     )
     .await

@@ -6,19 +6,20 @@ use std::time::{Duration, Instant};
 
 use dl_community::brain_reply_owner::{BrainMessageOwner, BrainReplier, BrainReplyOwners};
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
-use dl_discord::dm_gate::{attach_optout_button, DmError, DmIntent};
+use dl_discord::dm_gate::{attach_optout_button, DmError, DmFailureKind, DmIntent};
 use dl_discord::{BridgeInteraction, BridgeReply, CommandSpec, DiscordAdapter, InteractionHandler};
 use serde_json::{json, Map, Value};
 use serenity::all::{
-    ChannelId, CreateAttachment, GuildId, Http, Message, MessageId, PermissionOverwriteType,
-    Permissions, ReactionType, RoleId, UserId,
+    ChannelId, CreateAttachment, GuildId, Message, MessageId, PermissionOverwriteType, Permissions,
+    ReactionType, RoleId, UserId,
 };
 use serenity::builder::GetMessages;
 use serenity::http::HttpError;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 
-pub(crate) mod build_receipt;
+#[path = "brain_followup.rs"]
+mod brain_followup;
 
 const INVITE_CACHE_TTL_SECONDS: i64 = 3600;
 const INVITE_CACHE_MAX_ENTRIES: usize = 256;
@@ -41,29 +42,10 @@ fn env_duration_secs(var: &str, default_secs: u64) -> Duration {
 }
 const DISCORD_MESSAGE_SAFE_LIMIT: usize = 1800;
 const AUTO_RAGEBAITER_TAG_SET_BY: u64 = 0;
-const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Build-Fragen erzeugen einen markierten Review-Build für die In-Game-Prüfung.";
+const BRAIN_USAGE: &str = "🧠 Nutze `/brain frage:<deine Frage>`. Du kannst dir auch einen Build bauen und im Spiel veröffentlichen lassen.";
+#[cfg(test)]
 const BRAIN_DAILY_LIMIT: &str = dl_brain::BRAIN_DAILY_LIMIT_TEXT;
 const BRAIN_OPTED_OUT: &str = dl_brain::BRAIN_OPTED_OUT_TEXT;
-const BRAIN_PUBLISH_UNCONFIRMED: &str = "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.";
-const BRAIN_PUBLISH_NOT_SENT: &str = "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.";
-const BRAIN_PUBLISH_NOT_SENT_EN: &str =
-    "No build was published because I could not send the request right now. Please try again later.";
-const BRAIN_PUBLISH_UNCONFIRMED_EN: &str = "The status of this build publication is unclear. Please do not start a new publication for the same build.";
-const BRAIN_PUBLISH_REJECTED: &str =
-    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.";
-const BRAIN_PUBLISH_REJECTED_EN: &str = "Brain rejected this build publication request.";
-const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN: &str =
-    "I cannot start a build publication in this channel.";
-const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN: &str =
-    "No build was published. To publish I need the item names as text, without an attachment.";
-const BRAIN_TOO_LONG_EN: &str =
-    "That is half a novel 😅. Please keep your request under {max} characters.";
-const BRAIN_DAILY_LIMIT_EN: &str =
-    "Your Brain questions for today are used up. You can continue tomorrow.";
-const BRAIN_OPTED_OUT_EN: &str = "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.";
-const BRAIN_PUBLISH_CHANNEL_UNAVAILABLE: &str =
-    "In diesem Kanal kann ich keine Build-Veröffentlichung starten.";
-const BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED: &str = "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.";
 const BRAIN_TOO_LONG: &str =
     "Das ist ja ein halber Roman 😅. Pack deine Frage in unter {max} Zeichen.";
 const BRAIN_CONVERSATION_TTL: Duration = Duration::from_secs(10 * 60);
@@ -73,47 +55,6 @@ const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
 const BRAIN_EPHEMERAL_FLAG: u64 = 1 << 6;
 const BRAIN_V2_TEXT_LIMIT: usize = 4000;
-
-fn pending_publication(english: bool) -> (Option<dl_brain::BrainOutcome>, Option<bool>) {
-    let text = build_receipt::pending_text(english).to_owned();
-    (Some(dl_brain::BrainOutcome::Answer(text)), Some(english))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PublishEnd {
-    Attachment,
-    TooLong,
-    Channel,
-    Rejected,
-    NotSent,
-    Unconfirmed,
-    DailyLimit,
-    OptedOut,
-}
-
-fn publish_end_text(end: PublishEnd, english: bool) -> &'static str {
-    let (german, translated) = match end {
-        PublishEnd::Attachment => (
-            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED,
-            BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED_EN,
-        ),
-        PublishEnd::TooLong => (BRAIN_TOO_LONG, BRAIN_TOO_LONG_EN),
-        PublishEnd::Channel => (
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE,
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE_EN,
-        ),
-        PublishEnd::Rejected => (BRAIN_PUBLISH_REJECTED, BRAIN_PUBLISH_REJECTED_EN),
-        PublishEnd::NotSent => (BRAIN_PUBLISH_NOT_SENT, BRAIN_PUBLISH_NOT_SENT_EN),
-        PublishEnd::Unconfirmed => (BRAIN_PUBLISH_UNCONFIRMED, BRAIN_PUBLISH_UNCONFIRMED_EN),
-        PublishEnd::DailyLimit => (BRAIN_DAILY_LIMIT, BRAIN_DAILY_LIMIT_EN),
-        PublishEnd::OptedOut => (BRAIN_OPTED_OUT, BRAIN_OPTED_OUT_EN),
-    };
-    if english {
-        translated
-    } else {
-        german
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct BrainEmojiIndex {
@@ -150,30 +91,6 @@ impl BrainEmojiIndex {
         }
         result
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildItem {
-    name: String,
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildSituation {
-    label: String,
-    items: Vec<BrainReviewBuildItem>,
-}
-
-#[cfg(test)]
-#[derive(Debug, serde::Deserialize)]
-struct BrainReviewBuildReceipt {
-    task_id: i64,
-    hero_build_id: Option<i64>,
-    version: Option<i64>,
-    hero_name: String,
-    core: Vec<BrainReviewBuildItem>,
-    situations: Vec<BrainReviewBuildSituation>,
 }
 
 pub struct LfgFreetextGlue {
@@ -267,63 +184,25 @@ pub struct ModGlue {
     pub tags: Arc<dl_community::tags::TagService>,
 }
 
-#[cfg(test)]
-fn format_review_build_receipt(
-    receipt: &BrainReviewBuildReceipt,
-    emoji_index: &BrainEmojiIndex,
-) -> String {
-    let published = receipt
-        .hero_build_id
-        .map(|id| format!("✅ Im Spiel veröffentlicht · Build-ID `{id}`"))
-        .unwrap_or_else(|| format!("⏳ Veröffentlichung läuft · Task `{}`", receipt.task_id));
-    let core = receipt
-        .core
-        .iter()
-        .take(12)
-        .map(|item| emoji_index.decorate_name(&item.name))
-        .collect::<Vec<_>>()
-        .join(" → ");
-    let situations = receipt
-        .situations
-        .iter()
-        .take(4)
-        .map(|block| {
-            let items = block
-                .items
-                .iter()
-                .take(5)
-                .map(|item| emoji_index.decorate_name(&item.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("**{}:** {}", block.label, items)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let version = receipt
-        .version
-        .map(|version| format!(" · v{version}"))
-        .unwrap_or_default();
-    format!(
-        "🧪 **{} Review-Build**{version}\n{published}\n\n**Kern:** {core}\n{}",
-        emoji_index.decorate_name(&receipt.hero_name),
-        situations
-    )
-}
+const MAX_FOLLOWUP_DECISIONS: usize = 4096;
 
 pub struct BrainHandler {
     pub adapter: Arc<DiscordAdapter>,
     pub config: Arc<dl_brain::BrainConfig>,
     pub daily_limit: Arc<dl_community::brain_daily_limit::BrainDailyLimit>,
+    pub privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate>,
+    pub privacy_budget: Duration,
+    pub followup_budget: Duration,
     pub privacy_notices: Arc<dl_community::brain_privacy::PrivacyNotices>,
     pub answer_timeout: Duration,
     pub answerer: Arc<dyn dl_brain::AiAnswerer>,
-    pub build_publish_enabled: bool,
-    pub build_receipts: Option<sqlx::PgPool>,
+    pub followup_classifier: Option<Arc<dyn dl_ai::TextGenerator>>,
     pub channel_allowlist: Option<HashSet<u64>>,
     pub all_guild_channels: bool,
     pub emoji_index: Arc<BrainEmojiIndex>,
     pub guide_pending: tokio::sync::Mutex<Option<(u64, u64)>>,
     pub conversations: Mutex<BrainConversations>,
+    pub followup_decisions: Mutex<HashMap<(u64, u64), (Instant, bool)>>,
     pub reply_owners: Arc<BrainReplyOwners>,
     pub asker_scope: crate::asker_scope::AskerScopeLimits,
     pub dev_access: Option<Arc<crate::dev_access::DevAccess>>,
@@ -377,13 +256,52 @@ pub struct BrainConversations {
 struct BrainTurn {
     reply_id: u64,
     question: String,
+    quoted_author_id: Option<u64>,
     answer: String,
+    origin: dl_brain::TextOrigin,
+}
+
+struct BrainQuestion {
+    text: String,
+    images: dl_brain::AttachedImages,
+    origin: dl_brain::TextOrigin,
+    quoted_author_id: Option<u64>,
+}
+
+impl BrainQuestion {
+    fn own(event: &dl_discord::MessageEvent, text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            images: event_images(event),
+            origin: dl_brain::TextOrigin::AuthorOnly,
+            quoted_author_id: None,
+        }
+    }
+}
+
+fn turns_origin(turns: &[BrainTurn]) -> dl_brain::TextOrigin {
+    turns
+        .iter()
+        .fold(dl_brain::TextOrigin::AuthorOnly, |origin, turn| {
+            origin.with(turn.origin)
+        })
 }
 
 struct BrainConversation {
     turns: Vec<BrainTurn>,
     last_reply: Instant,
-    implicit_closed_at: Option<u64>,
+    bare_mention_suppressed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConversationQuestion {
+    Directed(String),
+    Unaddressed {
+        text: String,
+        previous_question: String,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: Vec<u64>,
+    },
 }
 
 impl BrainConversations {
@@ -393,18 +311,31 @@ impl BrainConversations {
         });
     }
 
-    fn implicit_open(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
+    fn bare_mention_suppressed(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
         self.prune(now);
         self.entries
             .get(&key)
-            .is_some_and(|entry| entry.implicit_closed_at.is_none())
+            .is_some_and(|conversation| conversation.bare_mention_suppressed)
     }
 
-    fn history(
+    fn clear_bare_mention_suppressed(
         &mut self,
-        event: &dl_discord::MessageEvent,
+        key: (u64, u64, u64),
+        expected_last_reply_id: Option<u64>,
         now: Instant,
-    ) -> Option<Vec<(String, String)>> {
+    ) {
+        self.prune(now);
+        if let Some(conversation) = self.entries.get_mut(&key) {
+            let matches_turn = expected_last_reply_id.is_none_or(|reply_id| {
+                conversation.turns.last().map(|turn| turn.reply_id) == Some(reply_id)
+            });
+            if matches_turn {
+                conversation.bare_mention_suppressed = false;
+            }
+        }
+    }
+
+    fn branch(&mut self, event: &dl_discord::MessageEvent, now: Instant) -> Option<&[BrainTurn]> {
         self.prune(now);
         let guild_id = event.guild_id?;
         let conversation = self
@@ -429,56 +360,111 @@ impl BrainConversations {
         } else {
             conversation.turns.len()
         };
-        Some(
-            conversation.turns[..end]
+        Some(&conversation.turns[..end])
+    }
+
+    fn history(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        now: Instant,
+    ) -> Option<(Vec<(String, String)>, dl_brain::TextOrigin)> {
+        let turns = self.branch(event, now)?;
+        Some((
+            turns
                 .iter()
                 .map(|turn| (turn.question.clone(), turn.answer.clone()))
                 .collect(),
-        )
+            turns_origin(turns),
+        ))
     }
 
     fn question(
         &mut self,
         event: &dl_discord::MessageEvent,
         now: Instant,
-    ) -> Option<(String, BrainAsk)> {
+    ) -> Option<ConversationQuestion> {
         self.prune(now);
         let key = (event.guild_id?, event.channel_id, event.author_id);
         let conversation = self.entries.get_mut(&key)?;
         let text = event.content.trim();
-        let has_image = !event.image_attachment_urls.is_empty();
-        if text.is_empty() && !has_image {
-            return None;
-        }
-        let addressed = event.reply_message_id.is_some_and(|reply| {
-            event
-                .reply_channel_id
-                .is_none_or(|channel| channel == event.channel_id)
-                && conversation.turns.iter().any(|turn| turn.reply_id == reply)
-        });
         let is_reply =
             event.is_reply || event.reply_message_id.is_some() || event.reply_channel_id.is_some();
-        if addressed && !brain_followup_acknowledgment(text) {
-            return dl_brain::question_or_image_default(text, has_image)
-                .map(|question| (question, BrainAsk::Addressed));
+        if brain_followup_acknowledgment(text) {
+            conversation.bare_mention_suppressed = false;
+            return None;
         }
-        let is_question = !is_reply && implicit_brain_question(text);
-        if is_question && conversation.implicit_closed_at.is_none() {
-            return Some((text.to_owned(), BrainAsk::Implicit));
+        if is_reply {
+            let Some(reply) = event.reply_message_id else {
+                conversation.bare_mention_suppressed = false;
+                return None;
+            };
+            if event
+                .reply_channel_id
+                .is_some_and(|id| id != event.channel_id)
+                || !conversation.turns.iter().any(|turn| turn.reply_id == reply)
+            {
+                conversation.bare_mention_suppressed = false;
+                return None;
+            }
+            return dl_brain::question_or_image_default(
+                text,
+                !event.image_attachment_urls.is_empty(),
+            )
+            .map(ConversationQuestion::Directed);
         }
-        if !is_question {
-            let previous = conversation.implicit_closed_at.unwrap_or_default();
-            conversation.implicit_closed_at = Some(previous.max(event.message_id));
+        if text.is_empty() {
+            if !event.image_attachment_urls.is_empty() {
+                conversation.bare_mention_suppressed = false;
+            }
+            return None;
         }
-        None
+        if text.contains("<@") {
+            conversation.bare_mention_suppressed = false;
+            return None;
+        }
+        let previous = conversation.turns.last()?;
+        let brain_reply_ids = conversation
+            .turns
+            .iter()
+            .map(|turn| turn.reply_id)
+            .collect();
+        Some(ConversationQuestion::Unaddressed {
+            text: text.to_owned(),
+            previous_question: previous.question.clone(),
+            previous_question_quoted_author_id: previous.quoted_author_id,
+            brain_reply_ids,
+        })
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         event: &dl_discord::MessageEvent,
         message_id: u64,
-        question: &str,
+        (question, origin): (&str, dl_brain::TextOrigin),
         answer: &str,
+        now: Instant,
+    ) {
+        self.record_turn(
+            event,
+            message_id,
+            (question, origin),
+            None,
+            answer,
+            true,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_turn(
+        &mut self,
+        event: &dl_discord::MessageEvent,
+        message_id: u64,
+        (question, origin): (&str, dl_brain::TextOrigin),
+        quoted_author_id: Option<u64>,
+        answer: &str,
+        is_public: bool,
         now: Instant,
     ) {
         self.prune(now);
@@ -487,27 +473,20 @@ impl BrainConversations {
         }
         if let Some(guild_id) = event.guild_id {
             let key = (guild_id, event.channel_id, event.author_id);
-            let history = self.history(event, now);
+            let kept = self.branch(event, now).map(<[BrainTurn]>::len);
             let mut conversation = self.entries.remove(&key).unwrap_or(BrainConversation {
                 turns: Vec::new(),
                 last_reply: now,
-                implicit_closed_at: None,
+                bare_mention_suppressed: false,
             });
-            if conversation
-                .implicit_closed_at
-                .is_some_and(|closed| event.message_id > closed)
-            {
-                conversation.implicit_closed_at = None;
-            }
-            if let Some(history) = history {
-                conversation.turns.truncate(history.len());
-            } else {
-                conversation.turns.clear();
-            }
+            conversation.turns.truncate(kept.unwrap_or_default());
+            let origin = origin.with(turns_origin(&conversation.turns));
             conversation.turns.push(BrainTurn {
                 reply_id: message_id,
                 question: question.to_owned(),
+                quoted_author_id,
                 answer: answer.to_owned(),
+                origin,
             });
             let mut characters: usize = conversation
                 .turns
@@ -520,6 +499,7 @@ impl BrainConversations {
                 characters -= conversation.turns.remove(0).question.chars().count();
             }
             conversation.last_reply = now;
+            conversation.bare_mention_suppressed = is_public;
             self.entries.insert(key, conversation);
         }
     }
@@ -550,88 +530,70 @@ fn brain_followup_acknowledgment(text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrainAsk {
     Addressed,
-    AddressedPublication,
     Implicit,
     Proactive,
 }
 
 impl BrainAsk {
     fn addressed(self) -> bool {
-        matches!(self, Self::Addressed | Self::AddressedPublication)
+        self == Self::Addressed
     }
 
     fn proactive(self) -> bool {
         self == Self::Proactive
     }
-}
 
-fn implicit_brain_question(text: &str) -> bool {
-    if text.is_empty()
-        || text.starts_with(['>', '*', '`'])
-        || text.contains("<@")
-        || brain_followup_acknowledgment(text)
-    {
-        return false;
+    fn member_message(
+        self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+        origin: dl_brain::TextOrigin,
+    ) -> Option<dl_brain::DiscordMessage> {
+        match self {
+            Self::Addressed | Self::Implicit => Some(
+                dl_brain::MessagePlace {
+                    guild_id: event.guild_id,
+                    channel_id: event.channel_id,
+                    message_id: event.message_id,
+                }
+                .asked_by(replies.author_is_admin(event), origin),
+            ),
+            Self::Proactive => None,
+        }
     }
-    if text.ends_with('?') {
-        return true;
-    }
-    let lower = text.to_lowercase();
-    let question = lower.trim_start_matches("okay,").trim_start();
-    let question = question
-        .strip_prefix("und ")
-        .or_else(|| question.strip_prefix("and "));
-    if let Some(continuation) = question {
-        return continuation == "danach"
-            || ["ab minute ", "bei minute ", "at minute ", "für ", "mit "]
-                .iter()
-                .any(|prefix| continuation.starts_with(prefix))
-            || question_prefix(continuation);
-    }
-    question_prefix(lower.trim_start_matches("okay,").trim_start())
-}
-
-fn question_prefix(text: &str) -> bool {
-    [
-        "wie viele ",
-        "wieviel ",
-        "wie viel ",
-        "wie kann ",
-        "wie mache ",
-        "wie geht ",
-        "wie ist ",
-        "wie lange ",
-        "was ",
-        "warum ",
-        "wo ",
-        "wann ",
-        "wer ",
-        "welche ",
-        "welcher ",
-        "welches ",
-        "kann ich ",
-        "kannst du ",
-        "kann man ",
-        "hast du ",
-        "gibt es ",
-        "ab minute ",
-        "how ",
-        "what ",
-        "why ",
-        "when ",
-        "where ",
-        "which ",
-        "can i ",
-        "can you ",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChannelPlace {
     thread_parent: Option<u64>,
     category: Option<u64>,
+}
+
+fn cached_member_is_admin(adapter: &DiscordAdapter, guild_id: u64, user_id: u64) -> bool {
+    let Some(guild) = adapter.cache().guild(GuildId::new(guild_id)) else {
+        return false;
+    };
+    if guild.owner_id.get() == user_id {
+        return true;
+    }
+    guild
+        .members
+        .get(&UserId::new(user_id))
+        .is_some_and(|member| {
+            member.roles.iter().any(|role| {
+                guild
+                    .roles
+                    .get(role)
+                    .is_some_and(|role| role.permissions.administrator())
+            })
+        })
+}
+
+fn author_is_admin(adapter: &DiscordAdapter, guild_id: Option<u64>, user_id: u64) -> bool {
+    let main_guild = crate::serversync::GUILD_ID;
+    user_id != 0
+        && guild_id.is_none_or(|guild_id| guild_id == main_guild)
+        && cached_member_is_admin(adapter, main_guild, user_id)
 }
 
 fn is_thread_kind(kind: serenity::all::ChannelType) -> bool {
@@ -679,6 +641,7 @@ trait BrainDirectReplyPort: Send + Sync {
     fn is_direct_message_from_member(&self, _event: &dl_discord::MessageEvent) -> bool {
         false
     }
+    fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool;
     fn answer_context(
         &self,
         _event: &dl_discord::MessageEvent,
@@ -696,9 +659,16 @@ trait BrainDirectReplyPort: Send + Sync {
         &self,
         _event: &dl_discord::MessageEvent,
         _bot_id: u64,
+        _deadline: tokio::time::Instant,
     ) -> Option<ReferencedMessage> {
         None
     }
+    async fn followup_context(
+        &self,
+        event: &dl_discord::MessageEvent,
+        brain_reply_ids: &[u64],
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<brain_followup::Line>>;
     async fn reaction(
         &self,
         event: &dl_discord::MessageEvent,
@@ -783,6 +753,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
+        deadline: tokio::time::Instant,
     ) -> Option<ReferencedMessage> {
         let message_id = event.reply_message_id?;
         if event
@@ -791,37 +762,54 @@ impl BrainDirectReplyPort for DiscordAdapter {
         {
             return None;
         }
-        let message = fetch_message(&self.http, event.channel_id, message_id).await?;
+        let message = match fetch_message(self, event.channel_id, message_id, Some(deadline)).await
+        {
+            Ok(Some(message)) => message,
+            Ok(None) => return None,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                return None;
+            }
+        };
         if message.author.id.get() == bot_id {
             return None;
         }
-        let later = fetch_messages(
-            &self.http,
+        let later = match fetch_messages(
+            self,
             event.channel_id,
             GetMessages::new()
                 .after(MessageId::new(message_id))
                 .limit(REFERENCED_FOLLOW_UP_SCAN),
+            Some(deadline),
         )
         .await
-        .unwrap_or_default();
-        Some(ReferencedMessage {
-            text: same_author_run(
-                &channel_line(&message),
-                later.iter().map(channel_line).collect(),
-                event.message_id,
-            ),
-            image_urls: message
-                .attachments
-                .iter()
-                .filter(|attachment| {
-                    dl_discord::gateway::is_image_attachment(
-                        attachment.content_type.as_deref(),
-                        &attachment.filename,
-                    )
-                })
-                .map(|attachment| attachment.url.clone())
-                .collect(),
-        })
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id,
+                    "Brain: Folgeverlauf für referenzierte Nachricht konnte nicht gelesen werden"
+                );
+                Vec::new()
+            }
+        };
+        Some(referenced_run(&message, &later, event.message_id))
+    }
+
+    async fn followup_context(
+        &self,
+        event: &dl_discord::MessageEvent,
+        brain_reply_ids: &[u64],
+        deadline: tokio::time::Instant,
+    ) -> Option<Vec<brain_followup::Line>> {
+        brain_followup::recent_lines(self, event, brain_reply_ids, deadline).await
     }
 
     fn is_public(&self, event: &dl_discord::MessageEvent) -> bool {
@@ -873,6 +861,10 @@ impl BrainDirectReplyPort for DiscordAdapter {
                 })
     }
 
+    fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool {
+        author_is_admin(self, event.guild_id, event.author_id)
+    }
+
     async fn reaction(
         &self,
         event: &dl_discord::MessageEvent,
@@ -884,14 +876,21 @@ impl BrainDirectReplyPort for DiscordAdapter {
                 .await
                 .map_err(|err| err.to_string())
         } else {
-            self.http
-                .delete_reaction_me(
-                    ChannelId::new(event.channel_id),
-                    MessageId::new(event.message_id),
-                    &ReactionType::Unicode(emoji.to_owned()),
-                )
+            let emoji = ReactionType::Unicode(emoji.to_owned());
+            match self
+                .rest(|http| {
+                    http.delete_reaction_me(
+                        ChannelId::new(event.channel_id),
+                        MessageId::new(event.message_id),
+                        &emoji,
+                    )
+                })
                 .await
-                .map_err(|err| err.to_string())
+            {
+                Ok(()) => Ok(()),
+                Err(err) if is_message_not_found(&err) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            }
         }
     }
 
@@ -900,7 +899,7 @@ impl BrainDirectReplyPort for DiscordAdapter {
         event: &dl_discord::MessageEvent,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw_public(event.channel_id, body).await
+        self.send_raw_bounded(event.channel_id, body).await
     }
 }
 
@@ -1024,19 +1023,6 @@ fn direct_brain_question(event: &dl_discord::MessageEvent, bot_id: u64) -> Optio
     Some(question.trim().to_owned())
 }
 
-fn own_addressed_build_command(original: &str, bot_id: u64, question: &str) -> bool {
-    [format!("<@{bot_id}>"), format!("<@!{bot_id}>")]
-        .iter()
-        .any(|mention| {
-            original
-                .trim_start()
-                .strip_prefix(mention.as_str())
-                .map(str::trim)
-                == Some(question)
-        })
-        && dl_brain::is_explicit_build_publish_command(question)
-}
-
 fn event_images(event: &dl_discord::MessageEvent) -> dl_brain::AttachedImages {
     dl_brain::AttachedImages::new(event.channel_id, event.image_attachment_urls.clone())
 }
@@ -1047,6 +1033,7 @@ const REPLY_FILLER_MAX_CHARS: usize = 12;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct ReferencedMessage {
+    author_id: u64,
     text: String,
     image_urls: Vec<String>,
 }
@@ -1091,6 +1078,32 @@ fn same_author_run(
         .join("\n")
 }
 
+fn referenced_run(
+    message: &Message,
+    later: &[Message],
+    before_message_id: u64,
+) -> ReferencedMessage {
+    ReferencedMessage {
+        author_id: message.author.id.get(),
+        text: same_author_run(
+            &channel_line(message),
+            later.iter().map(channel_line).collect(),
+            before_message_id,
+        ),
+        image_urls: message
+            .attachments
+            .iter()
+            .filter(|attachment| {
+                dl_discord::gateway::is_image_attachment(
+                    attachment.content_type.as_deref(),
+                    &attachment.filename,
+                )
+            })
+            .map(|attachment| attachment.url.clone())
+            .collect(),
+    }
+}
+
 fn is_reply_filler(own: &str) -> bool {
     let own = own.trim();
     own.split_whitespace().count() <= 1 && own.chars().count() <= REPLY_FILLER_MAX_CHARS
@@ -1115,22 +1128,56 @@ fn reply_question(own: &str, referenced: &str, max_len: usize) -> String {
     format!("{prefix}{}{suffix}", truncate_chars(referenced, budget))
 }
 
-async fn fetch_message(http: &Http, channel_id: u64, message_id: u64) -> Option<Message> {
-    ChannelId::new(channel_id)
-        .message(http, MessageId::new(message_id))
-        .await
-        .ok()
+fn is_user_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10013
+    )
+}
+
+async fn fetch_message(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    message_id: u64,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Message>, String> {
+    let channel = ChannelId::new(channel_id);
+    let message = MessageId::new(message_id);
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.message(http, message))
+                .await
+        }
+        None => adapter.rest(|http| channel.message(http, message)).await,
+    };
+    match result {
+        Ok(msg) => Ok(Some(msg)),
+        Err(err) if is_message_not_found(&err) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 async fn fetch_messages(
-    http: &Http,
+    adapter: &DiscordAdapter,
     channel_id: u64,
     request: GetMessages,
-) -> Option<Vec<Message>> {
-    ChannelId::new(channel_id)
-        .messages(http, request)
-        .await
-        .ok()
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<Message>, String> {
+    let channel = ChannelId::new(channel_id);
+    let result = match deadline {
+        Some(limit) => {
+            adapter
+                .rest_until(limit, |http| channel.messages(http, request))
+                .await
+        }
+        None => adapter.rest(|http| channel.messages(http, request)).await,
+    };
+    match result {
+        Ok(messages) => Ok(messages),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn guide_channel(event: &dl_discord::MessageEvent) -> bool {
@@ -1174,11 +1221,17 @@ fn guide_question(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
             .any(|start| text.starts_with(start)))
 }
 
+fn unprompted_candidate(event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
+    let has_input = !event.content.trim().is_empty() || !event.image_attachment_urls.is_empty();
+    (has_input && !guide_channel(event))
+        || parse_brain_question(&event.content).is_some()
+        || direct_brain_question(event, bot_id).is_some()
+}
+
 fn brain_failure_notice(outcome: &dl_brain::BrainOutcome) -> dl_brain::BrainNotice {
-    if matches!(outcome, dl_brain::BrainOutcome::BackendError) {
-        dl_brain::BrainNotice::Unavailable
-    } else {
-        dl_brain::BrainNotice::NoAnswer
+    match outcome {
+        dl_brain::BrainOutcome::BackendError => dl_brain::BrainNotice::Unavailable,
+        _ => dl_brain::BrainNotice::NoAnswer,
     }
 }
 
@@ -1204,9 +1257,9 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         bot_id: u64,
-    ) -> Option<(String, BrainAsk)> {
+    ) -> Option<ConversationQuestion> {
         if let Some(question) = direct_brain_question(event, bot_id) {
-            return Some((question, BrainAsk::Addressed));
+            return Some(ConversationQuestion::Directed(question));
         }
         if bot_id == 0
             || event.author_id == 0
@@ -1235,13 +1288,37 @@ impl BrainHandler {
         }
         let proactive =
             guide_channel(event) && guide_question(event, bot_id) && replies.is_human(event).await;
-        proactive || self.answers_unprompted_path(event, bot_id).await
+        if proactive {
+            return true;
+        }
+        match self.conversation_question(event, bot_id).await {
+            Some(ConversationQuestion::Directed(_)) => true,
+            Some(ConversationQuestion::Unaddressed {
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            }) => {
+                self.followup_is_for_brain(
+                    event,
+                    replies,
+                    &text,
+                    &previous_question,
+                    previous_question_quoted_author_id,
+                    &brain_reply_ids,
+                )
+                .await
+            }
+            None => self.is_brain_command(event),
+        }
     }
 
     async fn answers_unprompted_path(&self, event: &dl_discord::MessageEvent, bot_id: u64) -> bool {
-        self.conversation_question(event, bot_id).await.is_some()
-            || (self.channel_allowed(event.channel_id)
-                && parse_brain_question(&event.content).is_some())
+        self.conversation_question(event, bot_id).await.is_some() || self.is_brain_command(event)
+    }
+
+    fn is_brain_command(&self, event: &dl_discord::MessageEvent) -> bool {
+        self.channel_allowed(event.channel_id) && parse_brain_question(&event.content).is_some()
     }
 
     fn channel_allowed(&self, channel_id: u64) -> bool {
@@ -1302,7 +1379,7 @@ impl BrainHandler {
         context: &dl_brain::DiscordQueryContext,
         deadline: tokio::time::Instant,
     ) -> Option<dl_brain::BrainOutcome> {
-        tokio::time::timeout_at(
+        dl_brain::answered_by(
             deadline,
             dl_brain::answer_discord_query_with_context(
                 question,
@@ -1312,7 +1389,6 @@ impl BrainHandler {
             ),
         )
         .await
-        .ok()
     }
 
     fn direct_voice(
@@ -1355,6 +1431,14 @@ impl BrainHandler {
                 brain_answer_embed_body(question, &answer, self.emoji_index.as_ref())
                     .into_iter()
                     .collect()
+            }
+            dl_brain::BrainOutcome::ActionAnswer { answer, receipt } => {
+                vec![brain_action_embed_body(
+                    question,
+                    &answer,
+                    &receipt,
+                    self.emoji_index.as_ref(),
+                )]
             }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
@@ -1400,14 +1484,13 @@ impl BrainHandler {
         &self,
         event: &dl_discord::MessageEvent,
         replies: &dyn BrainDirectReplyPort,
-        english: bool,
     ) {
         let user_id = event.author_id;
         if !self.privacy_notices.claim_today(user_id) {
             tracing::info!(user_id, "brain_privacy_notice_already_sent_today");
             return;
         }
-        let body = brain_public_message_body(publish_end_text(PublishEnd::OptedOut, english));
+        let body = brain_public_message_body(BRAIN_OPTED_OUT);
         let delivery = timeout(
             self.privacy_notices.dm_timeout(),
             replies.privacy_notice_dm(user_id, &body),
@@ -1432,7 +1515,7 @@ impl BrainHandler {
     ) {
         if let Some(refused) = self.refused_outcome(context.user_id, deadline).await {
             if refused == dl_brain::BrainOutcome::OptedOut {
-                self.send_privacy_notice(event, replies, false).await;
+                self.send_privacy_notice(event, replies).await;
                 return;
             }
             let bodies = self.public_bodies_for_outcome(context.voiced, question, refused);
@@ -1449,7 +1532,7 @@ impl BrainHandler {
             .bounded_outcome_for_question(question, &context, deadline)
             .await;
         if outcome == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies, false).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         match &outcome {
@@ -1479,7 +1562,7 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
     ) {
-        let Some(proactive) = self.prepare_guide_event(event, bot_id, replies).await else {
+        let Some((proactive, _)) = self.prepare_guide_event(event, bot_id, replies).await else {
             return;
         };
         self.handle_prepared_message_event(event, bot_id, replies, proactive)
@@ -1491,22 +1574,24 @@ impl BrainHandler {
         event: &dl_discord::MessageEvent,
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         if event.author_id == bot_id {
             return None;
         }
-        let proactive = if guide_channel(event) {
+        let prepared = if guide_channel(event) {
             if !replies.is_human(event).await {
                 return None;
             }
             let proactive = guide_question(event, bot_id);
-            *self.guide_pending.lock().await =
-                proactive.then_some((event.author_id, event.message_id));
-            proactive
+            let displaced = std::mem::replace(
+                &mut *self.guide_pending.lock().await,
+                proactive.then_some((event.author_id, event.message_id)),
+            );
+            (proactive, displaced.is_some())
         } else {
-            false
+            (false, false)
         };
-        Some(proactive)
+        Some(prepared)
     }
 
     async fn handle_prepared_message_event(
@@ -1516,11 +1601,9 @@ impl BrainHandler {
         replies: &dyn BrainDirectReplyPort,
         proactive: bool,
     ) {
-        if self
-            .reply_owners
-            .owned_by_other(BrainReplier::Mention, event)
-            .await
-        {
+        let deadline = self.answer_deadline();
+        let owner = self.reply_owners.owner(event).await;
+        if owner.is_some_and(|owner| owner != BrainReplier::Mention) {
             tracing::debug!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1535,9 +1618,8 @@ impl BrainHandler {
                 return;
             }
         }
-        let deadline = self.answer_deadline();
         if self
-            .handle_direct_message_event(event, bot_id, replies, deadline)
+            .handle_direct_message_event(event, bot_id, replies, deadline, owner)
             .await
         {
             return;
@@ -1546,8 +1628,7 @@ impl BrainHandler {
             self.answer_discord_event(
                 event,
                 replies,
-                event.content.trim(),
-                event_images(event),
+                BrainQuestion::own(event, event.content.trim()),
                 BrainAsk::Proactive,
                 deadline,
             )
@@ -1567,8 +1648,7 @@ impl BrainHandler {
             self.answer_discord_event(
                 event,
                 replies,
-                &question,
-                event_images(event),
+                BrainQuestion::own(event, &question),
                 BrainAsk::Addressed,
                 deadline,
             )
@@ -1583,6 +1663,11 @@ impl BrainHandler {
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
             voiced: self.direct_voice(replies, event.guild_id, event.channel_id),
+            message: BrainAsk::Addressed.member_message(
+                event,
+                replies,
+                dl_brain::TextOrigin::AuthorOnly,
+            ),
         };
         self.handle_brain_question(event, context, &question, replies, deadline)
             .await;
@@ -1594,30 +1679,236 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
         deadline: tokio::time::Instant,
+        owner: Option<BrainReplier>,
     ) -> bool {
-        let Some((question, ask)) = self.conversation_question(event, bot_id).await else {
+        let Some(question) = self.conversation_question(event, bot_id).await else {
             return false;
         };
-        let (question, images, ask) = if self.build_publish_enabled
-            && ask == BrainAsk::Addressed
-            && own_addressed_build_command(&event.content, bot_id, &question)
-        {
-            if !event.guild_id.is_some_and(|id| id != 0)
-                || !replies.is_public(event)
-                || !replies.is_human(event).await
-            {
-                return true;
+        let (question, ask) = match question {
+            ConversationQuestion::Directed(question) => {
+                let question = self
+                    .with_referenced_message(event, bot_id, replies, question, deadline)
+                    .await;
+                (question, BrainAsk::Addressed)
             }
-            (question, Default::default(), BrainAsk::AddressedPublication)
-        } else {
-            let (question, images) = self
-                .with_referenced_message(event, bot_id, replies, question)
-                .await;
-            (question, images, ask)
+            ConversationQuestion::Unaddressed {
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            } => {
+                let addressed = if owner == Some(BrainReplier::Mention) {
+                    true
+                } else {
+                    self.followup_is_for_brain(
+                        event,
+                        replies,
+                        &text,
+                        &previous_question,
+                        previous_question_quoted_author_id,
+                        &brain_reply_ids,
+                    )
+                    .await
+                };
+                if !addressed {
+                    if let Some(guild_id) = event.guild_id {
+                        self.conversations
+                            .lock()
+                            .await
+                            .clear_bare_mention_suppressed(
+                                (guild_id, event.channel_id, event.author_id),
+                                brain_reply_ids.last().copied(),
+                                Instant::now(),
+                            );
+                    }
+                    return true;
+                }
+                (BrainQuestion::own(event, &text), BrainAsk::Implicit)
+            }
         };
-        self.answer_discord_event(event, replies, &question, images, ask, deadline)
+        self.answer_discord_event(event, replies, question, ask, deadline)
             .await;
         true
+    }
+
+    async fn member_withheld_by(&self, user_id: u64, deadline: tokio::time::Instant) -> bool {
+        let checked = tokio::time::timeout_at(deadline, self.privacy_gate.withheld(user_id))
+            .await
+            .unwrap_or_else(|_| Err("Frist für die Datenschutzprüfung abgelaufen".into()));
+        match checked {
+            Ok(false) => false,
+            Ok(true) => true,
+            Err(error) => {
+                tracing::warn!(
+                    user_id,
+                    %error,
+                    "brain_followup_privacy_unreadable_fail_closed"
+                );
+                true
+            }
+        }
+    }
+
+    async fn cached_followup_decision(&self, message_id: u64, last_reply_id: u64) -> Option<bool> {
+        if message_id == 0 || last_reply_id == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut cache = self.followup_decisions.lock().await;
+        cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < BRAIN_CONVERSATION_TTL);
+        cache
+            .get(&(message_id, last_reply_id))
+            .map(|(_, decision)| *decision)
+    }
+
+    async fn store_followup_decision(&self, message_id: u64, last_reply_id: u64, decision: bool) {
+        if message_id == 0 || last_reply_id == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.followup_decisions.lock().await;
+        cache.retain(|_, (at, _)| now.saturating_duration_since(*at) < BRAIN_CONVERSATION_TTL);
+        if cache.len() >= MAX_FOLLOWUP_DECISIONS
+            && !cache.contains_key(&(message_id, last_reply_id))
+        {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| *key)
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert((message_id, last_reply_id), (now, decision));
+    }
+
+    async fn followup_is_for_brain(
+        &self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+        text: &str,
+        previous_question: &str,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: &[u64],
+    ) -> bool {
+        let last_reply_id = brain_reply_ids.last().copied().unwrap_or(0);
+        if let Some(cached) = self
+            .cached_followup_decision(event.message_id, last_reply_id)
+            .await
+        {
+            return cached;
+        }
+        let decision = self
+            .evaluate_followup_for_brain(
+                event,
+                replies,
+                text,
+                previous_question,
+                previous_question_quoted_author_id,
+                brain_reply_ids,
+            )
+            .await;
+        self.store_followup_decision(event.message_id, last_reply_id, decision)
+            .await;
+        if !decision {
+            if let Some(guild_id) = event.guild_id {
+                self.conversations
+                    .lock()
+                    .await
+                    .clear_bare_mention_suppressed(
+                        (guild_id, event.channel_id, event.author_id),
+                        brain_reply_ids.last().copied(),
+                        Instant::now(),
+                    );
+            }
+        }
+        decision
+    }
+
+    async fn evaluate_followup_for_brain(
+        &self,
+        event: &dl_discord::MessageEvent,
+        replies: &dyn BrainDirectReplyPort,
+        text: &str,
+        previous_question: &str,
+        previous_question_quoted_author_id: Option<u64>,
+        brain_reply_ids: &[u64],
+    ) -> bool {
+        let Some(classifier) = self.followup_classifier.as_deref() else {
+            return false;
+        };
+        if !replies.is_public(event) || !replies.can_reply(event).await {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.followup_budget;
+        let privacy_deadline = deadline.min(now + self.privacy_budget);
+        if self
+            .member_withheld_by(event.author_id, privacy_deadline)
+            .await
+        {
+            return false;
+        }
+        let mut recent_chat = match tokio::time::timeout_at(
+            deadline,
+            replies.followup_context(event, brain_reply_ids, deadline),
+        )
+        .await
+        {
+            Ok(Some(chat)) => chat,
+            Ok(None) => return false,
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für Folgeverlauf abgelaufen"
+                );
+                return false;
+            }
+        };
+        let mut checked_authors = HashMap::new();
+        let member_privacy_deadline =
+            deadline.min(tokio::time::Instant::now() + self.privacy_budget);
+        let previous_question = match previous_question_quoted_author_id {
+            Some(author_id) => {
+                let withheld = self
+                    .member_withheld_by(author_id, member_privacy_deadline)
+                    .await;
+                checked_authors.insert(author_id, withheld);
+                if withheld {
+                    "[entfernt]"
+                } else {
+                    previous_question
+                }
+            }
+            None => previous_question,
+        };
+        for line in &mut recent_chat {
+            let Some(author_id) = line.author_id else {
+                continue;
+            };
+            let withheld = match checked_authors.get(&author_id) {
+                Some(&cached) => cached,
+                None => {
+                    let result = self
+                        .member_withheld_by(author_id, member_privacy_deadline)
+                        .await;
+                    checked_authors.insert(author_id, result);
+                    result
+                }
+            };
+            if withheld {
+                line.text = "[entfernt]".to_owned();
+            }
+        }
+        brain_followup::is_addressed_to_brain(
+            classifier,
+            text,
+            previous_question,
+            &recent_chat,
+            deadline,
+        )
+        .await
     }
 
     async fn with_referenced_message(
@@ -1626,15 +1917,30 @@ impl BrainHandler {
         bot_id: u64,
         replies: &dyn BrainDirectReplyPort,
         question: String,
-    ) -> (String, dl_brain::AttachedImages) {
+        deadline: tokio::time::Instant,
+    ) -> BrainQuestion {
         if event.guild_id.is_none()
             || event.reply_message_id.is_none()
             || direct_brain_question(event, bot_id).is_none()
         {
-            return (question, event_images(event));
+            return BrainQuestion::own(event, &question);
         }
-        let Some(referenced) = replies.referenced_message(event, bot_id).await else {
-            return (question, event_images(event));
+        let referenced = match tokio::time::timeout_at(
+            deadline,
+            replies.referenced_message(event, bot_id, deadline),
+        )
+        .await
+        {
+            Ok(Some(referenced)) => referenced,
+            Ok(None) => return BrainQuestion::own(event, &question),
+            Err(_) => {
+                tracing::warn!(
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain: Frist für referenzierte Nachricht abgelaufen"
+                );
+                return BrainQuestion::own(event, &question);
+            }
         };
         let images = if referenced.image_urls.is_empty() {
             event_images(event)
@@ -1647,24 +1953,33 @@ impl BrainHandler {
                     .cloned(),
             )
         };
-        (
-            reply_question(&question, &referenced.text, self.config.max_question_len),
+        let quoted_author_id = (!referenced.text.trim().is_empty()
+            && referenced.author_id != event.author_id)
+            .then_some(referenced.author_id);
+        BrainQuestion {
+            text: reply_question(&question, &referenced.text, self.config.max_question_len),
             images,
-        )
+            origin: dl_brain::TextOrigin::written_by(referenced.author_id, event.author_id),
+            quoted_author_id,
+        }
     }
 
     async fn answer_discord_event(
         &self,
         event: &dl_discord::MessageEvent,
         replies: &dyn BrainDirectReplyPort,
-        question: &str,
-        images: dl_brain::AttachedImages,
+        question: BrainQuestion,
         ask: BrainAsk,
         deadline: tokio::time::Instant,
     ) {
+        let BrainQuestion {
+            text: question,
+            images,
+            origin,
+            quoted_author_id,
+        } = question;
+        let question = question.as_str();
         let proactive = ask.proactive();
-        let publication = ask == BrainAsk::AddressedPublication;
-        let english = publication && dl_brain::build_publish_is_english(question);
         if proactive
             && *self.guide_pending.lock().await != Some((event.author_id, event.message_id))
         {
@@ -1674,30 +1989,18 @@ impl BrainHandler {
             self.clear_guide_pending(event, proactive).await;
             return;
         }
+        let is_public = replies.is_public(event);
         if let Some(guild_id) = event.guild_id.filter(|_| !proactive) {
             let empty = question.trim().is_empty() && images.is_empty();
             let key = (guild_id, event.channel_id, event.author_id);
             if empty
+                && is_public
+                && self.followup_classifier.is_some()
                 && self
                     .conversations
                     .lock()
                     .await
-                    .implicit_open(key, Instant::now())
-            {
-                return;
-            }
-        }
-        let is_public = replies.is_public(event);
-        if publication && !is_public {
-            return;
-        }
-        let unsupported_attachment =
-            publication && (event.attachment_count != 0 || !event.image_attachment_urls.is_empty());
-        if unsupported_attachment {
-            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
-            if !reads.contains(&event.channel_id)
-                || !replies.can_reply(event).await
-                || !replies.is_public(event)
+                    .bare_mention_suppressed(key, Instant::now())
             {
                 return;
             }
@@ -1711,9 +2014,8 @@ impl BrainHandler {
             images,
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(event.channel_id),
-            voiced: !proactive
-                && !publication
-                && self.direct_voice(replies, event.guild_id, event.channel_id),
+            voiced: !proactive && self.direct_voice(replies, event.guild_id, event.channel_id),
+            message: None,
         };
         let refused = self.refused_outcome(context.user_id, deadline).await;
         if refused.is_some() && !ask.addressed() {
@@ -1729,11 +2031,22 @@ impl BrainHandler {
         }
         let shared_channel = event.guild_id.is_some();
         if shared_channel && refused == Some(dl_brain::BrainOutcome::OptedOut) {
-            self.send_privacy_notice(event, replies, english).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         if feedback {
-            let reacted = replies.reaction(event, "👀", true).await.is_ok();
+            let reacted = match replies.reaction(event, "👀", true).await {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Startreaktion konnte nicht gesetzt werden"
+                    );
+                    false
+                }
+            };
             tracing::info!(
                 message_id = event.message_id,
                 channel_id = event.channel_id,
@@ -1741,44 +2054,27 @@ impl BrainHandler {
                 "brain_direct_reaction_started"
             );
         }
-        let mut pending_build = None;
+        let mut sent_origin = origin;
         let outcome = if refused.is_some() {
             refused
-        } else if unsupported_attachment {
-            Some(dl_brain::BrainOutcome::Answer(
-                publish_end_text(PublishEnd::Attachment, english).into(),
-            ))
-        } else if publication {
-            let reads = replies.readable_channel_ids(event, self.asker_scope).await;
-            if !reads.contains(&event.channel_id)
-                || !replies.is_public(event)
-                || !replies.can_reply(event).await
-            {
-                Some(dl_brain::BrainOutcome::Answer(
-                    publish_end_text(PublishEnd::Channel, english).into(),
-                ))
-            } else {
-                let (outcome, pending) =
-                    self.publish_discord_build(event, question, deadline).await;
-                pending_build = pending;
-                outcome
-            }
         } else {
             if allow_discord_reads {
                 context.readable_channel_ids =
                     replies.readable_channel_ids(event, self.asker_scope).await;
             }
-            let history = if proactive {
-                Vec::new()
+            let (history, history_origin) = if proactive {
+                None
             } else {
                 self.conversations
                     .lock()
                     .await
                     .history(event, Instant::now())
-                    .unwrap_or_default()
-            };
+            }
+            .unwrap_or((Vec::new(), dl_brain::TextOrigin::AuthorOnly));
+            sent_origin = origin.with(history_origin);
+            context.message = ask.member_message(event, replies, sent_origin);
             let dialog = dl_brain::UserDialog::bounded(&history, question);
-            tokio::time::timeout_at(
+            dl_brain::answered_by(
                 deadline,
                 dl_brain::answer_discord_query_with_history(
                     question,
@@ -1789,31 +2085,34 @@ impl BrainHandler {
                 ),
             )
             .await
-            .ok()
         };
         if shared_channel && ask.addressed() && outcome == Some(dl_brain::BrainOutcome::OptedOut) {
             if feedback {
-                let _ = replies.reaction(event, "👀", false).await;
+                if let Err(err) = replies.reaction(event, "👀", false).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Reaktion konnte nicht entfernt werden"
+                    );
+                }
             }
-            self.send_privacy_notice(event, replies, english).await;
+            self.send_privacy_notice(event, replies).await;
             return;
         }
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
-        let extend_conversation = !publication
-            && !matches!(
-                outcome,
-                Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
-            );
+        let extend_conversation = !matches!(
+            outcome,
+            Some(dl_brain::BrainOutcome::DailyLimit | dl_brain::BrainOutcome::OptedOut)
+        );
         let voiced = context.voiced;
         let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
         let text = match outcome {
-            Some(dl_brain::BrainOutcome::DailyLimit) if !publication => {
-                notice(dl_brain::BrainNotice::DailyLimit)
-            }
-            Some(dl_brain::BrainOutcome::DailyLimit) => {
-                publish_end_text(PublishEnd::DailyLimit, english).to_owned()
-            }
+            Some(dl_brain::BrainOutcome::DailyLimit) => notice(dl_brain::BrainNotice::DailyLimit),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
+            Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
+                dl_brain::with_receipt(&answer, &receipt)
+            }
             _ if !ask.addressed() => {
                 tracing::info!(
                     message_id = event.message_id,
@@ -1822,24 +2121,32 @@ impl BrainHandler {
                     "brain_unadressiert_ohne_antwort"
                 );
                 if feedback {
-                    let _ = replies.reaction(event, "👀", false).await;
+                    if let Err(err) = replies.reaction(event, "👀", false).await {
+                        tracing::warn!(
+                            %err,
+                            channel_id = event.channel_id,
+                            message_id = event.message_id,
+                            "Brain-Reaktion konnte nicht entfernt werden"
+                        );
+                    }
                     if failed {
-                        let _ = replies.reaction(event, "❌", true).await;
+                        if let Err(err) = replies.reaction(event, "❌", true).await {
+                            tracing::warn!(
+                                %err,
+                                channel_id = event.channel_id,
+                                message_id = event.message_id,
+                                "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                            );
+                        }
                     }
                 }
                 self.clear_guide_pending(event, proactive).await;
                 return;
             }
-            Some(dl_brain::BrainOutcome::OptedOut) => {
-                publish_end_text(PublishEnd::OptedOut, english).to_owned()
-            }
+            Some(dl_brain::BrainOutcome::OptedOut) => BRAIN_OPTED_OUT.to_owned(),
             Some(dl_brain::BrainOutcome::Usage) => "Was möchtest du wissen?".to_owned(),
             Some(dl_brain::BrainOutcome::TooLong { .. }) => {
-                publish_end_text(PublishEnd::TooLong, english)
-                    .replace("{max}", &self.config.max_question_len.to_string())
-            }
-            None | Some(dl_brain::BrainOutcome::BackendError) if publication => {
-                publish_end_text(PublishEnd::Unconfirmed, english).to_owned()
+                BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string())
             }
             None => {
                 tracing::warn!(
@@ -1870,46 +2177,27 @@ impl BrainHandler {
                 notice(dl_brain::BrainNotice::NoAnswer)
             }
         };
-        if replies.can_reply(event).await && (!publication || replies.is_public(event)) {
-            let mut pending = if proactive {
-                Some(self.guide_pending.lock().await)
-            } else {
-                None
-            };
-            if pending
-                .as_ref()
-                .is_some_and(|pending| **pending != Some((event.author_id, event.message_id)))
-            {
-                return;
-            }
-            let body = if pending_build.is_some() {
-                build_receipt::acknowledgement(event, &text)
-            } else {
-                direct_brain_reply_body(event, &text)
-            };
-            match replies.reply(event, &body).await {
-                Ok(message_id) if pending_build.is_some() => {
-                    if let Some((pool, english)) = self.build_receipts.as_ref().zip(pending_build) {
-                        if let Err(error) =
-                            build_receipt::enqueue(pool, event, message_id, english).await
-                        {
-                            tracing::warn!(
-                                %error,
-                                message_id = event.message_id,
-                                "could not retain pending Brain build acknowledgement"
-                            );
-                        }
-                    }
+        if replies.can_reply(event).await {
+            if proactive {
+                let mut pending = self.guide_pending.lock().await;
+                if *pending != Some((event.author_id, event.message_id)) {
+                    return;
                 }
+                *pending = None;
+            }
+            let body = direct_brain_reply_body(event, &text);
+            match replies.reply(event, &body).await {
                 Ok(message_id) if extend_conversation && !proactive && !guide_channel(event) => {
                     let question =
                         dl_brain::question_or_image_default(question, !context.images.is_empty())
                             .unwrap_or_default();
-                    self.conversations.lock().await.record(
+                    self.conversations.lock().await.record_turn(
                         event,
                         message_id,
-                        &question,
+                        (&question, sent_origin),
+                        quoted_author_id,
                         &text,
+                        is_public,
                         Instant::now(),
                     );
                 }
@@ -1919,16 +2207,27 @@ impl BrainHandler {
                     tracing::warn!(%err, "Discord-Brain-Antwort konnte nicht zugestellt werden");
                 }
             }
-            if let Some(pending) = pending.as_mut() {
-                **pending = None;
-            }
         } else {
             failed = true;
         }
         if feedback {
-            let _ = replies.reaction(event, "👀", false).await;
+            if let Err(err) = replies.reaction(event, "👀", false).await {
+                tracing::warn!(
+                    %err,
+                    channel_id = event.channel_id,
+                    message_id = event.message_id,
+                    "Brain-Reaktion konnte nicht entfernt werden"
+                );
+            }
             if failed {
-                let _ = replies.reaction(event, "❌", true).await;
+                if let Err(err) = replies.reaction(event, "❌", true).await {
+                    tracing::warn!(
+                        %err,
+                        channel_id = event.channel_id,
+                        message_id = event.message_id,
+                        "Brain-Fehlerreaktion konnte nicht gesetzt werden"
+                    );
+                }
             }
             tracing::info!(
                 message_id = event.message_id,
@@ -1938,87 +2237,6 @@ impl BrainHandler {
             );
         }
         self.clear_guide_pending(event, proactive).await;
-    }
-
-    async fn publish_discord_build(
-        &self,
-        event: &dl_discord::MessageEvent,
-        question: &str,
-        deadline: tokio::time::Instant,
-    ) -> (Option<dl_brain::BrainOutcome>, Option<bool>) {
-        use dl_brain::{
-            BrainOutcome as Outcome, BuildPublicationUpdate as Update, ConversationReply as Reply,
-        };
-        let len = question.chars().count();
-        if len > self.config.max_question_len {
-            return (Some(Outcome::TooLong { len }), None);
-        }
-        let track_receipt = self.build_receipts.is_some();
-        let request = dl_brain::DiscordConversationRequest {
-            guild_id: event.guild_id,
-            channel_id: event.channel_id,
-            user_id: event.author_id,
-            task: dl_brain::DiscordConversation::PublishBuild {
-                question: question.to_owned(),
-                origin: dl_brain::DiscordBuildPublishOrigin {
-                    message_id: event.message_id,
-                    channel_id: event.channel_id,
-                    user_id: event.author_id,
-                    mode: if track_receipt {
-                        dl_brain::DiscordBuildPublishMode::TrackReceipt
-                    } else {
-                        dl_brain::DiscordBuildPublishMode::Legacy
-                    },
-                },
-                deadline,
-            },
-            images: Default::default(),
-        };
-        let english = dl_brain::build_publish_is_english(question);
-        let answered = |end| {
-            (
-                Some(Outcome::Answer(publish_end_text(end, english).to_owned())),
-                None,
-            )
-        };
-        match self.answerer.converse(&request).await {
-            Ok(Reply::BuildPublication {
-                update: Update::Pending,
-                ..
-            }) if track_receipt => pending_publication(english),
-            Ok(Reply::BuildPublication { text, .. }) => (Some(Outcome::Answer(text)), None),
-            Ok(Reply::Answered { text, actions }) if actions.is_empty() => {
-                (Some(Outcome::Answer(text)), None)
-            }
-            Ok(Reply::Rejected) => answered(PublishEnd::Rejected),
-            Err(dl_brain::BrainError::Withheld) => (Some(Outcome::OptedOut), None),
-            Err(dl_brain::BrainError::Backend(error)) => {
-                tracing::warn!(
-                    %error,
-                    message_id = event.message_id,
-                    "brain_build_publish_not_sent"
-                );
-                answered(PublishEnd::NotSent)
-            }
-            Ok(
-                Reply::Answered { .. }
-                | Reply::Silent
-                | Reply::Delivered { .. }
-                | Reply::Decided { .. }
-                | Reply::Judged { .. },
-            )
-            | Err(dl_brain::BrainError::PublishOutcomeUnknown) => {
-                tracing::warn!(
-                    message_id = event.message_id,
-                    "brain_build_publish_outcome_unknown"
-                );
-                if track_receipt {
-                    pending_publication(english)
-                } else {
-                    (Some(Outcome::BackendError), None)
-                }
-            }
-        }
     }
 
     async fn clear_guide_pending(&self, event: &dl_discord::MessageEvent, proactive: bool) {
@@ -2085,6 +2303,21 @@ impl InteractionHandler for BrainHandler {
             ),
             readable_channel_ids: std::collections::BTreeSet::new(),
             asked_in_channel_id: Some(interaction.channel_id),
+            message: Some(
+                dl_brain::MessagePlace {
+                    guild_id: Some(interaction.guild_id),
+                    channel_id: interaction.channel_id,
+                    message_id: interaction.interaction_id,
+                }
+                .asked_by(
+                    author_is_admin(
+                        self.adapter.as_ref(),
+                        Some(interaction.guild_id),
+                        interaction.user_id,
+                    ),
+                    dl_brain::TextOrigin::AuthorOnly,
+                ),
+            ),
         };
         let deadline = self.answer_deadline();
         let Some(outcome) = self
@@ -2183,6 +2416,37 @@ fn brain_answer_embed_body(
     Some(brain_v2_body(&[heading, answer, footer], Vec::new()))
 }
 
+fn brain_action_embed_body(
+    question: &str,
+    raw_answer: &str,
+    receipt: &str,
+    emoji_index: &BrainEmojiIndex,
+) -> Map<String, Value> {
+    let heading = brain_answer_heading(question);
+    let footer = format!("-# {BRAIN_EMBED_FOOTER}");
+    let reserved: usize = [heading.as_str(), receipt, footer.as_str()]
+        .iter()
+        .map(|block| block.encode_utf16().count())
+        .sum();
+    let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(reserved);
+    let answer = emoji_index.annotate_inline(&clean_brain_markdown(raw_answer));
+    let answer = if budget > " …".encode_utf16().count() {
+        truncate_above_graphics(answer.trim(), budget)
+    } else {
+        String::new()
+    };
+    brain_v2_body(&[heading, answer, receipt.to_owned(), footer], Vec::new())
+}
+
+fn truncate_above_graphics(answer: &str, budget: usize) -> String {
+    let (text, graphics) = dl_brain::split_graphics(answer);
+    let above = budget.saturating_sub(graphics.encode_utf16().count());
+    if above <= " …".encode_utf16().count() {
+        return truncate_brain_chars(answer, budget, " …");
+    }
+    format!("{}{graphics}", truncate_brain_chars(text, above, " …"))
+}
+
 fn brain_answer_heading(question: &str) -> String {
     let question = question.trim();
     if question.is_empty() {
@@ -2251,7 +2515,7 @@ pub fn brain_command_spec(max_question_len: usize) -> CommandSpec {
     CommandSpec {
         definition: json!({
             "name": "brain",
-            "description": "Deadlock Brain fragen und Review-Builds fürs Spiel erzeugen",
+            "description": "Frag Deadlock Brain oder lass dir einen Build im Spiel veröffentlichen",
             "dm_permission": false,
             "options": [{
                 "type": 3,
@@ -2298,7 +2562,7 @@ fn spawn_brain_command_with_replies(
     let mut messages = dispatcher.subscribe_messages();
     tokio::spawn(async move {
         let mut guides = tokio::task::JoinSet::new();
-        let mut guide_task: Option<((u64, u64), tokio::task::AbortHandle)> = None;
+        let mut guide_task: Option<tokio::task::AbortHandle> = None;
         let questions = dl_community::user_queue::UserQueue::new("brain_command");
         loop {
             tokio::select! {
@@ -2314,24 +2578,26 @@ fn spawn_brain_command_with_replies(
                         let Some(bot_id) = handler.adapter.bot_user_id_cell().get().copied() else {
                             continue;
                         };
-                        let prepared = handler.prepare_guide_event(&event, bot_id, replies.as_ref()).await;
-                        let pending = *handler.guide_pending.lock().await;
-                        if guide_task.as_ref().is_some_and(|(key, _)| pending != Some(*key)) {
-                            if let Some((_, task)) = guide_task.take() {
+                        let Some((proactive, displaced)) =
+                            handler.prepare_guide_event(&event, bot_id, replies.as_ref()).await
+                        else {
+                            continue;
+                        };
+                        if displaced {
+                            if let Some(task) = guide_task.take() {
                                 task.abort();
                             }
                         }
-                        let Some(proactive) = prepared else {
+                        if !proactive && !unprompted_candidate(&event, bot_id) {
                             continue;
-                        };
+                        }
                         let handler = handler.clone();
                         let replies = replies.clone();
                         if proactive {
-                            let key = (event.author_id, event.message_id);
                             let task = guides.spawn(async move {
                                 handler.handle_prepared_message_event(&event, bot_id, replies.as_ref(), true).await;
                             });
-                            guide_task = Some((key, task));
+                            guide_task = Some(task);
                             continue;
                         }
                         questions.push(event.author_id, async move {
@@ -2341,9 +2607,10 @@ fn spawn_brain_command_with_replies(
                         });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                        *handler.guide_pending.lock().await = None;
-                        if let Some((_, task)) = guide_task.take() {
-                            task.abort();
+                        if handler.guide_pending.lock().await.take().is_some() {
+                            if let Some(task) = guide_task.take() {
+                                task.abort();
+                            }
                         }
                         tracing::warn!(missed, "Brain-Command: Message-Events verpasst");
                     }
@@ -2354,52 +2621,156 @@ fn spawn_brain_command_with_replies(
     })
 }
 
+fn short_error_text(raw: &str) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "unbekannter Fehler".to_string();
+    }
+    if cleaned.chars().count() <= 220 {
+        return cleaned;
+    }
+    format!("{}…", cleaned.chars().take(219).collect::<String>())
+}
+
+fn classify_discord_error(err: &serenity::Error) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+            let status = resp.status_code.as_u16();
+            let detail = short_error_text(&format!(
+                "HTTP {status} (Code {}): {}",
+                resp.error.code, resp.error.message
+            ));
+            if status == 404 {
+                ModPortError::not_found(detail)
+            } else if status == 429 {
+                ModPortError::rate_limited(detail)
+            } else if (400..500).contains(&status) {
+                ModPortError::refused(detail)
+            } else {
+                ModPortError::uncertain(detail)
+            }
+        }
+        serenity::Error::Other(msg) if *msg == dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE => {
+            ModPortError::uncertain((*msg).to_string())
+        }
+        other => ModPortError::uncertain(short_error_text(&other.to_string())),
+    }
+}
+
+fn classify_dm_error(err: &DmError) -> dl_moderation::ModPortError {
+    use dl_moderation::ModPortError;
+    match err {
+        DmError::OptedOut => ModPortError::refused("Nutzer hat Bot-DMs abbestellt"),
+        DmError::GateUnavailable(msg) => ModPortError::refused(short_error_text(msg)),
+        DmError::Discord { source, .. } => {
+            match (err.failure_kind(), classify_discord_error(source)) {
+                (DmFailureKind::NotSent, ModPortError::Uncertain(detail)) => {
+                    ModPortError::refused(detail)
+                }
+                (_, classified) => classified,
+            }
+        }
+    }
+}
+
+fn log_discord_error(action: &'static str, target_id: u64, err: &dl_moderation::ModPortError) {
+    tracing::warn!(%err, action, target_id, "Discord-Aktion fehlgeschlagen");
+}
+
 #[async_trait::async_trait]
 impl dl_moderation::ModPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some(reason),
-            )
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn timeout_member(&self, guild_id: u64, user_id: u64, minutes: i64) -> bool {
+    async fn timeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        minutes: i64,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-        self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": until.to_rfc3339() }),
-                Some("AI-Moderation: Timeout"),
-            )
+        let body = json!({ "communication_disabled_until": until.to_rfc3339() });
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some("AI-Moderation: Timeout"),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .ban_user(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                1, // 1 Tag Nachrichten löschen (wie delete_message_days=1)
-                Some(reason),
-            )
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn post_review(
         &self,
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let preview: String = case.content.chars().take(900).collect();
         let mut embed = json!({
             "title": format!("🛡️ Moderationsvorschlag — {}", case.category),
@@ -2422,19 +2793,44 @@ impl dl_moderation::ModPort for ModGlue {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
-        self.adapter
-            .send_raw_public(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+        match self
+            .adapter
+            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
-            .ok()
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::MOD_REVIEW_CHANNEL_ID,
+                    case_id,
+                    "Moderationsvorschlag konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
-    async fn post_log(&self, text: String) {
+    async fn post_log(&self, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
-            .await;
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    "Moderations-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        }
     }
 
     async fn post_case_log(
@@ -2442,16 +2838,28 @@ impl dl_moderation::ModPort for ModGlue {
         case: &dl_moderation::store::CaseDraft,
         case_id: &str,
         action: &str,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut embed = build_case_log_embed(case, case_id, action);
         apply_case_attachment_rendering(&mut embed, &case.attachments);
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
-        let log_message_id = self
+        let log_result = match self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
-            .ok();
+        {
+            Ok(message_id) => Ok(message_id),
+            Err(err) => {
+                let classified = classify_discord_error(err.as_ref());
+                tracing::warn!(
+                    %classified,
+                    channel_id = dl_moderation::LOG_CHANNEL_ID,
+                    case_id,
+                    "Moderations-Fall-Log konnte nicht gesendet werden"
+                );
+                Err(classified)
+            }
+        };
 
         let original = safe_message_text(&case.content, DISCORD_MESSAGE_SAFE_LIMIT);
         let mut content_message = format!(">>> {original}");
@@ -2461,27 +2869,47 @@ impl dl_moderation::ModPort for ModGlue {
         let mut original_body = serde_json::Map::new();
         original_body.insert("content".into(), json!(content_message));
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        let _ = self
+        if let Err(err) = self
             .adapter
-            .send_raw_public(dl_moderation::LOG_CHANNEL_ID, &original_body)
-            .await;
-        log_message_id
+            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .await
+        {
+            let classified = classify_discord_error(err.as_ref());
+            tracing::warn!(
+                %classified,
+                channel_id = dl_moderation::LOG_CHANNEL_ID,
+                case_id,
+                "Originalnachricht im Moderations-Log konnte nicht gesendet werden"
+            );
+        }
+        log_result
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) {
+    async fn send_dm(&self, user_id: u64, text: String) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        if let Err(err) = self
+        match self
             .adapter
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            tracing::debug!(%err, user_id, "Moderations-DM nicht zugestellt");
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Moderations-DM nicht zugestellt");
+                Err(classified)
+            }
         }
     }
 
-    async fn add_mod_tag(&self, user_id: u64, tag: &str, reason: &str) -> bool {
-        self.tags
+    async fn add_mod_tag(
+        &self,
+        user_id: u64,
+        tag: &str,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .tags
             .add_mod_tag(
                 user_id,
                 tag,
@@ -2490,7 +2918,14 @@ impl dl_moderation::ModPort for ModGlue {
                 None,
             )
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = dl_moderation::ModPortError::refused(short_error_text(&err));
+                log_discord_error("Moderationsmarke speichern", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn fetch_context_lines(
@@ -2501,18 +2936,23 @@ impl dl_moderation::ModPort for ModGlue {
         author_id: u64,
         message_created_at: i64,
         limit: usize,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, dl_moderation::ModPortError> {
         let fetch_limit = limit.saturating_add(1).min(100) as u8;
-        let Some(mut messages) = fetch_messages(
-            &self.adapter.http,
-            channel_id,
-            GetMessages::new()
-                .before(MessageId::new(before_message_id))
-                .limit(fetch_limit),
-        )
-        .await
-        else {
-            return Vec::new();
+        let channel = ChannelId::new(channel_id);
+        let request = GetMessages::new()
+            .before(MessageId::new(before_message_id))
+            .limit(fetch_limit);
+        let mut messages = match self
+            .adapter
+            .rest(|http| channel.messages(http, request))
+            .await
+        {
+            Ok(messages) => messages,
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Verlauf lesen", channel_id, &classified);
+                return Err(classified);
+            }
         };
         messages.sort_by_key(|message| message.timestamp.unix_timestamp());
 
@@ -2545,9 +2985,9 @@ impl dl_moderation::ModPort for ModGlue {
             ));
         }
         if lines.len() > limit {
-            lines.split_off(lines.len() - limit)
+            Ok(lines.split_off(lines.len() - limit))
         } else {
-            lines
+            Ok(lines)
         }
     }
 
@@ -2557,10 +2997,25 @@ impl dl_moderation::ModPort for ModGlue {
         channel_id: u64,
         reply_channel_id: Option<u64>,
         reply_message_id: Option<u64>,
-    ) -> Option<dl_moderation::ReplyContext> {
-        let message_id = reply_message_id?;
+    ) -> Result<Option<dl_moderation::ReplyContext>, dl_moderation::ModPortError> {
+        let Some(message_id) = reply_message_id else {
+            return Ok(None);
+        };
         let channel_id = reply_channel_id.unwrap_or(channel_id);
-        let message = fetch_message(&self.adapter.http, channel_id, message_id).await?;
+        let channel = ChannelId::new(channel_id);
+        let message = match self
+            .adapter
+            .rest(|http| channel.message(http, MessageId::new(message_id)))
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) if is_message_not_found(&err) => return Ok(None),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht lesen", message_id, &classified);
+                return Err(classified);
+            }
+        };
         let mut content = strip_mentions(&message.content);
         if content.is_empty() {
             content = if message.attachments.is_empty() {
@@ -2569,28 +3024,51 @@ impl dl_moderation::ModPort for ModGlue {
                 "[Anhang]".to_string()
             };
         }
-        Some(dl_moderation::ReplyContext {
+        Ok(Some(dl_moderation::ReplyContext {
             author: truncate_chars(&self.display_name_for_message(guild_id, &message), 60),
             content: truncate_chars(&content, 300),
-        })
+        }))
     }
 }
 
 #[async_trait::async_trait]
 impl dl_moderation::moderation_system::ModerationPort for ModGlue {
-    async fn delete_message(&self, channel_id: u64, message_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some(reason),
-            )
+    async fn delete_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                tracing::info!(channel_id, message_id, "Nachricht war bereits gelöscht");
+                Ok(())
+            }
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Nachricht löschen", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_moderation_notice(&self, channel_id: u64, user_id: u64, text: &str) -> bool {
+    async fn send_moderation_notice(
+        &self,
+        channel_id: u64,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert(
             "content".into(),
@@ -2603,17 +3081,31 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                 "users": [user_id.to_string()],
             }),
         );
-        self.adapter
-            .http
-            .send_message(ChannelId::new(channel_id), Vec::new(), &body)
+        match self
+            .adapter
+            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), &body))
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Moderationshinweis senden", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
     async fn mirror_evidence_images(
         &self,
         image_urls: &[String],
-    ) -> Vec<dl_moderation::moderation_system::ModerationEvidenceFile> {
+    ) -> Result<dl_moderation::moderation_system::MirroredEvidence, dl_moderation::ModPortError>
+    {
+        use dl_moderation::moderation_system::{MirroredEvidence, ModerationEvidenceFile};
+        use dl_moderation::ModPortError;
+
+        if image_urls.is_empty() {
+            return Ok(MirroredEvidence::default());
+        }
         let per_image_budget = env_duration_secs(
             "MODERATION_EVIDENCE_DOWNLOAD_TIMEOUT_SECS",
             MODERATION_EVIDENCE_DOWNLOAD_DEFAULT_SECS,
@@ -2634,6 +3126,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         let deadline = tokio::time::Instant::now() + total_budget;
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MODERATION_EVIDENCE_CONCURRENCY));
         let mut join_set = tokio::task::JoinSet::new();
+        let requested_count = image_urls.len().min(MODERATION_EVIDENCE_IMAGE_LIMIT);
         for (index, url) in image_urls
             .iter()
             .take(MODERATION_EVIDENCE_IMAGE_LIMIT)
@@ -2643,25 +3136,49 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             let client = client.clone();
             let semaphore = semaphore.clone();
             join_set.spawn(async move {
-                let Ok(_permit) =
-                    tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await
-                else {
-                    return None;
-                };
-                let Ok(permit) = _permit else {
-                    return None;
+                let permit = match tokio::time::timeout_at(deadline, semaphore.acquire_owned())
+                    .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(err)) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain(short_error_text(&err.to_string())),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            url,
+                            ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                        ));
+                    }
                 };
                 let _guard = permit;
                 let now = tokio::time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
-                    return None;
+                    return Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    ));
                 }
                 let budget = remaining.min(per_image_budget);
                 let fetched = timeout(budget, async {
-                    let response = client.get(&url).send().await.ok()?;
+                    let mut response = client.get(&url).send().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })?;
                     if !response.status().is_success() {
-                        return None;
+                        let status = response.status().as_u16();
+                        let detail = format!("HTTP {status}");
+                        return Err(if status == 404 {
+                            ModPortError::not_found(detail)
+                        } else if status == 429 {
+                            ModPortError::rate_limited(detail)
+                        } else if (400..500).contains(&status) {
+                            ModPortError::refused(detail)
+                        } else {
+                            ModPortError::uncertain(detail)
+                        });
                     }
                     let content_type = response
                         .headers()
@@ -2673,39 +3190,85 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
                         .content_length()
                         .is_some_and(|size| size > MODERATION_EVIDENCE_IMAGE_MAX_BYTES as u64)
                     {
-                        return None;
+                        return Err(ModPortError::refused(
+                            "Beweisbild überschreitet Maximalgröße",
+                        ));
                     }
-                    let bytes = response.bytes().await.ok()?;
-                    if bytes.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
-                        return None;
+                    let mut data = Vec::new();
+                    while let Some(chunk) = response.chunk().await.map_err(|err| {
+                        ModPortError::uncertain(short_error_text(&err.to_string()))
+                    })? {
+                        if data.len() + chunk.len() > MODERATION_EVIDENCE_IMAGE_MAX_BYTES {
+                            return Err(ModPortError::refused(
+                                "Beweisbild überschreitet Maximalgröße",
+                            ));
+                        }
+                        data.extend_from_slice(&chunk);
                     }
-                    Some((content_type, bytes.to_vec()))
+                    Ok((content_type, data))
                 })
-                .await
-                .ok()
-                .flatten()?;
-                Some((index, url, fetched.0, fetched.1))
+                .await;
+                match fetched {
+                    Ok(Ok((content_type, data))) => Ok((index, url, content_type, data)),
+                    Ok(Err(err)) => Err((url, err)),
+                    Err(_) => Err((
+                        url,
+                        ModPortError::uncertain("Zeitlimit für Beweisbild-Download erreicht"),
+                    )),
+                }
             });
         }
         let mut collected = Vec::new();
+        let mut failed_count = 0usize;
+        let mut last_error = None;
         while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
-            if let Ok(Some(item)) = joined {
-                collected.push(item);
+            match joined {
+                Ok(Ok(item)) => collected.push(item),
+                Ok(Err((url, err))) => {
+                    tracing::warn!(%err, %url, "Beweisbild konnte nicht geladen werden");
+                    failed_count += 1;
+                    last_error = Some(err);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Beweisbild-Download-Task abgebrochen");
+                    failed_count += 1;
+                    last_error = Some(ModPortError::uncertain(short_error_text(&err.to_string())));
+                }
             }
         }
+        let remaining_aborted = requested_count.saturating_sub(collected.len() + failed_count);
+        if remaining_aborted > 0 {
+            failed_count += remaining_aborted;
+            tracing::warn!(
+                remaining_aborted,
+                "Beweisbild-Download überschritt das Gesamtzeitlimit"
+            );
+            last_error.get_or_insert_with(|| {
+                ModPortError::uncertain("Gesamtzeitlimit für Beweisbild-Download erreicht")
+            });
+        }
         join_set.abort_all();
+        if collected.is_empty() && failed_count > 0 {
+            return Err(last_error.unwrap_or_else(|| {
+                ModPortError::uncertain("Beweisbilder konnten nicht geladen werden")
+            }));
+        }
         collected.sort_by_key(|(index, _, _, _)| *index);
-        collected
+        let files = collected
             .into_iter()
             .enumerate()
-            .map(|(file_idx, (_, url, content_type, data))| {
-                dl_moderation::moderation_system::ModerationEvidenceFile {
+            .map(
+                |(file_idx, (_, url, content_type, data))| ModerationEvidenceFile {
                     filename: moderation_evidence_filename(file_idx, &content_type, &url),
                     data,
                     source_url: url,
-                }
-            })
-            .collect()
+                },
+            )
+            .collect();
+        Ok(MirroredEvidence {
+            files,
+            failed_count,
+        })
     }
 
     async fn timeout_member(
@@ -2714,34 +3277,62 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         user_id: u64,
         minutes: i64,
         reason: &str,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let until = chrono::Utc::now() + chrono::Duration::minutes(minutes);
-        self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": until.to_rfc3339() }),
-                Some(reason),
-            )
+        let body = json!({ "communication_disabled_until": until.to_rfc3339() });
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Timeout setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn ban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .ban_user(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                1,
-                Some(reason),
-            )
+    async fn ban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.ban_user(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    1,
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Bann setzen", user_id, &classified);
+                Err(classified)
+            }
+        }
     }
 
-    async fn send_takeover_dm(&self, user_id: u64, text: &str) -> bool {
+    async fn send_takeover_dm(
+        &self,
+        user_id: u64,
+        text: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         match self
@@ -2749,33 +3340,79 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .deliver_dm(user_id, DmIntent::Moderation, &body)
             .await
         {
-            Ok(_) => true,
+            Ok(_) => Ok(()),
             Err(err) => {
-                tracing::warn!(%err, user_id, "Takeover-DM nicht zugestellt");
-                false
+                let classified = classify_dm_error(&err);
+                tracing::warn!(%classified, user_id, "Takeover-DM nicht zugestellt");
+                Err(classified)
             }
         }
     }
 
-    async fn untimeout_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .edit_member(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                &json!({ "communication_disabled_until": null }),
-                Some(reason),
-            )
+    async fn untimeout_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        let body = json!({ "communication_disabled_until": null });
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_member(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    &body,
+                    Some(reason),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Mitglied bei Timeout-Aufhebung nicht mehr auf dem Server"
+                    );
+                } else {
+                    log_discord_error("Timeout aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
-    async fn unban_member(&self, guild_id: u64, user_id: u64, reason: &str) -> bool {
-        self.adapter
-            .http
-            .remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+    async fn unban_member(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+        reason: &str,
+    ) -> Result<(), dl_moderation::ModPortError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.remove_ban(GuildId::new(guild_id), UserId::new(user_id), Some(reason))
+            })
             .await
-            .is_ok()
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                if classified.is_not_found() {
+                    tracing::info!(
+                        %classified,
+                        user_id,
+                        "Bann war bei Discord bereits nicht mehr vorhanden"
+                    );
+                } else {
+                    log_discord_error("Bann aufheben", user_id, &classified);
+                }
+                Err(classified)
+            }
+        }
     }
 
     async fn post_moderation_case(
@@ -2784,7 +3421,7 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         embed: Value,
         components: Value,
         files: Vec<dl_moderation::moderation_system::ModerationEvidenceFile>,
-    ) -> Option<u64> {
+    ) -> Result<u64, dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("components".into(), components);
@@ -2792,12 +3429,25 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
             .into_iter()
             .map(|file| CreateAttachment::bytes(file.data, file.filename))
             .collect::<Vec<_>>();
-        self.adapter
-            .http
-            .send_message(ChannelId::new(channel_id), attachments, &body)
-            .await
-            .ok()
-            .map(|message| message.id.get())
+        let result = if attachments.is_empty() {
+            self.adapter
+                .rest(|http| http.send_message(ChannelId::new(channel_id), attachments, &body))
+                .await
+        } else {
+            self.adapter
+                .rest_upload(|http| {
+                    http.send_message(ChannelId::new(channel_id), attachments, &body)
+                })
+                .await
+        };
+        match result {
+            Ok(message) => Ok(message.id.get()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                tracing::warn!(%classified, channel_id, "Moderationsfall-Karte konnte nicht gesendet werden");
+                Err(classified)
+            }
+        }
     }
 
     async fn update_case_components(
@@ -2805,19 +3455,28 @@ impl dl_moderation::moderation_system::ModerationPort for ModGlue {
         channel_id: u64,
         message_id: u64,
         components: Value,
-    ) -> bool {
+    ) -> Result<(), dl_moderation::ModPortError> {
         let mut body = serde_json::Map::new();
         body.insert("components".into(), components);
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .is_ok()
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let classified = classify_discord_error(&err);
+                log_discord_error("Fallkarte aktualisieren", message_id, &classified);
+                Err(classified)
+            }
+        }
     }
 }
 
@@ -2900,30 +3559,47 @@ impl AimodReviewActions for dl_moderation::ModerationSystem {
     }
 }
 
+pub const MSG_AIMOD_NOT_CONFIGURED: &str =
+    "Die KI-Moderation ist gerade nicht eingerichtet. Es wurde nichts geändert. Bitte melde das einem Admin.";
+
 pub struct ReviewHandler {
-    moderator: Arc<dyn AimodReviewActions>,
+    moderator: Option<Arc<dyn AimodReviewActions>>,
 }
 
 impl ReviewHandler {
-    pub fn new(moderator: Arc<dl_moderation::ModerationSystem>) -> Self {
-        Self { moderator }
+    pub fn new(moderator: Option<Arc<dl_moderation::ModerationSystem>>) -> Self {
+        Self {
+            moderator: moderator.map(|m| m as Arc<dyn AimodReviewActions>),
+        }
     }
 
     #[cfg(test)]
     fn with_actions(moderator: Arc<dyn AimodReviewActions>) -> Self {
-        Self { moderator }
+        Self {
+            moderator: Some(moderator),
+        }
     }
 
     fn outcome_reply(outcome: dl_moderation::ReviewOutcome) -> BridgeReply {
         use dl_moderation::ReviewOutcome;
         match outcome {
             ReviewOutcome::NotFound => BridgeReply::ephemeral_text("Fall nicht gefunden."),
+            ReviewOutcome::LoadFailed => BridgeReply::ephemeral_text(
+                "Der Fall konnte gerade nicht geladen werden. Bitte versuch es gleich noch einmal.",
+            ),
             ReviewOutcome::AlreadyHandled => {
                 BridgeReply::ephemeral_text("Dieser Fall wurde bereits bearbeitet.")
             }
             ReviewOutcome::Done(text) => BridgeReply::ephemeral_text(text),
         }
     }
+}
+
+pub fn register_aimod(
+    router: &mut dl_discord::InteractionRouter,
+    moderator: Option<Arc<dl_moderation::ModerationSystem>>,
+) {
+    router.on_prefix("aimod:", Arc::new(ReviewHandler::new(moderator)));
 }
 
 #[async_trait::async_trait]
@@ -2941,25 +3617,29 @@ impl InteractionHandler for ReviewHandler {
                 interaction.author_can_moderate_members
             }
             "ban" | "unban" => interaction.author_can_ban_members,
-            _ => true,
+            _ => return BridgeReply::ephemeral_text("Unbekannte Aktion."),
         };
         if !authorized {
             return BridgeReply::ephemeral_text("Dir fehlt die Berechtigung für diese Aktion.");
         }
+        let Some(moderator) = &self.moderator else {
+            tracing::error!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                result = "not_configured",
+                "AI-Moderation-Klick ohne konfigurierten Moderator"
+            );
+            return BridgeReply::ephemeral_text(MSG_AIMOD_NOT_CONFIGURED);
+        };
         match action {
             "accept" => {
-                let outcome = self
-                    .moderator
-                    .accept_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.accept_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "ban" => {
-                let outcome = self.moderator.ban_case(case_id, interaction.user_id).await;
+                let outcome = moderator.ban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
-            // Button: Modal mit Pflicht-Grund öffnen (Original: DenyReasonModal,
-            // required, min 4 / max 500, mehrzeilig).
             "deny" => BridgeReply {
                 modal: Some(dl_discord::ModalSpec {
                     custom_id: format!("aimod:denysubmit:{case_id}"),
@@ -2977,7 +3657,6 @@ impl InteractionHandler for ReviewHandler {
                 }),
                 ..BridgeReply::default()
             },
-            // Modal-Submit: Grund speichern + Log posten.
             "denysubmit" => {
                 let reason = interaction
                     .options
@@ -2986,24 +3665,17 @@ impl InteractionHandler for ReviewHandler {
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                let outcome = self
-                    .moderator
+                let outcome = moderator
                     .deny_case(case_id, interaction.user_id, &reason)
                     .await;
                 Self::outcome_reply(outcome)
             }
             "untimeout" => {
-                let outcome = self
-                    .moderator
-                    .untimeout_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.untimeout_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             "unban" => {
-                let outcome = self
-                    .moderator
-                    .unban_case(case_id, interaction.user_id)
-                    .await;
+                let outcome = moderator.unban_case(case_id, interaction.user_id).await;
                 Self::outcome_reply(outcome)
             }
             _ => BridgeReply::ephemeral_text("Unbekannte Aktion."),
@@ -3240,10 +3912,10 @@ impl BehaviorInviteResolver {
         }
     }
 
-    async fn refresh_allowlist(&self, http: &Http) {
+    async fn refresh_allowlist(&self, adapter: &DiscordAdapter) {
         let mut next = self.fallback_codes.clone();
-        match http
-            .get_guild_invites(GuildId::new(self.our_guild_id))
+        match adapter
+            .rest(|http| http.get_guild_invites(GuildId::new(self.our_guild_id)))
             .await
         {
             Ok(invites) => {
@@ -3255,8 +3927,8 @@ impl BehaviorInviteResolver {
                 tracing::warn!(%err, guild_id = self.our_guild_id, "BehaviorDetector: eigene Invites nicht abrufbar");
             }
         }
-        match http
-            .get_guild_vanity_url(GuildId::new(self.our_guild_id))
+        match adapter
+            .rest(|http| http.get_guild_vanity_url(GuildId::new(self.our_guild_id)))
             .await
         {
             Ok(code) if !code.trim().is_empty() => {
@@ -3295,7 +3967,7 @@ impl BehaviorInviteResolver {
         prune_invite_cache(&mut cache, now);
     }
 
-    async fn resolve(&self, http: &Http, code: &str) -> Option<u64> {
+    async fn resolve(&self, adapter: &DiscordAdapter, code: &str) -> Option<u64> {
         let code = code.trim();
         if code.is_empty() {
             return None;
@@ -3309,7 +3981,10 @@ impl BehaviorInviteResolver {
             return Some(guild_id);
         }
 
-        let guild_id = match http.get_invite(code, false, false, None).await {
+        let guild_id = match adapter
+            .rest(|http| http.get_invite(code, false, false, None))
+            .await
+        {
             Ok(invite) => invite.guild.map(|guild| guild.id.get()),
             Err(err) => {
                 tracing::debug!(%err, %code, "BehaviorDetector: Invite nicht aufloesbar");
@@ -3389,7 +4064,7 @@ impl BehaviorDetectorGlue {
 
     pub async fn refresh_invite_allowlist(&self) {
         self.invite_resolver
-            .refresh_allowlist(&self.adapter.http)
+            .refresh_allowlist(self.adapter.as_ref())
             .await;
     }
 }
@@ -3397,7 +4072,9 @@ impl BehaviorDetectorGlue {
 #[async_trait::async_trait]
 impl dl_moderation::behavior_detector::BehaviorDetectorPort for BehaviorDetectorGlue {
     async fn resolve_invite_guild(&self, code: &str) -> Option<u64> {
-        self.invite_resolver.resolve(&self.adapter.http, code).await
+        self.invite_resolver
+            .resolve(self.adapter.as_ref(), code)
+            .await
     }
 }
 
@@ -3453,39 +4130,51 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
         loop {
             let page = match self
                 .adapter
-                .http
-                .get_guild_members(guild_id, Some(1000), after)
+                .rest(|http| http.get_guild_members(guild_id, Some(1000), after))
                 .await
             {
                 Ok(page) => page,
                 Err(err) => {
                     tracing::warn!(%err, guild_id = self.guild_id, "Coach-Member-Fetch-Fallback fehlgeschlagen");
-                    break;
+                    return Vec::new();
                 }
             };
             if page.is_empty() {
                 break;
             }
-            after = page.last().map(|member| member.user.id.get());
+            let next = page.last().map(|member| member.user.id.get());
+            if next <= after {
+                tracing::warn!(
+                    guild_id = self.guild_id,
+                    "Coach-Member-Fetch-Fallback: Cursor bleibt stehen"
+                );
+                return Vec::new();
+            }
+            after = next;
             coaches.extend(
                 page.iter()
                     .filter(|member| member.roles.contains(&role))
                     .map(coach_member_tuple),
             );
-            if page.len() < 1000 || after.is_none() {
+            if page.len() < 1000 {
                 break;
             }
         }
         coaches
     }
 
-    async fn send_dm(&self, user_id: u64, text: String) -> Result<bool, String> {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        text: String,
+    ) -> Result<dl_community::coaching::CoachingDmOutcome, String> {
+        use dl_community::coaching::CoachingDmOutcome;
         if !self.recipients.dm_allowed(user_id) {
             tracing::warn!(
                 user_id,
                 "Coaching-Benachrichtigung verworfen: Empfänger nicht freigegeben"
             );
-            return Ok(false);
+            return Ok(CoachingDmOutcome::Blocked);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
@@ -3494,15 +4183,45 @@ impl dl_community::coaching::CoachingPort for CoachingGlue {
             .deliver_dm(user_id, DmIntent::Proactive("coaching_notification"), &body)
             .await
         {
-            Ok(_) => Ok(true),
-            Err(DmError::OptedOut) => Ok(false),
-            Err(err) if err.to_string().contains("50007") => Ok(false),
-            Err(err) => Err(err.to_string()),
+            Ok(_) => Ok(CoachingDmOutcome::Sent),
+            Err(DmError::OptedOut) => Ok(CoachingDmOutcome::Blocked),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => {
+                Ok(CoachingDmOutcome::Blocked)
+            }
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => Ok(CoachingDmOutcome::Uncertain(err.to_string())),
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 }
 
 // ── Website-Invite-Anbindung ───────────────────────────────────────────────
+
+fn is_message_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10008
+    )
+}
+
+fn is_channel_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404 || response.error.code == 10003
+    )
+}
+
+fn is_member_or_role_not_found(err: &serenity::Error) -> bool {
+    matches!(
+        err,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.as_u16() == 404
+                || matches!(response.error.code, 10007 | 10011)
+    )
+}
 
 pub struct InviteGlue {
     pub adapter: Arc<DiscordAdapter>,
@@ -3510,13 +4229,12 @@ pub struct InviteGlue {
 
 #[async_trait::async_trait]
 impl dl_community::invites::InvitePort for InviteGlue {
-    async fn guild_invite_codes(&self, guild_id: u64) -> Vec<String> {
+    async fn guild_invite_codes(&self, guild_id: u64) -> Result<Vec<String>, String> {
         self.adapter
-            .http
-            .get_guild_invites(GuildId::new(guild_id))
+            .rest(|http| http.get_guild_invites(GuildId::new(guild_id)))
             .await
             .map(|invites| invites.into_iter().map(|i| i.code).collect())
-            .unwrap_or_default()
+            .map_err(|err| err.to_string())
     }
 
     async fn create_permanent_invite(
@@ -3524,13 +4242,10 @@ impl dl_community::invites::InvitePort for InviteGlue {
         channel_id: u64,
         reason: &str,
     ) -> Result<String, String> {
+        let body = json!({ "max_age": 0, "max_uses": 0, "unique": true });
         self.adapter
             .http
-            .create_invite(
-                ChannelId::new(channel_id),
-                &json!({ "max_age": 0, "max_uses": 0, "unique": true }),
-                Some(reason),
-            )
+            .create_invite(ChannelId::new(channel_id), &body, Some(reason))
             .await
             .map(|invite| invite.code)
             .map_err(|e| e.to_string())
@@ -3550,13 +4265,32 @@ fn is_discord_cannot_send_messages(err: &serenity::Error) -> bool {
     )
 }
 
-fn failed_survey_dm(
+fn classify_survey_dm_error(
     user_id: u64,
-    err: serenity::Error,
+    err: DmError,
 ) -> dl_community::leave_survey::SurveyDmDelivery {
-    let error = err.to_string();
-    tracing::warn!(user_id, %error, "Leave-Survey-DM fehlgeschlagen");
-    dl_community::leave_survey::SurveyDmDelivery::Failed(error)
+    use dl_community::leave_survey::SurveyDmDelivery;
+    let kind = err.failure_kind();
+    match err {
+        DmError::OptedOut => SurveyDmDelivery::Blocked,
+        DmError::GateUnavailable(msg) => SurveyDmDelivery::Failed(msg),
+        DmError::Discord { ref source, .. } if is_discord_cannot_send_messages(source) => {
+            SurveyDmDelivery::Blocked
+        }
+        other => {
+            let error = other.to_string();
+            match kind {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(user_id, %error, "Leave-Survey-DM-Zustellung unklar");
+                    SurveyDmDelivery::Uncertain(error)
+                }
+                DmFailureKind::NotSent => {
+                    tracing::warn!(user_id, %error, "Leave-Survey-DM fehlgeschlagen");
+                    SurveyDmDelivery::Failed(error)
+                }
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -3575,12 +4309,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
-                return SurveyDmDelivery::Blocked;
-            }
-            Err(DmError::Discord(err)) => return failed_survey_dm(user_id, *err),
-            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
-            Err(err) => return SurveyDmDelivery::Failed(err.to_string()),
+            Err(err) => return classify_survey_dm_error(user_id, err),
         };
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
@@ -3592,8 +4321,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(claim) => claim,
-            Err(DmError::OptedOut) => return SurveyDmDelivery::Blocked,
-            Err(_) => return SurveyDmDelivery::Failed("DM suppression unavailable".into()),
+            Err(err) => return classify_survey_dm_error(user_id, err),
         };
         match self
             .adapter
@@ -3601,18 +4329,17 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
             .await
         {
             Ok(_) => SurveyDmDelivery::Sent,
-            Err(err) if is_discord_cannot_send_messages(&err) => SurveyDmDelivery::Blocked,
-            Err(err) => failed_survey_dm(user_id, *err),
+            Err(err) => classify_survey_dm_error(user_id, DmError::send_message(*err)),
         }
     }
 
-    async fn post_log(&self, text: String) {
+    async fn post_log(&self, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
-            .adapter
+        self.adapter
             .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
-            .await;
+            .await
+            .map(|_| ())
     }
 
     async fn display_name(&self, guild_id: u64, user_id: u64) -> Option<String> {
@@ -3643,6 +4370,10 @@ pub struct FaqGlue {
 
 #[async_trait::async_trait]
 impl dl_community::faq::FaqPort for FaqGlue {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+        author_is_admin(&self.adapter, guild_id, user_id)
+    }
+
     async fn create_faq_channel(
         &self,
         guild_id: u64,
@@ -3661,13 +4392,11 @@ impl dl_community::faq::FaqPort for FaqGlue {
                 { "id": bot_id.to_string(), "type": 1, "allow": "68624" },
             ],
         });
+        let Some(body) = body.as_object() else {
+            return Err("invalid faq channel body".to_string());
+        };
         self.adapter
-            .http
-            .create_channel(
-                GuildId::new(guild_id),
-                body.as_object().expect("json object"),
-                Some("FAQ Chat"),
-            )
+            .rest(|http| http.create_channel(GuildId::new(guild_id), body, Some("FAQ Chat")))
             .await
             .map(|c| c.id.get())
             .map_err(|e| e.to_string())
@@ -3741,27 +4470,38 @@ impl dl_community::faq::FaqPort for FaqGlue {
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_channel(
-                ChannelId::new(channel_id),
-                Some("FAQ-Transaktion fehlgeschlagen"),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_channel(
+                    ChannelId::new(channel_id),
+                    Some("FAQ-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("FAQ-Transaktion fehlgeschlagen"),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("FAQ-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
-            .map_err(|err| err.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn post_rich(
@@ -3777,30 +4517,41 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<bool, String> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
-    async fn delete_panel(&self, channel_id: u64, message_id: u64) {
-        let _ = self
+    async fn delete_panel(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
+        match self
             .adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("FAQ: Duplikat-Panel aufräumen"),
-            )
-            .await;
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("FAQ: Duplikat-Panel aufräumen"),
+                )
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -3831,7 +4582,7 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         dl_voice::nudge::NudgePort::is_in_voice(&self.inner, guild_id, user_id).await
     }
 
-    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Vec<u64> {
+    async fn member_role_ids(&self, guild_id: u64, user_id: u64) -> Result<Vec<u64>, String> {
         dl_voice::nudge::NudgePort::member_role_ids(&self.inner, guild_id, user_id).await
     }
 
@@ -3840,17 +4591,19 @@ impl dl_voice::nudge::NudgePort for VoiceNudgeGlue {
         user_id: u64,
         embeds: &[serde_json::Value],
         components: &serde_json::Value,
-    ) -> Result<(u64, u64), String> {
-        let sent =
+    ) -> Result<dl_voice::nudge::NudgeDmOutcome, String> {
+        let outcome =
             dl_voice::nudge::NudgePort::send_dm(&self.inner, user_id, embeds, components).await?;
-        record_concierge_system_dm(
-            &self.concierge_store,
-            self.concierge_guild_id,
-            user_id,
-            dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
-        )
-        .await;
-        Ok(sent)
+        if matches!(outcome, dl_voice::nudge::NudgeDmOutcome::Sent { .. }) {
+            record_concierge_system_dm(
+                &self.concierge_store,
+                self.concierge_guild_id,
+                user_id,
+                dl_community::concierge::STEAM_NUDGE_MEMORY_MARKER,
+            )
+            .await;
+        }
+        Ok(outcome)
     }
 
     async fn send_log(&self, text: String) {
@@ -3951,6 +4704,10 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
 
 #[async_trait::async_trait]
 impl dl_community::concierge::ConciergePort for ConciergeGlue {
+    fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
+        author_is_admin(&self.adapter, guild_id, user_id)
+    }
+
     async fn readable_channel_ids(
         &self,
         guild_id: u64,
@@ -3978,7 +4735,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             .await
         {
             Ok(channel) => channel,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 return ConciergeDmDelivery::CannotSend50007;
             }
             Err(DmError::OptedOut) => return ConciergeDmDelivery::OptedOut,
@@ -4028,7 +4785,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 message_id: delivery.message_id,
             },
             Err(DmError::OptedOut) => ConciergeDmDelivery::OptedOut,
-            Err(DmError::Discord(err)) if is_discord_cannot_send_messages(&err) => {
+            Err(DmError::Discord { source, .. }) if is_discord_cannot_send_messages(&source) => {
                 ConciergeDmDelivery::CannotSend50007
             }
             Err(err) => ConciergeDmDelivery::Failed(err.to_string()),
@@ -4070,8 +4827,9 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             return Err("invalid channel body".to_string());
         };
         self.adapter
-            .http
-            .create_channel(GuildId::new(guild_id), body, Some("Concierge Fallback"))
+            .rest(|http| {
+                http.create_channel(GuildId::new(guild_id), body, Some("Concierge Fallback"))
+            })
             .await
             .map(|channel| channel.id.get())
             .map_err(|err| err.to_string())
@@ -4097,19 +4855,26 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         loop {
             let page = self
                 .adapter
-                .http
-                .get_guild_members(guild, Some(1000), after)
+                .rest(|http| http.get_guild_members(guild, Some(1000), after))
                 .await
                 .map_err(|err| err.to_string())?;
             if page.is_empty() {
                 break;
             }
-            after = page.last().map(|member| member.user.id.get());
+            let next = page.last().map(|member| member.user.id.get());
+            if next <= after {
+                return Err("Discord-Mitgliederliste bewegt sich nicht weiter".to_string());
+            }
+            after = next;
+            let page_len = page.len();
             ids.extend(
                 page.into_iter()
                     .filter(|member| member.roles.contains(&role))
                     .map(|member| member.user.id.get()),
             );
+            if page_len < 1000 {
+                break;
+            }
         }
         Ok(ids)
     }
@@ -4154,15 +4919,17 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     ) -> Result<(), String> {
         let channel = ChannelId::new(channel_id);
         for member_id in member_ids {
-            channel
-                .create_permission(
-                    &self.adapter.http,
-                    serenity::all::PermissionOverwrite {
-                        allow: Permissions::from_bits_truncate(1024 | 65536),
-                        deny: Permissions::from_bits_truncate(2048 | (1 << 38)),
-                        kind: PermissionOverwriteType::Member(UserId::new(*member_id)),
-                    },
-                )
+            self.adapter
+                .rest(|http| {
+                    channel.create_permission(
+                        http,
+                        serenity::all::PermissionOverwrite {
+                            allow: Permissions::from_bits_truncate(1024 | 65536),
+                            deny: Permissions::from_bits_truncate(2048 | (1 << 38)),
+                            kind: PermissionOverwriteType::Member(UserId::new(*member_id)),
+                        },
+                    )
+                })
                 .await
                 .map_err(|err| err.to_string())?;
         }
@@ -4173,42 +4940,55 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": [] }));
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn delete_channel(&self, channel_id: u64) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_channel(
-                ChannelId::new(channel_id),
-                Some("Concierge-Transaktion fehlgeschlagen"),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_channel(
+                    ChannelId::new(channel_id),
+                    Some("Concierge-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
-        self.adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("Concierge-Transaktion fehlgeschlagen"),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("Concierge-Transaktion fehlgeschlagen"),
+                )
+            })
             .await
-            .map_err(|err| err.to_string())
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_message_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn add_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
+        let reaction = ReactionType::Unicode(emoji.to_string());
         if let Err(err) = self
             .adapter
-            .http
-            .create_reaction(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &ReactionType::Unicode(emoji.to_string()),
-            )
+            .rest(|http| {
+                http.create_reaction(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &reaction,
+                )
+            })
             .await
         {
             tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion fehlgeschlagen");
@@ -4216,25 +4996,30 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
     }
 
     async fn remove_reaction(&self, channel_id: u64, message_id: u64, emoji: &str) {
-        if let Err(err) = self
+        let reaction = ReactionType::Unicode(emoji.to_string());
+        match self
             .adapter
-            .http
-            .delete_reaction_me(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &ReactionType::Unicode(emoji.to_string()),
-            )
+            .rest(|http| {
+                http.delete_reaction_me(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &reaction,
+                )
+            })
             .await
         {
-            tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            Ok(()) => {}
+            Err(err) if is_message_not_found(&err) => {}
+            Err(err) => {
+                tracing::warn!(%err, channel_id, message_id, emoji, "Concierge-Reaktion konnte nicht entfernt werden");
+            }
         }
     }
 
     async fn send_typing(&self, channel_id: u64) {
         if let Err(err) = self
             .adapter
-            .http
-            .broadcast_typing(ChannelId::new(channel_id))
+            .rest(|http| http.broadcast_typing(ChannelId::new(channel_id)))
             .await
         {
             tracing::debug!(%err, channel_id, "Concierge-Tippanzeige fehlgeschlagen");
@@ -4267,7 +5052,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
                 },
             ),
         );
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_channel_v2(
@@ -4277,13 +5062,14 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -4291,12 +5077,13 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
 
     async fn pin_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         self.adapter
-            .http
-            .pin_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("Paten-Leitfaden"),
-            )
+            .rest(|http| {
+                http.pin_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("Paten-Leitfaden"),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -4307,8 +5094,9 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         message_id: u64,
     ) -> Result<Option<bool>, String> {
-        match ChannelId::new(channel_id)
-            .message(&self.adapter.http, MessageId::new(message_id))
+        match self
+            .adapter
+            .rest(|http| ChannelId::new(channel_id).message(http, MessageId::new(message_id)))
             .await
         {
             Ok(message) => Ok(Some(message.pinned)),
@@ -4354,8 +5142,12 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
             if let Some(message_id) = before {
                 pagination = pagination.before(MessageId::new(message_id));
             }
-            let messages = ChannelId::new(dl_community::concierge::PATE_REQUEST_CHANNEL_ID)
-                .messages(&self.adapter.http, pagination)
+            let messages = self
+                .adapter
+                .rest(|http| {
+                    ChannelId::new(dl_community::concierge::PATE_REQUEST_CHANNEL_ID)
+                        .messages(http, pagination)
+                })
                 .await
                 .map_err(|err| err.to_string())?;
             if messages.is_empty() {
@@ -4409,8 +5201,14 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(err) if err.to_string().contains("50007") => Ok(()),
-            Err(err) => Err(err.to_string()),
+            Err(err) if err.discord().is_some_and(is_discord_cannot_send_messages) => Ok(()),
+            Err(err) => match err.failure_kind() {
+                DmFailureKind::Unclear => {
+                    tracing::warn!(%err, user_id, "Feedback-DM-Zustellung unklar");
+                    Ok(())
+                }
+                DmFailureKind::NotSent => Err(err.to_string()),
+            },
         }
     }
 
@@ -4427,18 +5225,23 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<bool, String> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -4452,19 +5255,26 @@ fn reaction_role_port_err(err: serenity::Error) -> dl_community::reaction_roles:
     dl_community::reaction_roles::PortErr::Discord(err.to_string())
 }
 
-fn reaction_role_dm_err(err: serenity::Error) -> dl_community::reaction_roles::DmErr {
-    let permanent = matches!(
-        &err,
-        serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
-            if resp.status_code.as_u16() == 403
-                || resp.status_code.as_u16() == 404
-                || matches!(resp.error.code, 50007 | 10013)
-    );
+fn reaction_role_dm_err(err: DmError) -> dl_community::reaction_roles::DmErr {
+    let kind = err.failure_kind();
     let text = err.to_string();
-    if permanent {
-        dl_community::reaction_roles::DmErr::Permanent(text)
-    } else {
-        dl_community::reaction_roles::DmErr::Transient(text)
+    match (kind, err) {
+        (DmFailureKind::Unclear, _) => dl_community::reaction_roles::DmErr::Uncertain(text),
+        (DmFailureKind::NotSent, DmError::Discord { source, .. }) => {
+            let permanent = matches!(
+                source.as_ref(),
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp))
+                    if resp.status_code.as_u16() == 403
+                        || resp.status_code.as_u16() == 404
+                        || matches!(resp.error.code, 50007 | 10013)
+            );
+            if permanent {
+                dl_community::reaction_roles::DmErr::Permanent(text)
+            } else {
+                dl_community::reaction_roles::DmErr::Transient(text)
+            }
+        }
+        (DmFailureKind::NotSent, _) => dl_community::reaction_roles::DmErr::Permanent(text),
     }
 }
 
@@ -4477,13 +5287,14 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some("reaction-role:add"),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some("reaction-role:add"),
+                )
+            })
             .await
             .map_err(reaction_role_port_err)
     }
@@ -4496,13 +5307,14 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         reason: &str,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
             .map_err(reaction_role_port_err)
     }
@@ -4513,16 +5325,22 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
         user_id: u64,
         role_id: u64,
     ) -> Result<(), dl_community::reaction_roles::PortErr> {
-        self.adapter
-            .http
-            .remove_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                RoleId::new(role_id),
-                Some("reaction-role:remove"),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.remove_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    RoleId::new(role_id),
+                    Some("reaction-role:remove"),
+                )
+            })
             .await
-            .map_err(reaction_role_port_err)
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_member_or_role_not_found(&err) => Ok(()),
+            Err(err) => Err(reaction_role_port_err(err)),
+        }
     }
 
     async fn send_dm(
@@ -4538,10 +5356,7 @@ impl dl_community::reaction_roles::ReactionRolePort for ReactionRoleGlue {
             .await
         {
             Ok(_) => Ok(()),
-            Err(DmError::Discord(err)) => Err(reaction_role_dm_err(*err)),
-            Err(err) => Err(dl_community::reaction_roles::DmErr::Permanent(
-                err.to_string(),
-            )),
+            Err(err) => Err(reaction_role_dm_err(err)),
         }
     }
 
@@ -4946,17 +5761,23 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
             .unwrap_or(false)
     }
 
-    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) {
+    async fn post_embed(&self, channel_id: u64, embed: serde_json::Value) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 
-    async fn post_text(&self, channel_id: u64, content: &str) {
+    async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        self.adapter
+            .send_raw_public(channel_id, &body)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -4981,18 +5802,27 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+    ) -> Result<(), dl_community::team_applications::ModeratorEditError> {
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_message_not_found(&err) => {
+                Err(dl_community::team_applications::ModeratorEditError::NotFound)
+            }
+            Err(error) => Err(dl_community::team_applications::ModeratorEditError::Other(
+                error.to_string(),
+            )),
+        }
     }
 
     async fn post_moderator_application(
@@ -5011,13 +5841,14 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     ) -> Result<(), dl_community::team_applications::ModeratorEditError> {
         match self
             .adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
         {
             Ok(_) => Ok(()),
@@ -5039,12 +5870,13 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .delete_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                Some("DSGVO-Löschung einer Team-Bewerbung"),
-            )
+            .rest(|http| {
+                http.delete_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    Some("DSGVO-Löschung einer Team-Bewerbung"),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5085,13 +5917,14 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         reason: &str,
     ) -> Result<(), String> {
         self.adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
             .map_err(|err| err.to_string())
     }
@@ -5154,19 +5987,24 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         channel_id: u64,
         message_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.recipients.posts_allowed()?;
-        self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+        match self
+            .adapter
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        {
+            Ok(_) => Ok(true),
+            Err(err) if is_message_not_found(&err) => Ok(false),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     async fn coach_member_ids(&self, guild_id: u64) -> Result<Vec<u64>, String> {
@@ -5203,8 +6041,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
         match self
             .adapter
-            .http
-            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .rest(|http| http.get_member(GuildId::new(guild_id), UserId::new(user_id)))
             .await
         {
             Ok(member) => Ok(member.roles.iter().map(|r| r.get()).collect()),
@@ -5225,26 +6062,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn member_is_admin(&self, guild_id: u64, user_id: u64) -> bool {
-        let guild_id = GuildId::new(guild_id);
-        let Some(guild) = self.adapter.cache().guild(guild_id) else {
-            return false;
-        };
-        if guild.owner_id.get() == user_id {
-            return true;
-        }
-        guild
-            .members
-            .get(&UserId::new(user_id))
-            .map(|m| {
-                m.roles.iter().any(|rid| {
-                    guild
-                        .roles
-                        .get(rid)
-                        .map(|r| r.permissions.administrator())
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
+        cached_member_is_admin(&self.adapter, guild_id, user_id)
     }
 
     async fn edit_request_message(
@@ -5253,43 +6071,59 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         message_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
         files: Vec<dl_community::coaching_requests::RequestAttachment>,
-    ) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht nicht aktualisiert");
-            return;
-        }
+    ) -> Result<(), String> {
+        self.recipients.posts_allowed()?;
         self.recipients.restrict_legacy(&mut body);
-        if let Err(err) = self
-            .uploader
+        self.uploader
             .edit(channel_id, message_id, &body, files)
             .await
-        {
-            tracing::warn!(%err, channel_id, message_id, "Coaching: Anfrage-Nachricht konnte nicht aktualisiert werden");
-        }
     }
 
-    async fn send_channel_text(&self, channel_id: u64, content: &str) {
-        if let Err(err) = self.recipients.posts_allowed() {
-            tracing::warn!(%err, channel_id, "Coaching: Kanaltext nicht gesendet");
-            return;
-        }
+    async fn send_channel_text(
+        &self,
+        channel_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
+        use dl_community::coaching_requests::ChannelTextOutcome;
+        self.recipients.posts_allowed()?;
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        let _ = self.adapter.send_raw_public(channel_id, &body).await;
+        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelTextOutcome::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Coaching: Channel-Hinweis unklar zugestellt");
+                        Ok(ChannelTextOutcome::Uncertain)
+                    }
+                }
+            }
+        }
     }
 
-    async fn send_dm(&self, user_id: u64, content: &str) -> bool {
+    async fn send_dm(
+        &self,
+        user_id: u64,
+        content: &str,
+    ) -> Result<dl_community::coaching_requests::DmOutcome, String> {
         if !self.recipients.dm_allowed(user_id) {
-            return false;
+            return Ok(dl_community::coaching_requests::DmOutcome::Suppressed);
         }
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
-        self.adapter
-            .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
-            .await
-            .is_ok()
+        let outcome = crate::coaching_seam::dm_outcome(
+            self.adapter
+                .deliver_dm(user_id, DmIntent::Proactive("coaching_request"), &body)
+                .await,
+        );
+        if let Err(err) = &outcome {
+            tracing::warn!(%err, user_id, "Coaching: DM konnte nicht zugestellt werden");
+        }
+        outcome
     }
 
     async fn add_role(
@@ -5301,13 +6135,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .add_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.add_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5324,13 +6159,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     ) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .remove_member_role(
-                GuildId::new(guild_id),
-                UserId::new(user_id),
-                serenity::all::RoleId::new(role_id),
-                Some(reason),
-            )
+            .rest(|http| {
+                http.remove_member_role(
+                    GuildId::new(guild_id),
+                    UserId::new(user_id),
+                    serenity::all::RoleId::new(role_id),
+                    Some(reason),
+                )
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5339,7 +6175,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn voice_state_known(&self, guild_id: u64) -> bool {
-        self.adapter.voice_cache_snapshot(guild_id).is_some()
+        self.adapter.voice_cache_ready(guild_id)
     }
 
     async fn member_voice_channel_in_category(
@@ -5426,13 +6262,14 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
         self.adapter
-            .http
-            .edit_message(
-                ChannelId::new(channel_id),
-                MessageId::new(message_id),
-                &body,
-                Vec::new(),
-            )
+            .rest(|http| {
+                http.edit_message(
+                    ChannelId::new(channel_id),
+                    MessageId::new(message_id),
+                    &body,
+                    Vec::new(),
+                )
+            })
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -5441,8 +6278,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), String> {
         match self
             .adapter
-            .http
-            .delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            .rest(|http| {
+                http.delete_message(ChannelId::new(channel_id), MessageId::new(message_id), None)
+            })
             .await
         {
             Ok(()) => Ok(()),
@@ -5475,8 +6313,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {
         match self
             .adapter
-            .http
-            .get_channel(ChannelId::new(thread_id))
+            .rest(|http| http.get_channel(ChannelId::new(thread_id)))
             .await
         {
             Ok(serenity::all::Channel::Guild(channel)) => Ok(channel.thread_metadata.is_some()),
@@ -5492,14 +6329,10 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn lock_and_archive_thread(&self, thread_id: u64) -> Result<(), String> {
+        let body = json!({ "archived": true, "locked": true });
         match self
             .adapter
-            .http
-            .edit_thread(
-                ChannelId::new(thread_id),
-                &json!({ "archived": true, "locked": true }),
-                None,
-            )
+            .rest(|http| http.edit_thread(ChannelId::new(thread_id), &body, None))
             .await
         {
             Ok(_) => Ok(()),
@@ -5514,13 +6347,9 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     }
 
     async fn unarchive_thread(&self, thread_id: u64) -> Result<(), String> {
+        let body = json!({ "archived": false, "locked": false });
         self.adapter
-            .http
-            .edit_thread(
-                ChannelId::new(thread_id),
-                &json!({ "archived": false, "locked": false }),
-                None,
-            )
+            .rest(|http| http.edit_thread(ChannelId::new(thread_id), &body, None))
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
@@ -5557,8 +6386,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
         match self
             .adapter
-            .http
-            .get_member(GuildId::new(guild_id), UserId::new(user_id))
+            .rest(|http| http.get_member(GuildId::new(guild_id), UserId::new(user_id)))
             .await
         {
             Ok(member) => Ok(Some(member.display_name().to_string())),
@@ -5599,12 +6427,12 @@ impl dl_activity::analyzer::MemberBackfillPort for ActivityBackfillGlue {
         self.adapter
             .gateway_ready
             .load(std::sync::atomic::Ordering::Relaxed)
-            && !self.adapter.cache().guilds().is_empty()
+            && !self.adapter.scoped_guild_ids().is_empty()
     }
 
     async fn current_members(&self) -> Vec<dl_activity::analyzer::BackfillMember> {
         let mut out = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -5626,6 +6454,41 @@ impl dl_activity::analyzer::MemberBackfillPort for ActivityBackfillGlue {
 }
 
 // ── Retention-Miss-You-Anbindung ───────────────────────────────────────────
+
+fn classify_miss_you_dm_error(err: DmError) -> dl_community::retention::MissYouDelivery {
+    use dl_community::retention::MissYouDelivery;
+    let kind = err.failure_kind();
+    match err {
+        DmError::OptedOut => MissYouDelivery::Blocked,
+        DmError::GateUnavailable(msg) => MissYouDelivery::Refused(msg),
+        DmError::Discord { source, .. } => {
+            let detail = match source.as_ref() {
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(resp)) => {
+                    if resp.error.code == 50007
+                        && !resp
+                            .error
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("no mutual guild")
+                    {
+                        return MissYouDelivery::Blocked;
+                    }
+                    format!(
+                        "HTTP {} (Code {}): {}",
+                        resp.status_code.as_u16(),
+                        resp.error.code,
+                        resp.error.message
+                    )
+                }
+                other => other.to_string(),
+            };
+            match kind {
+                DmFailureKind::NotSent => MissYouDelivery::Refused(detail),
+                DmFailureKind::Unclear => MissYouDelivery::Uncertain(detail),
+            }
+        }
+    }
+}
 
 pub struct RetentionGlue {
     pub adapter: Arc<DiscordAdapter>,
@@ -5660,20 +6523,25 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         })
     }
 
-    async fn fetch_user_name(&self, user_id: u64) -> Option<String> {
-        let user = self
+    async fn fetch_user_name(&self, user_id: u64) -> Result<Option<String>, String> {
+        let user = match self
             .adapter
-            .http
-            .get_user(UserId::new(user_id))
+            .rest(|http| http.get_user(UserId::new(user_id)))
             .await
-            .ok()?;
-        // Discord-Präzedenz: global_name vor Username (wie resolve_user).
-        Some(
+        {
+            Ok(user) => user,
+            Err(err) if is_user_not_found(&err) => return Ok(None),
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Retention: Nutzername konnte nicht gelesen werden");
+                return Err(err.to_string());
+            }
+        };
+        Ok(Some(
             user.global_name
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_else(|| user.name.to_string()),
-        )
+        ))
     }
 
     async fn guild_label(&self, guild_id: u64) -> (String, Option<String>) {
@@ -5698,29 +6566,26 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
             .adapter
             .deliver_dm(user_id, DmIntent::Proactive("retention_miss_you"), &body)
             .await
-            .map_err(|err| match err {
-                DmError::OptedOut => None,
-                other => Some(other.to_string()),
-            }) {
+        {
             Ok(_) => MissYouDelivery::Sent,
-            Err(None) => MissYouDelivery::Blocked,
-            Err(Some(err))
-                if err.contains("50007")
-                    && !err.to_ascii_lowercase().contains("no mutual guild") =>
-            {
-                MissYouDelivery::Blocked
-            }
-            Err(Some(err)) => MissYouDelivery::Failed(err),
+            Err(err) => classify_miss_you_dm_error(err),
         }
     }
 
     async fn send_log(&self, text: String) {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
-        let _ = self
+        if let Err(err) = self
             .adapter
             .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
-            .await;
+            .await
+        {
+            tracing::warn!(
+                %err,
+                channel_id = dl_community::retention::LOG_CHANNEL_ID,
+                "Retention-Log konnte nicht gesendet werden"
+            );
+        }
     }
 }
 
@@ -6014,6 +6879,15 @@ mod tests {
         ))
     }
 
+    struct OpenPrivacyGate;
+
+    #[async_trait::async_trait]
+    impl dl_community::brain_privacy::BrainPrivacyGate for OpenPrivacyGate {
+        async fn withheld(&self, _user_id: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
     fn test_brain_handler(
         channel_allowlist: Option<HashSet<u64>>,
         retriever_calls: Arc<AtomicUsize>,
@@ -6025,19 +6899,22 @@ mod tests {
                 max_question_len: 300,
             }),
             daily_limit: memory_daily_limit(50),
+            privacy_gate: Arc::new(OpenPrivacyGate),
+            privacy_budget: Duration::from_secs(2),
+            followup_budget: Duration::from_secs(5),
             privacy_notices: Default::default(),
             answer_timeout: Duration::from_secs(30),
             answerer: Arc::new(CountingBrainAnswerer {
                 calls: answerer_calls,
                 retrieval_calls: retriever_calls,
             }),
-            build_publish_enabled: false,
-            build_receipts: None,
+            followup_classifier: None,
             channel_allowlist,
             all_guild_channels: false,
             emoji_index: Arc::new(BrainEmojiIndex::default()),
             guide_pending: Default::default(),
             conversations: Default::default(),
+            followup_decisions: Default::default(),
             reply_owners: BrainReplyOwners::new(),
             asker_scope: crate::asker_scope::AskerScopeLimits::default(),
             dev_access: None,
@@ -6091,7 +6968,12 @@ mod tests {
         v2_blocks(&body)
     }
 
-    fn test_message_event(guild_id: Option<u64>, content: &str) -> dl_discord::MessageEvent {
+    const OWN: dl_brain::TextOrigin = dl_brain::TextOrigin::AuthorOnly;
+
+    pub(super) fn test_message_event(
+        guild_id: Option<u64>,
+        content: &str,
+    ) -> dl_discord::MessageEvent {
         dl_discord::MessageEvent {
             guild_id,
             channel_id: 1,
@@ -6124,6 +7006,7 @@ mod tests {
         dialog_answers: Mutex<Vec<Vec<String>>>,
         read_access: Mutex<Vec<bool>>,
         scopes: Mutex<Vec<std::collections::BTreeSet<u64>>>,
+        messages: Mutex<Vec<Option<dl_brain::DiscordMessage>>>,
         legacy_calls: AtomicUsize,
         outcome: Option<dl_brain::BrainOutcome>,
     }
@@ -6148,6 +7031,7 @@ mod tests {
                 .lock()
                 .await
                 .push(context.readable_channel_ids.clone());
+            self.messages.lock().await.push(context.message);
             self.answer_for_discord_with_context(question, context)
                 .await
         }
@@ -6200,6 +7084,9 @@ mod tests {
         fail_reactions: bool,
         delivered: tokio::sync::Notify,
         referenced: Option<ReferencedMessage>,
+        hang_referenced: bool,
+        hang_followup_context: bool,
+        recent_chat: Vec<brain_followup::Line>,
         askers_set: Option<std::collections::BTreeSet<u64>>,
         scope_lookups: AtomicUsize,
         dm_member: bool,
@@ -6208,10 +7095,17 @@ mod tests {
         uncached: bool,
         notice_dms: Mutex<Vec<(u64, Map<String, Value>)>>,
         fail_notice_dms: bool,
+        guide_hold: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     }
 
     #[async_trait::async_trait]
     impl BrainDirectReplyPort for RecordingBrainReplies {
+        fn author_is_admin(&self, event: &dl_discord::MessageEvent) -> bool {
+            self.classification.as_ref().is_some_and(|adapter| {
+                super::author_is_admin(adapter, event.guild_id, event.author_id)
+            })
+        }
+
         async fn is_human(&self, _event: &dl_discord::MessageEvent) -> bool {
             !self.bot
         }
@@ -6266,8 +7160,24 @@ mod tests {
             &self,
             _event: &dl_discord::MessageEvent,
             _bot_id: u64,
+            _deadline: tokio::time::Instant,
         ) -> Option<ReferencedMessage> {
+            if self.hang_referenced {
+                std::future::pending::<()>().await;
+            }
             self.referenced.clone()
+        }
+
+        async fn followup_context(
+            &self,
+            _event: &dl_discord::MessageEvent,
+            _brain_reply_ids: &[u64],
+            _deadline: tokio::time::Instant,
+        ) -> Option<Vec<brain_followup::Line>> {
+            if self.hang_followup_context {
+                std::future::pending::<()>().await;
+            }
+            Some(self.recent_chat.clone())
         }
 
         async fn reaction(
@@ -6298,6 +7208,12 @@ mod tests {
             if self.fail {
                 return Err("Zustellung fehlgeschlagen".into());
             }
+            if let Some((started, release)) =
+                self.guide_hold.as_ref().filter(|_| guide_channel(event))
+            {
+                started.notify_one();
+                release.notified().await;
+            }
             let mut sent = self.sent.lock().await;
             sent.push((event.channel_id, event.message_id, body.clone()));
             let message_id = 1000 + sent.len() as u64;
@@ -6319,6 +7235,28 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TestFollowupClassifier {
+        responses: Mutex<std::collections::VecDeque<Option<&'static str>>>,
+        seen: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl dl_ai::TextGenerator for TestFollowupClassifier {
+        async fn generate_text(&self, request: dl_ai::GenerateRequest) -> Option<String> {
+            self.seen
+                .lock()
+                .await
+                .push(serde_json::from_str(&request.prompt).expect("Structured follow-up prompt"));
+            self.responses
+                .lock()
+                .await
+                .pop_front()
+                .unwrap_or(Some(r#"{"for_brain":true}"#))
+                .map(str::to_owned)
+        }
+    }
+
     fn direct_test_handler() -> (BrainHandler, Arc<RecordingDiscordAnswerer>) {
         let answerer = Arc::new(RecordingDiscordAnswerer::default());
         let mut handler = test_brain_handler(
@@ -6327,6 +7265,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         handler.answerer = answerer.clone();
+        handler.followup_classifier = Some(Arc::new(TestFollowupClassifier::default()));
         (handler, answerer)
     }
 
@@ -6345,8 +7284,7 @@ mod tests {
 
     #[tokio::test]
     async fn beanspruchte_nachricht_bekommt_keine_zweite_brain_antwort() {
-        let (mut handler, answerer) = direct_test_handler();
-        handler.build_publish_enabled = true;
+        let (handler, answerer) = direct_test_handler();
         let owners: Vec<Arc<dyn BrainMessageOwner>> = vec![Arc::new(ClaimingOwner)];
         assert!(handler.reply_owners.install(owners).is_ok());
         let replies = RecordingBrainReplies::default();
@@ -6475,94 +7413,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discord_build_publish_uses_only_the_current_addressed_event_and_never_falls_back() {
-        use axum::{
-            extract::Json,
-            http::{HeaderMap, StatusCode},
-            routing::post,
-            Router,
-        };
+    async fn frueherer_veroeffentlichungsbefehl_geht_als_normale_frage_mit_nachricht_ans_brain() {
+        use axum::{extract::Json, http::HeaderMap, routing::post, Router};
 
-        const COMMAND: &str =
-            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let tasks = received.clone();
-        let reads = received.clone();
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let captured = answers.clone();
+        let tasks = Arc::new(AtomicUsize::new(0));
+        let counted = tasks.clone();
         let app = Router::new()
-            .route("/v1/task", post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                let tasks = tasks.clone();
-                async move {
-                    assert_eq!(headers["authorization"], "Bearer fixture-brain-bearer");
-                    tasks.lock().await.push(("task", body.clone()));
-                    let ok = body["task"]["publish_origin"]["message_id"] == 2;
-                    let reply_id = if ok { body["request_id"].as_str().expect("test setup") } else { "wrong-id" };
-                    (StatusCode::OK, Json(json!({
-                        "contract_version": "brain.bot_tasks.v1",
-                        "request_id": reply_id,
-                        "result": {
-                            "kind": "conversation",
-                            "capability": "discord_concierge",
-                            "reply": {"kind": "answered", "text": "Testbestätigung: Build-ID 12345"}
-                        }
-                    })))
-                }
-            }))
-            .route("/v1/answer", post(move |Json(body): Json<Value>| {
-                let reads = reads.clone();
-                async move {
-                    let query = body.get("query").unwrap_or(&body);
-                    let response = json!({
-                        "contract_version": "brain.public.v1",
-                        "request_id": query["request_id"],
-                        "knowledge_release": "test-release",
-                        "status": "answered",
-                        "text": "Normale Testantwort",
-                        "citations": [{"citation_id": "test", "label": "Serverwissen"}]
-                    });
-                    reads.lock().await.push(("answer", body));
-                    Json(response)
-                }
-            }));
+            .route(
+                "/v1/answer",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let captured = captured.clone();
+                    async move {
+                        let query = body.get("query").unwrap_or(&body);
+                        let question = query["text"].as_str().expect("Fragetext");
+                        let response = json!({
+                            "contract_version": "brain.public.v1",
+                            "request_id": query["request_id"],
+                            "knowledge_release": "test-release",
+                            "status": "answered",
+                            "text": format!("Brain zu: {question}"),
+                            "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+                        });
+                        captured.lock().await.push((headers, body));
+                        Json(response)
+                    }
+                }),
+            )
+            .route(
+                "/v1/task",
+                post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("test setup");
-        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
-        let server =
-            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Lokaler Testserver");
+        });
         let (mut handler, _) = direct_test_handler();
-        handler.answerer = Arc::new(
-            dl_brain::brain_api::BrainApiAnswerer::new(
-                &endpoint,
-                "fixture-brain-bearer",
-                Duration::from_secs(3),
-                "discord-build-test".into(),
-                std::collections::BTreeSet::from(["bot.public".into()]),
-            )
-            .expect("test setup"),
-        );
+        handler.all_guild_channels = true;
+        handler.answerer = real_brain(&endpoint);
 
-        let own = format!("<@42> {COMMAND}");
-        let mut off = test_message_event(Some(1), &own);
-        off.message_id = 3;
-        off.attachment_count = 1;
-        let ordinary = RecordingBrainReplies::default();
-        handler
-            .handle_message_event_with_replies(&off, 42, &ordinary)
-            .await;
-        assert_eq!(received.lock().await[0].0, "answer");
-
-        handler.build_publish_enabled = true;
-        for (index, content, guild, private) in [
-            (4, format!("> {own}"), Some(1), false),
-            (5, COMMAND.to_owned(), Some(1), false),
-            (6, own.clone(), None, false),
-            (7, own.clone(), Some(1), true),
-            (8, format!("What about {own}?"), Some(1), false),
-            (9, format!("{own} <@42>"), Some(1), false),
-            (10, "<@42> Was ist ein gutes Build?".into(), Some(1), false),
-        ] {
-            let mut event = test_message_event(guild, &content);
-            event.message_id = index;
+        const POLITE: &str =
+            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        const GERMAN: &str =
+            "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
+        const ENGLISH: &str = "Publish a build for Warden in-game: Extra Health, Sprint Boots";
+        for (index, (mention, command, attachments, private)) in [
+            ("<@42>", POLITE, 0, false),
+            ("<@42>", GERMAN, 0, false),
+            ("<@!42>", GERMAN, 0, false),
+            ("<@42>", ENGLISH, 0, false),
+            ("<@42>", ENGLISH, 1, false),
+            ("<@42>", GERMAN, 0, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut event = test_message_event(Some(1), &format!("{mention} {command}"));
+            event.message_id = 100 + index as u64;
+            event.author_id = 200 + index as u64;
+            event.attachment_count = attachments;
             let replies = RecordingBrainReplies {
                 private,
                 ..Default::default()
@@ -6570,326 +7491,60 @@ mod tests {
             handler
                 .handle_message_event_with_replies(&event, 42, &replies)
                 .await;
-        }
-        let no_scope = RecordingBrainReplies {
-            askers_set: Some(std::collections::BTreeSet::from([999])),
-            ..Default::default()
-        };
-        handler
-            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &no_scope)
-            .await;
-        assert_eq!(
-            brain_v2_text(&no_scope.sent.lock().await[0].2),
-            BRAIN_PUBLISH_CHANNEL_UNAVAILABLE
-        );
-        let revoked = RecordingBrainReplies {
-            revoke_after_first: true,
-            ..Default::default()
-        };
-        handler
-            .handle_message_event_with_replies(&test_message_event(Some(1), &own), 42, &revoked)
-            .await;
-        assert!(revoked.sent.lock().await.is_empty());
-        assert!(received.lock().await.iter().all(|(path, body)| {
-            *path == "answer" && body["task"].get("publish_origin").is_none()
-        }));
-        let previous_count = received.lock().await.len();
 
-        for (guild, blocked) in [
-            (None, RecordingBrainReplies::default()),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    private: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    deny: true,
-                    ..Default::default()
-                },
-            ),
-            (
-                Some(1),
-                RecordingBrainReplies {
-                    askers_set: Some(std::collections::BTreeSet::from([999])),
-                    ..Default::default()
-                },
-            ),
-        ] {
-            let mut event = test_message_event(guild, &own);
-            event.attachment_count = 1;
-            handler
-                .handle_message_event_with_replies(&event, 42, &blocked)
-                .await;
-            assert_eq!(blocked.reply_attempts.load(Ordering::Relaxed), 0);
-            assert!(blocked.reactions.lock().await.is_empty());
-        }
-        assert_eq!(received.lock().await.len(), previous_count);
-
-        handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
-        let handler = Arc::new(handler);
-        let replies = Arc::new(RecordingBrainReplies {
-            askers_set: Some(std::collections::BTreeSet::from([1, 999])),
-            ..Default::default()
-        });
-        assert!(handler
-            .reply_owners
-            .install(vec![MentionOwner::with_replies(&handler, replies.clone()),])
-            .is_ok());
-        let dispatcher = dl_discord::Dispatcher::new();
-        let stream = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
-
-        for (message_id, screenshot) in [(12, true), (13, false)] {
-            let mut attached = test_message_event(Some(1), &own);
-            attached.message_id = message_id;
-            attached.attachment_count = 1;
-            if screenshot {
-                attached.image_attachment_count = 1;
-                attached.image_attachment_urls = vec!["https://example.invalid/build.png".into()];
-            }
-            dispatcher.publish_message(attached);
-            tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-                .await
-                .expect("test setup");
-        }
-        let sent = std::mem::take(&mut *replies.sent.lock().await);
-        assert_eq!(sent.len(), 2);
-        for ((_, message_id, body), expected) in sent.iter().zip([12, 13]) {
-            assert_eq!(*message_id, expected);
-            assert_eq!(brain_v2_text(body), BRAIN_PUBLISH_ATTACHMENTS_UNSUPPORTED);
-        }
-        assert_eq!(
-            received.lock().await.len(),
-            previous_count,
-            "unsupported attachments trigger neither publication nor ordinary chat"
-        );
-        dispatcher.publish_message(test_message_event(Some(1), &own));
-        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-            .await
-            .expect("test setup");
-
-        let mut unknown = test_message_event(Some(1), &format!("<@!42> {COMMAND}"));
-        unknown.message_id = 11;
-        dispatcher.publish_message(unknown);
-        tokio::time::timeout(Duration::from_secs(5), replies.delivered.notified())
-            .await
-            .expect("test setup");
-        let wire = received.lock().await;
-        assert_eq!(
-            wire.len(),
-            previous_count + 2,
-            "one request per event, no fallback"
-        );
-        for (record, message_id) in wire[previous_count..].iter().zip([2, 11]) {
-            assert_eq!(record.0, "task");
-            let body = &record.1;
-            assert_eq!(body["contract_version"], "brain.bot_tasks.v1");
+            let requests = answers.lock().await;
+            assert_eq!(requests.len(), index + 1, "{mention} {command}");
+            let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
+            let query = body.get("query").unwrap_or(body);
+            assert_eq!(query["text"], command);
             assert_eq!(
-                body["identity"],
-                json!({
-                    "kind": "discord", "guild_id": 1, "channel_id": 1, "user_id": 3
-                })
+                headers["x-discord-user-id"],
+                event.author_id.to_string().as_str()
             );
-            assert_eq!(
-                body["task"],
-                json!({
-                    "kind": "conversation", "capability": "discord_concierge",
-                    "question": COMMAND, "history": [], "readable_channel_ids": [1],
-                    "member_facts": [], "publish_origin": {
-                        "message_id": message_id, "channel_id": 1, "user_id": 3
-                    }
-                })
-            );
+            let message: Value = serde_json::from_slice(headers["x-discord-message"].as_bytes())
+                .expect("Nachrichtenidentität");
+            assert_eq!(message["guild_id"], 1);
+            assert_eq!(message["channel_id"], event.channel_id);
+            assert_eq!(message["message_id"], event.message_id);
+            assert_eq!(message["author_is_admin"], false);
+
+            let sent = replies.sent.lock().await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].0, sent[0].1), (event.channel_id, event.message_id));
+            assert_eq!(brain_v2_text(&sent[0].2), format!("Brain zu: {command}"));
         }
-        assert_ne!(
-            wire[previous_count].1["request_id"],
-            wire[previous_count + 1].1["request_id"]
-        );
-        let sent = replies.sent.lock().await;
-        assert_eq!(brain_v2_text(&sent[0].2), "Testbestätigung: Build-ID 12345");
-        assert_eq!(brain_v2_text(&sent[1].2), BRAIN_PUBLISH_UNCONFIRMED);
-        stream.abort();
+
+        let direct = answers.lock().await.len();
+        let reply = handler
+            .handle(BridgeInteraction {
+                command: "brain".into(),
+                interaction_id: 600,
+                options: HashMap::from([("frage".into(), json!(GERMAN))]),
+                guild_id: 1,
+                channel_id: 1,
+                user_id: 300,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let requests = answers.lock().await;
+        assert_eq!(requests.len(), direct + 1);
+        let (headers, body) = requests.last().expect("Slash-Anfrage");
+        assert_eq!(body.get("query").unwrap_or(body)["text"], GERMAN);
+        assert_eq!(headers["x-discord-user-id"], "300");
+        let message: Value = serde_json::from_slice(headers["x-discord-message"].as_bytes())
+            .expect("Nachrichtenidentität");
+        assert_eq!(message["guild_id"], 1);
+        assert_eq!(message["channel_id"], 1);
+        assert_eq!(message["message_id"], 600);
+        let mut slash = Map::new();
+        slash.insert("components".into(), reply.components.unwrap_or_default());
+        assert!(brain_v2_text(&slash).contains(&format!("Brain zu: {GERMAN}")));
+        assert_eq!(tasks.load(Ordering::SeqCst), 0);
         server.abort();
     }
 
-    #[tokio::test]
-    async fn unsent_build_publication_is_not_reported_as_unclear() {
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.answerer = Arc::new(crate::UnavailableCommunityBrain {
-            voice: dl_brain::VoiceSwitch::default(),
-        });
-        for (command, expected) in [
-            (
-                "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots",
-                BRAIN_PUBLISH_NOT_SENT,
-            ),
-            (
-                "Publish a build for Warden in-game: Extra Health, Sprint Boots",
-                BRAIN_PUBLISH_NOT_SENT_EN,
-            ),
-        ] {
-            let replies = RecordingBrainReplies::default();
-            let event = test_message_event(Some(1), &format!("<@42> {command}"));
-            handler
-                .handle_message_event_with_replies(&event, 42, &replies)
-                .await;
-            let sent = replies.sent.lock().await;
-            assert_eq!(sent.len(), 1);
-            assert_eq!(brain_v2_text(&sent[0].2), expected);
-        }
-    }
-
-    const PUBLISH_DE: &str =
-        "Veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-    const PUBLISH_EN: &str = "Publish a build for Warden in-game: Extra Health, Sprint Boots";
-    const PUBLISH_HOLD_BUDGET: Duration = Duration::from_secs(30);
-    const PUBLISH_SHORT_BUDGET: Duration = Duration::from_millis(500);
-    const PUBLISH_FIXTURE_WAIT: Duration = Duration::from_secs(10);
-
-    struct PublishEndBrain(Result<dl_brain::ConversationReply, dl_brain::BrainError>);
-
-    #[async_trait::async_trait]
-    impl dl_brain::AiAnswerer for PublishEndBrain {
-        async fn converse(
-            &self,
-            _request: &dl_brain::DiscordConversationRequest,
-        ) -> Result<dl_brain::ConversationReply, dl_brain::BrainError> {
-            self.0.clone()
-        }
-
-        async fn answer(
-            &self,
-            _question: &str,
-        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
-            Err(dl_brain::BrainError::Backend("nicht im Test".into()))
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum FlowEnd {
-        Attachment,
-        TooLong,
-        Channel,
-        Rejected,
-        NotSent,
-        Pending,
-        Unconfirmed,
-        DailyLimit,
-        OptedOut,
-    }
-
-    async fn publish_flow_text(end: FlowEnd, command: &str) -> String {
-        use dl_brain::{BrainError, BuildPublicationUpdate, ConversationReply};
-
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        let mut replies = RecordingBrainReplies::default();
-        let mut event = test_message_event(Some(1), &format!("<@42> {command}"));
-        let reply = match end {
-            FlowEnd::Rejected => Ok(ConversationReply::Rejected),
-            FlowEnd::Pending => {
-                handler.build_receipts = Some(
-                    sqlx::postgres::PgPoolOptions::new()
-                        .acquire_timeout(PUBLISH_SHORT_BUDGET)
-                        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new().port(1)),
-                );
-                Ok(ConversationReply::BuildPublication {
-                    text: "offen".into(),
-                    update: BuildPublicationUpdate::Pending,
-                })
-            }
-            FlowEnd::Unconfirmed => Err(BrainError::PublishOutcomeUnknown),
-            FlowEnd::OptedOut => Err(BrainError::Withheld),
-            _ => Err(BrainError::Backend("Testfehler".into())),
-        };
-        handler.answerer = Arc::new(PublishEndBrain(reply));
-        match end {
-            FlowEnd::Attachment => event.attachment_count = 1,
-            FlowEnd::TooLong => {
-                handler.config = Arc::new(dl_brain::BrainConfig {
-                    max_question_len: 10,
-                })
-            }
-            FlowEnd::Channel => {
-                replies.askers_set = Some(std::collections::BTreeSet::from([999]));
-            }
-            FlowEnd::DailyLimit => handler.daily_limit = memory_daily_limit(0),
-            _ => {}
-        }
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        if matches!(end, FlowEnd::OptedOut) {
-            let notices = replies.notice_dms.lock().await;
-            assert_eq!(notices.len(), 1);
-            return brain_v2_text(&notices[0].1);
-        }
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 1, "{end:?}");
-        sent[0]
-            .2
-            .get("content")
-            .and_then(Value::as_str)
-            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned)
-    }
-
-    #[tokio::test]
-    async fn every_build_publish_end_follows_the_command_language() {
-        for (end, german, english) in [
-            (
-                FlowEnd::Attachment,
-                "Es wurde kein Build veröffentlicht. Zum Veröffentlichen brauche ich die Item-Namen als Text, ohne Anhang.",
-                "No build was published. To publish I need the item names as text, without an attachment.",
-            ),
-            (
-                FlowEnd::TooLong,
-                "Das ist ja ein halber Roman 😅. Pack deine Frage in unter 10 Zeichen.",
-                "That is half a novel 😅. Please keep your request under 10 characters.",
-            ),
-            (
-                FlowEnd::Channel,
-                "In diesem Kanal kann ich keine Build-Veröffentlichung starten.",
-                "I cannot start a build publication in this channel.",
-            ),
-            (
-                FlowEnd::Rejected,
-                "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.",
-                "Brain rejected this build publication request.",
-            ),
-            (
-                FlowEnd::NotSent,
-                "Es wurde kein Build veröffentlicht, weil ich die Anfrage gerade nicht absenden konnte. Bitte versuch es später noch einmal.",
-                "No build was published because I could not send the request right now. Please try again later.",
-            ),
-            (
-                FlowEnd::Pending,
-                "Steam hat noch keine Build-ID bestätigt. Bitte starte keine zweite Veröffentlichung.",
-                "No build ID from Steam yet. Do not start a new publication.",
-            ),
-            (
-                FlowEnd::Unconfirmed,
-                "Der Status der Build-Veröffentlichung ist unklar. Bitte starte keine neue Veröffentlichung für dasselbe Build.",
-                "The status of this build publication is unclear. Please do not start a new publication for the same build.",
-            ),
-            (
-                FlowEnd::DailyLimit,
-                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
-                "Your Brain questions for today are used up. You can continue tomorrow.",
-            ),
-            (
-                FlowEnd::OptedOut,
-                dl_brain::BRAIN_OPTED_OUT_TEXT,
-                "Your privacy opt-out is active, so the Brain does not answer you. You can change this with /datenschutz-optin.",
-            ),
-        ] {
-            assert_eq!(publish_flow_text(end, PUBLISH_DE).await, german, "{end:?}");
-            assert_eq!(publish_flow_text(end, PUBLISH_EN).await, english, "{end:?}");
-        }
-    }
+    const HOLD_BUDGET: Duration = Duration::from_secs(30);
+    const SHORT_BUDGET: Duration = Duration::from_millis(500);
 
     #[derive(Clone, Copy)]
     enum SilentBrain {
@@ -6928,286 +7583,12 @@ mod tests {
             dl_brain::brain_api::BrainApiAnswerer::new(
                 endpoint,
                 "fixture-brain-bearer",
-                PUBLISH_HOLD_BUDGET,
-                "discord-publish-test".into(),
+                HOLD_BUDGET,
+                "discord-brain-test".into(),
                 std::collections::BTreeSet::from(["bot.public".into()]),
             )
             .expect("test setup"),
         )
-    }
-
-    async fn published_reply_and_rows(
-        pool: &sqlx::PgPool,
-        endpoint_brain: Arc<dl_brain::brain_api::BrainApiAnswerer>,
-        budget: Duration,
-        message_id: u64,
-    ) -> (String, i64) {
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.build_receipts = Some(pool.clone());
-        handler.answer_timeout = budget;
-        handler.answerer = endpoint_brain;
-        let replies = RecordingBrainReplies::default();
-        let mut event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
-        event.message_id = message_id;
-        event.message_created_at = chrono::Utc::now();
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        let sent = replies.sent.lock().await;
-        assert_eq!(sent.len(), 1);
-        let text = sent[0]
-            .2
-            .get("content")
-            .and_then(Value::as_str)
-            .map_or_else(|| brain_v2_text(&sent[0].2), str::to_owned);
-        let rows = sqlx::query_scalar(
-            "SELECT count(*) FROM bot.brain_build_receipt_followup WHERE original_message_id=$1",
-        )
-        .bind(i64::try_from(message_id).expect("test setup"))
-        .fetch_one(pool)
-        .await
-        .expect("test setup");
-        (text, rows)
-    }
-
-    #[tokio::test]
-    #[ignore = "requires CENTRAL_TEST_DSN; run via central_test_db.sh"]
-    async fn build_publish_is_pending_only_when_the_request_left_the_bot() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test setup");
-        let pool = db.pool();
-        let pending = build_receipt::pending_text(false).to_owned();
-        let not_sent = BRAIN_PUBLISH_NOT_SENT.to_owned();
-
-        let closed = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("test setup");
-            format!("http://{}", listener.local_addr().expect("test setup"))
-        };
-        assert_eq!(
-            published_reply_and_rows(pool, real_brain(&closed), PUBLISH_HOLD_BUDGET, 101).await,
-            (not_sent.clone(), 0),
-            "connection refused"
-        );
-
-        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
-        let brain = real_brain(&endpoint);
-        let holders: Vec<_> = (0..4)
-            .map(|message_id| {
-                let brain = brain.clone();
-                tokio::spawn(async move {
-                    use dl_brain::AiAnswerer;
-                    let _held = brain
-                        .converse(&build_receipt::status_request(1, 1, 3, 200 + message_id))
-                        .await;
-                })
-            })
-            .collect();
-        tokio::time::timeout(PUBLISH_FIXTURE_WAIT, async {
-            while requests.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("four permits in use");
-        assert_eq!(
-            published_reply_and_rows(pool, brain, PUBLISH_SHORT_BUDGET, 102).await,
-            (not_sent.clone(), 0),
-            "all permits held"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 4);
-        holders.iter().for_each(tokio::task::JoinHandle::abort);
-
-        let (endpoint, requests) = silent_brain_server(SilentBrain::Hang).await;
-        let (mut handler, _) = direct_test_handler();
-        handler.build_publish_enabled = true;
-        handler.build_receipts = Some(pool.clone());
-        handler.answerer = real_brain(&endpoint);
-        let event = test_message_event(Some(1), &format!("<@42> {PUBLISH_DE}"));
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, PUBLISH_DE, tokio::time::Instant::now())
-                .await,
-            (Some(dl_brain::BrainOutcome::Answer(not_sent.clone())), None),
-            "deadline already over"
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 0);
-
-        for (mode, budget, message_id) in [
-            (SilentBrain::Drop, PUBLISH_HOLD_BUDGET, 103),
-            (SilentBrain::Hang, PUBLISH_SHORT_BUDGET, 104),
-        ] {
-            let (endpoint, requests) = silent_brain_server(mode).await;
-            assert_eq!(
-                published_reply_and_rows(pool, real_brain(&endpoint), budget, message_id).await,
-                (pending.clone(), 1),
-                "request submitted and answer lost"
-            );
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn ambiguous_steam_publication_only_reconciles_the_original_origin() {
-        use axum::{extract::Json, http::StatusCode, routing::post, Router};
-        use dl_brain::{BrainOutcome, BuildPublicationUpdate, ConversationReply};
-
-        const COMMAND: &str =
-            "Bitte veröffentliche ein Build für Warden im Spiel: Extra Health, Sprint Boots";
-        let wire = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let captured = wire.clone();
-        let app = Router::new().route(
-            "/v1/task",
-            post(move |Json(body): Json<Value>| {
-                let captured = captured.clone();
-                async move {
-                    let mut captured = captured.lock().await;
-                    captured.push(body.clone());
-                    let (status, request_id, update) = match captured.len() {
-                        1 => (
-                            StatusCode::OK,
-                            json!("invalid-initial-reply"),
-                            json!({"state": "pending"}),
-                        ),
-                        2 => (
-                            StatusCode::OK,
-                            body["request_id"].clone(),
-                            json!({"state": "pending"}),
-                        ),
-                        3 => (
-                            StatusCode::OK,
-                            body["request_id"].clone(),
-                            json!({"state": "published", "build_id": 73}),
-                        ),
-                        4 => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
-                        5 => return (StatusCode::FORBIDDEN, Json(json!({}))),
-                        _ => panic!("unexpected write or status retry"),
-                    };
-                    (
-                        status,
-                        Json(json!({
-                            "contract_version": "brain.bot_tasks.v1",
-                            "request_id": request_id,
-                            "result": {
-                                "kind": "conversation",
-                                "capability": "discord_concierge",
-                                "reply": {
-                                    "kind": "answered",
-                                    "text": "Test confirmation",
-                                    "signals": [{"kind": "build_publication", "update": update}]
-                                }
-                            }
-                        })),
-                    )
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test setup");
-        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
-        let server =
-            tokio::spawn(async move { axum::serve(listener, app).await.expect("test setup") });
-        let (mut handler, _) = direct_test_handler();
-        handler.answerer = Arc::new(
-            dl_brain::brain_api::BrainApiAnswerer::new(
-                &endpoint,
-                "fixture-brain-bearer",
-                Duration::from_secs(3),
-                "discord-receipt-test".into(),
-                std::collections::BTreeSet::from(["bot.public".into()]),
-            )
-            .expect("test setup"),
-        );
-        handler.build_receipts = Some(
-            sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy_with(sqlx::postgres::PgConnectOptions::new()),
-        );
-
-        let mut event = test_message_event(Some(1), &format!("<@42> {COMMAND}"));
-        let pending = (
-            Some(BrainOutcome::Answer(
-                build_receipt::pending_text(false).into(),
-            )),
-            Some(false),
-        );
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            pending
-        );
-        let lookup = build_receipt::status_request(
-            event.guild_id.expect("test setup"),
-            event.channel_id,
-            event.author_id,
-            event.message_id,
-        );
-        for wanted in [
-            BuildPublicationUpdate::Pending,
-            BuildPublicationUpdate::Published {
-                build_id: std::num::NonZeroU64::new(73).expect("test setup"),
-            },
-        ] {
-            assert!(matches!(
-                handler.answerer.converse(&lookup).await.expect("test setup"),
-                ConversationReply::BuildPublication { update, .. } if update == wanted
-            ));
-        }
-
-        event.message_id = 11;
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            pending
-        );
-        event.message_id = 12;
-        assert_eq!(
-            handler
-                .publish_discord_build(&event, COMMAND, handler.answer_deadline())
-                .await,
-            (
-                Some(BrainOutcome::Answer(
-                    "Brain hat diese Anfrage zur Build-Veröffentlichung abgelehnt.".into(),
-                )),
-                None,
-            )
-        );
-        let wire = wire.lock().await;
-        assert_eq!(wire.len(), 5);
-        for (request, (id, mode)) in wire.iter().zip([
-            (2, "track_receipt"),
-            (2, "status_only"),
-            (2, "status_only"),
-            (11, "track_receipt"),
-            (12, "track_receipt"),
-        ]) {
-            assert_eq!(
-                request["identity"],
-                json!({
-                    "kind": "discord", "guild_id": 1, "channel_id": 1, "user_id": 3
-                })
-            );
-            assert_eq!(
-                request["task"]["publish_origin"],
-                json!({
-                    "message_id": id, "mode": mode, "channel_id": 1, "user_id": 3
-                })
-            );
-            assert_eq!(
-                request["task"]["question"],
-                if mode == "track_receipt" {
-                    COMMAND
-                } else {
-                    "Build publication status"
-                }
-            );
-        }
-        server.abort();
     }
 
     #[tokio::test]
@@ -7375,8 +7756,7 @@ mod tests {
             .answer_discord_event(
                 &event,
                 &replies,
-                &event.content,
-                Default::default(),
+                super::BrainQuestion::own(&event, &event.content),
                 BrainAsk::Proactive,
                 handler.answer_deadline(),
             )
@@ -7589,6 +7969,7 @@ mod tests {
         handler.answerer = answerer.clone();
         let replies = RecordingBrainReplies {
             referenced: Some(ReferencedMessage {
+                author_id: 8,
                 text: "wieviele punkte für nen win ?\nalso für nen char ?".into(),
                 image_urls: Vec::new(),
             }),
@@ -7714,6 +8095,515 @@ mod tests {
         }
     }
 
+    const ADMIN_TEST_OWNER: u64 = 900;
+    const ADMIN_TEST_ADMIN: u64 = 901;
+    const ADMIN_TEST_MODERATOR: u64 = 902;
+    const ADMIN_TEST_MEMBER: u64 = 903;
+    const ADMIN_TEST_CHANNEL: u64 = 1;
+
+    fn admin_test_adapter(guild_id: u64) -> Arc<DiscordAdapter> {
+        let adapter = public_test_adapter();
+        let mut guild = adapter
+            .cache()
+            .guild(GuildId::new(1))
+            .expect("Testguild im Cache")
+            .clone();
+        guild.id = GuildId::new(guild_id);
+        guild.owner_id = UserId::new(ADMIN_TEST_OWNER);
+        guild.roles.clear();
+        for (role_id, permissions) in [
+            (guild_id, Permissions::VIEW_CHANNEL),
+            (20, Permissions::ADMINISTRATOR),
+            (
+                21,
+                Permissions::MANAGE_GUILD | Permissions::MANAGE_MESSAGES | Permissions::BAN_MEMBERS,
+            ),
+        ] {
+            let mut role = serenity::all::Role::default();
+            role.id = RoleId::new(role_id);
+            role.permissions = permissions;
+            guild.roles.insert(role.id, role);
+        }
+        for channel in guild.channels.values_mut() {
+            channel.guild_id = guild.id;
+        }
+        for (user_id, role) in [
+            (ADMIN_TEST_ADMIN, Some(20)),
+            (ADMIN_TEST_MODERATOR, Some(21)),
+            (ADMIN_TEST_MEMBER, None),
+        ] {
+            let mut member = serenity::all::Member::default();
+            member.guild_id = guild.id;
+            member.user.id = UserId::new(user_id);
+            member.roles = role.into_iter().map(RoleId::new).collect();
+            guild.members.insert(member.user.id, member);
+        }
+        let mut event: serenity::all::GuildCreateEvent =
+            serde_json::from_value(serde_json::to_value(guild).expect("Testguild"))
+                .expect("Testcacheereignis");
+        adapter.cache().update(&mut event);
+        adapter
+    }
+
+    #[test]
+    fn only_main_guild_administrators_count_as_admin() {
+        let main = crate::serversync::GUILD_ID;
+        let adapter = admin_test_adapter(main);
+        for (guild_id, user_id, expected) in [
+            (Some(main), ADMIN_TEST_OWNER, true),
+            (Some(main), ADMIN_TEST_ADMIN, true),
+            (None, ADMIN_TEST_ADMIN, true),
+            (Some(main), ADMIN_TEST_MODERATOR, false),
+            (Some(main), ADMIN_TEST_MEMBER, false),
+            (None, ADMIN_TEST_MEMBER, false),
+            (Some(main), 999, false),
+            (None, 999, false),
+            (Some(main), 0, false),
+            (Some(1), ADMIN_TEST_OWNER, false),
+            (Some(1), ADMIN_TEST_ADMIN, false),
+        ] {
+            assert_eq!(
+                super::author_is_admin(&adapter, guild_id, user_id),
+                expected,
+                "{guild_id:?} {user_id}"
+            );
+        }
+        let foreign = admin_test_adapter(main + 1);
+        for guild_id in [Some(main + 1), Some(main), None] {
+            assert!(!super::author_is_admin(
+                &foreign,
+                guild_id,
+                ADMIN_TEST_OWNER
+            ));
+        }
+    }
+
+    fn sent_identity(event: &dl_discord::MessageEvent, admin: bool) -> dl_brain::DiscordMessage {
+        dl_brain::DiscordMessage {
+            guild_id: event.guild_id,
+            channel_id: event.channel_id,
+            message_id: event.message_id,
+            author_is_admin: admin,
+        }
+    }
+
+    #[tokio::test]
+    async fn member_messages_carry_their_own_identity_on_every_direct_route() {
+        let main = crate::serversync::GUILD_ID;
+        for (guild_id, content) in [
+            (Some(main), "<@42> Welche Lanes gibt es?"),
+            (Some(main), "!brain Welche Lanes gibt es?"),
+            (None, "Welche Lanes gibt es?"),
+        ] {
+            for (author_id, admin) in [
+                (ADMIN_TEST_ADMIN, true),
+                (ADMIN_TEST_MODERATOR, false),
+                (999, false),
+            ] {
+                let (mut handler, answerer) = direct_test_handler();
+                handler.all_guild_channels = true;
+                let replies = RecordingBrainReplies {
+                    classification: Some(admin_test_adapter(main)),
+                    ..Default::default()
+                };
+                let mut event = test_message_event(guild_id, content);
+                event.author_id = author_id;
+                event.author_is_admin = !admin;
+                let mut expected = Vec::new();
+                for message_id in [500, 500, 501] {
+                    event.message_id = message_id;
+                    handler
+                        .handle_message_event_with_replies(&event, 42, &replies)
+                        .await;
+                    expected.push(Some(sent_identity(&event, admin)));
+                }
+                assert_eq!(
+                    *answerer.messages.lock().await,
+                    expected,
+                    "{content} {author_id}"
+                );
+            }
+        }
+    }
+
+    fn admin_reply_event(message_id: u64, content: &str) -> dl_discord::MessageEvent {
+        let mut event = test_message_event(Some(crate::serversync::GUILD_ID), content);
+        event.author_id = ADMIN_TEST_ADMIN;
+        event.message_id = message_id;
+        event.is_reply = true;
+        event.reply_message_id = Some(1);
+        event
+    }
+
+    async fn admin_flags(
+        events: &[dl_discord::MessageEvent],
+        referenced: Option<ReferencedMessage>,
+    ) -> Vec<bool> {
+        let (handler, answerer) = direct_test_handler();
+        let replies = RecordingBrainReplies {
+            classification: Some(admin_test_adapter(crate::serversync::GUILD_ID)),
+            referenced,
+            ..Default::default()
+        };
+        for event in events {
+            handler
+                .handle_message_event_with_replies(event, 42, &replies)
+                .await;
+        }
+        let messages = answerer.messages.lock().await;
+        messages
+            .iter()
+            .zip(events)
+            .map(|(message, event)| {
+                let message = message.expect("identity");
+                assert_eq!(
+                    message,
+                    sent_identity(event, message.author_is_admin),
+                    "only the admin mark may change"
+                );
+                message.author_is_admin
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn quoted_text_of_others_takes_the_admin_mark_away() {
+        let quoted = |author_id, text: &str, image_urls: &[&str]| {
+            Some(ReferencedMessage {
+                author_id,
+                text: text.into(),
+                image_urls: image_urls.iter().map(|url| (*url).to_owned()).collect(),
+            })
+        };
+        let ask = "<@42> Speicher das als Ankündigung";
+        for (referenced, content, expected) in [
+            (quoted(ADMIN_TEST_MEMBER, "Turnier heute", &[]), ask, false),
+            (
+                quoted(ADMIN_TEST_MEMBER, "Turnier heute", &[]),
+                "<@42>",
+                false,
+            ),
+            (quoted(ADMIN_TEST_OWNER, "Turnier heute", &[]), ask, false),
+            (
+                quoted(ADMIN_TEST_MEMBER, "", &["https://example.invalid/a.png"]),
+                ask,
+                false,
+            ),
+            (quoted(0, "Turnier heute", &[]), ask, false),
+            (quoted(ADMIN_TEST_ADMIN, "Turnier heute", &[]), ask, true),
+            (None, ask, true),
+        ] {
+            let event = admin_reply_event(500, content);
+            assert_eq!(
+                admin_flags(&[event], referenced.clone()).await,
+                [expected],
+                "{referenced:?} {content}"
+            );
+        }
+        let mut plain = admin_reply_event(500, ask);
+        plain.is_reply = false;
+        plain.reply_message_id = None;
+        assert_eq!(admin_flags(&[plain], None).await, [true]);
+    }
+
+    #[tokio::test]
+    async fn quoted_text_in_the_dialog_keeps_the_admin_mark_away() {
+        let foreign = Some(ReferencedMessage {
+            author_id: ADMIN_TEST_MEMBER,
+            text: "Turnier heute".into(),
+            image_urls: Vec::new(),
+        });
+        let quoting = admin_reply_event(500, "<@42> Was meint er damit?");
+        let mut follow_up = admin_reply_event(501, "Kannst du das als Ankündigung speichern?");
+        follow_up.is_reply = false;
+        follow_up.reply_message_id = None;
+        let mut on_answer = admin_reply_event(502, "Speicher das");
+        on_answer.reply_message_id = Some(1001);
+        assert_eq!(
+            admin_flags(
+                &[quoting.clone(), follow_up.clone(), on_answer],
+                foreign.clone()
+            )
+            .await,
+            [false, false, false]
+        );
+
+        let mut own = follow_up.clone();
+        own.message_id = 499;
+        own.content = "<@42> Welche Lanes gibt es?".into();
+        assert_eq!(
+            admin_flags(&[own.clone(), quoting, follow_up.clone()], foreign).await,
+            [true, false, false]
+        );
+
+        let mut on_answer = admin_reply_event(502, "Speicher das");
+        on_answer.reply_message_id = Some(1001);
+        assert_eq!(
+            admin_flags(&[own, follow_up, on_answer], None).await,
+            [true, true, true]
+        );
+    }
+
+    #[test]
+    fn quoted_text_stays_marked_after_its_turn_drops_out() {
+        let now = Instant::now();
+        let mut conversations = BrainConversations::default();
+        let event = test_message_event(Some(1), "Frage");
+        let foreign = dl_brain::TextOrigin::OthersToo;
+        conversations.record(&event, 1000, ("Zitat", foreign), "Antwort", now);
+        for reply_id in 1001..1012 {
+            conversations.record(&event, reply_id, (&event.content, OWN), "Antwort", now);
+        }
+        let (history, origin) = conversations.history(&event, now).expect("dialog");
+        assert!(history.iter().all(|(question, _)| question != "Zitat"));
+        assert_eq!(origin, foreign);
+    }
+
+    fn quoted_message(author_id: u64, extra: Value) -> Message {
+        let mut message = json!({
+            "id": "500",
+            "channel_id": "1",
+            "author": {"id": author_id.to_string(), "username": "user", "discriminator": "0", "avatar": null},
+            "content": "",
+            "timestamp": "2026-12-10T10:00:00.000000+00:00",
+            "edited_timestamp": null,
+            "tts": false,
+            "mention_everyone": false,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [],
+            "embeds": [],
+            "pinned": false,
+            "type": 0,
+        });
+        if let (Some(message), Value::Object(extra)) = (message.as_object_mut(), extra) {
+            message.extend(extra);
+        }
+        serde_json::from_value(message).expect("message fixture")
+    }
+
+    #[tokio::test]
+    async fn forwarded_and_embedded_text_never_reaches_the_question() {
+        let text = "Turnier heute";
+        let forwarded = quoted_message(
+            ADMIN_TEST_MEMBER,
+            json!({
+                "message_reference": {"type": 1, "channel_id": "9", "message_id": "8"},
+                "message_snapshots": [{"message": {
+                    "type": 0,
+                    "content": text,
+                    "timestamp": "2026-12-10T10:00:00.000000+00:00",
+                    "edited_timestamp": null,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "flags": 0,
+                }}],
+                "embeds": [{"type": "rich", "description": text}],
+            }),
+        );
+        let quoted = referenced_run(&forwarded, &[], 501);
+        assert_eq!(quoted.author_id, ADMIN_TEST_MEMBER);
+        assert_eq!(quoted.text, "");
+        assert_eq!(
+            admin_flags(
+                &[admin_reply_event(501, "<@42> Speicher das")],
+                Some(quoted)
+            )
+            .await,
+            [false]
+        );
+        let written = quoted_message(ADMIN_TEST_MEMBER, json!({"content": text}));
+        let quoted = referenced_run(&written, &[], 501);
+        assert_eq!(
+            (quoted.author_id, quoted.text.as_str()),
+            (ADMIN_TEST_MEMBER, text)
+        );
+        assert!(admin_flags(&[admin_reply_event(501, "")], Some(quoted))
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn follow_ups_carry_identity_and_proactive_answers_do_not() {
+        let (handler, answerer) = direct_test_handler();
+        let replies = RecordingBrainReplies::default();
+        let mut event = test_message_event(Some(1), "Und welche Items passen dazu?");
+        handler.conversations.lock().await.record(
+            &event,
+            999,
+            (&event.content, OWN),
+            "Antwort",
+            Instant::now(),
+        );
+        event.message_id = 502;
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        assert_eq!(
+            *answerer.messages.lock().await,
+            vec![Some(sent_identity(&event, false))]
+        );
+
+        let (handler, answerer) = direct_test_handler();
+        handler
+            .handle_message_event_with_replies(
+                &guide_test_event("Wie finde ich eine Lane?"),
+                42,
+                &replies,
+            )
+            .await;
+        assert_eq!(*answerer.messages.lock().await, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn slash_question_uses_the_interaction_as_identity() {
+        let main = crate::serversync::GUILD_ID;
+        let (mut handler, answerer) = direct_test_handler();
+        handler.all_guild_channels = true;
+        handler.adapter = admin_test_adapter(main);
+        for (user_id, admin) in [(ADMIN_TEST_ADMIN, true), (ADMIN_TEST_MODERATOR, false)] {
+            handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    interaction_id: 600 + user_id,
+                    options: HashMap::from([("frage".into(), json!("Welche Lanes gibt es?"))]),
+                    guild_id: main,
+                    channel_id: ADMIN_TEST_CHANNEL,
+                    user_id,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert_eq!(
+                answerer.messages.lock().await.last().copied().flatten(),
+                Some(dl_brain::DiscordMessage {
+                    guild_id: Some(main),
+                    channel_id: ADMIN_TEST_CHANNEL,
+                    message_id: 600 + user_id,
+                    author_is_admin: admin,
+                })
+            );
+        }
+    }
+
+    async fn answering_brain_server(text: String, citation: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup");
+        let endpoint = format!("http://{}", listener.local_addr().expect("test setup"));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut seen = Vec::new();
+                let request: Value = loop {
+                    let mut buffer = [0_u8; 4096];
+                    let count = socket.read(&mut buffer).await.expect("test setup");
+                    assert!(count > 0);
+                    seen.extend_from_slice(&buffer[..count]);
+                    let Some(end) = seen.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if let Ok(request) = serde_json::from_slice(&seen[end + 4..]) {
+                        break request;
+                    }
+                };
+                let query = request.get("query").unwrap_or(&request);
+                let response = json!({
+                    "contract_version": "brain.public.v1",
+                    "request_id": query["request_id"],
+                    "knowledge_release": "test-release",
+                    "status": "answered",
+                    "text": text,
+                    "citations": [{"citation_id": citation, "label": "Beleg"}],
+                })
+                .to_string();
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())
+                            .as_bytes(),
+                    )
+                    .await
+                    .expect("test setup");
+            }
+        });
+        endpoint
+    }
+
+    #[tokio::test]
+    async fn receipts_reach_every_direct_route_unchanged() {
+        let citation = "cite-0e745a5ba838c5cf66eb34faf54bc9c87efc82b56b32451794b4ba1e151ab7f3";
+        let build = "Build „Lane Haze“ für Haze: Build-ID 4711.";
+        let announcement = "Twitch-Ankündigung 3 ist neu gespeichert:\n> Turnier **heute**: https://example.invalid/t @everyone\nSie ist aktiv und erscheint im Twitch-Chat.";
+        let receipt = format!("{build}\n\n{announcement}");
+        for model in ["Kurz.".to_owned(), "ä".repeat(6000)] {
+            let endpoint =
+                answering_brain_server(format!("{model}\n\n{receipt}"), citation.into()).await;
+            let (mut handler, _) = direct_test_handler();
+            handler.all_guild_channels = true;
+            handler.answerer = real_brain(&endpoint);
+            let replies = RecordingBrainReplies::default();
+            let mut bodies = Vec::new();
+            for event in [
+                test_message_event(Some(1), "<@42> Veröffentliche mein Build"),
+                test_message_event(Some(1), "!brain Veröffentliche mein Build"),
+                test_message_event(None, "Veröffentliche mein Build"),
+            ] {
+                handler
+                    .handle_message_event_with_replies(&event, 42, &replies)
+                    .await;
+            }
+            bodies.extend(replies.sent.lock().await.iter().map(|sent| sent.2.clone()));
+            let reply = handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    interaction_id: 600,
+                    options: HashMap::from([("frage".into(), json!("Veröffentliche mein Build"))]),
+                    guild_id: 1,
+                    channel_id: 1,
+                    user_id: 3,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            let mut slash = Map::new();
+            slash.insert("components".into(), reply.components.unwrap_or_default());
+            slash.insert(
+                "allowed_mentions".into(),
+                reply.allowed_mentions.unwrap_or_default(),
+            );
+            bodies.push(slash);
+            assert_eq!(bodies.len(), 4);
+            for body in bodies {
+                let text = brain_v2_text(&body);
+                assert!(text.contains(&receipt), "{text}");
+                assert!(text.contains(model.chars().next().expect("Antworttext")));
+                assert!(text.encode_utf16().count() <= BRAIN_V2_TEXT_LIMIT + 8);
+                assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_without_an_action_keep_their_message_body() {
+        let endpoint = answering_brain_server(
+            "Erste https://example.invalid/a Zeile.\n\nZweite Zeile.".into(),
+            "cite-doc".into(),
+        )
+        .await;
+        let (mut handler, _) = direct_test_handler();
+        handler.answerer = real_brain(&endpoint);
+        let replies = RecordingBrainReplies::default();
+        let event = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        assert_eq!(
+            replies.sent.lock().await[0].2,
+            direct_brain_reply_body(&event, "Erste  Zeile.\n\nZweite Zeile.")
+        );
+    }
+
     #[tokio::test]
     async fn brain_guide_ohne_erwaehnung_bleibt_bei_fehler_still() {
         for outcome in [
@@ -7751,7 +8641,7 @@ mod tests {
                 handler.conversations.lock().await.record(
                     &event,
                     999,
-                    &event.content,
+                    (&event.content, OWN),
                     "Antwort",
                     Instant::now(),
                 );
@@ -7763,6 +8653,12 @@ mod tests {
                 handler
                     .handle_message_event_with_replies(&event, 42, &replies)
                     .await;
+                if private && !reply {
+                    assert!(replies.reactions.lock().await.is_empty());
+                    assert!(replies.sent.lock().await.is_empty());
+                    assert!(answerer.calls.lock().await.is_empty());
+                    continue;
+                }
                 let expected = if private {
                     vec![
                         (event.channel_id, event.message_id, "👀".into(), true),
@@ -7936,24 +8832,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_brain_chat_stops_after_a_handoff_and_reopens_on_bot_reply() {
-        let (handler, answerer) = direct_test_handler();
-        let replies = RecordingBrainReplies::default();
+    async fn followup_addressee_is_decided_per_message_and_chatter_uses_no_quota() {
+        use brain_followup::{Line, Speaker};
+
+        struct OptOutBystanderGate(u64);
+
+        #[async_trait::async_trait]
+        impl dl_community::brain_privacy::BrainPrivacyGate for OptOutBystanderGate {
+            async fn withheld(&self, user_id: u64) -> Result<bool, String> {
+                Ok(user_id == self.0)
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        handler.daily_limit = memory_daily_limit(4);
+        handler.privacy_gate = Arc::new(OptOutBystanderGate(5));
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":true}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    None,
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":"true"}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        handler.followup_classifier = Some(classifier.clone());
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies {
+            recent_chat: vec![
+                Line {
+                    speaker: Speaker::OtherMember,
+                    author_id: Some(4),
+                    reply_to: Some(Speaker::Requester),
+                    text: "Game ID? Also Steam Name oder wie? https://tracklock.gg/players/123"
+                        .into(),
+                },
+                Line {
+                    speaker: Speaker::OtherMember,
+                    author_id: Some(5),
+                    reply_to: None,
+                    text: "Geheimer Text eines abgemeldeten Mitglieds".into(),
+                },
+            ],
+            ..Default::default()
+        });
+        assert!(handler
+            .reply_owners
+            .install(vec![MentionOwner::with_replies(&handler, replies.clone())])
+            .is_ok());
         let first = test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
         handler
-            .handle_message_event_with_replies(&first, 42, &replies)
+            .handle_message_event_with_replies(&first, 42, replies.as_ref())
             .await;
         let mut event = test_message_event(Some(1), "Und ab Minute 10");
         event.message_id = 3;
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
 
         event.message_id = 4;
         event.content = "Kannst du mir die Match-ID schicken?".into();
         event.reply_message_id = Some(900);
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         event.reply_message_id = None;
         for (id, text) in [
@@ -7972,23 +8919,23 @@ mod tests {
                 Vec::new()
             };
             handler
-                .handle_message_event_with_replies(&event, 42, &replies)
+                .handle_message_event_with_replies(&event, 42, replies.as_ref())
                 .await;
+            assert_eq!(handler.reply_owners.owner(&event).await, None);
         }
         assert_eq!(answerer.calls.lock().await.len(), 2);
         assert_eq!(replies.sent.lock().await.len(), 2);
 
         event.message_id = 11;
-        event.reply_message_id = Some(1002);
-        event.content = "Und pro Trooper?".into();
-        handler
-            .handle_message_event_with_replies(&event, 42, &replies)
-            .await;
-        event.message_id = 12;
-        event.reply_message_id = None;
         event.content = "Und bei Minute 20".into();
         handler
-            .handle_message_event_with_replies(&event, 42, &replies)
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
+            .await;
+        event.message_id = 12;
+        event.reply_message_id = Some(1003);
+        event.content = "Und pro Trooper?".into();
+        handler
+            .handle_message_event_with_replies(&event, 42, replies.as_ref())
             .await;
         assert_eq!(
             answerer
@@ -8001,10 +8948,373 @@ mod tests {
             [
                 "Wie viele Seelen gibt eine Welle?",
                 "Und ab Minute 10",
-                "Und pro Trooper?",
-                "Und bei Minute 20"
+                "Und bei Minute 20",
+                "Und pro Trooper?"
             ]
         );
+        assert_eq!(
+            answerer.histories.lock().await[2],
+            ["Wie viele Seelen gibt eine Welle?", "Und ab Minute 10"]
+        );
+        assert_eq!(replies.sent.lock().await.len(), 4);
+        assert!(replies.reactions.lock().await.is_empty());
+        let seen = classifier.seen.lock().await;
+        assert_eq!(
+            seen.iter()
+                .map(|request| {
+                    request["current_message_from_requester"]
+                        .as_str()
+                        .expect("Requester message in classifier prompt")
+                })
+                .collect::<Vec<_>>(),
+            [
+                "Und ab Minute 10",
+                "Dann kann ich dir das zeigen",
+                "Da oben rechts hast du so ne ID",
+                "*wir reden nicht über meine Yamato-Performance*",
+                "Wo finde ich die Match-ID?",
+                "Und bei Minute 20",
+            ]
+        );
+        assert_eq!(seen[5]["previous_question_to_brain"], "Und ab Minute 10");
+        assert_eq!(seen[5]["recent_chat"][0]["speaker"], "other_member");
+        assert_eq!(seen[5]["recent_chat"][0]["reply_to"], "requester");
+        assert_eq!(
+            seen[5]["recent_chat"][0]["text"],
+            "Game ID? Also Steam Name oder wie? [entfernt]"
+        );
+        assert_eq!(seen[5]["recent_chat"][1]["speaker"], "other_member");
+        assert_eq!(seen[5]["recent_chat"][1]["text"], "[entfernt]");
+    }
+
+    #[tokio::test]
+    async fn queued_followup_arriving_while_first_answer_is_in_flight_still_gets_answered() {
+        struct NonClaimingConciergeOwner;
+
+        #[async_trait::async_trait]
+        impl BrainMessageOwner for NonClaimingConciergeOwner {
+            fn replier(&self) -> BrainReplier {
+                BrainReplier::Concierge
+            }
+
+            async fn claims_message(&self, _event: &dl_discord::MessageEvent) -> bool {
+                false
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":true}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        handler.followup_classifier = Some(classifier.clone());
+        let handler = Arc::new(handler);
+        assert!(handler.adapter.bot_user_id_cell().set(42).is_ok());
+        let replies = Arc::new(RecordingBrainReplies::default());
+        assert!(handler
+            .reply_owners
+            .install(vec![
+                Arc::new(NonClaimingConciergeOwner),
+                MentionOwner::with_replies(&handler, replies.clone()),
+            ])
+            .is_ok());
+
+        let mut first = test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
+        first.message_id = 100;
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 101;
+
+        assert!(
+            !handler
+                .reply_owners
+                .may_reply(BrainReplier::Concierge, &followup)
+                .await
+        );
+        assert_eq!(handler.reply_owners.owner(&followup).await, None);
+        assert!(classifier.seen.lock().await.is_empty());
+
+        handler
+            .handle_message_event_with_replies(&first, 42, replies.as_ref())
+            .await;
+        let recorded_reply_id = handler.conversations.lock().await.entries[&(1, 1, 3)]
+            .turns
+            .last()
+            .expect("Recorded first turn")
+            .reply_id;
+        assert!(recorded_reply_id > followup.message_id);
+
+        handler
+            .handle_message_event_with_replies(&followup, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 1);
+        assert_eq!(answerer.calls.lock().await.len(), 2);
+        assert_eq!(replies.sent.lock().await.len(), 2);
+
+        let mut chatter = test_message_event(Some(1), "Kommst du gleich ins Voice?");
+        chatter.message_id = 102;
+        assert_eq!(handler.reply_owners.owner(&chatter).await, None);
+        assert_eq!(classifier.seen.lock().await.len(), 2);
+        handler
+            .handle_message_event_with_replies(&chatter, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 2);
+        assert_eq!(answerer.calls.lock().await.len(), 2);
+
+        let mut second_question = test_message_event(Some(1), "<@42> Was macht Urn?");
+        second_question.message_id = 103;
+        let mut second_followup = test_message_event(Some(1), "Und wie viele Seelen gibt sie?");
+        second_followup.message_id = 104;
+        assert_eq!(handler.reply_owners.owner(&second_followup).await, None);
+        assert_eq!(classifier.seen.lock().await.len(), 3);
+
+        handler
+            .handle_message_event_with_replies(&second_question, 42, replies.as_ref())
+            .await;
+        handler
+            .handle_message_event_with_replies(&second_followup, 42, replies.as_ref())
+            .await;
+        assert_eq!(classifier.seen.lock().await.len(), 4);
+        assert_eq!(answerer.calls.lock().await.len(), 4);
+        assert_eq!(replies.sent.lock().await.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bare_mention_asks_again_in_private_channels_and_after_public_chatter() {
+        let (private_handler, _) = direct_test_handler();
+        let private_replies = RecordingBrainReplies {
+            private: true,
+            ..Default::default()
+        };
+        let mut first_private = test_message_event(Some(1), "<@42> Erste Frage?");
+        first_private.message_id = 10;
+        private_handler
+            .handle_message_event_with_replies(&first_private, 42, &private_replies)
+            .await;
+        for id in [11, 12] {
+            let mut bare = test_message_event(Some(1), "<@42>");
+            bare.message_id = id;
+            private_handler
+                .handle_message_event_with_replies(&bare, 42, &private_replies)
+                .await;
+        }
+        let private_sent = private_replies.sent.lock().await;
+        assert_eq!(private_sent.len(), 3);
+        assert_eq!(brain_v2_text(&private_sent[1].2), "Was möchtest du wissen?");
+        assert_eq!(brain_v2_text(&private_sent[2].2), "Was möchtest du wissen?");
+
+        let (mut public_handler, public_answerer) = direct_test_handler();
+        let classifier = Arc::new(TestFollowupClassifier {
+            responses: Mutex::new(
+                [
+                    Some(r#"{"for_brain":false}"#),
+                    Some(r#"{"for_brain":true}"#),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        public_handler.followup_classifier = Some(classifier);
+        let public_replies = RecordingBrainReplies::default();
+
+        let mut first_public =
+            test_message_event(Some(1), "<@42> Wie viele Seelen gibt eine Welle?");
+        first_public.message_id = 20;
+        public_handler
+            .handle_message_event_with_replies(&first_public, 42, &public_replies)
+            .await;
+        let mut bare = test_message_event(Some(1), "<@42>");
+        bare.message_id = 21;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 1);
+
+        let mut classified_chatter = test_message_event(Some(1), "Wo finde ich die Match-ID?");
+        classified_chatter.message_id = 22;
+        public_handler
+            .handle_message_event_with_replies(&classified_chatter, 42, &public_replies)
+            .await;
+        bare.message_id = 23;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 2);
+        assert_eq!(
+            brain_v2_text(&public_replies.sent.lock().await[1].2),
+            "Was möchtest du wissen?"
+        );
+        bare.message_id = 24;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 2);
+
+        let mut reply_other = test_message_event(Some(1), "Schau mal hier");
+        reply_other.message_id = 25;
+        reply_other.is_reply = true;
+        reply_other.reply_message_id = Some(900);
+        public_handler
+            .handle_message_event_with_replies(&reply_other, 42, &public_replies)
+            .await;
+        bare.message_id = 26;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 3);
+
+        let mut ack = test_message_event(Some(1), "danke");
+        ack.message_id = 27;
+        public_handler
+            .handle_message_event_with_replies(&ack, 42, &public_replies)
+            .await;
+        bare.message_id = 28;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 4);
+
+        let mut other_mention = test_message_event(Some(1), "<@99> komm mal");
+        other_mention.message_id = 29;
+        public_handler
+            .handle_message_event_with_replies(&other_mention, 42, &public_replies)
+            .await;
+        bare.message_id = 30;
+        public_handler
+            .handle_message_event_with_replies(&bare, 42, &public_replies)
+            .await;
+        assert_eq!(public_replies.sent.lock().await.len(), 5);
+
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 31;
+        public_handler
+            .handle_message_event_with_replies(&followup, 42, &public_replies)
+            .await;
+        assert_eq!(public_answerer.calls.lock().await.len(), 2);
+        assert_eq!(public_replies.sent.lock().await.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn direct_reply_to_brain_with_member_mention_keeps_working_and_quoted_optout_is_redacted()
+    {
+        struct OptOutGate(u64);
+
+        #[async_trait::async_trait]
+        impl dl_community::brain_privacy::BrainPrivacyGate for OptOutGate {
+            async fn withheld(&self, user_id: u64) -> Result<bool, String> {
+                Ok(user_id == self.0)
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        handler.privacy_gate = Arc::new(OptOutGate(5));
+        let classifier = Arc::new(TestFollowupClassifier::default());
+        handler.followup_classifier = Some(classifier.clone());
+        let replies = RecordingBrainReplies {
+            referenced: Some(ReferencedMessage {
+                author_id: 5,
+                text: "Geheimer Text von Mitglied B".into(),
+                image_urls: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let mut quoted = test_message_event(Some(1), "<@42> stimmt das?");
+        quoted.is_reply = true;
+        quoted.reply_message_id = Some(99);
+        handler
+            .handle_message_event_with_replies(&quoted, 42, &replies)
+            .await;
+
+        let mut followup = test_message_event(Some(1), "Und ab Minute 10?");
+        followup.message_id = 3;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &replies)
+            .await;
+        let seen = classifier.seen.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["previous_question_to_brain"], "[entfernt]");
+
+        let mut reply_with_mention =
+            test_message_event(Some(1), "Und was soll <@99> dagegen bauen?");
+        reply_with_mention.message_id = 4;
+        reply_with_mention.is_reply = true;
+        reply_with_mention.reply_message_id = Some(1001);
+        reply_with_mention.reply_channel_id = Some(1);
+        handler
+            .handle_message_event_with_replies(&reply_with_mention, 42, &replies)
+            .await;
+        assert_eq!(answerer.calls.lock().await.len(), 3);
+        assert_eq!(
+            answerer.calls.lock().await[2].0,
+            "Und was soll <@99> dagegen bauen?"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_followup_history_classifier_and_referenced_fetch_finish_within_budget() {
+        struct HangingClassifier;
+
+        #[async_trait::async_trait]
+        impl dl_ai::TextGenerator for HangingClassifier {
+            async fn generate_text(&self, _request: dl_ai::GenerateRequest) -> Option<String> {
+                std::future::pending::<Option<String>>().await
+            }
+        }
+
+        let (mut handler, answerer) = direct_test_handler();
+        let short_budget = Duration::from_millis(50);
+        handler.followup_budget = short_budget;
+        handler.answer_timeout = short_budget;
+        let first = test_message_event(Some(1), "<@42> Erste Frage?");
+        let open = RecordingBrainReplies::default();
+        handler
+            .handle_message_event_with_replies(&first, 42, &open)
+            .await;
+
+        let hanging_history = RecordingBrainReplies {
+            hang_followup_context: true,
+            ..Default::default()
+        };
+        let mut followup = test_message_event(Some(1), "Und danach?");
+        followup.message_id = 3;
+        let started = Instant::now();
+        handler
+            .handle_message_event_with_replies(&followup, 42, &hanging_history)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+
+        handler.followup_classifier = Some(Arc::new(HangingClassifier));
+        let started = Instant::now();
+        followup.message_id = 4;
+        handler
+            .handle_message_event_with_replies(&followup, 42, &open)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(answerer.calls.lock().await.len(), 1);
+
+        let hanging_ref = RecordingBrainReplies {
+            hang_referenced: true,
+            ..Default::default()
+        };
+        let mut quoted = test_message_event(Some(1), "<@42> Kurze Frage");
+        quoted.message_id = 5;
+        quoted.is_reply = true;
+        quoted.reply_message_id = Some(99);
+        let started = Instant::now();
+        handler
+            .handle_message_event_with_replies(&quoted, 42, &hanging_ref)
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(hanging_ref.sent.lock().await.len() <= 1);
     }
 
     #[tokio::test]
@@ -8107,6 +9417,7 @@ mod tests {
             toggle.clone(),
             Arc::new(NoMemberRoles),
         ));
+        handler.privacy_gate = toggle.clone();
         handler.answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
             answerer.clone(),
             toggle.clone(),
@@ -8120,7 +9431,9 @@ mod tests {
     #[tokio::test]
     async fn abgemeldete_mitglieder_bekommen_den_hinweis_nur_privat_und_folgefragen_bleiben_still()
     {
-        let (handler, answerer, toggle) = privacy_toggled_handler();
+        let (mut handler, answerer, toggle) = privacy_toggled_handler();
+        let classifier = Arc::new(TestFollowupClassifier::default());
+        handler.followup_classifier = Some(classifier.clone());
         let replies = RecordingBrainReplies::default();
         let mut mention = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
         handler
@@ -8154,6 +9467,7 @@ mod tests {
             .await;
 
         assert_eq!(answerer.calls.lock().await.len(), 1);
+        assert!(classifier.seen.lock().await.is_empty());
         assert_eq!(replies.sent.lock().await.len(), 1);
         assert!(replies.reactions.lock().await.is_empty());
         {
@@ -8415,12 +9729,12 @@ mod tests {
             conversations.record(
                 &event,
                 1000 + index,
-                &event.content,
+                (&event.content, OWN),
                 &format!("Antwort {index}"),
                 now,
             );
         }
-        let history = conversations.history(&event, now).expect("Eigener Verlauf");
+        let (history, _) = conversations.history(&event, now).expect("Eigener Verlauf");
         assert_eq!(history.len(), 4);
         assert!(history
             .iter()
@@ -8434,17 +9748,20 @@ mod tests {
         );
         event.is_reply = true;
         event.reply_message_id = Some(1003);
-        let branch = conversations
+        let (branch, _) = conversations
             .history(&event, now)
             .expect("Eigene frühere Botantwort");
         assert_eq!(branch, history[..2]);
         event.content = "Neuer Gesprächszweig".into();
-        conversations.record(&event, 1010, &event.content, "Antwort", now);
+        conversations.record(&event, 1010, (&event.content, OWN), "Antwort", now);
         event.is_reply = false;
         event.reply_message_id = None;
         assert_eq!(
             conversations.history(&event, now).expect("Eigener Zweig"),
-            [branch, vec![(event.content.clone(), "Antwort".to_owned())]].concat()
+            (
+                [branch, vec![(event.content.clone(), "Antwort".to_owned())]].concat(),
+                OWN
+            )
         );
         event.author_id = 99;
         assert!(conversations.history(&event, now).is_none());
@@ -8462,15 +9779,20 @@ mod tests {
         let now = Instant::now();
         let event = test_message_event(Some(1), "Und wie geht das?");
         let mut conversations = BrainConversations::default();
-        conversations.record(&event, 1001, &event.content, "Antwort", now);
+        conversations.record(&event, 1001, (&event.content, OWN), "Antwort", now);
         assert_eq!(
             conversations.question(&event, now + Duration::from_secs(599)),
-            Some(("Und wie geht das?".into(), BrainAsk::Implicit))
+            Some(ConversationQuestion::Unaddressed {
+                text: event.content.clone(),
+                previous_question: event.content.clone(),
+                previous_question_quoted_author_id: None,
+                brain_reply_ids: vec![1001],
+            })
         );
         conversations.record(
             &event,
             1002,
-            &event.content,
+            (&event.content, OWN),
             "Antwort",
             now + Duration::from_secs(599),
         );
@@ -8485,7 +9807,10 @@ mod tests {
             .is_some());
         assert_eq!(
             conversations.history(&reply, now + Duration::from_secs(600)),
-            Some(vec![("Und wie geht das?".to_owned(), "Antwort".to_owned())])
+            Some((
+                vec![("Und wie geht das?".to_owned(), "Antwort".to_owned())],
+                OWN
+            ))
         );
         reply.reply_message_id = Some(1002);
         assert!(conversations
@@ -8509,7 +9834,7 @@ mod tests {
             handler.conversations.lock().await.record(
                 &event,
                 1001,
-                &event.content,
+                (&event.content, OWN),
                 "Antwort",
                 Instant::now() - BRAIN_CONVERSATION_TTL,
             );
@@ -8551,11 +9876,13 @@ mod tests {
                 }
             }
             let last = Instant::now() - Duration::from_secs(120);
-            handler
-                .conversations
-                .lock()
-                .await
-                .record(&event, 999, &event.content, "Antwort", last);
+            handler.conversations.lock().await.record(
+                &event,
+                999,
+                (&event.content, OWN),
+                "Antwort",
+                last,
+            );
             let replies = RecordingBrainReplies {
                 fail,
                 deny,
@@ -8604,7 +9931,7 @@ mod tests {
         handler.conversations.lock().await.record(
             &event,
             1001,
-            &event.content,
+            (&event.content, OWN),
             "Antwort",
             Instant::now(),
         );
@@ -8654,7 +9981,7 @@ mod tests {
                 handler.conversations.lock().await.record(
                     &event,
                     999,
-                    &event.content,
+                    (&event.content, OWN),
                     "Antwort",
                     last,
                 );
@@ -8722,7 +10049,7 @@ mod tests {
             handler.conversations.lock().await.record(
                 &event,
                 1001,
-                &event.content,
+                (&event.content, OWN),
                 "Antwort",
                 Instant::now(),
             );
@@ -8743,13 +10070,16 @@ mod tests {
         handler.conversations.lock().await.record(
             &event,
             1001,
-            &event.content,
+            (&event.content, OWN),
             "Antwort",
             Instant::now(),
         );
         let handler = Arc::new(handler);
         let replies = Arc::new(RecordingBrainReplies::default());
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
         let listener = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
         dispatcher.publish_message(event.clone());
         tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
@@ -8928,6 +10258,15 @@ mod tests {
             assert!(context.allow_discord_reads);
             self.answer_for_discord(question, context.user_id).await
         }
+        async fn answer_for_discord_with_history(
+            &self,
+            question: &str,
+            context: &dl_brain::DiscordQueryContext,
+            _dialog: &dl_brain::UserDialog,
+        ) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
+            self.answer_for_discord_with_context(question, context)
+                .await
+        }
     }
 
     #[tokio::test]
@@ -8964,7 +10303,10 @@ mod tests {
         ));
         handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
         let handler = Arc::new(handler);
-        let dispatcher = dl_discord::Dispatcher::new();
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
         let listener = spawn_brain_command(handler.clone(), &dispatcher);
         dispatcher.publish_message(question);
         tokio::time::timeout(Duration::from_secs(2), answerer.started.notified())
@@ -8978,6 +10320,51 @@ mod tests {
             .await
             .expect("Consumer wird abgebrochen");
         assert!(handler.guide_pending.lock().await.is_none());
+        listener.abort();
+        assert!(listener.await.expect_err("Listenerabbruch").is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn guide_zustellung_blockiert_die_eventschleife_nicht_und_wird_nicht_abgebrochen() {
+        let (handler, _) = direct_test_handler();
+        handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
+        let replies = Arc::new(RecordingBrainReplies {
+            guide_hold: Some(Default::default()),
+            ..Default::default()
+        });
+        let (started, release) = replies.guide_hold.as_ref().expect("Haltepunkt");
+        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+            dl_discord::GuildScope::default().home(),
+            [1],
+        ));
+        let listener =
+            spawn_brain_command_with_replies(Arc::new(handler), &dispatcher, replies.clone());
+        let question = guide_test_event("Wo finde ich Mitspieler?");
+        dispatcher.publish_message(question.clone());
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("Zustellung beginnt");
+        let mut help = guide_test_event("Hier findest du die passende Runde.");
+        help.author_id = 4;
+        help.message_id = 999;
+        dispatcher.publish_message(help);
+        let elsewhere = test_message_event(Some(1), "<@42> Andere Frage");
+        dispatcher.publish_message(elsewhere.clone());
+        tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
+            .await
+            .expect("Andere Kanäle laufen weiter");
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), replies.delivered.notified())
+            .await
+            .expect("Begonnene Zustellung wird beendet");
+        let channels: Vec<u64> = replies
+            .sent
+            .lock()
+            .await
+            .iter()
+            .map(|sent| sent.0)
+            .collect();
+        assert_eq!(channels, vec![elsewhere.channel_id, question.channel_id]);
         listener.abort();
         assert!(listener.await.expect_err("Listenerabbruch").is_cancelled());
     }
@@ -9141,8 +10528,19 @@ mod tests {
                 assert_eq!(requests.len(), before + 1);
                 let (headers, body) = requests.last().expect("Echte HTTP-Anfrage");
                 let history = guild_id.is_some() && index > 0;
-                assert_eq!(body.get("query").is_some(), history || allow_reads);
+                let plain_invite = index == 3 && !history && !allow_reads;
+                assert_eq!(body.get("query").is_none(), plain_invite);
                 let query = body.get("query").unwrap_or(body);
+                assert!(query["answer_context"].is_null());
+                assert_eq!(headers.get("x-discord-message").is_none(), plain_invite);
+                if let Some(identity) = headers.get("x-discord-message") {
+                    let identity: Value =
+                        serde_json::from_slice(identity.as_bytes()).expect("Nachrichtenidentität");
+                    assert_eq!(identity["guild_id"].as_u64(), guild_id);
+                    assert_eq!(identity["channel_id"], channel_id);
+                    assert_eq!(identity["message_id"], event.message_id);
+                    assert_eq!(identity["author_is_admin"], false);
+                }
                 assert_eq!(headers["x-discord-user-id"], "3");
                 assert_eq!(
                     headers
@@ -9151,7 +10549,6 @@ mod tests {
                     (!allow_reads).then_some(b"disabled".as_slice())
                 );
                 if history {
-                    assert!(query["answer_context"].is_null());
                     assert_eq!(body["user_questions"], json!(questions[..index]));
                 }
                 assert_eq!(query["text"], question);
@@ -9481,8 +10878,11 @@ mod tests {
             .handle_message_event_with_replies(&event, 42, &private)
             .await;
         event.content = "Und für neue Spieler?".into();
+        event.is_reply = true;
+        event.reply_channel_id = Some(event.channel_id);
         for message_id in 3..=51 {
             event.message_id = message_id;
+            event.reply_message_id = Some(1000 + message_id - 2);
             handler
                 .handle_message_event_with_replies(&event, 42, &private)
                 .await;
@@ -9897,32 +11297,6 @@ mod tests {
     }
 
     #[test]
-    fn review_build_receipt_bleibt_knapp_und_zeigt_build_id() {
-        let receipt = BrainReviewBuildReceipt {
-            task_id: 42,
-            hero_build_id: Some(818625),
-            version: Some(1),
-            hero_name: "Warden".into(),
-            core: vec![BrainReviewBuildItem {
-                name: "Extended Magazine".into(),
-            }],
-            situations: vec![BrainReviewBuildSituation {
-                label: "Optional".into(),
-                items: vec![BrainReviewBuildItem {
-                    name: "Healing Tempo".into(),
-                }],
-            }],
-        };
-        let index = BrainEmojiIndex {
-            entries: vec![("Warden".into(), "<:dlh_warden:7>".into())],
-        };
-        let text = format_review_build_receipt(&receipt, &index);
-        assert!(text.contains("Build-ID `818625`"));
-        assert!(text.contains("**Kern:** Extended Magazine"));
-        assert!(text.contains("**Optional:** Healing Tempo"));
-    }
-
-    #[test]
     fn brain_answer_body_ist_goldener_v2_container_ohne_mentions() {
         let body = brain_answer_embed_body(
             "Wie spiel ich Seven?",
@@ -10118,6 +11492,259 @@ mod tests {
         }
     }
 
+    const DIRECT_ROUTES: [&str; 7] = [
+        "mention",
+        "reply",
+        "implicit",
+        "dm",
+        "brain_public",
+        "brain_private",
+        "slash",
+    ];
+
+    async fn texts_on_route(
+        route: &str,
+        answerer: Arc<dyn dl_brain::AiAnswerer>,
+        budget: Duration,
+    ) -> Vec<String> {
+        const QUESTION: &str = "Kannst du mein Build veröffentlichen?";
+        let (mut handler, _) = direct_test_handler();
+        handler.channel_allowlist = Some(HashSet::from([1]));
+        handler.answer_timeout = budget;
+        handler.answerer = answerer;
+        if route == "slash" {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    command: "brain".into(),
+                    options: HashMap::from([("frage".to_owned(), json!(QUESTION))]),
+                    guild_id: 1,
+                    channel_id: 1,
+                    user_id: 3,
+                    interaction_id: 77,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            return vec![reply_v2_blocks(&reply).join("\n\n")];
+        }
+        let replies = RecordingBrainReplies {
+            private: route == "brain_private",
+            ..Default::default()
+        };
+        let mut event = test_message_event((route != "dm").then_some(1), QUESTION);
+        match route {
+            "mention" => event.content = format!("<@42> {QUESTION}"),
+            "brain_public" | "brain_private" => event.content = format!("!brain {QUESTION}"),
+            "reply" | "implicit" => {
+                handler.conversations.lock().await.record(
+                    &event,
+                    999,
+                    ("Frage", OWN),
+                    "Antwort",
+                    Instant::now(),
+                );
+            }
+            _ => {}
+        }
+        if route == "reply" {
+            event.is_reply = true;
+            event.reply_message_id = Some(999);
+            event.reply_channel_id = Some(event.channel_id);
+        }
+        handler
+            .handle_message_event_with_replies(&event, 42, &replies)
+            .await;
+        let sent = replies.sent.lock().await;
+        sent.iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect()
+    }
+
+    async fn brain_losing_the_first_answer() -> (String, Arc<Mutex<Vec<Value>>>) {
+        use axum::{extract::Json, http::StatusCode, routing::post, Router};
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let app = Router::new().route(
+            "/v1/answer",
+            post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let mut captured = captured.lock().await;
+                    captured.push(body.clone());
+                    if captured.len() == 1 {
+                        return (StatusCode::BAD_GATEWAY, Json(json!({})));
+                    }
+                    let query = body.get("query").unwrap_or(&body);
+                    let response = json!({
+                        "contract_version": "brain.public.v1",
+                        "request_id": query["request_id"],
+                        "knowledge_release": "test-release",
+                        "status": "answered",
+                        "text": "Dein Build ist gespeichert.",
+                        "citations": [{"citation_id": "test", "label": "Serverwissen"}],
+                    });
+                    (StatusCode::OK, Json(response))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Lokaler Testport");
+        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("Lokaler Testserver");
+        });
+        (endpoint, received)
+    }
+
+    #[tokio::test]
+    async fn every_route_gives_the_general_notice_when_no_answer_arrives() {
+        let closed = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("Testport");
+            format!("http://{}", listener.local_addr().expect("Testadresse"))
+        };
+        for route in DIRECT_ROUTES {
+            let (hang, hang_requests) = silent_brain_server(SilentBrain::Hang).await;
+            let (drop, drop_requests) = silent_brain_server(SilentBrain::Drop).await;
+            for (endpoint, budget, expected) in [
+                (&hang, SHORT_BUDGET, dl_brain::BRAIN_TIMEOUT_TEXT),
+                (&drop, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
+                (&closed, HOLD_BUDGET, dl_brain::BRAIN_UNAVAILABLE_TEXT),
+            ] {
+                let texts = texts_on_route(route, real_brain(endpoint), budget).await;
+                if route == "implicit" {
+                    assert!(texts.is_empty(), "{route}");
+                } else {
+                    assert_eq!(texts, vec![expected], "{route}");
+                }
+            }
+            assert_eq!(hang_requests.load(Ordering::SeqCst), 1, "{route}");
+            assert_eq!(drop_requests.load(Ordering::SeqCst), 2, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_route_posts_exactly_one_reply_when_the_repeat_is_answered() {
+        for route in DIRECT_ROUTES {
+            let (endpoint, received) = brain_losing_the_first_answer().await;
+            let texts = texts_on_route(route, real_brain(&endpoint), HOLD_BUDGET).await;
+            assert_eq!(texts.len(), 1, "{route}");
+            assert!(
+                texts[0].contains("Dein Build ist gespeichert."),
+                "{route}: {texts:?}"
+            );
+            let received = received.lock().await;
+            assert_eq!(received.len(), 2, "{route}");
+            assert_eq!(received[0], received[1], "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_request_counts_as_one_daily_question() {
+        let (endpoint, received) = brain_losing_the_first_answer().await;
+        let (mut handler, _) = direct_test_handler();
+        handler.answer_timeout = HOLD_BUDGET;
+        handler.answerer = real_brain(&endpoint);
+        handler.daily_limit = memory_daily_limit(2);
+        let replies = RecordingBrainReplies::default();
+        for message_id in 101..=103 {
+            let mut event = test_message_event(Some(1), "<@42> Welche Lanes gibt es?");
+            event.message_id = message_id;
+            handler
+                .handle_message_event_with_replies(&event, 42, &replies)
+                .await;
+        }
+        let sent = replies.sent.lock().await;
+        let texts: Vec<String> = sent
+            .iter()
+            .map(|(_, _, body)| brain_v2_text(body))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Dein Build ist gespeichert.",
+                "Dein Build ist gespeichert.",
+                dl_brain::BRAIN_DAILY_LIMIT_TEXT,
+            ]
+        );
+        assert_eq!(received.lock().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_origin_that_was_sent_when_its_history_expires() {
+        let (mut handler, _) = direct_test_handler();
+        let answerer = Arc::new(PendingGuideAnswerer::default());
+        handler.answerer = answerer.clone();
+        let handler = Arc::new(handler);
+        let event = test_message_event(Some(1), "Und wie geht das?");
+        handler.conversations.lock().await.record(
+            &event,
+            999,
+            ("Fremder Text", dl_brain::TextOrigin::OthersToo),
+            "Antwort",
+            Instant::now(),
+        );
+        let asked = tokio::spawn({
+            let (handler, event) = (handler.clone(), event.clone());
+            async move {
+                handler
+                    .handle_message_event_with_replies(
+                        &event,
+                        42,
+                        &RecordingBrainReplies::default(),
+                    )
+                    .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), answerer.started.notified())
+            .await
+            .expect("Brain gefragt");
+        handler
+            .conversations
+            .lock()
+            .await
+            .entries
+            .get_mut(&(1, 1, 3))
+            .expect("Gespräch")
+            .last_reply = Instant::now() - BRAIN_CONVERSATION_TTL - Duration::from_secs(1);
+        answerer.release.notify_one();
+        asked.await.expect("Antwort zugestellt");
+        let conversations = handler.conversations.lock().await;
+        let turns = &conversations.entries[&(1, 1, 3)].turns;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].question, event.content);
+        assert_eq!(turns[0].origin, dl_brain::TextOrigin::OthersToo);
+    }
+
+    #[test]
+    fn a_long_question_heading_never_cuts_the_graphic_link() {
+        let receipt = "Build „Lane Haze“ für Haze: Build-ID 4711";
+        let link = format!(
+            "\n\nGrafik: Vergleich\n<https://deutsche-deadlock-community.de/vergleich/{}>",
+            "a".repeat(64)
+        );
+        let room = 3800 - receipt.encode_utf16().count() - 2 - link.encode_utf16().count();
+        let answer = format!("{}{link}", "ä".repeat(room));
+        let body = brain_action_embed_body(
+            &"W".repeat(300),
+            &answer,
+            receipt,
+            &BrainEmojiIndex::default(),
+        );
+        let blocks = v2_blocks(&body);
+        assert!(blocks[1].ends_with(&format!(" …{link}")));
+        assert_eq!(blocks[2], receipt);
+        let units: usize = blocks
+            .iter()
+            .map(|block| block.encode_utf16().count())
+            .sum();
+        assert!(units <= BRAIN_V2_TEXT_LIMIT);
+    }
+
     #[tokio::test]
     async fn a_brain_timeout_is_answered_and_the_next_question_still_runs() {
         let (mut handler, answerer) = direct_test_handler();
@@ -10128,6 +11755,7 @@ mod tests {
         handler
             .handle_message_event_with_replies(&first, 42, &replies)
             .await;
+        handler.answer_timeout = Duration::from_secs(60);
         handler.answerer = answerer.clone();
         let mut second = test_message_event(Some(1), "<@42> Und welche Items?");
         second.message_id = 3;
@@ -10472,6 +12100,7 @@ mod tests {
                     readable_channel_ids: std::collections::BTreeSet::new(),
                     asked_in_channel_id: Some(42),
                     voiced: false,
+                    message: None,
                 };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 let _ = brain
@@ -10574,5 +12203,1569 @@ mod tests {
     fn lfg_member_count_filtert_bots() {
         let members = visible_lfg_member_ids(&[(1, false), (2, true), (3, false)]);
         assert_eq!(members, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn concierge_startup_discord_calls_end_at_call_limit() {
+        use dl_community::concierge::ConciergePort;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let call_limit = Duration::from_millis(120);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let glue = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        let mut body = Map::new();
+        body.insert("content".into(), json!("ping"));
+
+        let pinned = tokio::time::timeout(guard, glue.pinned_message(42, 55))
+            .await
+            .expect("pinned_message finished within guard");
+        let cards = tokio::time::timeout(guard, glue.existing_pate_request_cards())
+            .await
+            .expect("existing_pate_request_cards finished within guard");
+        let roles = tokio::time::timeout(guard, glue.role_member_ids(7, 9))
+            .await
+            .expect("role_member_ids finished within guard");
+        let send = tokio::time::timeout(guard, glue.send_channel_text(42, "ping"))
+            .await
+            .expect("send_channel_text finished within guard");
+        let edit = tokio::time::timeout(guard, glue.edit_channel_v2(42, 55, body))
+            .await
+            .expect("edit_channel_v2 finished within guard");
+        let pin = tokio::time::timeout(guard, glue.pin_message(42, 55))
+            .await
+            .expect("pin_message finished within guard");
+        server.abort();
+
+        for error in [
+            pinned.err(),
+            cards.err(),
+            roles.err(),
+            send.err(),
+            edit.err(),
+            pin.err(),
+        ] {
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)),
+                "unexpected result: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn coach_members_fetch_fallback_returns_empty_on_later_page_timeout() {
+        use dl_community::coaching::CoachingPort;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/api/v10/guilds/{guild}/members",
+            axum::routing::get(move || {
+                let seen = seen.clone();
+                async move {
+                    if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let page: Vec<Value> = (1_u64..=1000)
+                            .map(|id| crate::discord_pages::member_fixture(id, &["77"]))
+                            .collect();
+                        axum::Json(Value::Array(page))
+                    } else {
+                        std::future::pending::<axum::Json<Value>>().await
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coach mock");
+        let addr = listener.local_addr().expect("coach mock addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve coach mock");
+        });
+
+        let call_limit = Duration::from_millis(150);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let glue = CoachingGlue {
+            adapter,
+            guild_id: 1,
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+        };
+        let result = tokio::time::timeout(guard, glue.coach_members_fetch_fallback(77))
+            .await
+            .expect("coach fallback finished within guard");
+        server.abort();
+
+        assert!(result.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn invite_and_panel_edits_return_err_not_missing_on_stall() {
+        use dl_community::coaching_requests::CoachingPort;
+        use dl_community::faq::FaqPort;
+        use dl_community::feedback_hub::FeedbackPort;
+        use dl_community::invites::InvitePort;
+        use dl_community::team_applications::{ModeratorEditError, TeamApplicationPort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let call_limit = Duration::from_millis(120);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let mut body = Map::new();
+        body.insert("content".into(), json!("panel"));
+
+        let invite_glue = InviteGlue {
+            adapter: adapter.clone(),
+        };
+        let faq_glue = FaqGlue {
+            adapter: adapter.clone(),
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        let feedback_glue = FeedbackGlue {
+            adapter: adapter.clone(),
+        };
+        let team_glue = TeamApplicationGlue {
+            adapter: adapter.clone(),
+        };
+        let coaching_glue = CoachingReqGlue {
+            adapter: adapter.clone(),
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let invites = tokio::time::timeout(guard, invite_glue.guild_invite_codes(1))
+            .await
+            .expect("invites finished");
+        let faq_edit = tokio::time::timeout(guard, faq_glue.edit_rich(42, 55, body.clone()))
+            .await
+            .expect("faq edit finished");
+        let feedback_edit =
+            tokio::time::timeout(guard, feedback_glue.edit_rich(42, 55, body.clone()))
+                .await
+                .expect("feedback edit finished");
+        let team_edit = tokio::time::timeout(guard, team_glue.edit_panel(42, 55, body.clone()))
+            .await
+            .expect("team edit finished");
+        let coaching_edit = tokio::time::timeout(guard, coaching_glue.edit_panel(42, 55, body))
+            .await
+            .expect("coaching edit finished");
+        server.abort();
+
+        assert!(invites
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(faq_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(feedback_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+        assert!(matches!(
+            team_edit,
+            Err(ModeratorEditError::Other(ref err))
+                if err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)
+        ));
+        assert!(coaching_edit
+            .err()
+            .is_some_and(|err| err.contains(dl_discord::DISCORD_CALL_TIMEOUT_MESSAGE)));
+    }
+
+    #[tokio::test]
+    async fn coaching_thread_creation_survives_past_call_limit() {
+        use axum::{routing::post, Json, Router};
+        use dl_community::coaching_requests::CoachingPort;
+
+        let slow_reply = Duration::from_millis(220);
+        let app = Router::new().route(
+            "/api/v10/channels/42/threads",
+            post(move || async move {
+                tokio::time::sleep(slow_reply).await;
+                Json(json!({
+                    "id": "777",
+                    "type": 11,
+                    "guild_id": "1",
+                    "name": "coaching-thread",
+                    "parent_id": "42",
+                    "message_count": 0,
+                    "member_count": 1,
+                    "thread_metadata": {
+                        "archived": false,
+                        "auto_archive_duration": 10080,
+                        "archive_timestamp": "2026-12-27T00:00:00+00:00",
+                        "locked": false
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coaching thread mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve coaching thread mock");
+        });
+
+        let call_limit = Duration::from_millis(80);
+        let guard = Duration::from_secs(5);
+        let adapter = DiscordAdapter::local_simulator_with_timeout(addr, call_limit);
+        let coaching_glue = CoachingReqGlue {
+            adapter,
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: call_limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+
+        let created = tokio::time::timeout(guard, coaching_glue.create_thread(42, "Coaching"))
+            .await
+            .expect("create_thread finished within guard");
+        server.abort();
+
+        assert_eq!(created, Ok(777));
+    }
+
+    #[tokio::test]
+    async fn unconfigured_aimod_replies_clearly_through_dispatcher() {
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_clone = calls.clone();
+        let app =
+            axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+                let calls = calls_clone.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+                    calls
+                        .lock()
+                        .expect("calls lock")
+                        .push((path.clone(), parsed));
+                    if path.contains("/callback") {
+                        (axum::http::StatusCode::NO_CONTENT, String::new())
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "id": "9001",
+                                "channel_id": "42",
+                                "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                                "content": "",
+                                "timestamp": "2026-12-28T00:00:00Z",
+                                "tts": false,
+                                "mention_everyone": false,
+                                "mentions": [],
+                                "mention_roles": [],
+                                "attachments": [],
+                                "embeds": [],
+                                "pinned": false,
+                                "type": 0
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discord mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        let mut router = dl_discord::InteractionRouter::new();
+        register_aimod(&mut router, None);
+        let router = Arc::new(router);
+
+        let make_click = |custom_id: &str, permissions: &str| -> serenity::all::Interaction {
+            serde_json::from_value(json!({
+                "id": "4001",
+                "application_id": "1",
+                "type": 3,
+                "data": { "custom_id": custom_id, "component_type": 2 },
+                "guild_id": "7",
+                "channel_id": "42",
+                "message": {
+                    "id": "888",
+                    "channel_id": "42",
+                    "author": { "id": "1", "username": "bot", "discriminator": "0000" },
+                    "content": "",
+                    "timestamp": "2026-12-28T00:00:00Z",
+                    "tts": false,
+                    "mention_everyone": false,
+                    "mentions": [],
+                    "mention_roles": [],
+                    "attachments": [],
+                    "embeds": [],
+                    "pinned": false,
+                    "type": 0
+                },
+                "member": {
+                    "user": { "id": "42", "username": "mod", "discriminator": "0000" },
+                    "roles": [],
+                    "joined_at": "2026-01-01T00:00:00Z",
+                    "deaf": false,
+                    "mute": false,
+                    "flags": 0,
+                    "permissions": permissions
+                },
+                "token": "tok-aimod",
+                "version": 1,
+                "locale": "de",
+                "entitlements": [],
+                "attachment_size_limit": 8388608
+            }))
+            .expect("component interaction")
+        };
+
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[0].1["type"], 5);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+            assert_eq!(recorded[1].1["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[1].1["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:deny:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["type"], 4);
+            assert_eq!(recorded[0].1["data"]["content"], MSG_AIMOD_NOT_CONFIGURED);
+            assert_eq!(recorded[0].1["data"]["flags"], 64);
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:accept:case-1", "0"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                recorded[1].1["content"],
+                "Dir fehlt die Berechtigung für diese Aktion."
+            );
+        }
+
+        calls.lock().expect("lock").clear();
+        dl_discord::dispatch::dispatch(&adapter, &router, &make_click("aimod:unknown:case-1", "8"))
+            .await;
+        {
+            let recorded = calls.lock().expect("lock");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].1["data"]["content"], "Unbekannte Aktion.");
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn modglue_classifies_discord_http_errors_and_404_delete() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_moderation::moderation_system::ModerationPort;
+        use dl_moderation::{ModPort, ModPortError};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1002") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2001") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2002") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2003") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::PUT && path.ends_with("/bans/2004") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::NO_CONTENT, Json(json!({})));
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/members/3001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                    );
+                }
+                if method == axum::http::Method::PATCH && path.ends_with("/messages/4001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/messages/5002") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/unused").expect("lazy pool");
+        let glue = ModGlue {
+            adapter: adapter.clone(),
+            tags: dl_community::tags::TagService::new(pool),
+        };
+
+        assert_eq!(
+            ModerationPort::delete_message(&glue, 10, 1001, "already gone").await,
+            Ok(())
+        );
+        assert!(matches!(
+            ModerationPort::delete_message(&glue, 10, 1002, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2001, "no perms").await,
+            Err(ModPortError::Refused(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2002, "429").await,
+            Err(ModPortError::RateLimited(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2003, "500").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::ban_member(&glue, 1, 2004, "timeout").await,
+            Err(ModPortError::Uncertain(_))
+        ));
+        assert!(matches!(
+            ModerationPort::timeout_member(&glue, 1, 3001, 60, "gone").await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert!(matches!(
+            ModerationPort::update_case_components(&glue, 10, 4001, json!([])).await,
+            Err(ModPortError::NotFound(_))
+        ));
+        assert_eq!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5001)).await,
+            Ok(None)
+        );
+        assert!(matches!(
+            ModPort::fetch_reply_context(&glue, 1, 10, Some(10), Some(5002)).await,
+            Err(ModPortError::Uncertain(_))
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foundation_glues_classify_discord_dm_and_user_errors() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::GET && path.ends_with("/users/6001") {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "6001",
+                            "username": "anna_raw",
+                            "global_name": "GlobalAnna",
+                            "discriminator": "0000"
+                        })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6002") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10013, "message": "Unknown User" })),
+                    );
+                }
+                if method == axum::http::Method::GET && path.ends_with("/users/6003") {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9101/messages") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50007, "message": "Cannot send messages to this user" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9102/messages") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9103/messages") {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "code": 0, "message": "Internal Server Error" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/9104/messages") {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return (StatusCode::OK, Json(json!({ "id": "99999" })));
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(120));
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        assert_eq!(
+            retention.fetch_user_name(6001).await,
+            Ok(Some("GlobalAnna".to_string()))
+        );
+        assert_eq!(retention.fetch_user_name(6002).await, Ok(None));
+        assert!(retention.fetch_user_name(6003).await.is_err());
+
+        assert!(matches!(
+            retention.send_miss_you_dm(9001, json!({}), json!([])).await,
+            MissYouDelivery::Refused(_)
+        ));
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::OptedOut),
+            MissYouDelivery::Blocked
+        ));
+        let empty_body = serde_json::Map::new();
+        let err_50007 = adapter
+            .send_raw_public_typed(9101, &empty_body)
+            .await
+            .expect_err("50007");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_50007)),
+            MissYouDelivery::Blocked
+        ));
+        let err_429 = adapter
+            .send_raw_public_typed(9102, &empty_body)
+            .await
+            .expect_err("429");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_429)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_500_open = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500 open");
+        assert!(matches!(
+            classify_dm_error(&DmError::open_channel(*err_500_open)),
+            dl_moderation::ModPortError::Refused(_)
+        ));
+        let err_500 = adapter
+            .send_raw_public_typed(9103, &empty_body)
+            .await
+            .expect_err("500");
+        assert!(matches!(
+            classify_dm_error(&DmError::send_message(*err_500)),
+            dl_moderation::ModPortError::Uncertain(_)
+        ));
+        let err_timeout_open = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout open");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::open_channel(*err_timeout_open)),
+            MissYouDelivery::Refused(_)
+        ));
+        let err_timeout = adapter
+            .send_raw_public_typed(9104, &empty_body)
+            .await
+            .expect_err("timeout");
+        assert!(matches!(
+            classify_miss_you_dm_error(DmError::send_message(*err_timeout)),
+            MissYouDelivery::Uncertain(_)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_dm_distinguishes_open_channel_503_from_send_message_503() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::retention::{MissYouDelivery, RetentionPort as _};
+
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::POST && path.ends_with("/users/@me/channels") {
+                    let body_text = String::from_utf8_lossy(&body);
+                    if body_text.contains("\"9201\"") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                        );
+                    }
+                    if body_text.contains("\"9202\"") {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "92020",
+                                "type": 1,
+                                "recipients": [{
+                                    "id": "9202",
+                                    "username": "user9202",
+                                    "discriminator": "0000"
+                                }]
+                            })),
+                        );
+                    }
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92020/messages")
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let retention = RetentionGlue {
+            adapter: adapter.clone(),
+        };
+
+        let open_503 = retention.send_miss_you_dm(9201, json!({}), json!([])).await;
+        assert!(
+            matches!(open_503, MissYouDelivery::Refused(_)),
+            "channel open 503 must be Refused, not Uncertain"
+        );
+
+        let send_503 = retention.send_miss_you_dm(9202, json!({}), json!([])).await;
+        assert!(
+            matches!(send_503, MissYouDelivery::Uncertain(_)),
+            "send message 503 must be Uncertain"
+        );
+
+        server.abort();
+    }
+
+    struct StagedDmSimulator {
+        addr: std::net::SocketAddr,
+        open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl StagedDmSimulator {
+        async fn start(open_fail_first_for: &[u64], send_fail_first_for: &[u64]) -> Self {
+            use axum::{http::StatusCode, routing::any, Json, Router};
+
+            let open_fail: Arc<HashSet<u64>> =
+                Arc::new(open_fail_first_for.iter().copied().collect());
+            let send_fail: Arc<HashSet<u64>> =
+                Arc::new(send_fail_first_for.iter().copied().collect());
+            let open_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let send_calls: Arc<std::sync::Mutex<HashMap<u64, usize>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+            let open_calls_srv = open_calls.clone();
+            let send_calls_srv = send_calls.clone();
+            let open_fail_srv = open_fail.clone();
+            let send_fail_srv = send_fail.clone();
+
+            let app = Router::new().fallback(any(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      body: axum::body::Bytes| {
+                    let open_calls = open_calls_srv.clone();
+                    let send_calls = send_calls_srv.clone();
+                    let open_fail = open_fail_srv.clone();
+                    let send_fail = send_fail_srv.clone();
+                    async move {
+                        let path = uri.path().trim_start_matches("/api/v10").to_string();
+                        if method == axum::http::Method::POST && path == "/users/@me/channels" {
+                            let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let user_id = parsed
+                                .as_object()
+                                .and_then(|map| map.values().next())
+                                .and_then(Value::as_str)
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let attempt = {
+                                let mut counts = open_calls.lock().expect("open_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if open_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            let channel_id = user_id * 10;
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": channel_id.to_string(),
+                                    "type": 1,
+                                    "recipients": [{
+                                        "id": user_id.to_string(),
+                                        "username": format!("user{user_id}"),
+                                        "discriminator": "0000"
+                                    }]
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::POST && path.ends_with("/messages") {
+                            let channel_id = path
+                                .strip_prefix("/channels/")
+                                .and_then(|rest| rest.strip_suffix("/messages"))
+                                .and_then(|raw| raw.parse::<u64>().ok())
+                                .unwrap_or(0);
+                            let user_id = channel_id / 10;
+                            let attempt = {
+                                let mut counts = send_calls.lock().expect("send_calls");
+                                let entry = counts.entry(user_id).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            if send_fail.contains(&user_id) && attempt == 1 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                                );
+                            }
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": format!("{}", channel_id + attempt as u64),
+                                    "channel_id": channel_id.to_string(),
+                                    "content": "",
+                                    "author": {
+                                        "id": "1",
+                                        "username": "bot",
+                                        "discriminator": "0000"
+                                    },
+                                    "timestamp": "2026-12-29T12:00:00Z",
+                                    "edited_timestamp": null,
+                                    "tts": false,
+                                    "mention_everyone": false,
+                                    "mentions": [],
+                                    "mention_roles": [],
+                                    "attachments": [],
+                                    "embeds": [],
+                                    "pinned": false,
+                                    "type": 0
+                                })),
+                            );
+                        }
+                        if method == axum::http::Method::PUT && path.contains("/roles/") {
+                            return (StatusCode::NO_CONTENT, Json(json!({})));
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8001") {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "code": 10007, "message": "Unknown Member" })),
+                            );
+                        }
+                        if method == axum::http::Method::DELETE && path.ends_with("/roles/8002") {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                            );
+                        }
+                        if method == axum::http::Method::GET && path.contains("/members/") {
+                            let id = path.rsplit('/').next().unwrap_or("0");
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "user": {
+                                        "id": id,
+                                        "username": format!("user{id}"),
+                                        "discriminator": "0000"
+                                    },
+                                    "nick": format!("Coach{id}"),
+                                    "roles": [],
+                                    "joined_at": "2026-12-01T12:00:00Z",
+                                    "deaf": false,
+                                    "mute": false,
+                                    "flags": 0
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "code": 0, "message": format!("unexpected {method} {path}") })),
+                        )
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self {
+                addr,
+                open_calls,
+                send_calls,
+                server,
+            }
+        }
+
+        fn open_count(&self, user_id: u64) -> usize {
+            self.open_calls
+                .lock()
+                .expect("open_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn send_count(&self, user_id: u64) -> usize {
+            self.send_calls
+                .lock()
+                .expect("send_calls")
+                .get(&user_id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn abort(self) {
+            self.server.abort();
+        }
+    }
+
+    async fn setup_dm_gate_db() -> dl_central_db::testing::TestDb {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool())
+            .await
+            .expect("register dm suppression policy");
+        db
+    }
+
+    #[tokio::test]
+    async fn reaction_role_unclear_send_keeps_reservation_and_unopened_retries() {
+        use dl_community::reaction_roles::{ReactionRolePort as _, ReactionRoleService};
+
+        const USER_UNCLEAR: u64 = 9301;
+        const USER_UNOPENED: u64 = 9302;
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let glue = ReactionRoleGlue {
+            adapter: adapter.clone(),
+        };
+        assert!(glue.remove_role(1, 42, 8001).await.is_ok());
+        assert!(glue.remove_role(1, 42, 8002).await.is_err());
+
+        let mapping_id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO bot.reaction_role_mappings(
+                guild_id, source_channel_id, message_id, emoji, role_id,
+                dm_enabled, dm_text, remove_on_unreact, backfill_pending,
+                active, created_at, updated_at
+            )
+            VALUES (42, 43, 7001, '✅', 5001, TRUE, 'Willkommen!', TRUE, FALSE, TRUE, now(), now())
+            RETURNING id
+            "#,
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("insert mapping");
+
+        let emoji = ReactionType::Unicode("✅".to_string());
+        let service_first = ReactionRoleService::new(
+            db.pool().clone(),
+            Arc::new(ReactionRoleGlue {
+                adapter: adapter.clone(),
+            }),
+        );
+
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("first unclear add");
+        service_first
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("first unopened add");
+
+        let unclear_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNCLEAR as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear dm_log");
+        let unopened_logged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log");
+        assert_eq!(
+            unclear_logged, 1,
+            "unclear send must keep dm_log reservation"
+        );
+        assert_eq!(
+            unopened_logged, 0,
+            "unopened channel must release dm_log reservation"
+        );
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+
+        let service_restarted =
+            ReactionRoleService::new(db.pool().clone(), Arc::new(ReactionRoleGlue { adapter }));
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNCLEAR, &emoji, false)
+            .await
+            .expect("second unclear add");
+        service_restarted
+            .handle_reaction_add(42, 43, 7001, USER_UNOPENED, &emoji, false)
+            .await
+            .expect("second unopened add");
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear reaction-role DM must not repeat"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened reaction-role DM must retry and deliver once"
+        );
+        let unopened_logged_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bot.reaction_role_dm_log WHERE mapping_id = $1 AND user_id = $2",
+        )
+        .bind(mapping_id)
+        .bind(USER_UNOPENED as i64)
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened dm_log after retry");
+        assert_eq!(unopened_logged_after, 1);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_notification_unclear_send_acks_and_unopened_retries() {
+        use dl_community::coaching::{CoachingPlatformClient, CoachingSync};
+
+        const USER_UNCLEAR: u64 = 9401;
+        const USER_UNOPENED: u64 = 9402;
+
+        struct QueuePlatformClient {
+            pending: tokio::sync::Mutex<Vec<Value>>,
+            acked: tokio::sync::Mutex<Vec<Value>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CoachingPlatformClient for QueuePlatformClient {
+            async fn sync_coaches(&self, _coaches: &[Value]) -> bool {
+                true
+            }
+            async fn due_notifications(&self) -> Vec<Value> {
+                self.pending.lock().await.clone()
+            }
+            async fn ack_notifications(&self, items: &[Value]) -> bool {
+                let mut pending = self.pending.lock().await;
+                let mut acked = self.acked.lock().await;
+                for item in items {
+                    pending.retain(|candidate| candidate != item);
+                    acked.push(item.clone());
+                }
+                true
+            }
+            async fn ack_request_created_notifications(&self, _request_ids: &[String]) -> bool {
+                true
+            }
+        }
+
+        let db = setup_dm_gate_db().await;
+        let sim = StagedDmSimulator::start(&[USER_UNOPENED], &[USER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+
+        let client = Arc::new(QueuePlatformClient {
+            pending: tokio::sync::Mutex::new(vec![
+                json!({
+                    "id": 1,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNCLEAR,
+                    "coach_display": "CoachA",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+                json!({
+                    "id": 2,
+                    "type": "reminder",
+                    "discord_user_id": USER_UNOPENED,
+                    "coach_display": "CoachB",
+                    "scheduled_at": "2026-12-30T18:00:00Z",
+                }),
+            ]),
+            acked: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let recipients =
+            crate::coaching_seam::RecipientPolicy::new(Some(vec![USER_UNCLEAR, USER_UNOPENED]));
+
+        let sync_first = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter: adapter.clone(),
+                guild_id: 1,
+                recipients: recipients.clone(),
+            }),
+            request_sink: None,
+        };
+        sync_first.process_notifications().await;
+
+        assert_eq!(sim.send_count(USER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(USER_UNOPENED), 0);
+        assert_eq!(
+            client.acked.lock().await.len(),
+            1,
+            "unclear coaching notification must be acknowledged"
+        );
+        assert_eq!(
+            client.pending.lock().await.len(),
+            1,
+            "unopened coaching notification must remain pending"
+        );
+
+        let sync_restarted = CoachingSync {
+            client: client.clone(),
+            port: Arc::new(CoachingGlue {
+                adapter,
+                guild_id: 1,
+                recipients,
+            }),
+            request_sink: None,
+        };
+        sync_restarted.process_notifications().await;
+
+        assert_eq!(
+            sim.send_count(USER_UNCLEAR),
+            1,
+            "unclear coaching notification must not repeat on second pass"
+        );
+        assert_eq!(
+            sim.send_count(USER_UNOPENED),
+            1,
+            "unopened coaching notification must retry and deliver once"
+        );
+        assert!(client.pending.lock().await.is_empty());
+        assert_eq!(client.acked.lock().await.len(), 2);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_survey_embed_unclear_send_stops_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const PLAYER_UNCLEAR: u64 = 9501;
+        const PLAYER_UNOPENED: u64 = 9502;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+        sqlx::query(
+            "UPDATE coaching.launch_steps SET started_at = now() - INTERVAL '2 hours', done_at = now() - INTERVAL '2 hours'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("backdate launch anchor");
+
+        for (req_id, session_id, user_id) in [
+            (9501_i32, "sess-survey-unclear", PLAYER_UNCLEAR as i64),
+            (9502_i32, "sess-survey-unopened", PLAYER_UNOPENED as i64),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.requests(
+                    request_uid, bot_request_id, discord_user_id, discord_username,
+                    rank, subrank, hero, status, created_at
+                )
+                VALUES (
+                    $1, $2, $3, 'player',
+                    'Oracle 3', '3', 'Haze', 'completed',
+                    now() - INTERVAL '1 hour'
+                )
+                "#,
+            )
+            .bind(format!("uid-{req_id}"))
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed request");
+            sqlx::query(
+                r#"
+                INSERT INTO coaching.sessions(
+                    id, bot_request_id, discord_user_id, status, end_reason, created_at,
+                    completed_at, reward_role_granted_at, reward_role_expires_at
+                )
+                VALUES (
+                    $1, $2, $3, 'completed', 'completed',
+                    now() - INTERVAL '1 hour',
+                    now() - INTERVAL '10 minutes',
+                    now() - INTERVAL '10 minutes',
+                    now() + INTERVAL '7 days'
+                )
+                "#,
+            )
+            .bind(session_id)
+            .bind(req_id)
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .expect("seed session");
+        }
+
+        let sim = StagedDmSimulator::start(&[PLAYER_UNOPENED], &[PLAYER_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.run_deadline_tick().await;
+
+        assert_eq!(sim.send_count(PLAYER_UNCLEAR), 1);
+        assert_eq!(sim.send_count(PLAYER_UNOPENED), 0);
+        let unclear_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unclear'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear gave_up");
+        let unopened_gave_up: bool = sqlx::query_scalar(
+            "SELECT gave_up_at IS NOT NULL FROM coaching.effect_attempts WHERE effect = 'survey_dm' AND subject = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened gave_up");
+        assert!(
+            unclear_gave_up,
+            "unclear survey send must persist gave_up_at"
+        );
+        assert!(
+            !unopened_gave_up,
+            "unopened survey send must stay retryable"
+        );
+
+        sqlx::query(
+            "UPDATE coaching.effect_attempts SET next_attempt_at = now() - INTERVAL '1 minute' WHERE effect = 'survey_dm'",
+        )
+        .execute(db.pool())
+        .await
+        .expect("make retry due");
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.run_deadline_tick().await;
+
+        assert_eq!(
+            sim.send_count(PLAYER_UNCLEAR),
+            1,
+            "unclear survey DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(PLAYER_UNOPENED),
+            1,
+            "unopened survey DM must retry and succeed"
+        );
+        let unopened_sent: bool = sqlx::query_scalar(
+            "SELECT survey_sent_at IS NOT NULL FROM coaching.sessions WHERE id = 'sess-survey-unopened'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened survey_sent_at");
+        assert!(unopened_sent);
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn coaching_welcome_dm_unclear_send_keeps_marker_and_unopened_retries() {
+        use dl_community::coaching_requests::{activate_future_only, CoachingRequests};
+        use dl_core::runtime_config::{
+            CoachingRecipientAllowlist, CoachingRecipientMode, CommunityOptions,
+        };
+
+        const COACH_UNCLEAR: u64 = 9601;
+        const COACH_UNOPENED: u64 = 9602;
+
+        let db = setup_dm_gate_db().await;
+        assert!(activate_future_only(db.pool()).await.expect("activate"));
+
+        let sim = StagedDmSimulator::start(&[COACH_UNOPENED], &[COACH_UNCLEAR]).await;
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(sim.addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let options = CommunityOptions {
+            coaching_recipient_allowlist: Some(CoachingRecipientAllowlist::Mode(
+                CoachingRecipientMode::FutureOnly,
+            )),
+            ..CommunityOptions::default()
+        };
+
+        let glue_first = crate::coaching_seam::coaching_glue(adapter.clone(), &options, None, true)
+            .expect("glue");
+        let coaching_first =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_first), None, 1, None);
+        coaching_first.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_first.on_coach_role_gained(COACH_UNOPENED).await;
+
+        assert_eq!(sim.send_count(COACH_UNCLEAR), 1);
+        assert_eq!(sim.send_count(COACH_UNOPENED), 0);
+        let unclear_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNCLEAR.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unclear onboarding row");
+        assert_eq!(unclear_row, (true, Some("sending".to_string())));
+
+        let unopened_row: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row");
+        assert_eq!(unopened_row, (false, None));
+
+        let glue_restarted =
+            crate::coaching_seam::coaching_glue(adapter, &options, None, true).expect("glue");
+        let coaching_restarted =
+            CoachingRequests::new(db.pool().clone(), Arc::new(glue_restarted), None, 1, None);
+        coaching_restarted.on_coach_role_gained(COACH_UNCLEAR).await;
+        coaching_restarted
+            .on_coach_role_gained(COACH_UNOPENED)
+            .await;
+
+        assert_eq!(
+            sim.send_count(COACH_UNCLEAR),
+            1,
+            "unclear welcome DM must not repeat after restart"
+        );
+        assert_eq!(
+            sim.send_count(COACH_UNOPENED),
+            1,
+            "unopened welcome DM must retry and succeed"
+        );
+        assert!(sim.open_count(COACH_UNOPENED) >= 2);
+        let unopened_after: (bool, Option<String>) = sqlx::query_as(
+            "SELECT welcome_sent_at IS NOT NULL, welcome_channel FROM coaching.coach_onboarding WHERE coach_discord_id = $1",
+        )
+        .bind(COACH_UNOPENED.to_string())
+        .fetch_one(db.pool())
+        .await
+        .expect("unopened onboarding row after retry");
+        assert_eq!(unopened_after, (true, Some("dm".to_string())));
+
+        sim.abort();
+    }
+
+    #[tokio::test]
+    async fn faq_glue_treats_not_found_deletes_as_ok_and_propagates_forbidden() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::faq::FaqPort as _;
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10008, "message": "Unknown Message" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/messages/1002") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                    );
+                }
+                if method == axum::http::Method::DELETE && path.ends_with("/channels/7001") {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "code": 10003, "message": "Unknown Channel" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        let faq = FaqGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+
+        assert_eq!(faq.delete_panel(10, 1001).await, Ok(()));
+        assert!(faq.delete_panel(10, 1002).await.is_err());
+        assert_eq!(faq.delete_message(10, 1001).await, Ok(()));
+        assert!(faq.delete_message(10, 1002).await.is_err());
+        assert_eq!(faq.delete_channel(7001).await, Ok(()));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn survey_glue_classifies_open_503_as_failed_and_send_503_as_uncertain() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use dl_community::leave_survey::{SurveyDmDelivery, SurveyPort as _};
+
+        let db = setup_dm_gate_db().await;
+
+        let app = Router::new().fallback(any(
+            |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let path = uri.path().to_string();
+                if method == axum::http::Method::POST && path.ends_with("/users/@me/channels") {
+                    let body_text = String::from_utf8_lossy(&body);
+                    if body_text.contains("\"9251\"") {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                        );
+                    }
+                    for uid in ["9252", "9253", "9254"] {
+                        if body_text.contains(&format!("\"{uid}\"")) {
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": format!("{uid}0"),
+                                    "type": 1,
+                                    "recipients": [{
+                                        "id": uid,
+                                        "username": format!("user{uid}"),
+                                        "discriminator": "0000"
+                                    }]
+                                })),
+                            );
+                        }
+                    }
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92520/messages")
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "code": 0, "message": "Service Unavailable" })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92530/messages")
+                {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({ "code": 0, "message": "You are being rate limited." })),
+                    );
+                }
+                if method == axum::http::Method::POST && path.ends_with("/channels/92540/messages")
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "code": 50007, "message": "Cannot send messages to this user" })),
+                    );
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "code": 0, "message": "unexpected test path" })),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        adapter.link_dm_gate(db.pool().clone());
+        let survey = SurveyGlue { adapter };
+
+        assert!(matches!(
+            survey.send_survey_dm(9251, json!({}), json!([])).await,
+            SurveyDmDelivery::Failed(_)
+        ));
+        assert!(matches!(
+            survey.send_survey_dm(9252, json!({}), json!([])).await,
+            SurveyDmDelivery::Uncertain(_)
+        ));
+        assert!(matches!(
+            survey.send_survey_dm(9253, json!({}), json!([])).await,
+            SurveyDmDelivery::Failed(_)
+        ));
+        assert_eq!(
+            survey.send_survey_dm(9254, json!({}), json!([])).await,
+            SurveyDmDelivery::Blocked
+        );
+
+        server.abort();
     }
 }

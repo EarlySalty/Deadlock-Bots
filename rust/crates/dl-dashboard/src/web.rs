@@ -27,7 +27,9 @@ use sqlx::PgPool;
 
 use crate::agent_rules::AGENT_RULES;
 use crate::auth::{self, InternalReject};
-use crate::authority::{decide_access, BrokerMemberLookup, MemberLookup};
+use crate::authority::{
+    decide_access, may_moderate, moderation, BrokerMemberLookup, MemberLookup, Moderation,
+};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
 use crate::error_page::{ErrorPage, COMMUNITY_URL};
@@ -54,6 +56,7 @@ pub const TWITCH_LINK_SERVICE: &str = "twitch-link";
 pub const TWITCH_LINK_FLOW_TYPE: &str = "delegated:twitch-link";
 /// Oeffentliche Abschlussseite nach dem Discord-Callback.
 pub const TWITCH_LINK_DONE_PATH: &str = "/twitch-verknuepfen/fertig";
+const TWITCH_LINK_DONE_ORIGIN: &str = "https://deutsche-deadlock-community.de";
 const AUTH_MISCONFIGURED_MESSAGE: &str =
     "Die Anmeldung ist auf diesem Server gerade nicht eingerichtet.";
 
@@ -364,8 +367,12 @@ impl DashboardApp {
         true
     }
 
+    pub(crate) async fn moderation(&self, user_id: u64) -> Moderation {
+        moderation(self.inner.lookup.as_ref(), self.cfg(), user_id).await
+    }
+
     /// Liest die aktuelle Session aus dem Cookie und verlängert sie gleitend.
-    async fn session_from_headers(
+    pub(crate) async fn session_from_headers(
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<crate::session::Session>, Response> {
@@ -412,6 +419,10 @@ pub fn router(app: DashboardApp) -> Router {
         .route("/", get(index))
         .route("/admin", get(index))
         .route("/insights", get(insights_page))
+        .route("/admin/mod-audit", get(crate::mod_audit::add_slash))
+        .route("/admin/mod-audit/", get(crate::mod_audit::page))
+        .route("/admin/mod-audit/app.js", get(crate::mod_audit::script))
+        .route("/admin/mod-audit/report.js", get(crate::mod_audit::report))
         .route("/fonts/{name}", get(crate::fonts::serve))
         .route("/brand/{name}", get(crate::brand::serve))
         .route(
@@ -742,7 +753,11 @@ async fn load_static_html(app: &DashboardApp, name: &str) -> Option<String> {
 
 enum Viewer {
     Agent(String),
-    Member { name: String, full: bool },
+    Member {
+        name: String,
+        full: bool,
+        mod_audit: bool,
+    },
     Anonymous,
 }
 
@@ -762,6 +777,15 @@ impl Viewer {
             Self::Anonymous => false,
         };
         PageRights { read: true, full }
+    }
+
+    fn mod_audit_display(&self) -> &'static str {
+        match self {
+            Self::Member {
+                mod_audit: true, ..
+            } => "inline-flex",
+            _ => "none",
+        }
     }
 
     fn link_display(&self) -> [&'static str; 3] {
@@ -813,6 +837,7 @@ fn render_spa(template: &str, viewer: &Viewer, page_data: &Value) -> Response {
             ("{{AUTH_LOGIN_DISPLAY}}", login),
             ("{{AUTH_LOGOUT_DISPLAY}}", logout),
             ("{{AUTH_AGENT_EXIT_DISPLAY}}", agent_exit),
+            ("{{MOD_AUDIT_DISPLAY}}", viewer.mod_audit_display()),
             ("{{PAGE_DATA}}", &data),
         ],
     );
@@ -844,6 +869,9 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
     let viewer = match session {
         Some(session) => Viewer::Member {
             full: session.has_full_access(),
+            mod_audit: app.cfg().mod_audit_dir.is_some()
+                && session.has_full_access()
+                && may_moderate(&session.reason),
             name: session.display_name,
         },
         None => Viewer::Anonymous,
@@ -1156,11 +1184,24 @@ async fn own_login_complete(
     let info = app
         .inner
         .lookup
-        .member_access(None, user_id)
-        .await
-        .unwrap_or_default();
-    let outcome = decide_access(app.cfg(), user_id, &info);
+        .member_access(Some(dl_squads::lagebild::MAIN_GUILD_ID), user_id)
+        .await;
+    let role_unknown = info.is_none();
+    let outcome = decide_access(app.cfg(), user_id, &info.unwrap_or_default());
     let Some(level) = outcome.level else {
+        if role_unknown {
+            tracing::warn!(
+                user_id,
+                "dashboard login undecided, role lookup unavailable"
+            );
+            return sign_in_page(
+                app.cfg(),
+                503,
+                "Rolle nicht prüfbar",
+                "Deine Rolle konnte gerade nicht geprüft werden. Bitte melde dich in ein paar \
+                 Minuten erneut an.",
+            );
+        }
         tracing::warn!(
             user_id,
             reason = outcome.reason,
@@ -1392,7 +1433,8 @@ async fn consume_result(
         "discord_id": user_id.to_string(),
         "discord_name": user.delegated_name(),
         "discord_avatar": user.avatar_url().unwrap_or_default(),
-        "discord_roles": discord_roles,
+        "discord_roles_known": discord_roles.is_some(),
+        "discord_roles": discord_roles.unwrap_or_default(),
         "service_metadata": service_metadata,
     });
 
@@ -1632,11 +1674,8 @@ async fn twitch_link_callback_result(
     })
 }
 
-/// Oeffentliche Abschluss-URL des Twitch-Flows, nur wenn sie ein erlaubtes
-/// Weiterleitungsziel ist.
-fn twitch_link_done_url(cfg: &DashboardConfig) -> Option<String> {
-    let base = cfg.public_base_url.as_deref()?.trim().trim_end_matches('/');
-    let url = format!("{base}{TWITCH_LINK_DONE_PATH}");
+fn twitch_link_done_url() -> Option<String> {
+    let url = format!("{TWITCH_LINK_DONE_ORIGIN}{TWITCH_LINK_DONE_PATH}");
     auth::is_allowed_redirect_after(&url).then_some(url)
 }
 
@@ -1654,7 +1693,7 @@ async fn twitch_link_initiate(
     if !app.cfg().discord_oauth_configured() {
         return oauth_not_configured();
     }
-    let Some(redirect_after) = twitch_link_done_url(app.cfg()) else {
+    let Some(redirect_after) = twitch_link_done_url() else {
         tracing::error!("Ziel nach der Twitch-Verknüpfung ist nicht erlaubt");
         return err_json(503, "twitch_link_redirect_not_allowed");
     };
@@ -2001,7 +2040,8 @@ async fn discord_session_impl(app: &DashboardApp, body: &Bytes) -> Response {
         "discord_id": user_id.to_string(),
         "discord_name": user.delegated_name(),
         "discord_avatar": user.avatar_url().unwrap_or_default(),
-        "discord_roles": discord_roles,
+        "discord_roles_known": discord_roles.is_some(),
+        "discord_roles": discord_roles.unwrap_or_default(),
     }))
 }
 
@@ -2274,7 +2314,7 @@ fn auth_misconfigured_response() -> Response {
     err_text(503, AUTH_MISCONFIGURED_MESSAGE)
 }
 
-fn misconfigured_page(retry_href: &str) -> Response {
+pub(crate) fn misconfigured_page(retry_href: &str) -> Response {
     log_auth_misconfigured();
     ErrorPage {
         status: 503,
@@ -2286,7 +2326,7 @@ fn misconfigured_page(retry_href: &str) -> Response {
     .into_response()
 }
 
-fn session_check_failed_page(retry_href: &str) -> Response {
+pub(crate) fn session_check_failed_page(retry_href: &str) -> Response {
     ErrorPage {
         status: 500,
         heading: "Anmeldung nicht geprüft",
@@ -2297,7 +2337,7 @@ fn session_check_failed_page(retry_href: &str) -> Response {
     .into_response()
 }
 
-fn login_href(cfg: &DashboardConfig, next: &str) -> String {
+pub(crate) fn login_href(cfg: &DashboardConfig, next: &str) -> String {
     let next = next.trim();
     let path = if next.is_empty() {
         ADMIN_LOGIN_URL.to_string()
@@ -2423,13 +2463,13 @@ async fn lookup_role_strings(
     app: &DashboardApp,
     guild_id: Option<u64>,
     user_id: u64,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
+    let guild_id = guild_id.unwrap_or(dl_squads::lagebild::MAIN_GUILD_ID);
     app.inner
         .lookup
-        .member_access(guild_id, user_id)
+        .member_access(Some(guild_id), user_id)
         .await
         .map(|info| info.role_ids.iter().map(u64::to_string).collect())
-        .unwrap_or_default()
 }
 
 // ── kleine Helfer (Antworten, Parsing, Cookies) ─────────────────────────────
@@ -2616,7 +2656,7 @@ fn request_is_secure(headers: &HeaderMap, cfg: &DashboardConfig) -> bool {
         .unwrap_or(false)
 }
 
-fn redirect(location: &str, set_cookie: Option<String>) -> Response {
+pub(crate) fn redirect(location: &str, set_cookie: Option<String>) -> Response {
     let mut builder = Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, location);
@@ -2685,20 +2725,22 @@ mod tests {
     async fn test_app(
         cfg: DashboardConfig,
     ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
+        test_app_with_lookup(cfg, Arc::new(NoMemberLookup)).await
+    }
+
+    async fn test_app_with_lookup(
+        cfg: DashboardConfig,
+        lookup: Arc<dyn MemberLookup>,
+    ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
         let mut cfg = cfg;
         cfg.data_dir = dir.path().to_path_buf();
-        let app = DashboardApp::new(
-            cfg,
-            db.pool().clone(),
-            Arc::new(NoMemberLookup),
-            Arc::new(NoNameResolver),
-        )
-        .await
-        .expect("app");
+        let app = DashboardApp::new(cfg, db.pool().clone(), lookup, Arc::new(NoNameResolver))
+            .await
+            .expect("app");
         (dir, db, app)
     }
 
@@ -2889,6 +2931,14 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[test]
+    fn twitch_link_done_url_ist_nutzer_host() {
+        assert_eq!(
+            twitch_link_done_url().as_deref(),
+            Some("https://deutsche-deadlock-community.de/twitch-verknuepfen/fertig")
+        );
+    }
+
     fn twitch_link_cfg(api_base: &str) -> DashboardConfig {
         let api_base = api_base.to_string();
         DashboardConfig::from_lookup(move |key| match key {
@@ -3013,7 +3063,7 @@ mod tests {
         );
         assert_eq!(
             stored.redirect_after,
-            "https://admin.deutsche-deadlock-community.de/twitch-verknuepfen/fertig"
+            "https://deutsche-deadlock-community.de/twitch-verknuepfen/fertig"
         );
     }
 
@@ -3028,7 +3078,7 @@ mod tests {
 
         let (state, location) = twitch_link_through_callback(&app, "code=abc").await;
         assert!(location.starts_with(
-            "https://admin.deutsche-deadlock-community.de/twitch-verknuepfen/fertig?state_id="
+            "https://deutsche-deadlock-community.de/twitch-verknuepfen/fertig?state_id="
         ));
         let raw_metadata: Option<String> =
             sqlx::query_scalar("SELECT metadata::text FROM bot.oauth_states WHERE state = $1")
@@ -3538,6 +3588,293 @@ mod tests {
         assert_eq!(way, "/auth/logout");
     }
 
+    async fn mod_audit_get(
+        app: &DashboardApp,
+        path: &str,
+        session_id: Option<&str>,
+    ) -> (StatusCode, header::HeaderMap, String) {
+        let mut request = loopback_get(path);
+        if let Some(session_id) = session_id {
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+            );
+        }
+        let response = router(app.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let headers = response.headers().clone();
+        (status, headers, body_string(response).await)
+    }
+
+    const GUILD_ADMIN: u64 = 101;
+    const MODERATOR: u64 = 102;
+    const ACCESS_ROLE_ONLY: u64 = 103;
+    const NOT_A_MEMBER: u64 = 104;
+    const LOOKUP_DOWN: u64 = 105;
+
+    struct RoleLookup {
+        moderator_role_id: u64,
+        access_role_id: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl MemberLookup for RoleLookup {
+        async fn member_access(
+            &self,
+            guild_id: Option<u64>,
+            user_id: u64,
+        ) -> Option<crate::authority::MemberAccessInfo> {
+            if guild_id != Some(dl_squads::lagebild::MAIN_GUILD_ID) {
+                return Some(crate::authority::MemberAccessInfo::default());
+            }
+            let role_ids = match user_id {
+                LOOKUP_DOWN => return None,
+                MODERATOR => vec![self.moderator_role_id],
+                ACCESS_ROLE_ONLY => vec![self.access_role_id],
+                _ => Vec::new(),
+            };
+            Some(crate::authority::MemberAccessInfo {
+                found: user_id != NOT_A_MEMBER,
+                display_name: None,
+                is_administrator: user_id == GUILD_ADMIN,
+                role_ids,
+            })
+        }
+    }
+
+    async fn mod_audit_app(
+        cfg: DashboardConfig,
+    ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
+        let lookup = RoleLookup {
+            moderator_role_id: cfg.moderator_role_id,
+            access_role_id: *cfg.access_role_ids.first().expect("access role"),
+        };
+        test_app_with_lookup(cfg, Arc::new(lookup)).await
+    }
+
+    async fn mod_audit_session(app: &DashboardApp, user_id: u64, reason: &str) -> String {
+        app.inner
+            .sessions
+            .create(
+                NewSession {
+                    user_id,
+                    username: "synthetic".to_string(),
+                    display_name: "Synthetic".to_string(),
+                    reason: reason.to_string(),
+                    access_level: AccessLevel::Full,
+                },
+                now_unix_f64(),
+            )
+            .await
+            .expect("session")
+    }
+
+    #[tokio::test]
+    async fn mod_audit_is_served_to_moderators_only() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        let files = [
+            ("/admin/mod-audit/", "index.html", "text/html"),
+            ("/admin/mod-audit/app.js", "app.js", "text/javascript"),
+            ("/admin/mod-audit/report.js", "report.js", "text/javascript"),
+        ];
+        for (_, file, _) in files {
+            std::fs::write(folder.path().join(file), format!("synthetic {file}")).expect("write");
+        }
+        let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
+        cfg.mod_audit_dir = Some(folder.path().to_path_buf());
+        let owner = cfg.owner_user_id;
+        let (_dir, _db, app) = mod_audit_app(cfg).await;
+
+        for (path, _, _) in files {
+            let (status, headers, body) = mod_audit_get(&app, path, None).await;
+            assert_eq!(status, StatusCode::FOUND, "{path}");
+            let location = headers[header::LOCATION].to_str().expect("location");
+            assert!(
+                location.ends_with("/auth/discord/login?next=%2Fadmin%2Fmod-audit%2F"),
+                "{location}"
+            );
+            assert!(!body.contains("synthetic"), "{path}");
+        }
+
+        for (user_id, stored_reason, expected) in [
+            (owner, "twitch_dashboard_import", StatusCode::OK),
+            (GUILD_ADMIN, "guild_admin", StatusCode::OK),
+            (MODERATOR, "moderator_role", StatusCode::OK),
+            (MODERATOR, "twitch_dashboard_import", StatusCode::OK),
+            (
+                ACCESS_ROLE_ONLY,
+                "dashboard_access_role",
+                StatusCode::FORBIDDEN,
+            ),
+            (ACCESS_ROLE_ONLY, "moderator_role", StatusCode::FORBIDDEN),
+            (
+                NOT_A_MEMBER,
+                "twitch_dashboard_import",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                LOOKUP_DOWN,
+                "moderator_role",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let session_id = mod_audit_session(&app, user_id, stored_reason).await;
+            for (path, file, content_type) in files {
+                let (status, headers, body) = mod_audit_get(&app, path, Some(&session_id)).await;
+                assert_eq!(status, expected, "{user_id} {path}");
+                assert_eq!(
+                    headers[header::CACHE_CONTROL],
+                    "no-store",
+                    "{user_id} {path}"
+                );
+                if expected == StatusCode::OK {
+                    assert_eq!(body, format!("synthetic {file}"));
+                    assert!(headers[header::CONTENT_TYPE]
+                        .to_str()
+                        .expect("content type")
+                        .starts_with(content_type));
+                } else {
+                    assert!(!body.contains("synthetic"), "{user_id} {path}");
+                }
+            }
+            let (_, _, dashboard) = mod_audit_get(&app, "/admin", Some(&session_id)).await;
+            let shown = if stored_reason == "dashboard_access_role" {
+                "none"
+            } else {
+                "inline-flex"
+            };
+            assert!(
+                dashboard.contains(&format!(
+                    "href=\"/admin/mod-audit/\" style=\"display:{shown}\""
+                )),
+                "{user_id}"
+            );
+        }
+    }
+
+    struct HomeGuildLookup(Option<Vec<u64>>);
+
+    #[async_trait::async_trait]
+    impl MemberLookup for HomeGuildLookup {
+        async fn member_access(
+            &self,
+            guild_id: Option<u64>,
+            _user_id: u64,
+        ) -> Option<crate::authority::MemberAccessInfo> {
+            let role_ids = self.0.clone()?;
+            if guild_id != Some(dl_squads::lagebild::MAIN_GUILD_ID) {
+                return Some(crate::authority::MemberAccessInfo::default());
+            }
+            Some(crate::authority::MemberAccessInfo {
+                found: true,
+                role_ids,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn login_tells_an_unknown_role_apart_from_a_missing_one() {
+        let api = mock_discord(json!([])).await;
+        let moderator = twitch_link_cfg(&api).moderator_role_id;
+        for (roles, owner, expected) in [
+            (None, false, StatusCode::SERVICE_UNAVAILABLE),
+            (Some(vec![]), false, StatusCode::FORBIDDEN),
+            (Some(vec![moderator]), false, StatusCode::FOUND),
+            (None, true, StatusCode::FOUND),
+        ] {
+            let mut cfg = twitch_link_cfg(&api);
+            if owner {
+                cfg.owner_user_id = 4242;
+            }
+            let lookup = Arc::new(HomeGuildLookup(roles));
+            let (_dir, _db, app) = test_app_with_lookup(cfg, lookup).await;
+            let app = router(app);
+            let login = app
+                .clone()
+                .oneshot(loopback_get("/auth/discord/login"))
+                .await
+                .expect("login");
+            let authorize_url = login
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .expect("authorize url")
+                .to_string();
+            let state = query_param(&authorize_url, "state");
+            let response = app
+                .clone()
+                .oneshot(loopback_get(&format!(
+                    "/auth/discord/callback?state={state}&code=abc"
+                )))
+                .await
+                .expect("callback");
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers().contains_key(header::SET_COOKIE),
+                expected == StatusCode::FOUND
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_sessions_say_whether_the_roles_are_known() {
+        let api = mock_discord(json!([])).await;
+        for (roles, known, expected) in [
+            (None, false, json!([])),
+            (Some(vec![7]), true, json!(["7"])),
+        ] {
+            let lookup = Arc::new(HomeGuildLookup(roles));
+            let (_dir, _db, app) = test_app_with_lookup(twitch_link_cfg(&api), lookup).await;
+            let app = router(app);
+            let response = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/initiate",
+                    "brk",
+                    json!({
+                        "scope": "identify",
+                        "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                        "requesting_service": "test",
+                    }),
+                ))
+                .await
+                .expect("initiate");
+            let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
+            let state_id = data["state_id"].as_str().expect("state").to_string();
+            app.clone()
+                .oneshot(loopback_get(&format!(
+                    "/callback/discord?state={state_id}&code=abc"
+                )))
+                .await
+                .expect("callback");
+            let consumed = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/consume-result",
+                    "brk",
+                    json!({"state_id": state_id}),
+                ))
+                .await
+                .expect("consume");
+            let result: Value = serde_json::from_str(&body_string(consumed).await).expect("json");
+            assert_eq!(result["discord_roles_known"], known);
+            assert_eq!(result["discord_roles"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mod_audit_without_a_folder_serves_nothing() {
+        let (_dir, _db, app) = mod_audit_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = mod_audit_session(&app, MODERATOR, "moderator_role").await;
+        let (status, _, _) =
+            mod_audit_get(&app, "/admin/mod-audit/report.js", Some(&session_id)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn session_store_failure_on_the_dashboard_offers_a_retry() {
         let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
@@ -3552,7 +3889,7 @@ mod tests {
                     reason: "test".to_string(),
                     access_level: AccessLevel::Full,
                 },
-                now_unix_f64(),
+                now_unix_f64() - 120.0,
             )
             .await
             .expect("session");
@@ -3669,6 +4006,7 @@ mod tests {
                 Viewer::Member {
                     name: hostile.to_string(),
                     full: true,
+                    mod_audit: true,
                 },
                 format!("Angemeldet: {}", html_escape_attr(hostile)),
                 ["none", "inline-flex", "none"],
@@ -3771,7 +4109,9 @@ mod tests {
             .expect("broker");
         let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
         cfg.broker_base = format!("http://{}", broker.local_addr().expect("address"));
-        let (_dir, _db, app) = test_app(cfg).await;
+        cfg.mod_audit_dir = Some(std::env::temp_dir());
+        let lookup = Arc::new(BrokerMemberLookup::new(cfg.broker_base.clone()));
+        let (_dir, _db, app) = test_app_with_lookup(cfg, lookup).await;
         let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
         let router = router(app);
 

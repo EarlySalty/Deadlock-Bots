@@ -15,7 +15,6 @@ members = [
     "crates/dl-voice",
     "crates/dl-activity",
     "crates/dl-ai",
-    "crates/dl-answer",
     "crates/dl-brain",
     "crates/dl-moderation",
     "crates/dl-squads",
@@ -23,7 +22,6 @@ members = [
     "crates/dl-dashboard",
     "crates/dl-central-db",
     "crates/dl-token-secrets",
-    "crates/dl-central-etl",
     "crates/dl-server-as-code",
     "crates/dl-clip-studio",
     "bin/dl-bot",
@@ -35,7 +33,6 @@ members = [
     "bin/dl-brain-community",
     "bin/dl-verbinder",
     "bin/dl-central-migrate",
-    "bin/dl-central-sync",
     "bin/dl-infisical-env",
     "bin/dl-unit-failure-notify",
     "bin/dl-ai-gateway",
@@ -51,7 +48,6 @@ repository = "https://github.com/NaniDerEchte2/Deadlock-Bots"
 # Eine gepinnte Version pro Dependency — einzige Quelle der Wahrheit für den
 # gesamten Workspace. Crates übernehmen via `<dep>.workspace = true`.
 [workspace.dependencies]
-dl-answer = { path = "crates/dl-answer" }
 # Async-Runtime
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process", "fs"] }
 # Fehler-Typen (Domänen) / Fehler-Kontext (Binaries)
@@ -61,8 +57,6 @@ clap = { version = "4", features = ["derive"] }
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-# SQLite — nur noch dl-central-etl liest Quell-SQLite-Snapshots.
-rusqlite = { version = "0.32", features = ["bundled"] }
 # Postgres — zentrale DB, Migrationen und compile-checked Queries.
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "macros", "migrate", "chrono"] }
 # HTTP-Server (dl-web; Broker folgt in Phase 2)
@@ -124,7 +118,6 @@ dl-clip-studio = { path = "crates/dl-clip-studio" }
 uuid = { version = "1", features = ["serde", "v4"] }
 dl-dashboard = { path = "crates/dl-dashboard" }
 dl-central-db = { path = "crates/dl-central-db" }
-dl-central-etl = { path = "crates/dl-central-etl" }
 dl-server-as-code = { path = "crates/dl-server-as-code" }
 
 [workspace.lints.clippy]

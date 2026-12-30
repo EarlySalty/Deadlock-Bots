@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::{CommandSpec, InteractionHandler, InteractionRouter, VoiceEvent};
+use dl_discord::{CommandSpec, ImmediateDefer, InteractionHandler, InteractionRouter, VoiceEvent};
 use serde_json::json;
 
 pub mod audio;
@@ -32,25 +32,25 @@ const TEAM_VOICE_CHANNELS: &[TeamChannelConfig] = &[
         voice_channel_id: 1_521_167_264_533_970_954,
         team_role_id: 1_521_163_175_318_388_847,
         text_channel_id: 1_521_164_348_976_922_795,
-            archive_folder: "Team 1",
+        archive_folder: "Team 1",
     },
     TeamChannelConfig {
         voice_channel_id: 1_521_167_309_828_526_183,
         team_role_id: 1_521_163_233_245_794_465,
         text_channel_id: 1_521_164_426_424_750_171,
-            archive_folder: "Team 2",
+        archive_folder: "Team 2",
     },
     TeamChannelConfig {
         voice_channel_id: 1_521_167_476_711_358_505,
         team_role_id: 1_521_163_300_480_483_498,
         text_channel_id: 1_521_164_444_787_540_110,
-            archive_folder: "Team 3",
+        archive_folder: "Team 3",
     },
     TeamChannelConfig {
         voice_channel_id: 1_521_939_025_982_652_416,
         team_role_id: 1_521_163_334_211_338_391,
         text_channel_id: 1_521_164_466_169_970_728,
-            archive_folder: "Team 4",
+        archive_folder: "Team 4",
     },
 ];
 
@@ -153,8 +153,13 @@ fn record_command_spec() -> CommandSpec {
 
 fn register_record_commands(router: &mut InteractionRouter, handler: Arc<dyn InteractionHandler>) {
     let spec = record_command_spec();
-    router.on_command("record start", spec.clone(), handler.clone());
-    router.on_command("record stop", spec, handler);
+    router.on_command_with_defer(
+        "record start",
+        spec.clone(),
+        ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer("record stop", spec, ImmediateDefer::Ephemeral, handler);
 }
 
 #[cfg(test)]
@@ -185,25 +190,25 @@ mod tests {
             voice_channel_id: 1_521_167_264_533_970_954,
             team_role_id: 1_521_163_175_318_388_847,
             text_channel_id: 1_521_164_348_976_922_795,
-                    archive_folder: "Team 1",
+            archive_folder: "Team 1",
         },
         TeamChannelConfig {
             voice_channel_id: 1_521_167_309_828_526_183,
             team_role_id: 1_521_163_233_245_794_465,
             text_channel_id: 1_521_164_426_424_750_171,
-                    archive_folder: "Team 2",
+            archive_folder: "Team 2",
         },
         TeamChannelConfig {
             voice_channel_id: 1_521_167_476_711_358_505,
             team_role_id: 1_521_163_300_480_483_498,
             text_channel_id: 1_521_164_444_787_540_110,
-                    archive_folder: "Team 3",
+            archive_folder: "Team 3",
         },
         TeamChannelConfig {
             voice_channel_id: 1_521_939_025_982_652_416,
             team_role_id: 1_521_163_334_211_338_391,
             text_channel_id: 1_521_164_466_169_970_728,
-                    archive_folder: "Team 4",
+            archive_folder: "Team 4",
         },
     ];
 
@@ -305,7 +310,9 @@ mod tests {
 
     #[test]
     fn duration_cap_does_not_trigger_after_five_hours_fifty_nine_minutes() {
-        assert!(!duration_cap_reached(Duration::from_secs(5 * 3600 + 59 * 60)));
+        assert!(!duration_cap_reached(Duration::from_secs(
+            5 * 3600 + 59 * 60
+        )));
     }
 
     #[test]
@@ -640,6 +647,12 @@ mod tests {
 
         assert!(router.resolve_command("record start").is_some());
         assert!(router.resolve_command("record stop").is_some());
+        for command in ["record start", "record stop"] {
+            assert_eq!(
+                router.command_immediate_defer(command),
+                ImmediateDefer::Ephemeral
+            );
+        }
         let definitions = router.command_definitions();
         assert_eq!(definitions, vec![record_command_spec().definition]);
     }

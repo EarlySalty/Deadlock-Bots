@@ -215,6 +215,7 @@ function deliver(viewer = 'member', data = {}, without = []) {
         AUTH_LOGIN_DISPLAY: links[0],
         AUTH_LOGOUT_DISPLAY: links[1],
         AUTH_AGENT_EXIT_DISPLAY: links[2],
+        MOD_AUDIT_DISPLAY: 'none',
         PAGE_DATA: JSON.stringify(data).replace(/</g, '\\u003c'),
     };
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);

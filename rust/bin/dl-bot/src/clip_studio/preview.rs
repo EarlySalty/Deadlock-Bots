@@ -283,14 +283,15 @@ async fn clip(
     state: ClipState,
     license: &str,
 ) -> anyhow::Result<i64> {
+    let provider_id = name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
     let grant = consent::grant_manual(pool, id(creator), license).await?;
     let clip_id = clips::insert(
         pool,
         &NewClip {
             guild_id: id(GUILD),
             source_kind: SourceKind::Twitch,
-            source_url: Some(format!("https://clips.twitch.tv/{name}")),
-            external_id: Some(name.to_string()),
+            source_url: Some(format!("https://clips.twitch.tv/{provider_id}")),
+            external_id: Some(provider_id),
             creator_discord_id: Some(id(creator)),
             broadcaster_id: None,
             credit_name: name.to_string(),
@@ -780,6 +781,22 @@ mod flow_tests {
         async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
             let (status, text) = self.send(Method::POST, path, body).await;
             (status, serde_json::from_str(&text).expect("json"))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_scenario_seeds_a_migrated_database() {
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        for scenario in [Scenario::Empty, Scenario::OneWaiting, Scenario::Full] {
+            let db = dl_central_db::testing::test_pool()
+                .await
+                .expect("scratch database from CENTRAL_TEST_DSN");
+            seed(db.pool(), scenario)
+                .await
+                .unwrap_or_else(|error| panic!("{scenario:?}: {error:#}"));
         }
     }
 

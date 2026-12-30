@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
+use tokio::sync::OnceCell;
 
 use crate::error::Result;
 use crate::util::{coerce_float, coerce_int, now_utc, parse_unix_or_iso, py_round2};
@@ -26,6 +27,8 @@ pub const TIER_ORDER: &[(&str, &str)] = &[
     ("B", "Viable"),
     ("C", "Situational"),
 ];
+
+static DEFAULTS_ENSURED: OnceCell<()> = OnceCell::const_new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Thresholds {
@@ -90,10 +93,19 @@ pub async fn ensure_defaults(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+async fn ensure_defaults_once(ensured: &OnceCell<()>, pool: &PgPool) -> Result<()> {
+    ensured.get_or_try_init(|| ensure_defaults(pool)).await?;
+    Ok(())
+}
+
 pub async fn read_settings(pool: &PgPool) -> Result<Settings> {
     if dl_webcore::agent_access::current().is_none() {
-        ensure_defaults(pool).await?;
+        ensure_defaults_once(&DEFAULTS_ENSURED, pool).await?;
     }
+    load_settings(pool).await
+}
+
+async fn load_settings(pool: &PgPool) -> Result<Settings> {
     let rows = sqlx::query!(
         r#"
         SELECT k, v
@@ -266,6 +278,44 @@ mod pg_tests {
         assert_eq!(updated.min_matches, 25);
         assert_eq!(updated.description_text, "Public notes");
 
+        Ok(())
+    }
+
+    async fn stored_keys(pool: &PgPool) -> std::result::Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT k FROM tierlist.tierlist_settings ORDER BY k")
+            .fetch_all(pool)
+            .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn defaults_are_written_once_and_do_not_change_the_settings(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let ensured = OnceCell::const_new();
+
+        let without_rows = serde_json::to_vec(&load_settings(pool).await?)?;
+        assert!(stored_keys(pool).await?.is_empty());
+
+        ensure_defaults_once(&ensured, pool).await?;
+        assert_eq!(stored_keys(pool).await?.len(), default_rows().len());
+        assert_eq!(
+            serde_json::to_vec(&load_settings(pool).await?)?,
+            without_rows
+        );
+
+        sqlx::query("DELETE FROM tierlist.tierlist_settings WHERE k = 'min_matches'")
+            .execute(pool)
+            .await?;
+        ensure_defaults_once(&ensured, pool).await?;
+        assert!(!stored_keys(pool)
+            .await?
+            .contains(&"min_matches".to_string()));
+        assert_eq!(
+            serde_json::to_vec(&load_settings(pool).await?)?,
+            without_rows
+        );
         Ok(())
     }
 }

@@ -1,6 +1,39 @@
-//! Migrationsstart aus der bestehenden Bot-TOML und ihrem privaten FD3-Snapshot.
 use anyhow::{ensure, Result};
 use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkStateSource {
+    File(PathBuf),
+    Empty,
+}
+
+pub fn split_link_state_args(
+    args: &[OsString],
+) -> Result<(Option<LinkStateSource>, Vec<OsString>)> {
+    let mut source = None;
+    let mut rest = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let found = if arg == "--init-streamer-link-state" {
+            LinkStateSource::Empty
+        } else if arg == "--import-streamer-link-state" {
+            let path = args
+                .next()
+                .filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with("--"))
+                .ok_or_else(|| anyhow::anyhow!("Pfad der alten Stand-Datei fehlt."))?;
+            LinkStateSource::File(path.into())
+        } else {
+            rest.push(arg.clone());
+            continue;
+        };
+        ensure!(
+            source.replace(found).is_none(),
+            "Der alte Stand darf nur einmal angegeben werden."
+        );
+    }
+    Ok((source, rest))
+}
 
 pub fn steam_only_from_args(args: &[OsString]) -> Result<bool> {
     let mut steam_only = false;
@@ -17,11 +50,12 @@ pub fn steam_only_from_args(args: &[OsString]) -> Result<bool> {
         } else if args[index].to_string_lossy().starts_with("--config=") {
             explicit_config = true;
         } else {
-            anyhow::bail!("Erwartet: [--steam-credentials-only] [--config <Bot-TOML>]");
+            anyhow::bail!(
+                "Erwartet: [--steam-credentials-only | --import-streamer-link-state <Datei> | --init-streamer-link-state] [--config <Bot-TOML>]"
+            );
         }
         index += 1;
     }
-    // Dieselbe Pfadvalidierung wie bei dl-bot und dl-web, ohne eigene Dateiquelle.
     dl_core::config::config_path_from_args(args.iter().cloned())?;
     ensure!(
         !steam_only || explicit_config,
@@ -74,6 +108,39 @@ mod tests {
     }
 
     #[test]
+    fn die_uebernahme_des_alten_stands_braucht_genau_eine_quelle() {
+        let (source, rest) = split_link_state_args(&args(&[
+            "--config",
+            "/srv/bot.toml",
+            "--import-streamer-link-state",
+            "/srv/stand.json",
+        ]))
+        .expect("Import");
+        assert_eq!(
+            source,
+            Some(LinkStateSource::File("/srv/stand.json".into()))
+        );
+        assert_eq!(rest, args(&["--config", "/srv/bot.toml"]));
+        assert_eq!(
+            split_link_state_args(&args(&["--init-streamer-link-state"]))
+                .expect("Leer")
+                .0,
+            Some(LinkStateSource::Empty)
+        );
+        assert_eq!(split_link_state_args(&[]).expect("Standard").0, None);
+        for values in [
+            vec!["--import-streamer-link-state"],
+            vec!["--import-streamer-link-state", ""],
+            vec!["--import-streamer-link-state", "--config"],
+            vec!["--init-streamer-link-state", "--init-streamer-link-state"],
+        ] {
+            assert!(split_link_state_args(&args(&values)).is_err(), "{values:?}");
+        }
+    }
+
+    const CHILD_TEST: &str = "peer_config::tests::fd3_start_child";
+
+    #[test]
     fn normaler_migrationsstart_laedt_echte_private_fifo_neben_bot_toml() {
         let directory = tempfile::tempdir().expect("Isolierter Starttest");
         std::fs::create_dir(directory.path().join("config")).expect("Configverzeichnis");
@@ -82,18 +149,14 @@ mod tests {
             "schema_version = 1",
         )
         .expect("Normale Bot-TOML");
-        // Ausschließlich synthetische Testmetadaten für den vorhandenen FD3-Vertrag.
         std::fs::write(directory.path().join("config/infisical.json"),
             br#"{"secret_values_fd":3,"project_id":"fixture","environment":"fixture","secret_path":"/","socket_path":"/nonexistent","database_secret":"DEADLOCK_CENTRAL_DSN"}"#)
             .expect("FD3-Testmetadaten");
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exec 3<&0; exec \"$@\"", "migrations-fifo-test"])
             .arg(std::env::current_exe().expect("Testbinary"))
-            .args([
-                "--ignored",
-                "--exact",
-                "peer_config::tests::fd3_start_child",
-            ])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .stdin(Stdio::piped())
             .spawn()
@@ -110,6 +173,14 @@ mod tests {
     #[test]
     #[ignore = "isolierter Kindprozess mit privater FIFO"]
     fn fd3_start_child() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: fd3_start_child läuft als Kindprozess von normaler_migrationsstart_laedt_echte_private_fifo_neben_bot_toml"
+            );
+            return;
+        }
         assert_eq!(
             central_dsn_from_process().expect("Vorhandener TOML-/FD3-Lader"),
             "synthetic-dsn"

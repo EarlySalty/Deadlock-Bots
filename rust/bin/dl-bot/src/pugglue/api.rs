@@ -193,27 +193,26 @@ pub struct GoneEntity {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct SyncSnapshot {
-    #[serde(default)]
     pub requests: Vec<PugRequest>,
-    #[serde(default)]
     pub tournaments: Vec<Tournament>,
-    #[serde(default)]
     pub anchors: Vec<Anchor>,
-    #[serde(default)]
     pub gone: Vec<GoneEntity>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreatedRequest {
-    #[serde(default)]
     pub created: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct DecisionResult {}
+pub struct DecisionResult {
+    pub request: PugRequest,
+}
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct ActionResult {}
+pub struct ActionResult {
+    pub ok: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AnchorWrite {
@@ -272,6 +271,13 @@ impl ApiError {
         }
     }
 
+    pub fn write_outcome_unknown(&self) -> bool {
+        match self.status {
+            None => !matches!(self.message.as_str(), "missing_token" | "connect_failed"),
+            Some(status) => !(400..500).contains(&status) || status == 408,
+        }
+    }
+
     pub fn is_unauthorized(&self) -> bool {
         self.status == Some(401) || self.code == "unauthorized"
     }
@@ -310,7 +316,6 @@ struct ErrorBody {
 
 #[derive(Debug, Deserialize)]
 struct PresetList {
-    #[serde(default)]
     presets: Vec<Preset>,
 }
 
@@ -324,6 +329,9 @@ pub struct PugClient {
 impl PugClient {
     pub fn new(base_url: String, token: String, timeout: Duration) -> Result<Self, String> {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(timeout)
             .build()
             .map_err(|error| format!("HTTP-Client für die PUG-API: {error}"))?;
@@ -403,13 +411,17 @@ impl PugClient {
         .await
     }
 
-    pub async fn act(&self, tournament_id: i64, body: &Value) -> Result<ActionResult, ApiError> {
+    pub async fn act(&self, tournament_id: i64, body: &Value) -> Result<(), ApiError> {
         self.send(
             self.http
                 .post(self.url(&format!("/tournaments/{tournament_id}/actions")))
                 .json(body),
         )
         .await
+        .and_then(|result: ActionResult| {
+            let confirmed = result.ok.then_some(());
+            confirmed.ok_or_else(|| ApiError::transport("unconfirmed"))
+        })
     }
 
     pub async fn write_anchor(&self, anchor: &AnchorWrite) -> Result<(), ApiError> {
@@ -431,7 +443,9 @@ impl PugClient {
             .send()
             .await
             .map_err(|error| {
-                ApiError::transport(if error.is_timeout() {
+                ApiError::transport(if error.is_connect() {
+                    "connect_failed"
+                } else if error.is_timeout() {
                     "deadline_exceeded"
                 } else {
                     "send_failed"

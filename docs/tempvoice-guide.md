@@ -22,10 +22,15 @@ steuerst deine Lane komplett selbst über ein Button-Panel.
 Betritt einen der **Einstiegs-Kanäle** (Staging-Channels, meist mit `(+)`
 markiert). Es gibt drei Sorten, je nachdem was du spielen willst:
 
+> **Das Rang-Gate ist zurzeit abgeschaltet.** Der Knopf fehlt in allen Panels und
+> bestehende Gates öffnet der Bot nach dem Neustart selbst. Was hier zum Rang-Gate
+> steht, gilt erst wieder, wenn `RANK_GATE_ENABLED` in
+> `rust/crates/dl-voice/src/tempvoice/mod.rs` eingeschaltet ist.
+
 | Einstiegs-Kanal | Wofür | Plätze (Standard) | Rang-Gate möglich |
 |---|---|---|---|
 | **Chill** | Locker zocken, Quatschen, gemischte Ränge | 8 | nein |
-| **Ranked / Comp** | Ranked-Runden, optional mit Rang-Gate | 6 | ja |
+| **Ranked / Comp** | Ranked-Runden | 6 | zurzeit nein (`RANK_GATE_ENABLED`, Standard und Stand: `false`, `rust/crates/dl-voice/src/tempvoice/mod.rs:16`) |
 | **Street Brawl** | Genau dieser Spielmodus | 4 (fest) | nein |
 
 **Alle Lanes landen in einer gemeinsamen Kategorie** — egal über welchen
@@ -52,11 +57,11 @@ starten mit 6 Plätzen.
 
 Das Einsortieren in offene Lanes hängt am Schalter
 `runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`). Standard
-ist aus (`rust/bin/dl-bot/src/main.rs:963`), Wirkung nach Neustart. Ist er an,
+ist aus (`rust/bin/dl-bot/src/main.rs:994`), Wirkung nach Neustart. Ist er an,
 setzt der Router dich in eine passende offene Lane, und du bekommst eine eigene,
 wenn keine passt, wenn du direkt aus einem anderen Sprachkanal kommst oder
 innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
-(`rust/crates/dl-voice/src/router.rs:1175` bis `1277`).
+(`rust/crates/dl-voice/src/router.rs:1183` bis `1311`).
 
 ## 3. Das Steuerungs-Panel
 
@@ -94,7 +99,7 @@ Knöpfe — welche genau, hängt vom Lane-Typ ab (Ranked hat mehr als Chill).
 
 | Knopf | Was er macht |
 |---|---|
-| 🔓 **Rang-Gate** | Macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (nur Owner). Ein Klick öffnet eine Erklärung mit zwei Auswahlfeldern — Mindestrang und Toleranz, vorbefüllt mit deinem Rang ±1,5 Ränge. Erst nach dem Bestätigen ist das Gate aktiv; ab dann sehen alle außerhalb des Fensters ein 🔒 an der Lane und können nicht mehr joinen. **Niemand wird entfernt** — das Gate wirkt nur auf neue Joins. Nochmal drücken schaltet es wieder aus. |
+| 🔓 **Rang-Gate** (zurzeit abgeschaltet) | Macht deine Lane exklusiv für verifizierte Ränge in einem Fenster (nur Owner). Ein Klick öffnet eine Erklärung mit zwei Auswahlfeldern — Mindestrang und Toleranz, vorbefüllt mit deinem Rang ±1,5 Ränge. Erst nach dem Bestätigen ist das Gate aktiv; ab dann sehen alle außerhalb des Fensters ein 🔒 an der Lane und können nicht mehr joinen. **Niemand wird entfernt** — das Gate wirkt nur auf neue Joins. Nochmal drücken schaltet es wieder aus. |
 | 💾 **Preset speichern** | Merkt sich die aktuelle Lane-Konfiguration (siehe Abschnitt 5). |
 | 🗂 **Preset laden** | Stellt eine gespeicherte Konfiguration wieder her. |
 
@@ -158,7 +163,7 @@ er auf einfachere Anzeigen zurück.
 
 - **Meine Knöpfe tun nichts.** Du musst selbst in der Lane sitzen, die du steuern
   willst, und (für Kick/Ban/Filter) Owner oder Mod sein.
-- **Warum hat eine Lane ein 🔒?** Der Owner hat dort das Rang-Gate aktiviert und
+- **Warum hat eine Lane ein 🔒?** (nur bei eingeschaltetem Rang-Gate) Der Owner hat dort das Rang-Gate aktiviert und
   dein verifizierter Rang liegt außerhalb des eingestellten Fensters (oder du
   hast keinen verifizierten Rang). Alle anderen Lanes bleiben offen.
 - **Muss ich für Ranked verifiziert sein?** Nein — Ranked-Lanes erstellen und

@@ -147,8 +147,28 @@ impl CoachingRequests {
         let outcome = self
             .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
             .await?;
-        if matches!(outcome, DmOutcome::Suppressed | DmOutcome::OptedOut) {
-            return Ok(Attempt::Permanent);
+        match outcome {
+            DmOutcome::Suppressed | DmOutcome::OptedOut => return Ok(Attempt::Permanent),
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id = %effects.session_id,
+                    coach_id,
+                    "Coaching-Takeaway-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                if let Err(err) = self
+                    .mark_session(&effects.session_id, "takeaway_link_sent_at")
+                    .await
+                {
+                    tracing::warn!(
+                        %err,
+                        session_id = %effects.session_id,
+                        coach_id,
+                        "Coaching-Takeaway-DM: Marker nach unklarem Versand konnte nicht gespeichert werden"
+                    );
+                }
+                return Ok(Attempt::Permanent);
+            }
+            DmOutcome::Sent | DmOutcome::Closed => {}
         }
         self.mark_session(&effects.session_id, "takeaway_link_sent_at")
             .await?;
@@ -167,15 +187,26 @@ impl CoachingRequests {
             .port
             .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
             .await?;
-        if outcome != DmOutcome::Sent {
-            return Ok(Attempt::Permanent);
+        match outcome {
+            DmOutcome::Sent => {}
+            DmOutcome::Uncertain => {
+                tracing::warn!(
+                    session_id = %effects.session_id,
+                    player_id,
+                    "Coaching-Spieler-Dashboard-DM: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(Attempt::Permanent);
+            }
+            DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed => {
+                return Ok(Attempt::Permanent);
+            }
         }
         self.mark_session(&effects.session_id, "player_dashboard_dm_at")
             .await?;
         Ok(Attempt::Done)
     }
 
-    async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
+    pub(super) async fn deliver_completion_effects(&self, request_id: i32) -> Result<(), String> {
         let Some(effects) = self.completed_session_effects(request_id).await? else {
             return Ok(());
         };
@@ -231,6 +262,53 @@ impl CoachingRequests {
     {
         self.attempt_effect(effect, &request_id.to_string(), run)
             .await
+    }
+
+    pub(super) async fn drop_active_role_if_unused(
+        &self,
+        user_id: u64,
+        request_id: i64,
+        reason: &str,
+    ) -> ActiveRoleRemoval {
+        let needed = self.active_role_still_needed(user_id, request_id).await;
+        self.drop_active_role_after_check(needed, user_id, reason)
+            .await
+    }
+
+    pub(super) async fn active_role_still_needed(
+        &self,
+        user_id: u64,
+        request_id: i64,
+    ) -> Result<bool, String> {
+        let user = u64_to_i64(user_id, "discord_user_id").map_err(db_err)?;
+        let request = i64_to_i32(request_id, "request_id").map_err(db_err)?;
+        self.user_has_other_open_activity(user, request).await
+    }
+
+    pub(super) async fn drop_active_role_after_check(
+        &self,
+        needed: Result<bool, String>,
+        user_id: u64,
+        reason: &str,
+    ) -> ActiveRoleRemoval {
+        match needed {
+            Ok(false) => {}
+            Ok(true) => return ActiveRoleRemoval::Kept,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
+                return ActiveRoleRemoval::CheckFailed(err);
+            }
+        }
+        match self
+            .remove_role_if_present(self.guild_id, user_id, COACHING_ACTIVE_ROLE_ID, reason)
+            .await
+        {
+            Ok(()) => ActiveRoleRemoval::Removed,
+            Err(err) => {
+                tracing::warn!(%err, user_id, "Coaching-Rolle konnte nicht entfernt werden");
+                ActiveRoleRemoval::Failed(err)
+            }
+        }
     }
 
     pub(super) async fn user_has_other_open_activity(
@@ -333,21 +411,24 @@ impl CoachingRequests {
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        if !role_pending
-            || self
-                .user_has_other_open_activity(user_id, request_id)
-                .await?
-        {
+        if !role_pending {
             return Ok(());
         }
         let user = pg_i64_to_u64(user_id, "discord_user_id").map_err(db_err)?;
-        self.remove_role_if_present(
-            self.guild_id,
-            user,
-            COACHING_ACTIVE_ROLE_ID,
-            "Coaching-Anfrage still geschlossen",
-        )
-        .await?;
+        match self
+            .drop_active_role_if_unused(
+                user,
+                i64::from(request_id),
+                "Coaching-Anfrage still geschlossen",
+            )
+            .await
+        {
+            ActiveRoleRemoval::Removed => {}
+            ActiveRoleRemoval::Kept => return Ok(()),
+            ActiveRoleRemoval::CheckFailed(err) | ActiveRoleRemoval::Failed(err) => {
+                return Err(err)
+            }
+        }
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -368,6 +449,17 @@ impl CoachingRequests {
         request_id: i32,
         user_id: i64,
     ) -> Result<(), String> {
+        let _cleanup_guard = self.lock_close_cleanup(i64::from(request_id)).await;
+        let already_done = sqlx::query_scalar::<_, bool>(
+            "SELECT close_cleanup_done_at IS NOT NULL FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if already_done != Some(false) {
+            return Ok(());
+        }
         let effects = self.deliver_completion_effects(request_id).await;
         let card = self
             .close_effect(EFFECT_CLOSE_CARD, request_id, async {

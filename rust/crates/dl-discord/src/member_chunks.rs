@@ -142,7 +142,9 @@ impl DiscordAdapter {
         let Some(owner_id) = self.cached_membership(gid, uid).0 else {
             return Membership::Unknown;
         };
-        rest_membership(&self.http, gid, uid, owner_id).await
+        self.with_http(|http| rest_membership(http, gid, uid, owner_id))
+            .await
+            .unwrap_or(Membership::Unknown)
     }
 
     pub async fn membership(&self, guild_id: u64, user_id: u64) -> Membership {
@@ -157,7 +159,10 @@ impl DiscordAdapter {
         match cached {
             Some(roles) => Membership::Member { roles, owner_id },
             None if self.members_complete(guild_id) => Membership::NotMember,
-            None => rest_membership(&self.http, gid, uid, owner_id).await,
+            None => self
+                .with_http(|http| rest_membership(http, gid, uid, owner_id))
+                .await
+                .unwrap_or(Membership::Unknown),
         }
     }
 }

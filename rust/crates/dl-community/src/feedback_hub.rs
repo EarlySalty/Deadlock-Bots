@@ -33,13 +33,12 @@ pub trait FeedbackPort: Send + Sync {
     async fn send_dm_text(&self, user_id: u64, text: String) -> Result<(), String>;
     /// Postet eine Nachricht mit `embeds`/`components` und gibt die ID zurück.
     async fn post_rich(&self, channel_id: u64, body: Map<String, Value>) -> Result<u64, String>;
-    /// Editiert eine bestehende Nachricht; `Err`, wenn sie nicht mehr existiert.
     async fn edit_rich(
         &self,
         channel_id: u64,
         message_id: u64,
         body: Map<String, Value>,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
 }
 
 pub struct FeedbackHub {
@@ -190,13 +189,17 @@ impl FeedbackHub {
             .flatten()
             .and_then(|s| s.parse::<u64>().ok());
         if let Some(message_id) = stored {
-            if self
+            match self
                 .port
                 .edit_rich(FEEDBACK_CHANNEL_ID, message_id, body.clone())
                 .await
-                .is_ok()
             {
-                return;
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(%err, message_id, "Feedback-Panel-Edit fehlgeschlagen, kein neues Panel gepostet");
+                    return;
+                }
             }
         }
         match self.port.post_rich(FEEDBACK_CHANNEL_ID, body).await {

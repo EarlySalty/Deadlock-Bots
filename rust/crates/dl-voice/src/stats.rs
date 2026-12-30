@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use crate::community_points as cp_view;
 use crate::db::{i64_to_u64, u64_to_i64};
 use crate::feedback::VoiceFeedback;
-use crate::tracker::{calculate_points, VoiceTracker};
+use crate::tracker::{calculate_points, TrackerConfig, VoiceTracker};
 use dl_central_db::community_points as cp;
 
 pub const VOICE_ADMIN_TEST_TITLE: &str = "🔧 Voice-System-Test (zentrale DB)";
@@ -34,6 +34,13 @@ pub const VOICE_ADMIN_MAX_SESSIONS_LABEL: &str = "📊 Max. Sessions";
 pub const VOICE_ADMIN_CONFIG_UPDATED_TEXT: &str =
     "✅ Einstellung aktualisiert (zentral gespeichert).";
 pub const VOICE_ADMIN_CONFIG_INVALID_TEXT: &str = "❌ Ungültige Eingabe. Optionen: grace_duration (60–600), grace_role (Rollen-ID), min_users (2–10), session_timeout (60–3600), max_sessions (10–10000).";
+pub const VOICE_ADMIN_CONFIG_SAVE_FAILED_TEXT: &str =
+    "❌ Die Einstellung konnte gerade nicht gespeichert werden. Bitte versuch es gleich nochmal.";
+pub const VOICE_ADMIN_CONFIG_UNREADABLE_TEXT: &str = "❌ Die Voice-Einstellungen sind gerade nicht lesbar, deshalb passiert nichts. Bitte versuch es gleich nochmal.";
+pub const VOICE_STATS_UNREADABLE_TEXT: &str =
+    "❌ Die Voice-Statistiken sind gerade nicht abrufbar. Bitte versuch es gleich nochmal.";
+const VOICE_RANK_UNREADABLE_TEXT: &str = "Deine Platzierung ist gerade nicht abrufbar";
+const VOICE_SPECIAL_ROLE_UNREADABLE_TEXT: &str = "Gerade nicht abrufbar";
 pub const VOICE_FEEDBACK_TEST_SENT_TEXT: &str = "Feedback-Test verschickt. Bitte DMs prüfen.";
 pub const VOICE_FEEDBACK_TEST_UNAVAILABLE_TEXT: &str =
     "Voice-Feedback ist aktuell nicht verfügbar.";
@@ -174,11 +181,9 @@ impl VoiceStatsStore {
     }
 
     /// `(total_seconds, total_points)`; Default `(0, 0)` ohne Datensatz.
-    async fn totals(&self, user_id: u64) -> (i64, i64) {
-        let Ok(user_id) = u64_to_i64("voice_stats.user_id", user_id) else {
-            return (0, 0);
-        };
-        sqlx::query!(
+    async fn totals(&self, user_id: u64) -> crate::db::VoiceDbResult<(i64, i64)> {
+        let user_id = u64_to_i64("voice_stats.user_id", user_id)?;
+        let row = sqlx::query!(
             r#"
             SELECT total_seconds, total_points
               FROM voice.voice_stats
@@ -187,16 +192,15 @@ impl VoiceStatsStore {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| (row.total_seconds, row.total_points))
-        .unwrap_or((0, 0))
+        .await?;
+        Ok(row
+            .map(|row| (row.total_seconds, row.total_points))
+            .unwrap_or((0, 0)))
     }
 
     /// Top-`limit` nach Punkten DESC, Sekunden DESC: `(user_id, secs, points)`.
-    async fn top(&self, limit: i64) -> Vec<(u64, i64, i64)> {
-        let rows = match sqlx::query!(
+    async fn top(&self, limit: i64) -> crate::db::VoiceDbResult<Vec<(u64, i64, i64)>> {
+        let rows = sqlx::query!(
             r#"
             SELECT user_id, total_seconds, total_points
               FROM voice.voice_stats
@@ -206,26 +210,20 @@ impl VoiceStatsStore {
             limit,
         )
         .fetch_all(&self.pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(%err, "VoiceStats: Leaderboard konnte nicht geladen werden");
-                return Vec::new();
-            }
-        };
-        rows.into_iter()
+        .await?;
+        Ok(rows
+            .into_iter()
             .filter_map(|row| {
                 let user_id = i64_to_u64("voice_stats.user_id", row.user_id).ok()?;
                 Some((user_id, row.total_seconds, row.total_points))
             })
-            .collect()
+            .collect())
     }
 
     /// Footer-Platzierung: `None` ohne Datensatz, sonst `(rank, points)` mit
     /// identischem Tiebreak wie das Leaderboard (Punkte, dann Sekunden).
-    async fn rank(&self, user_id: u64) -> Option<(i64, i64)> {
-        let user_id = u64_to_i64("voice_stats.user_id", user_id).ok()?;
+    async fn rank(&self, user_id: u64) -> crate::db::VoiceDbResult<Option<(i64, i64)>> {
+        let user_id = u64_to_i64("voice_stats.user_id", user_id)?;
         let row = sqlx::query!(
             r#"
             SELECT total_points, total_seconds
@@ -235,9 +233,10 @@ impl VoiceStatsStore {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()?;
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
         let rank = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) + 1 AS "rank!"
@@ -249,9 +248,8 @@ impl VoiceStatsStore {
             row.total_seconds,
         )
         .fetch_one(&self.pool)
-        .await
-        .ok()?;
-        Some((rank, row.total_points))
+        .await?;
+        Ok(Some((rank, row.total_points)))
     }
 }
 
@@ -314,8 +312,20 @@ impl VoiceStatsCommands {
         }
     }
 
+    async fn readable_config(&self, guild_id: u64) -> Option<TrackerConfig> {
+        match self.tracker.config(guild_id).await {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                tracing::warn!(%err, guild_id, "Voice config unreadable");
+                None
+            }
+        }
+    }
+
     async fn vtest(&self, guild_id: u64) -> StatsReply {
-        let cfg = self.tracker.config(guild_id).await;
+        let Some(cfg) = self.readable_config(guild_id).await else {
+            return StatsReply::text(VOICE_ADMIN_CONFIG_UNREADABLE_TEXT);
+        };
         StatsReply::embed(json!({
             "title": VOICE_ADMIN_TEST_TITLE,
             "color": 0x00FF99,
@@ -328,7 +338,9 @@ impl VoiceStatsCommands {
     }
 
     async fn voice_status(&self, guild_id: u64) -> StatsReply {
-        let cfg = self.tracker.config(guild_id).await;
+        let Some(cfg) = self.readable_config(guild_id).await else {
+            return StatsReply::text(VOICE_ADMIN_CONFIG_UNREADABLE_TEXT);
+        };
         StatsReply::embed(json!({
             "title": VOICE_ADMIN_STATUS_TITLE,
             "color": 0x00FF99,
@@ -346,7 +358,9 @@ impl VoiceStatsCommands {
         let mut parts = content.split_whitespace();
         let _root = parts.next();
         let Some(setting) = parts.next() else {
-            let cfg = self.tracker.config(guild_id).await;
+            let Some(cfg) = self.readable_config(guild_id).await else {
+                return StatsReply::text(VOICE_ADMIN_CONFIG_UNREADABLE_TEXT);
+            };
             return StatsReply::embed(json!({
                 "title": VOICE_ADMIN_CONFIG_TITLE,
                 "color": 0x0099FF,
@@ -365,7 +379,9 @@ impl VoiceStatsCommands {
         let Ok(parsed) = value.parse::<i64>() else {
             return StatsReply::text(VOICE_ADMIN_CONFIG_INVALID_TEXT);
         };
-        let mut cfg = self.tracker.config(guild_id).await;
+        let Some(mut cfg) = self.readable_config(guild_id).await else {
+            return StatsReply::text(VOICE_ADMIN_CONFIG_UNREADABLE_TEXT);
+        };
         let valid = match setting.to_ascii_lowercase().as_str() {
             "grace_duration" if (60..=600).contains(&parsed) => {
                 cfg.grace_period_duration = parsed;
@@ -396,7 +412,7 @@ impl VoiceStatsCommands {
             Ok(()) => StatsReply::text(VOICE_ADMIN_CONFIG_UPDATED_TEXT),
             Err(err) => {
                 tracing::warn!(%err, guild_id, "Voice config update failed");
-                StatsReply::text(VOICE_ADMIN_CONFIG_INVALID_TEXT)
+                StatsReply::text(VOICE_ADMIN_CONFIG_SAVE_FAILED_TEXT)
             }
         }
     }
@@ -444,7 +460,13 @@ impl VoiceStatsCommands {
             ));
         }
         let target = first_target(content).unwrap_or(author_id);
-        let (total_seconds, total_points) = self.store.totals(target).await;
+        let (total_seconds, total_points) = match self.store.totals(target).await {
+            Ok(totals) => totals,
+            Err(err) => {
+                tracing::warn!(%err, "VoiceStats: Summen nicht lesbar");
+                return StatsReply::text(VOICE_STATS_UNREADABLE_TEXT);
+            }
+        };
         let live = self.tracker.live_session(target, guild_id).await;
         let (live_add, live_points) = match live {
             Some((secs, peak)) => (secs, calculate_points(secs, peak)),
@@ -466,18 +488,29 @@ impl VoiceStatsCommands {
                 "inline": true
             }));
         }
-        let special = self.tracker.special_role_id(guild_id).await;
-        if self
-            .port
-            .member_role_ids(guild_id, target)
-            .await
-            .contains(&special)
-        {
-            fields.push(json!({
-                "name": "🎖️ Spezielle Rolle",
-                "value": "Grace Period berechtigt (3 Min Schutz)",
-                "inline": false
-            }));
+        match self.tracker.special_role_id(guild_id).await {
+            Ok(special) => {
+                if self
+                    .port
+                    .member_role_ids(guild_id, target)
+                    .await
+                    .contains(&special)
+                {
+                    fields.push(json!({
+                        "name": "🎖️ Spezielle Rolle",
+                        "value": "Grace Period berechtigt (3 Min Schutz)",
+                        "inline": false
+                    }));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, guild_id, "Voice config unreadable");
+                fields.push(json!({
+                    "name": "🎖️ Spezielle Rolle",
+                    "value": VOICE_SPECIAL_ROLE_UNREADABLE_TEXT,
+                    "inline": false
+                }));
+            }
         }
         StatsReply::embed(json!({
             "title": format!("📊 Voice-Statistiken - {name}"),
@@ -493,7 +526,13 @@ impl VoiceStatsCommands {
                 "⏰ Langsam! Versuch's in {remaining} Sekunden nochmal."
             ));
         }
-        let rows = self.store.top(10).await;
+        let rows = match self.store.top(10).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, "VoiceStats: Leaderboard nicht lesbar");
+                return StatsReply::text(VOICE_STATS_UNREADABLE_TEXT);
+            }
+        };
         let guild_name = self.port.guild_name(guild_id).await.unwrap_or_default();
         let description = if rows.is_empty() {
             "📊 Noch keine Voice-Aktivität aufgezeichnet.".to_string()
@@ -522,9 +561,13 @@ impl VoiceStatsCommands {
             out
         };
         let footer = match self.store.rank(author_id).await {
-            None => "Noch keine Punkte".to_string(),
-            Some((rank, points)) => {
+            Ok(None) => "Noch keine Punkte".to_string(),
+            Ok(Some((rank, points))) => {
                 format!("Du bist auf Platz {rank} · {} Punkte", format_de(points))
+            }
+            Err(err) => {
+                tracing::warn!(%err, "VoiceStats: Platzierung nicht lesbar");
+                VOICE_RANK_UNREADABLE_TEXT.to_string()
             }
         };
         StatsReply::embed(json!({
@@ -573,8 +616,13 @@ impl VoiceStatsCommands {
             return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
         };
         let pool = &self.store.pool;
-        if dl_community::privacy::is_opted_out(pool, discord_id).await {
-            return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT);
+        match dl_community::privacy::read_opted_out(pool, discord_id).await {
+            Ok(false) => {}
+            Ok(true) => return StatsReply::text(cp_view::PUNKTE_OPTED_OUT_TEXT),
+            Err(err) => {
+                tracing::warn!(%err, "Opt-out-Status für Community-Punkte nicht lesbar");
+                return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
+            }
         }
         let today = cp::berlin_day(chrono::Utc::now());
         let boards = tokio::try_join!(
@@ -593,7 +641,7 @@ impl VoiceStatsCommands {
             Ok(link) => link.is_some(),
             Err(err) => {
                 tracing::warn!(%err, "Twitch-Verknüpfung konnte nicht gelesen werden");
-                false
+                return StatsReply::text(COMMUNITY_POINTS_UNAVAILABLE_TEXT);
             }
         };
         let season_label = cp_view::period_label(cp::Period::Season, today);
@@ -900,6 +948,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_config_writes_nothing_when_the_config_is_unreadable() {
+        let (db, commands, tracker, _feedback_port) = admin_setup().await;
+        dl_central_db::kv::set(db.pool(), crate::tracker::KV_NAMESPACE, "1", "kaputt")
+            .await
+            .expect("kv");
+
+        let reply = commands
+            .reply_for("!voice_config min_users 4", 1, 9, "Admin", true)
+            .await
+            .expect("reply");
+
+        assert_eq!(
+            reply.content.as_deref(),
+            Some(VOICE_ADMIN_CONFIG_UNREADABLE_TEXT)
+        );
+        let stored = dl_central_db::kv::get(db.pool(), crate::tracker::KV_NAMESPACE, "1")
+            .await
+            .expect("kv");
+        assert_eq!(stored.as_deref(), Some("kaputt"));
+        assert!(tracker.config(1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn punkte_claims_no_objection_when_the_privacy_state_is_unreadable() {
+        let (db, commands, _tracker, _feedback_port) = admin_setup().await;
+        sqlx::query("ALTER TABLE core.user_privacy RENAME COLUMN opted_out TO opted_out_hidden")
+            .execute(db.pool())
+            .await
+            .expect("hide privacy state");
+
+        let reply = commands
+            .reply_for("!punkte", 1, 10, "Ben", false)
+            .await
+            .expect("punkte");
+
+        assert_eq!(
+            reply.content.as_deref(),
+            Some(COMMUNITY_POINTS_UNAVAILABLE_TEXT)
+        );
+    }
+
+    #[tokio::test]
     async fn voice_config_schreibt_kv_store() {
         let (_dir, commands, tracker, _feedback_port) = admin_setup().await;
         let reply = commands
@@ -910,7 +1000,14 @@ mod tests {
             reply.content.as_deref(),
             Some(VOICE_ADMIN_CONFIG_UPDATED_TEXT)
         );
-        assert_eq!(tracker.config(1).await.min_users_for_tracking, 4);
+        assert_eq!(
+            tracker
+                .config(1)
+                .await
+                .expect("config")
+                .min_users_for_tracking,
+            4
+        );
     }
 
     #[tokio::test]

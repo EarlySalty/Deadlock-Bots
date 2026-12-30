@@ -11,6 +11,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+const CONNECT_TIMEOUT_MS: u64 = 3_000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -75,6 +77,7 @@ pub async fn ensure_discord_public_facts_secret(path: &Path) -> Result<()> {
         .trim();
     let client = uplink_infisical_transport::client_builder(&config.socket_path, 0)
         .map_err(|message| anyhow!(message))?
+        .connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_secs(15))
         .build()?;
     let name = "DISCORD_PUBLIC_FACTS_TOKEN";
@@ -239,6 +242,7 @@ async fn fetch_values(config: Config) -> Result<BTreeMap<String, Zeroizing<Strin
 
     let client = uplink_infisical_transport::client_builder(&config.socket_path, 0)
         .map_err(|message| anyhow!(message))?
+        .connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| anyhow!("Infisical Client konnte nicht gestartet werden."))?;
@@ -345,7 +349,7 @@ fn read_credential_path(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
         .open(path)
         .map_err(|_| anyhow!("Infisical Runtime Credential ist nicht lesbar."))?;
     read_credential(&file)
@@ -412,6 +416,41 @@ mod tests {
             b"synthetic-fixture"
         );
         assert_eq!(file.stream_position().unwrap(), offset);
+    }
+
+    #[test]
+    fn writerlose_credential_fifo_wird_vor_der_lektuere_abgewiesen() {
+        const FIXTURE_PATH: &str = "DL_TOKEN_FIFO_TEST_PATH";
+        if let Some(path) = std::env::var_os(FIXTURE_PATH) {
+            assert!(read_credential_path(Path::new(&path)).is_err());
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("credential.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::writerlose_credential_fifo_wird_vor_der_lektuere_abgewiesen",
+            ])
+            .env(FIXTURE_PATH, &fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Credential-FIFO blockiert den Loader");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

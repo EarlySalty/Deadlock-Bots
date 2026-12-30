@@ -37,6 +37,7 @@ mod error_page;
 pub mod fonts;
 pub mod insights;
 pub mod insights_sync;
+mod mod_audit;
 pub mod names;
 pub mod oauth;
 pub mod oauth_state;

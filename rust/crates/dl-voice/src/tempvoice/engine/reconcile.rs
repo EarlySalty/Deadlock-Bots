@@ -118,6 +118,127 @@ impl TempVoiceEngine {
         }
     }
 
+    pub(super) async fn lift_rank_gates(&self, lifted: &mut HashSet<u64>) {
+        let Some(snapshot) = self.cleanup_snapshot().await else {
+            return;
+        };
+        let known_lanes: HashSet<u64> = self.state.lock().await.lanes.keys().copied().collect();
+        let anchors = match (crate::rank::RankStore {
+            pool: self.store.pool.clone(),
+        })
+        .load_anchors()
+        .await
+        {
+            Ok(anchors) => anchors,
+            Err(err) => {
+                tracing::warn!(%err, "TempVoice: Rang-Gates nicht lesbar, nächster Zyklus versucht erneut");
+                return;
+            }
+        };
+        for channel_id in anchors.into_keys() {
+            let Some(category) = snapshot.channels.get(&channel_id) else {
+                continue;
+            };
+            let managed = known_lanes.contains(&channel_id)
+                || category
+                    .is_some_and(|category| self.config.tempvoice_categories.contains(&category));
+            let rank_manager_anchor = *category == Some(crate::rank::MONITORED_CATEGORY_ID);
+            if !managed
+                || rank_manager_anchor
+                || self.cleanup_excluded(channel_id)
+                || lifted.contains(&channel_id)
+            {
+                continue;
+            }
+            match timeout(
+                CLEANUP_TIMEOUT,
+                self.clear_rank_gate(self.config.guild_id_hint, channel_id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    lifted.insert(channel_id);
+                    tracing::info!(channel_id, "TempVoice: abgeschaltetes Rang-Gate geöffnet");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, channel_id, "TempVoice: Rang-Gate nicht geöffnet, nächster Zyklus versucht erneut");
+                }
+                Err(_) => {
+                    tracing::warn!(channel_id, "TempVoice: Rang-Gate öffnen hat Zeitlimit erreicht, nächster Zyklus versucht erneut");
+                }
+            }
+        }
+    }
+
+    pub(super) async fn lift_left_tag_blocks(&self) {
+        let Some(snapshot) = self.cleanup_snapshot().await else {
+            return;
+        };
+        let left: Vec<(u64, u64)> = {
+            let mut state = self.state.lock().await;
+            state.tag_blocked.retain(|channel_id, users| {
+                !users.is_empty() && snapshot.channels.contains_key(channel_id)
+            });
+            state
+                .tag_blocked
+                .iter()
+                .filter(|(channel_id, _)| state.lanes.contains_key(channel_id))
+                .flat_map(|(&channel_id, users)| {
+                    users.iter().map(move |&user_id| (channel_id, user_id))
+                })
+                .filter(|(channel_id, user_id)| snapshot.members.get(user_id) != Some(channel_id))
+                .collect()
+        };
+        for (channel_id, user_id) in left {
+            self.release_tag_block(channel_id, user_id, Some(self.config.guild_id_hint))
+                .await;
+        }
+    }
+
+    pub(super) async fn retry_repairs(self: &Arc<Self>) {
+        let guild_id = self.config.guild_id_hint;
+        let mut repairs: Vec<Repair> = self.state.lock().await.repairs.drain().collect();
+        repairs.sort_by_key(|repair| !matches!(repair, Repair::Category { .. }));
+        for repair in repairs {
+            match repair {
+                Repair::OwnerTransfer {
+                    channel_id,
+                    old_owner,
+                } => {
+                    let _moderation = self.moderation_operations.lock().await;
+                    if self.lane_owner(channel_id).await != Some(old_owner) {
+                        continue;
+                    }
+                    let members = self.port.channel_members(guild_id, channel_id).await;
+                    if members.is_empty() {
+                        self.queue_repair(repair).await;
+                    } else if !members.contains(&old_owner) {
+                        self.transfer_ownership(guild_id, channel_id, old_owner, &members)
+                            .await;
+                    }
+                }
+                Repair::Category {
+                    channel_id,
+                    revision,
+                } => {
+                    let category = self.port.channel_category(guild_id, channel_id).await;
+                    self.apply_category_change(guild_id, channel_id, category, revision)
+                        .await;
+                }
+                Repair::OwnerBans {
+                    channel_id,
+                    owner_id,
+                    step,
+                } => {
+                    if let Err(err) = self.try_owner_bans(channel_id, owner_id, step).await {
+                        tracing::warn!(%err, channel_id, owner_id, ?step, "TempVoice: Owner-Banns noch nicht angewendet, nächster Abgleich holt nach");
+                        self.queue_repair(repair).await;
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn reconcile_lanes(self: &Arc<Self>) {
         self.reconcile_lanes_at(Instant::now()).await;
     }
@@ -348,6 +469,10 @@ impl TempVoiceEngine {
         state.cleanup_retry.remove(&channel_id);
         state.tag_blocked.remove(&channel_id);
         state.minrank_blocked.remove(&channel_id);
+        state.write_gates.remove(&channel_id);
+        state
+            .repairs
+            .retain(|repair| repair.channel_id() != channel_id);
         tracing::info!(channel_id, "TempVoice: Lane gelöscht und Zustand entfernt");
         true
     }

@@ -1257,6 +1257,7 @@ impl InviteLoungeWatcher {
             guild_id: Some(self.guild_id),
             task,
             images: dl_brain::AttachedImages::default(),
+            message: None,
         };
         match self.brain.converse(&conversation).await {
             Ok(reply) => Some(reply),
@@ -2009,15 +2010,14 @@ async fn watch(
         tokio::select! {
             event = messages.recv() => match event {
                 Ok(event) => {
-                    let message = LoungeMessage::from(event.clone());
-                    if !watcher.watches(&message)
+                    if !lounge_channel(watcher.guild_id, event.guild_id, event.channel_id)
                         || !owners
                             .may_reply(crate::brain_reply_owner::BrainReplier::InviteLounge, &event)
                             .await
                     {
                         continue;
                     }
-                    match queue.try_send(message) {
+                    match queue.try_send(LoungeMessage::from(event)) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
                             tracing::warn!(message_id = message.message_id, "Invite-Lounge-Warteschlange voll, der Rückblick holt die Nachricht nach");

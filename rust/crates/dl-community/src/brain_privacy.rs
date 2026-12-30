@@ -298,6 +298,7 @@ mod tests {
                 readable_channel_ids: BTreeSet::new(),
             },
             images: dl_brain::AttachedImages::default(),
+            message: None,
         }
     }
 

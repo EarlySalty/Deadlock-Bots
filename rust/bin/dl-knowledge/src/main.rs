@@ -9,6 +9,7 @@ mod test_database;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -617,13 +618,32 @@ struct Candidate {
 
 #[derive(Debug, Clone, Default)]
 struct KnowledgeBase {
-    chunks: Vec<Chunk>,
-    index: Bm25Index,
+    content: Arc<KnowledgeContent>,
     generation: u64,
     /// Digest of the exact public HTML bytes parsed into this snapshot.
     corpus_digest: String,
-    faq: Vec<faq::Entry>,
     faq_generation: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct KnowledgeContent {
+    chunks: Vec<Chunk>,
+    index: Bm25Index,
+    faq: Vec<faq::Entry>,
+}
+
+impl Deref for KnowledgeBase {
+    type Target = KnowledgeContent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.content
+    }
+}
+
+impl DerefMut for KnowledgeBase {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.content)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -734,9 +754,10 @@ async fn main() -> Result<()> {
         }
         let dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
             .context("Verbrauchsdatenbank fehlt im privaten Infisical-Snapshot")?;
-        let pool = dl_central_db::connect_pool(dsn)
-            .await
-            .map_err(|_| anyhow::anyhow!("Verbrauchsdatenbank nicht erreichbar"))?;
+        let pool =
+            dl_central_db::connect_pool_profile(dsn, &dl_central_db::PoolProfile::KNOWLEDGE_USAGE)
+                .await
+                .map_err(|_| anyhow::anyhow!("Verbrauchsdatenbank nicht erreichbar"))?;
         dl_ai::usage::initialize(pool, "dl-knowledge").map_err(anyhow::Error::msg)?;
     }
     let generator: Option<Arc<dyn TextGenerator>> = if retrieval_only {
@@ -1931,11 +1952,13 @@ impl KnowledgeBase {
         let index = Bm25Index::new(&chunks);
         let generation = NEXT_KNOWLEDGE_GENERATION.fetch_add(1, AtomicOrdering::Relaxed);
         Self {
-            chunks,
-            index,
+            content: Arc::new(KnowledgeContent {
+                chunks,
+                index,
+                faq: Vec::new(),
+            }),
             generation,
             corpus_digest: String::new(),
-            faq: Vec::new(),
             faq_generation: None,
         }
     }
@@ -2192,6 +2215,24 @@ mod tests {
         "public-twitch.json",
     ];
     const GOLDEN_CASE_COUNT: usize = 224;
+
+    fn golden_data_missing(test: &str, names: &[&str]) -> bool {
+        let missing = names
+            .iter()
+            .filter(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+            .copied()
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return false;
+        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "NOT RUN: {test} braucht {}",
+            missing.join(", ")
+        );
+        true
+    }
 
     fn required_env_path(name: &str) -> Result<PathBuf> {
         let path = std::env::var_os(name)
@@ -2474,6 +2515,12 @@ mod tests {
     #[test]
     #[ignore = "benoetigt DL_DOCS_PATH und DL_GOLDEN_DIR"]
     fn golden_retrieval_corpus() -> Result<()> {
+        if golden_data_missing(
+            "golden_retrieval_corpus",
+            &["DL_DOCS_PATH", "DL_GOLDEN_DIR"],
+        ) {
+            return Ok(());
+        }
         let docs_path = required_env_path("DL_DOCS_PATH")?;
         let golden_dir = required_env_path("DL_GOLDEN_DIR")?;
         let cases = load_golden_cases(&golden_dir, &docs_path)?;
@@ -2561,6 +2608,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "benoetigt DL_DOCS_PATH, DL_GOLDEN_DIR und laufende DL_GOLDEN_API_URL"]
     async fn golden_live_api() -> Result<()> {
+        if golden_data_missing(
+            "golden_live_api",
+            &["DL_DOCS_PATH", "DL_GOLDEN_DIR", "DL_GOLDEN_API_URL"],
+        ) {
+            return Ok(());
+        }
         let docs_path = required_env_path("DL_DOCS_PATH")?;
         let golden_dir = required_env_path("DL_GOLDEN_DIR")?;
         let url = std::env::var("DL_GOLDEN_API_URL").context("DL_GOLDEN_API_URL fehlt")?;

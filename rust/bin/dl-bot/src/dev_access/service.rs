@@ -10,7 +10,8 @@ use tokio::time::Instant;
 use super::config::{valid_github_name, DevAccessConfig};
 use super::ports::{
     Action, ApiError, Claim, DevAccessStore, DiscordAccessPort, DiscordError, GithubInvite,
-    GithubPort, Grant, IntentExtractor, NewRequest, Request, StepRecord, StepState, TailscalePort,
+    GithubPort, Grant, IntentExtractor, LinkDelivery, NewRequest, Request, StepRecord, StepState,
+    TailscalePort,
 };
 use super::text::{is_dev_access_candidate, login_in_text, own_text, target_ids};
 use super::CUSTOM_ID_PREFIX;
@@ -19,6 +20,12 @@ const STEP_ROLE: &str = "discord_role";
 const STEP_DM: &str = "dm_links";
 const GITHUB_PREFIX: &str = "github:";
 const TAILSCALE_PREFIX: &str = "tailscale:";
+const CLOSED: &str = "closed";
+const LINKS_UNSENT: &str = "unsent:";
+const LINKS_SENT: &str = "sent:";
+const LINKS_SETTLED: &str = "settled";
+const LINK_STATUS_UNSAVED: &str =
+    "der Versandstatus konnte nicht gespeichert werden, bitte erneut versuchen.";
 const EPHEMERAL_FLAG: u64 = 1 << 6;
 const STALE_RUN: Duration = Duration::from_secs(15 * 60);
 const RECOVERY_EVERY: Duration = Duration::from_secs(60);
@@ -646,15 +653,16 @@ impl DevAccess {
             return ephemeral("Dafür fehlen dir die Rechte.");
         }
         if verb == "no" {
-            return match self.store.cancel(id, interaction.user_id).await {
+            return match self.cancelled(id, interaction.user_id).await {
                 Ok(true) => {
                     self.edit_prompt(&request, "Dev-Rechte-Anfrage abgebrochen.", false)
                         .await;
                     ephemeral("Abgebrochen.")
                 }
                 Ok(false) => ephemeral("Die Anfrage läuft schon oder ist bereits erledigt."),
-                Err(_) => {
-                    ephemeral("Abbrechen ging gerade nicht. Versuch es bitte gleich noch einmal.")
+                Err(err) => {
+                    tracing::warn!(%err, request_id = id, "dev_access_cancel_unconfirmed");
+                    ephemeral("Gerade ist unklar, ob die Anfrage abgebrochen wurde. Klick bitte gleich noch einmal auf „Abbrechen“.")
                 }
             };
         }
@@ -683,10 +691,8 @@ impl DevAccess {
                 return ephemeral(text);
             }
             Err(err) => {
-                tracing::warn!(%err, request_id = id, "dev_access_claim_failed");
-                return ephemeral(
-                    "Die Anfrage ist gerade nicht lesbar. Versuch es bitte gleich noch einmal.",
-                );
+                tracing::warn!(%err, request_id = id, "dev_access_claim_unconfirmed");
+                return ephemeral("Gerade ist unklar, ob die Anfrage gestartet wurde. Klick bitte gleich noch einmal. Steht dann da, dass sie schon läuft, versuch es in 15 Minuten wieder.");
             }
         };
         if claimed.prompt_message_id.is_none() {
@@ -698,6 +704,11 @@ impl DevAccess {
             }
         }
         self.process(&claimed).await
+    }
+
+    async fn cancelled(&self, id: i64, clicker: u64) -> Result<bool, String> {
+        Ok(self.store.cancel(id, clicker).await?
+            || (self.store.get(id).await?).is_some_and(|request| request.cancelled))
     }
 
     async fn process(&self, request: &Request) -> BridgeReply {
@@ -957,7 +968,7 @@ impl DevAccess {
         {
             return Ok(failed(
                 key,
-                "eingeladen, aber nicht gespeichert, bitte erneut versuchen",
+                "eingeladen, aber das Speichern ist nicht bestätigt, bitte erneut versuchen",
             ));
         }
         Ok(ok(key, Some(external_id), detail))
@@ -992,6 +1003,7 @@ impl DevAccess {
         self.hold(request).await?;
         let invite = match tailscale.create_invite(&device).await {
             Ok(invite) => invite,
+            Err(err @ ApiError::InviteUnknown) => return Ok(settled(key, &err.german())),
             Err(err) => return Ok(api_failure(key, "", &err)),
         };
         if self
@@ -1002,10 +1014,10 @@ impl DevAccess {
             return Ok(ok(key, Some(invite.id), "Einladung erstellt"));
         }
         Ok(match tailscale.delete_invite(&invite.id).await {
-            Ok(()) => failed(key, "Einladung nicht gespeichert und wieder gelöscht"),
+            Ok(()) => failed(key, "Speichern der Einladung nicht bestätigt, Einladung wieder gelöscht"),
             Err(_) => failed(
                 key,
-                "Einladung nicht gespeichert, bitte in Tailscale löschen",
+                "Speichern der Einladung nicht bestätigt, Löschen auch nicht, bitte in Tailscale prüfen",
             ),
         })
     }
@@ -1023,7 +1035,7 @@ impl DevAccess {
             github_login: login.map(str::to_owned),
             github_user_id: login.and(request.github_user_id),
             external_id: Some(external_id.to_owned()),
-            link_sent: false,
+            link_delivery: LinkDelivery::Pending,
             prior_share_unknown,
         };
         self.store
@@ -1043,6 +1055,14 @@ impl DevAccess {
         let Some(tailscale) = &self.tailscale else {
             return Ok(failed(STEP_DM, "Tailscale-Zugang fehlt"));
         };
+        if let Some(step) = previous.filter(|step| has_open_links(step)) {
+            if !self.close_links(request, step).await {
+                return Ok(StepRecord {
+                    external_id: step.external_id.clone(),
+                    ..failed(STEP_DM, LINK_STATUS_UNSAVED)
+                });
+            }
+        }
         let grants = match self.grants_by_resource(request.target_user_id).await {
             Ok(grants) => grants,
             Err(err) => {
@@ -1052,6 +1072,7 @@ impl DevAccess {
         };
         let mut links = Vec::new();
         let mut pending = Vec::new();
+        let mut uncertain_machines = Vec::new();
         for result in results {
             let key = result.record.key.as_str();
             let Some(machine) = key.strip_prefix(TAILSCALE_PREFIX) else {
@@ -1065,18 +1086,45 @@ impl DevAccess {
             else {
                 continue;
             };
-            if grants.get(key).is_some_and(|grant| {
-                grant.link_sent && grant.external_id.as_deref() == Some(invite_id)
-            }) {
-                continue;
+            let matching_delivery = grants
+                .get(key)
+                .filter(|grant| grant.external_id.as_deref() == Some(invite_id))
+                .map(|grant| grant.link_delivery);
+            match matching_delivery {
+                Some(LinkDelivery::Sent) => continue,
+                Some(LinkDelivery::Uncertain { request_id }) if request_id == request.id => {
+                    self.hold(request).await?;
+                    match tailscale.invite(invite_id).await {
+                        Ok(Some(invite)) if invite.accepted => {
+                            if let Err(err) = self
+                                .store
+                                .mark_link_sent(request.target_user_id, key, invite_id)
+                                .await
+                            {
+                                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+                            }
+                        }
+                        _ => uncertain_machines.push(machine),
+                    }
+                    continue;
+                }
+                _ => {}
             }
             self.hold(request).await?;
             match tailscale.invite(invite_id).await {
                 Ok(Some(invite)) if !invite.accepted => {
                     links.push(format!("• {machine}: {}", invite.url));
-                    pending.push((key, invite_id));
+                    pending.push((key, invite_id, machine));
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    if let Err(err) = self
+                        .store
+                        .mark_link_sent(request.target_user_id, key, invite_id)
+                        .await
+                    {
+                        tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+                    }
+                }
                 Ok(None) | Err(ApiError::NotFound) => {
                     return Ok(failed(
                         STEP_DM,
@@ -1089,9 +1137,16 @@ impl DevAccess {
             }
         }
         if links.is_empty() {
+            if !uncertain_machines.is_empty() {
+                return Ok(uncertain_dm_step(
+                    request.target_user_id,
+                    &uncertain_machines,
+                    false,
+                ));
+            }
             return Ok(previous
                 .filter(|step| step.state == StepState::Ok)
-                .cloned()
+                .map(|step| ok(STEP_DM, None, &step.detail))
                 .unwrap_or_else(|| ok(STEP_DM, None, "keine neuen Einladungen")));
         }
         let text = format!(
@@ -1099,19 +1154,141 @@ impl DevAccess {
             links.join("\n")
         );
         self.hold(request).await?;
-        if let Err(err) = self.discord.send_dm(request.target_user_id, &text).await {
-            return Ok(dm_failure(request.target_user_id, err));
+        let unsent = Some(link_note(LINKS_UNSENT, &pending));
+        let unsaved = StepRecord {
+            external_id: unsent.clone(),
+            ..failed(STEP_DM, LINK_STATUS_UNSAVED)
+        };
+        if !self.reserve_links(request, &pending, &unsaved).await {
+            self.settle_links(request, &unsaved).await;
+            return Ok(unsaved);
         }
-        for (key, invite_id) in pending {
+        self.hold(request).await?;
+        let mut unclear = uncertain_machines.clone();
+        unclear.extend(pending.iter().map(|(_, _, machine)| *machine));
+        let sending = StepRecord {
+            external_id: Some(LINKS_SETTLED.to_owned()),
+            ..uncertain_dm_step(request.target_user_id, &unclear, false)
+        };
+        if !self.store_link_step(request, &sending).await {
+            self.settle_links(request, &unsaved).await;
+            return Ok(unsaved);
+        }
+        if let Err(err) = self.discord.send_dm(request.target_user_id, &text).await {
+            if err == DiscordError::Uncertain {
+                return Ok(sending);
+            }
+            let mut step = dm_failure(request.target_user_id, err);
+            step.external_id = unsent;
+            self.settle_links(request, &step).await;
+            if !uncertain_machines.is_empty() {
+                step.detail.push_str(&format!(
+                    " Außerdem bleibt die frühere DM-Zustellung ({}) unklar.",
+                    uncertain_machines.join(", ")
+                ));
+            }
+            return Ok(step);
+        }
+        let mut step = if uncertain_machines.is_empty() {
+            ok(STEP_DM, None, "Links per DM geschickt")
+        } else {
+            uncertain_dm_step(request.target_user_id, &uncertain_machines, true)
+        };
+        step.external_id = Some(link_note(LINKS_SENT, &pending));
+        self.settle_links(request, &step).await;
+        Ok(step)
+    }
+
+    async fn reserve_links(
+        &self,
+        request: &Request,
+        pending: &[(&str, &str, &str)],
+        unsaved: &StepRecord,
+    ) -> bool {
+        if !self.store_link_step(request, unsaved).await {
+            return false;
+        }
+        for &(key, invite_id, _) in pending {
             if let Err(err) = self
                 .store
-                .mark_link_sent(request.target_user_id, key, invite_id)
+                .mark_link_uncertain(request.target_user_id, key, invite_id, request.id)
                 .await
             {
-                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_mark_failed");
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_link_uncertain_mark_failed");
+                return false;
             }
         }
-        Ok(ok(STEP_DM, None, "Links per DM geschickt"))
+        true
+    }
+
+    async fn close_links(&self, request: &Request, step: &StepRecord) -> bool {
+        let settled = StepRecord {
+            external_id: Some(LINKS_SETTLED.to_owned()),
+            ..step.clone()
+        };
+        self.settle_links(request, step).await && self.store_link_step(request, &settled).await
+    }
+
+    async fn store_link_step(&self, request: &Request, step: &StepRecord) -> bool {
+        self.store
+            .record_step(request.id, step)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(%err, request_id = request.id, step = %step.key, "dev_access_step_store_failed");
+            })
+            .is_ok()
+    }
+
+    async fn settle_links(&self, request: &Request, step: &StepRecord) -> bool {
+        let (sent, keys) = noted_links(step);
+        for _ in 0..FINISH_ATTEMPTS {
+            let written = match self.grants_by_resource(request.target_user_id).await {
+                Ok(grants) => {
+                    let open: Vec<&Grant> = keys
+                        .iter()
+                        .filter_map(|key| grants.get(*key))
+                        .filter(|grant| {
+                            grant.link_delivery
+                                == LinkDelivery::Uncertain {
+                                    request_id: request.id,
+                                }
+                        })
+                        .collect();
+                    if open.is_empty() {
+                        return true;
+                    }
+                    self.write_link_outcome(request, &open, sent).await
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = written {
+                tracing::warn!(%err, request_id = request.id, "dev_access_link_settle_failed");
+                tokio::time::sleep(FINISH_PAUSE).await;
+            }
+        }
+        false
+    }
+
+    async fn write_link_outcome(
+        &self,
+        request: &Request,
+        open: &[&Grant],
+        sent: bool,
+    ) -> Result<(), String> {
+        let target = request.target_user_id;
+        for grant in open {
+            let invite_id = grant.external_id.as_deref().unwrap_or_default();
+            if sent {
+                self.store
+                    .mark_link_sent(target, &grant.resource, invite_id)
+                    .await?;
+            } else {
+                self.store
+                    .clear_link_uncertain(target, &grant.resource, invite_id, request.id)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn revoke_step(
@@ -1202,7 +1379,11 @@ impl DevAccess {
         for invitation in &pending {
             self.hold(request).await?;
             if let Err(err) = github.delete_invitation(repo, *invitation).await {
-                return Ok(api_failure(key, "Einladung nicht zurückgezogen", &err));
+                return Ok(api_failure(
+                    key,
+                    "Zurückziehen der Einladung nicht bestätigt",
+                    &err,
+                ));
             }
         }
         self.hold(request).await?;
@@ -1262,13 +1443,25 @@ impl DevAccess {
     }
 
     async fn close_grant(&self, request: &Request, key: &str, record: StepRecord) -> StepRecord {
-        if self.forget_grant(request, key).await.is_err() {
+        if self.forget_grant(request, key).await.is_err()
+            && !self.grant_is_closed(request, key).await
+        {
             return failed(
                 key,
-                "bearbeitet, aber nicht gespeichert, bitte erneut versuchen",
+                "bearbeitet, aber das Speichern ist nicht bestätigt, bitte erneut versuchen",
             );
         }
         record
+    }
+
+    async fn grant_is_closed(&self, request: &Request, key: &str) -> bool {
+        match self.store.active_grants(request.target_user_id).await {
+            Ok(grants) => !grants.iter().any(|grant| grant.resource == key),
+            Err(err) => {
+                tracing::warn!(%err, request_id = request.id, step = key, "dev_access_grant_revoke_unconfirmed");
+                false
+            }
+        }
     }
 
     async fn revoke_tailscale(
@@ -1413,6 +1606,7 @@ async fn resolve_login(
 
 fn reusable(action: Action, step: &StepRecord) -> bool {
     match action {
+        Action::Grant if step.external_id.as_deref() == Some(CLOSED) => true,
         Action::Grant => step.state == StepState::Ok && !step.key.starts_with(TAILSCALE_PREFIX),
         Action::Revoke => {
             step.state == StepState::Ok
@@ -1446,7 +1640,7 @@ fn role_add_failure(key: &str, err: DiscordError) -> StepRecord {
         ),
         _ => failed(
             key,
-            "Rolle nicht vergeben, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+            "unklar, ob die Rolle vergeben wurde, Discord hat nicht richtig geantwortet. Bitte erneut versuchen, dann steht es fest.",
         ),
     }
 }
@@ -1460,9 +1654,30 @@ fn role_remove_failure(key: &str, err: DiscordError) -> StepRecord {
         ),
         _ => failed(
             key,
-            "Rolle nicht entfernt, Discord ist gerade nicht erreichbar, bitte erneut versuchen.",
+            "unklar, ob die Rolle entfernt wurde, Discord hat nicht richtig geantwortet. Bitte erneut versuchen, dann steht es fest.",
         ),
     }
+}
+
+fn link_note(prefix: &str, links: &[(&str, &str, &str)]) -> String {
+    let keys: Vec<&str> = links.iter().map(|(key, _, _)| *key).collect();
+    format!("{prefix}{}", keys.join(","))
+}
+
+fn noted_links(step: &StepRecord) -> (bool, Vec<&str>) {
+    let note = step.external_id.as_deref().unwrap_or_default();
+    if let Some(keys) = note.strip_prefix(LINKS_SENT) {
+        return (true, keys.split(',').collect());
+    }
+    let keys = note
+        .strip_prefix(LINKS_UNSENT)
+        .map(|keys| keys.split(',').collect())
+        .unwrap_or_default();
+    (false, keys)
+}
+
+fn has_open_links(step: &StepRecord) -> bool {
+    !noted_links(step).1.is_empty()
 }
 
 fn dm_failure(target: u64, err: DiscordError) -> StepRecord {
@@ -1492,7 +1707,27 @@ fn dm_failure(target: u64, err: DiscordError) -> StepRecord {
         DiscordError::Temporary => {
             failed("Discord ist gerade nicht erreichbar, bitte erneut versuchen.")
         }
+        DiscordError::Uncertain => manual(
+            STEP_DM,
+            &format!(
+                "die DM-Zustellung an <@{target}> ist unklar; bitte prüf direkt bei der Person, ob die Links ankamen. Die Links poste ich nicht öffentlich."
+            ),
+        ),
     }
+}
+
+fn uncertain_dm_step(target: u64, machines: &[&str], sent_newer_links: bool) -> StepRecord {
+    let list = machines.join(", ");
+    let detail = if sent_newer_links {
+        format!(
+            "neue Links wurden per DM geschickt, aber die frühere DM-Zustellung an <@{target}> ({list}) bleibt unklar; bitte prüf direkt bei der Person, ob alle Links ankamen. Die Links poste ich nicht öffentlich."
+        )
+    } else {
+        format!(
+            "die DM-Zustellung an <@{target}> ({list}) ist unklar; bitte prüf direkt bei der Person, ob die Links ankamen. Die Links poste ich nicht öffentlich."
+        )
+    };
+    manual(STEP_DM, &detail)
 }
 
 fn result_lines(results: &[StepResult]) -> Vec<String> {
@@ -1591,14 +1826,14 @@ fn manual(key: &str, detail: &str) -> StepRecord {
 }
 
 fn settled(key: &str, detail: &str) -> StepRecord {
-    record(key, StepState::Manual, Some("closed".to_owned()), detail)
+    record(key, StepState::Manual, Some(CLOSED.to_owned()), detail)
 }
 
 fn failed(key: &str, detail: &str) -> StepRecord {
     record(key, StepState::Failed, None, detail)
 }
 
-fn parse_custom_id(custom_id: &str) -> Option<(&str, i64)> {
+pub(super) fn parse_custom_id(custom_id: &str) -> Option<(&str, i64)> {
     let rest = custom_id.strip_prefix(CUSTOM_ID_PREFIX)?;
     let (verb, id) = rest.split_once(':')?;
     if !matches!(verb, "ok" | "no") {

@@ -35,6 +35,7 @@ const SCRIMREQ_PREFIX: &str = "scrimreq:v1:";
 pub const SCRIMREPL_PREFIX: &str = "scrimrepl:v1:";
 const RUNTIME_CACHE_TTL: Duration = Duration::from_secs(2);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_OUTCOME_UNKNOWN: &str = "Es ist unklar, ob deine Antwort bei der Turnierplanung angekommen ist. Bitte prüf den Stand, bevor du noch einmal klickst.";
 const RELAY_LEASE_OWNER: &str = "dlbots:scrim_adapter";
 const RELAY_EVENT_SOURCE: &str = "dl_bots";
 const RELAY_COMMAND_SCOPE: &str = "scrim_relay";
@@ -195,7 +196,7 @@ impl ScrimRuntimeGate {
         let route = interaction_route_for_runtime(&state.mode, &state.operational_writer)
             .ok_or_else(|| {
                 format!(
-                    "ungueltiger Scrim-Runtime-State: {}/{}",
+                    "ungültiger Scrim-Runtime-State: {}/{}",
                     state.mode, state.operational_writer
                 )
             })?;
@@ -293,6 +294,7 @@ enum RelayErrorClass {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RelayClientError {
     MissingToken,
+    NotSent(String),
     Transport(String),
     Http { status: StatusCode, message: String },
     MalformedSuccess(String),
@@ -301,7 +303,7 @@ enum RelayClientError {
 impl RelayClientError {
     fn classification(&self) -> RelayErrorClass {
         match self {
-            Self::Transport(_) => RelayErrorClass::Retryable,
+            Self::NotSent(_) | Self::Transport(_) => RelayErrorClass::Retryable,
             Self::Http { status, .. } if relay_status_retryable(*status) => {
                 RelayErrorClass::Retryable
             }
@@ -313,7 +315,7 @@ impl RelayClientError {
     fn error_code(&self) -> &'static str {
         match self {
             Self::MissingToken => "err_relay_auth_config",
-            Self::Transport(_) => "err_relay_transport",
+            Self::NotSent(_) | Self::Transport(_) => "err_relay_transport",
             Self::Http { status, .. } if relay_status_retryable(*status) => {
                 "err_relay_http_retryable"
             }
@@ -323,6 +325,27 @@ impl RelayClientError {
             Self::Http { .. } => "err_relay_http_terminal",
             Self::MalformedSuccess(_) => "err_relay_response_uncertain",
         }
+    }
+
+    fn from_send(error: reqwest::Error) -> Self {
+        if error.is_connect() {
+            Self::NotSent(error.to_string())
+        } else {
+            Self::Transport(error.to_string())
+        }
+    }
+
+    fn into_retry_result(self) -> Result<ActionReceipt, String> {
+        match &self {
+            Self::Transport(_) => {}
+            Self::Http { status, .. } if status.is_server_error() => {}
+            _ => return Err(self.to_string()),
+        }
+        tracing::warn!(error = %self, "Scrim-Relay-Zustellung unklar");
+        Ok(ActionReceipt {
+            accepted: false,
+            message: RELAY_OUTCOME_UNKNOWN.to_string(),
+        })
     }
 
     fn user_receipt(&self) -> ActionReceipt {
@@ -335,12 +358,12 @@ impl RelayClientError {
     fn user_message(&self) -> String {
         match self {
             Self::MissingToken => {
-                "Internes Turnier-Relay ist nicht konfiguriert. Bitte Support pruefen."
+                "Internes Turnier-Relay ist nicht konfiguriert. Bitte Support prüfen."
                     .to_string()
             }
             Self::Http { status, message: _ } if *status == StatusCode::UNAUTHORIZED => {
                 format!(
-                    "Turnierplanung hat das interne Relay nicht autorisiert (HTTP {}). Bitte Support pruefen.",
+                    "Turnierplanung hat das interne Relay nicht autorisiert (HTTP {}). Bitte Support prüfen.",
                     status.as_u16()
                 )
             }
@@ -358,8 +381,8 @@ impl RelayClientError {
                     )
                 }
             }
-            Self::MalformedSuccess(_) => "Turnierplanung hat geantwortet, aber die Antwort war nicht eindeutig lesbar. Die Antwort wird nicht automatisch erneut gesendet. Bitte Support pruefen.".to_string(),
-            Self::Transport(_) => {
+            Self::MalformedSuccess(_) => "Turnierplanung hat geantwortet, aber die Antwort war nicht eindeutig lesbar. Die Antwort wird nicht automatisch erneut gesendet. Bitte Support prüfen.".to_string(),
+            Self::NotSent(_) | Self::Transport(_) => {
                 "Terminantwort konnte nicht an die Turnierplanung weitergeleitet werden."
                     .to_string()
             }
@@ -371,7 +394,9 @@ impl fmt::Display for RelayClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingToken => write!(f, "TURNIER_INTERNAL_API_TOKEN fehlt"),
-            Self::Transport(error) => write!(f, "Turnier-Scrim-Relay nicht erreichbar: {error}"),
+            Self::NotSent(error) | Self::Transport(error) => {
+                write!(f, "Turnier-Scrim-Relay nicht erreichbar: {error}")
+            }
             Self::Http { status, message } => {
                 write!(f, "Turnier-Scrim-Relay HTTP {}: {message}", status.as_u16())
             }
@@ -469,14 +494,14 @@ pub fn replacement_request_button_parts(
     let request_id = parts
         .next()
         .filter(|value| value.parse::<u64>().ok().is_some_and(|id| id > 0))
-        .ok_or_else(|| "Scrim-Ersatzanfrage-ID ungueltig".to_string())?;
+        .ok_or_else(|| "Scrim-Ersatzanfrage-ID ungültig".to_string())?;
     let action = match parts.next() {
         Some("accept") => ReplacementRequestAction::Accept,
         Some("decline") => ReplacementRequestAction::Decline,
         _ => return Err("Unbekannte Scrim-Ersatzaktion".to_string()),
     };
     if parts.next().is_some() {
-        return Err("Scrim-Ersatzaktion ist unvollstaendig".to_string());
+        return Err("Scrim-Ersatzaktion ist unvollständig".to_string());
     }
     Ok((request_id.to_string(), action))
 }
@@ -486,9 +511,12 @@ fn replacement_request_relay_request(
 ) -> Result<ReplacementRequestRelayRequest, String> {
     let (replacement_request, action) = replacement_request_button_parts(&interaction.custom_id)?;
     if interaction.interaction_id == 0 || interaction.user_id == 0 {
-        return Err("Scrim-Ersatzaktion ist unvollstaendig".to_string());
+        return Err("Scrim-Ersatzaktion ist unvollständig".to_string());
     }
-    let actor_display_name = actor_display_header_value(&interaction.author_display_name)?;
+    let actor_display_name = [&interaction.author_display_name, &interaction.author_name]
+        .into_iter()
+        .find_map(|name| actor_display_header_value(name).ok())
+        .unwrap_or_else(|| interaction.user_id.to_string());
     let event_id = format!("scrimrepl:v1:interaction:{}", interaction.interaction_id);
     Ok(ReplacementRequestRelayRequest {
         schema_version: "turnier-scrim-replacement-request-response:v1".to_string(),
@@ -538,6 +566,9 @@ impl TurnierScrimClient {
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(
+                    dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+                ))
                 .timeout(RELAY_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -570,15 +601,16 @@ impl TurnierScrimClient {
             .json(request)
             .send()
             .await
-            .map_err(|error| RelayClientError::Transport(error.to_string()))?;
+            .map_err(RelayClientError::from_send)?;
         let status = response.status();
         let body = response.text().await.map_err(|error| {
             if status.is_success() {
                 RelayClientError::MalformedSuccess(format!("Antwortkoerper unlesbar: {error}"))
             } else {
+                tracing::warn!(%error, %status, "Turnier-Scrim-Relay-Ablehnung unlesbar");
                 RelayClientError::Http {
                     status,
-                    message: format!("Antwortkoerper unlesbar: {error}"),
+                    message: String::new(),
                 }
             }
         })?;
@@ -621,15 +653,16 @@ impl TurnierScrimClient {
             })
             .send()
             .await
-            .map_err(|error| RelayClientError::Transport(error.to_string()))?;
+            .map_err(RelayClientError::from_send)?;
         let status = response.status();
         let body = response.text().await.map_err(|error| {
             if status.is_success() {
                 RelayClientError::MalformedSuccess(format!("Antwortkoerper unlesbar: {error}"))
             } else {
+                tracing::warn!(%error, %status, "Turnier-Scrim-Relay-Ablehnung unlesbar");
                 RelayClientError::Http {
                     status,
-                    message: format!("Antwortkoerper unlesbar: {error}"),
+                    message: String::new(),
                 }
             }
         })?;
@@ -772,7 +805,8 @@ async fn relay_match_request_response(
                 &receipt,
                 None,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
             Ok(receipt)
         }
         Err(error) => match error.classification() {
@@ -785,8 +819,9 @@ async fn relay_match_request_response(
                     error.error_code(),
                     &error.to_string(),
                 )
-                .await?;
-                Err(error.to_string())
+                .await
+                .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
+                error.into_retry_result()
             }
             RelayErrorClass::Terminal => {
                 let receipt = error.user_receipt();
@@ -822,7 +857,8 @@ async fn relay_match_request_response(
                         error_code: Some(error.error_code()),
                     },
                 )
-                .await?;
+                .await
+                .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
                 tracing::warn!(
                     event_id = %request.event,
                     error_code = error.error_code(),
@@ -872,7 +908,8 @@ async fn relay_replacement_request_response(
                 &receipt,
                 None,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
             tracing::info!(event_id = %request.event, replacement_request_id = %request.replacement_request, action = ?request.action, "Scrim-Ersatz-Relay abgeschlossen");
             Ok(receipt)
         }
@@ -886,9 +923,10 @@ async fn relay_replacement_request_response(
                     error.error_code(),
                     &error.to_string(),
                 )
-                .await?;
+                .await
+                .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
                 tracing::warn!(event_id = %request.event, replacement_request_id = %request.replacement_request, action = ?request.action, error_code = error.error_code(), error = %error, "Scrim-Ersatz-Relay retryable fehlgeschlagen");
-                Err(error.to_string())
+                error.into_retry_result()
             }
             RelayErrorClass::Terminal => {
                 let receipt = error.user_receipt();
@@ -918,12 +956,17 @@ async fn relay_replacement_request_response(
                         error_code: Some(error.error_code()),
                     },
                 )
-                .await?;
+                .await
+                .unwrap_or_else(|error| log_unsaved_receipt(&request.event, &error));
                 tracing::warn!(event_id = %request.event, replacement_request_id = %request.replacement_request, action = ?request.action, error_code = error.error_code(), error = %error, "Scrim-Ersatz-Relay-Antwort bleibt ohne erneute Zustellung unklar");
                 Ok(receipt)
             }
         },
     }
+}
+
+fn log_unsaved_receipt(event: &str, error: &str) {
+    tracing::error!(event_id = %event, %error, "Scrim-Relay-Ergebnis konnte nicht gespeichert werden");
 }
 
 async fn begin_relay_command(
@@ -1004,7 +1047,7 @@ async fn begin_relay_command(
         let existing_payload_hash = row.get::<Vec<u8>, _>("payload_hash");
         if existing_payload_hash.as_slice() != payload_hash.as_slice() {
             tx.rollback().await.map_err(|error| {
-                format!("Scrim-Relay-Receipt-Konflikt konnte nicht zurueckgerollt werden: {error}")
+                format!("Scrim-Relay-Receipt-Konflikt konnte nicht zurückgerollt werden: {error}")
             })?;
             tracing::warn!(
                 event_id = %event,
@@ -1031,14 +1074,14 @@ async fn begin_relay_command(
     };
     tx.commit()
         .await
-        .map_err(|error| format!("Scrim-Relay-Receipt konnte nicht bestaetigt werden: {error}"))?;
+        .map_err(|error| format!("Scrim-Relay-Receipt konnte nicht bestätigt werden: {error}"))?;
     Ok(state)
 }
 
 fn relay_payload_conflict_receipt() -> ActionReceipt {
     ActionReceipt {
         accepted: false,
-        message: "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+        message: "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             .to_string(),
     }
 }
@@ -1046,7 +1089,7 @@ fn relay_payload_conflict_receipt() -> ActionReceipt {
 fn replacement_payload_conflict_receipt() -> ActionReceipt {
     ActionReceipt {
         accepted: false,
-        message: "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+        message: "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             .to_string(),
     }
 }
@@ -1221,7 +1264,7 @@ async fn finish_relay_command_state(
     .map_err(|error| format!("Scrim-Relay-Ingress konnte nicht abgeschlossen werden: {error}"))?;
     tx.commit()
         .await
-        .map_err(|error| format!("Scrim-Relay-Finish konnte nicht bestaetigt werden: {error}"))?;
+        .map_err(|error| format!("Scrim-Relay-Finish konnte nicht bestätigt werden: {error}"))?;
     tracing::debug!(event_id = %event, command_scope, command_state = finish.command_state, inbox_state = finish.inbox_state, "Scrim-Relay-Receipt abgeschlossen");
     Ok(())
 }
@@ -1289,7 +1332,7 @@ async fn mark_relay_command_retry(
     })?;
     tx.commit()
         .await
-        .map_err(|error| format!("Scrim-Relay-Retry konnte nicht bestaetigt werden: {error}"))?;
+        .map_err(|error| format!("Scrim-Relay-Retry konnte nicht bestätigt werden: {error}"))?;
     tracing::warn!(event_id = %event, command_scope, error_code, "Scrim-Relay auf retry gesetzt");
     Ok(())
 }
@@ -1305,14 +1348,14 @@ async fn validate_match_request_response_participant(
     pool: &PgPool,
     request: &MatchRequestResponseRequest,
 ) -> Result<(), String> {
-    let request_id = parse_positive_i32(&request.request, "Scrim-Request-ID ungueltig")?;
-    let team_id = parse_positive_i32(&request.team, "Scrim-Team-ID ungueltig")?;
-    let actor_id = parse_positive_i64(&request.actor, "Discord-User-ID ungueltig")?;
-    let channel_id = parse_positive_i64(&request.channel, "Discord-Channel-ID ungueltig")?;
+    let request_id = parse_positive_i32(&request.request, "Scrim-Request-ID ungültig")?;
+    let team_id = parse_positive_i32(&request.team, "Scrim-Team-ID ungültig")?;
+    let actor_id = parse_positive_i64(&request.actor, "Discord-User-ID ungültig")?;
+    let channel_id = parse_positive_i64(&request.channel, "Discord-Channel-ID ungültig")?;
     let message_id = request
         .message
         .as_deref()
-        .map(|value| parse_positive_i64(value, "Discord-Message-ID ungueltig"))
+        .map(|value| parse_positive_i64(value, "Discord-Message-ID ungültig"))
         .transpose()?;
 
     let row = sqlx::query(
@@ -1333,25 +1376,28 @@ async fn validate_match_request_response_participant(
     .bind(actor_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| format!("Scrim-Terminantwort konnte nicht geprueft werden: {error}"))?;
+    .map_err(|error| {
+        tracing::warn!(%error, request_id, "Scrim-Terminantwort konnte nicht geprüft werden");
+        "Deine Antwort wurde nicht gespeichert. Bitte versuch es gleich noch einmal.".to_string()
+    })?;
     let Some(row) = row else {
-        return Err("Diese Terminantwort ist ungueltig.".to_string());
+        return Err("Diese Terminantwort ist ungültig.".to_string());
     };
     let status = row.get::<String, _>("status");
     if !matches!(status.as_str(), "open" | "post_failed") {
         return Err("Diese Abstimmung ist nicht mehr offen.".to_string());
     }
     if row.get::<Option<i64>, _>("participant_id").is_none() {
-        return Err("Diese Terminabfrage gehoert nicht zu deinem Team.".to_string());
+        return Err("Diese Terminabfrage gehört nicht zu deinem Team.".to_string());
     }
     let slot_options = row.get::<Value, _>("slot_options");
     let slot_count = slot_options
         .as_array()
-        .ok_or_else(|| "Diese Terminantwort ist ungueltig.".to_string())?
+        .ok_or_else(|| "Diese Terminantwort ist ungültig.".to_string())?
         .len();
     if let Some(slot_index) = request.slot {
         if slot_index as usize >= slot_count {
-            return Err("Diese Terminantwort ist ungueltig.".to_string());
+            return Err("Diese Terminantwort ist ungültig.".to_string());
         }
     }
     let message_ids = row.get::<Value, _>("team_query_message_ids");
@@ -2018,14 +2064,18 @@ mod tests {
             ..BridgeInteraction::default()
         })
         .is_err());
-        assert!(replacement_request_relay_request(BridgeInteraction {
-            custom_id: "scrimrepl:v1:77:accept".to_string(),
-            interaction_id: 44,
-            user_id: 99,
-            author_display_name: "\n\t".to_string(),
-            ..BridgeInteraction::default()
-        })
-        .is_err());
+        for (author_name, expected) in [("yuki", "yuki"), ("ゆき", "99")] {
+            let request = replacement_request_relay_request(BridgeInteraction {
+                custom_id: "scrimrepl:v1:77:accept".to_string(),
+                interaction_id: 44,
+                user_id: 99,
+                author_name: author_name.to_string(),
+                author_display_name: "ゆき".to_string(),
+                ..BridgeInteraction::default()
+            })
+            .expect("a name without printable ascii stays relayable");
+            assert_eq!(request.actor_display_name, expected);
+        }
     }
 
     #[test]
@@ -2152,6 +2202,27 @@ mod tests {
             RelayClientError::Transport("timeout".to_string()).classification(),
             RelayErrorClass::Retryable
         );
+        let answer = |error: RelayClientError| error.into_retry_result().ok();
+        for error in [
+            RelayClientError::Transport("timeout".to_string()),
+            RelayClientError::Http {
+                status: StatusCode::BAD_GATEWAY,
+                message: String::new(),
+            },
+        ] {
+            let receipt = answer(error).expect("unknown outcome has its own answer");
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.message, RELAY_OUTCOME_UNKNOWN);
+        }
+        for error in [
+            RelayClientError::NotSent("refused".to_string()),
+            RelayClientError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: String::new(),
+            },
+        ] {
+            assert_eq!(answer(error), None);
+        }
         assert_eq!(
             RelayClientError::MissingToken.classification(),
             RelayErrorClass::Terminal
@@ -2843,7 +2914,7 @@ mod tests {
         assert_eq!(
             second_reply.content.as_deref(),
             Some(
-                "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+                "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             )
         );
         assert_eq!(received.lock().await.len(), 1);
@@ -2899,7 +2970,7 @@ mod tests {
         assert_eq!(
             second.content.as_deref(),
             Some(
-                "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+                "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             )
         );
         assert_eq!(received.lock().await.len(), 1);
@@ -2965,10 +3036,7 @@ mod tests {
         let second = handler.handle(relay_interaction(45, 555, 1)).await;
         let third = handler.handle(relay_interaction(45, 555, 1)).await;
 
-        assert_eq!(
-            first.content.as_deref(),
-            Some("Terminantwort konnte nicht an die Turnierplanung weitergeleitet werden.")
-        );
+        assert_eq!(first.content.as_deref(), Some(RELAY_OUTCOME_UNKNOWN));
         assert_eq!(second.content.as_deref(), Some("gespeichert"));
         assert_eq!(third.content.as_deref(), Some("gespeichert"));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -3140,7 +3208,7 @@ mod tests {
         let first = handler.handle(relay_interaction(50, 555, 1)).await;
         let second = handler.handle(relay_interaction(50, 555, 1)).await;
 
-        let expected = "Turnierplanung hat geantwortet, aber die Antwort war nicht eindeutig lesbar. Die Antwort wird nicht automatisch erneut gesendet. Bitte Support pruefen.";
+        let expected = "Turnierplanung hat geantwortet, aber die Antwort war nicht eindeutig lesbar. Die Antwort wird nicht automatisch erneut gesendet. Bitte Support prüfen.";
         assert_eq!(first.content.as_deref(), Some(expected));
         assert_eq!(second.content.as_deref(), Some(expected));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3273,7 +3341,7 @@ mod tests {
 
         assert_eq!(
             reply.content.as_deref(),
-            Some("Diese Terminabfrage gehoert nicht zu deinem Team.")
+            Some("Diese Terminabfrage gehört nicht zu deinem Team.")
         );
         let state: String = sqlx::query_scalar(
             "SELECT state FROM scrim.command_receipts WHERE command_scope = 'scrim_relay'",
