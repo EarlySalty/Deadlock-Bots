@@ -890,6 +890,17 @@ impl TempVoiceEngine {
         }
     }
 
+    pub(crate) async fn bounded_default_preset(
+        &self,
+        user_id: u64,
+    ) -> Option<Option<DefaultPresetRecord>> {
+        let deadline = tokio::time::Instant::now() + NAMING_READ_BUDGET;
+        self.naming_read(user_id, "Voreinstellung", deadline, || {
+            self.store.get_default_preset(user_id)
+        })
+        .await
+    }
+
     async fn restore_stored_lane(&self, channel_id: u64) -> bool {
         let lanes = match self.store.all_lanes().await {
             Ok(lanes) => lanes,
