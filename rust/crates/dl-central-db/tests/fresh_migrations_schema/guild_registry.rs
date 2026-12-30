@@ -1,6 +1,8 @@
 use dl_central_db::testing::test_pool;
 use sqlx::PgPool;
 
+use crate::support::guild_tables;
+
 const BASE_TABLES: &str = "
     SELECT n.nspname::text AS schema_name, c.relname::text AS table_name, c.oid AS table_oid
       FROM pg_class c
@@ -46,6 +48,21 @@ async fn jede_tabelle_steht_in_der_registry() {
     assert!(
         missing.is_empty(),
         "Tabellen ohne Registry-Zeile: {missing:#?}"
+    );
+
+    let mut in_database: Vec<String> = sqlx::query_scalar(
+        "SELECT schema_name || '.' || table_name
+           FROM core.guild_table_registry
+          WHERE scope = 'guild'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("guild tables");
+    in_database.sort();
+    assert_eq!(
+        guild_tables(),
+        in_database,
+        "Servertabellen aus den Migrationen passen nicht zur Datenbank"
     );
 
     let unexplained = list(

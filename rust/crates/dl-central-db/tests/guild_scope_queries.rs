@@ -3,21 +3,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const REGISTRY: &str = include_str!("../migrations/20261230100900_guild_table_registry.sql");
+#[path = "guild_scope_queries/restriction.rs"]
+mod restriction;
+mod support;
+
+use restriction::restricts_guild;
+use support::{guild_tables, migrations, registry, sql_tokens};
+
 const EXCEPTIONS: &str = include_str!("guild_scope_exceptions.txt");
 const BASELINE: &str = include_str!("guild_scope_baseline.txt");
-
-fn guild_tables() -> Vec<String> {
-    REGISTRY
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.trim().strip_prefix('(')?.split(", ");
-            let schema = fields.next()?.trim_matches('\'');
-            let table = fields.next()?.trim_matches('\'');
-            (fields.next()? == "'guild'").then(|| format!("{schema}.{table}"))
-        })
-        .collect()
-}
+const LAST_BEFORE_REGISTRY: i64 = 20261229180000;
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
@@ -173,23 +168,30 @@ fn scan(source: &str) -> Scanner {
     scanner
 }
 
-fn normalized_sql(literal: &str) -> String {
-    let unescaped = literal
+fn unescaped(literal: &str) -> String {
+    literal
         .replace("\\\r\n", " ")
         .replace("\\\n", " ")
-        .replace("\\n", " ")
+        .replace("\\n", "\n")
         .replace("\\t", " ")
-        .replace("\\\"", "\"");
-    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
+        .replace("\\\"", "\"")
 }
 
-fn is_unscoped_query(sql: &str, tables: &[String]) -> bool {
+fn normalized_sql(literal: &str) -> String {
+    unescaped(literal)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_unscoped_query(literal: &str, tables: &[String]) -> bool {
+    let sql = unescaped(literal);
     let is_sql = [
         "SELECT", "INSERT", "UPDATE", "DELETE", "FROM", "JOIN", "TRUNCATE",
     ]
     .iter()
-    .any(|keyword| has_word(sql, keyword));
-    is_sql && tables.iter().any(|table| has_word(sql, table)) && !has_word(sql, "guild_id")
+    .any(|keyword| has_word(&sql, keyword));
+    is_sql && tables.iter().any(|table| has_word(&sql, table)) && !restricts_guild(&sql, tables)
 }
 
 fn fingerprint(sql: &str) -> String {
@@ -273,9 +275,8 @@ fn find_unscoped() -> BTreeSet<(String, String)> {
             .to_string_lossy()
             .into_owned();
         for literal in literals.iter().filter(|literal| !literal.test_only) {
-            let sql = normalized_sql(&literal.text);
-            if is_unscoped_query(&sql, &tables) {
-                found.insert((file.clone(), fingerprint(&sql)));
+            if is_unscoped_query(&literal.text, &tables) {
+                found.insert((file.clone(), fingerprint(&normalized_sql(&literal.text))));
             }
         }
     }
@@ -392,9 +393,132 @@ fn quelltextsuche_erkennt_abfragen_und_laesst_tests_aus() {
         .literals
         .iter()
         .filter(|literal| !literal.test_only)
+        .filter(|literal| is_unscoped_query(&literal.text, &tables))
         .map(|literal| normalized_sql(&literal.text))
-        .filter(|sql| is_unscoped_query(sql, &tables))
         .collect();
     assert_eq!(hits, ["SELECT 1 FROM voice.voice_stats WHERE user_id = $1"]);
     assert_eq!(scanner.test_modules, ["extern_tests"]);
+
+    let tables = vec!["voice.voice_stats".to_string(), "core.other".to_string()];
+    for sql in UNSCOPED {
+        assert!(is_unscoped_query(sql, &tables), "muss auffallen: {sql}");
+    }
+    for sql in SCOPED {
+        assert!(!is_unscoped_query(sql, &tables), "ist eingeschränkt: {sql}");
+    }
+}
+
+const UNSCOPED: &[&str] = &[
+    "SELECT guild_id, total FROM voice.voice_stats WHERE user_id = $1",
+    "SELECT guild_id = $1 FROM voice.voice_stats",
+    "SELECT count(*) FILTER (WHERE guild_id = $1) FROM voice.voice_stats",
+    "SELECT CASE WHEN guild_id = $1 THEN 1 END FROM voice.voice_stats",
+    "DELETE FROM voice.voice_stats WHERE user_id = $1 RETURNING guild_id",
+    "UPDATE voice.voice_stats SET guild_id = $1 WHERE user_id = $2",
+    "SELECT user_id FROM voice.voice_stats ORDER BY guild_id",
+    "SELECT guild_id, count(*) FROM voice.voice_stats GROUP BY guild_id",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id <> $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id != $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id >= $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id IS NOT NULL",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id IS DISTINCT FROM $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id NOT IN ($1, $2)",
+    "SELECT 1 FROM voice.voice_stats WHERE NOT guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE NOT (user_id = $2 AND guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b ON a.guild_id = b.guild_id",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b USING (guild_id)",
+    "SELECT 1 FROM voice.voice_stats a WHERE (a.guild_id, a.user_id) IN \
+     (SELECT b.guild_id, b.user_id FROM core.other b)",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id IN (SELECT guild_id FROM core.other)",
+    "SELECT 1 FROM voice.voice_stats -- WHERE guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE note = 'guild_id = 1'",
+    "INSERT INTO voice.voice_stats (user_id) VALUES ($1)",
+    "INSERT INTO voice.voice_stats (user_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
+    "INSERT INTO voice.voice_stats (guild_id, user_id) SELECT guild_id, user_id FROM core.other",
+    "INSERT INTO archive.copy (guild_id) SELECT guild_id FROM voice.voice_stats",
+    "SELECT 1 FROM voice.voice_stats WHERE ($1::bigint IS NULL OR guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 OR user_id = $2",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 OR guild_id IS NULL",
+    "SELECT 1 FROM voice.voice_stats WHERE user_id = $2 AND (guild_id = $1 OR $1 IS NULL)",
+    "SELECT 1 FROM voice.voice_stats WHERE CASE WHEN $1 THEN guild_id = $2 ELSE TRUE END",
+    "SELECT DISTINCT ON (user_id) guild_id = $1 FROM voice.voice_stats",
+];
+
+const SCOPED: &[&str] = &[
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE $1 = guild_id",
+    "SELECT 1 FROM voice.voice_stats v WHERE user_id = $2 AND v.guild_id::text = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id=core.home_guild_id()",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = ANY($1::bigint[])",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id IN ($1, $2)",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id IS NOT DISTINCT FROM $1",
+    "SELECT 1 FROM voice.voice_stats WHERE (guild_id, user_id) = ($1, $2)",
+    "SELECT 1 FROM voice.voice_stats WHERE ($1, $2) = (user_id, guild_id)",
+    "SELECT 1 FROM voice.voice_stats WHERE (guild_id, user_id) IN \
+     (SELECT * FROM UNNEST($1::bigint[], $2::bigint[]))",
+    "SELECT 1 FROM voice.voice_stats WHERE (user_id = $2 OR user_id = $3) AND (guild_id = $1)",
+    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1",
+    "SELECT user_id FROM voice.voice_stats GROUP BY user_id, guild_id HAVING guild_id = $1",
+    "SELECT EXISTS (SELECT 1 FROM voice.voice_stats WHERE guild_id = $1)",
+    "UPDATE voice.voice_stats SET total = 0 WHERE guild_id = $1 RETURNING user_id",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = ",
+    "INSERT INTO voice.voice_stats (guild_id, user_id) VALUES ($1, $2) \
+     ON CONFLICT (guild_id, user_id) DO UPDATE SET total = EXCLUDED.total",
+    "INSERT INTO voice.voice_stats (guild_id, user_id) SELECT $1, user_id FROM public.people",
+    "INSERT INTO voice.voice_stats (guild_id, user_id) \
+     SELECT guild_id, user_id FROM core.other WHERE guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE (guild_id = $1 OR guild_id = $2)",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 AND ($2::text IS NULL OR state = $2)",
+    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1 \
+     WHERE b.x = $2 OR b.y = $3",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 \
+     AND CASE WHEN user_id = $2 OR user_id = $3 THEN TRUE END",
+    "SELECT 1 FROM core.other b WHERE b.x = $2 OR EXISTS \
+     (SELECT 1 FROM voice.voice_stats WHERE guild_id = $1)",
+];
+
+fn created_tables(tokens: &[String]) -> Vec<String> {
+    let mut tables = Vec::new();
+    for start in (0..tokens.len()).filter(|start| tokens[*start] == "create") {
+        let mut words = tokens[start + 1..]
+            .iter()
+            .map(String::as_str)
+            .skip_while(|word| ["or", "replace", "global", "local", "unlogged"].contains(word));
+        if words.next() != Some("table") {
+            continue;
+        }
+        let mut words = words.skip_while(|word| ["if", "not", "exists"].contains(word));
+        let Some(name) = words.next() else {
+            continue;
+        };
+        if words.next() == Some("partition") {
+            continue;
+        }
+        tables.push(match name.contains('.') {
+            true => name.to_string(),
+            false => format!("public.{name}"),
+        });
+    }
+    tables
+}
+
+#[test]
+fn neue_tabellen_stehen_in_der_registry() {
+    let sample = sql_tokens(
+        "CREATE TABLE a (x int); CREATE UNLOGGED TABLE IF NOT EXISTS s.b (x int);
+         CREATE TEMP TABLE c (x int); CREATE TABLE s.p PARTITION OF s.b DEFAULT;",
+    );
+    assert_eq!(created_tables(&sample), ["public.a", "s.b"]);
+
+    let registry = registry();
+    let missing: Vec<String> = migrations()
+        .into_iter()
+        .filter(|(version, _)| *version > LAST_BEFORE_REGISTRY)
+        .flat_map(|(_, tokens)| created_tables(&tokens))
+        .filter(|table| !registry.contains_key(table))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Neue Tabellen ohne Registry-Zeile: {missing:?}"
+    );
 }

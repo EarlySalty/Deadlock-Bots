@@ -6,13 +6,13 @@ use sqlx::PgPool;
 const LAST_BEFORE: i64 = 20261229180000;
 
 const ROLLBACKS: [&str; 7] = [
-    include_str!("../rollbacks/20261230100900_guild_table_registry_rollback.sql"),
-    include_str!("../rollbacks/20261230100500_portal_rollback.sql"),
-    include_str!("../rollbacks/20261230100400_guild_moderation_rollback.sql"),
-    include_str!("../rollbacks/20261230100300_guild_usage_rollback.sql"),
-    include_str!("../rollbacks/20261230100200_patchnotes_sender_rollback.sql"),
-    include_str!("../rollbacks/20261230100100_guild_config_rollback.sql"),
-    include_str!("../rollbacks/20261230100000_guild_lifecycle_rollback.sql"),
+    include_str!("../../rollbacks/20261230100900_guild_table_registry_rollback.sql"),
+    include_str!("../../rollbacks/20261230100500_portal_rollback.sql"),
+    include_str!("../../rollbacks/20261230100400_guild_moderation_rollback.sql"),
+    include_str!("../../rollbacks/20261230100300_guild_usage_rollback.sql"),
+    include_str!("../../rollbacks/20261230100200_patchnotes_sender_rollback.sql"),
+    include_str!("../../rollbacks/20261230100100_guild_config_rollback.sql"),
+    include_str!("../../rollbacks/20261230100000_guild_lifecycle_rollback.sql"),
 ];
 
 async fn applied(pool: &PgPool) -> Vec<(i64, String)> {

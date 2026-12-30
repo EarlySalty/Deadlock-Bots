@@ -16,7 +16,9 @@ All migrations run on an empty database, every rollback script runs twice and th
 
 - Migrations `20261230100000` to `20261230100500` and `20261230100900` in `rust/crates/dl-central-db/migrations`, each with `SET LOCAL lock_timeout`.
 - One rollback script per migration in `rust/crates/dl-central-db/rollbacks`.
-- Tests `guild_table_registry.rs`, `guild_scope_queries.rs` (with exceptions and baseline) and `guild_scope_rollbacks.rs`.
+- Test `guild_scope_queries.rs` (rule in `guild_scope_queries/restriction.rs`, exceptions and baseline). It reads the per-server tables from every migration that writes the registry and fails without a database when a table created after `20261229180000` has no registry row.
+- DB tests `fresh_migrations_schema/guild_registry.rs` and `guild_rollbacks.rs`, part of the target `fresh_migrations_schema` that `rust/scripts/central_fresh_schema.sh` runs. The registry test also compares the parsed per-server list with the database.
+- `portal.login_states` stores the code verifier encrypted (`key_version`, `verifier_enc`, rule in `docs/token-storage-db.md`). No code writes this table yet.
 - Privacy entries for new tables that hold a person.
 
 ## Counts
@@ -24,7 +26,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
 | 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230100900_guild_table_registry.sql` |
-| 985 baseline lines, 192 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 1056 baseline lines, 193 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
 | 44 feature keys | `sed -n 8,60p migrations/20261230100100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
@@ -40,7 +42,14 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 ## For the deploy
 
 - `20261230100300` adds two CHECKs and a non-concurrent index on `public.llm_usage` (96696 rows, 32 MB on 2026-12-30). The Twitch and patchnotes bots write to that table and wait for the lock during the migration.
-- After the migrations, a query on a per-server table without `guild_id` turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it.
+- A query on a per-server table without a guild restriction turns `guild_scope_queries` red. Fix the query, or add the line the test prints to `tests/guild_scope_baseline.txt` with the package that owns it.
+
+## What the query guard counts
+
+- Counted: `=`, `IN`, `= ANY`, `IS NOT DISTINCT FROM` on `guild_id` (also row tuples) in `WHERE`, `ON` or `HAVING` against something that is not another `guild_id` column, or an `INSERT` column list with `guild_id`.
+- Under `OR` every branch must restrict. So `($1 IS NULL OR guild_id = $1)` and `guild_id = $1 OR guild_id IS NULL` do not count and sit in the baseline; the second one is a choice made here.
+- One string literal is judged as a whole: one restricted `UNION` or CTE branch is enough.
+- `config_snapshot ->> 'guild_id' = $1` does not count, only the column does.
 
 ## Not proven
 
@@ -90,3 +99,10 @@ test scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety ... ok
 dl-community: test result: ok. 384 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.16s
 test privacy::privacy_contract_tests::alle_migration_user_id_spalten_sind_im_privacy_vertrag ... ok
 ```
+
+After the fix of gate round 1, same wrapper:
+
+- `dl-central-db` with `--include-ignored`: 31 targets, 117 passed, 0 failed.
+- `fresh_migrations_schema` with `--ignored`: 8 passed.
+- `cargo-slot test -p dl-central-db` without a database: the three tests of `guild_scope_queries` pass, 8 other targets fail because they need a database; the branch does not change their files or `src`.
+- With a temporary migration `CREATE TABLE core.guard_probe (id bigint);` the test without a database failed with `Neue Tabellen ohne Registry-Zeile: ["core.guard_probe"]`.
