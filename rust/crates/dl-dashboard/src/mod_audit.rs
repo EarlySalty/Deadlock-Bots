@@ -2,7 +2,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use crate::authority::is_moderation_reason;
+use crate::authority::Moderation;
 use crate::error_page::ErrorPage;
 use crate::web::{
     login_href, misconfigured_page, redirect, session_check_failed_page, DashboardApp,
@@ -63,13 +63,13 @@ async fn serve(
 
 async fn admit(app: &DashboardApp, headers: &HeaderMap) -> Result<(), Response> {
     if agent_access::current().is_some() {
-        return Err(refused(app));
+        return Err(refused());
     }
     if app.cfg().auth_misconfigured() {
         return Err(misconfigured_page(PAGE_PATH));
     }
     if !app.cfg().auth_enforced() {
-        return Err(refused(app));
+        return Err(refused());
     }
     let Ok(session) = app.session_from_headers(headers).await else {
         return Err(session_check_failed_page(PAGE_PATH));
@@ -77,26 +77,35 @@ async fn admit(app: &DashboardApp, headers: &HeaderMap) -> Result<(), Response> 
     let Some(session) = session else {
         return Err(redirect(&login_href(app.cfg(), PAGE_PATH), None));
     };
-    if is_moderation_reason(&session.reason) {
-        Ok(())
-    } else {
-        tracing::warn!(
-            user_id = session.user_id,
-            reason = %session.reason,
-            "AUDIT mod audit access denied"
-        );
-        Err(refused(app))
+    match app.moderation(session.user_id).await {
+        Moderation::Granted => Ok(()),
+        Moderation::Refused => {
+            tracing::warn!(user_id = session.user_id, "AUDIT mod audit access denied");
+            Err(refused())
+        }
+        Moderation::Unknown => Err(unchecked()),
     }
 }
 
-fn refused(app: &DashboardApp) -> Response {
+fn refused() -> Response {
     ErrorPage {
         status: 403,
         heading: "Nur für die Moderation",
-        message: "Diese Seite ist nur für den Betreiber, Server-Admins und Moderatoren. \
-                  Wenn du die Rolle erst seit Kurzem hast, melde dich neu an.",
-        way_label: "Neu anmelden",
-        way_href: &login_href(app.cfg(), PAGE_PATH),
+        message: "Diese Seite ist nur für den Betreiber, Server-Admins und Moderatoren.",
+        way_label: "Zum Dashboard",
+        way_href: "/admin",
+    }
+    .into_response()
+}
+
+fn unchecked() -> Response {
+    ErrorPage {
+        status: 503,
+        heading: "Rolle nicht prüfbar",
+        message: "Deine Rolle konnte gerade nicht geprüft werden. \
+                  Bitte versuche es in ein paar Minuten erneut.",
+        way_label: "Erneut versuchen",
+        way_href: PAGE_PATH,
     }
     .into_response()
 }

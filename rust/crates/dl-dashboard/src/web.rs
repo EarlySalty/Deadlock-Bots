@@ -27,7 +27,7 @@ use sqlx::PgPool;
 
 use crate::agent_rules::AGENT_RULES;
 use crate::auth::{self, InternalReject};
-use crate::authority::{decide_access, is_moderation_reason, BrokerMemberLookup, MemberLookup};
+use crate::authority::{decide_access, moderation, BrokerMemberLookup, MemberLookup, Moderation};
 use crate::config::{AccessLevel, DashboardConfig};
 use crate::db::DashboardDbError;
 use crate::error_page::{ErrorPage, COMMUNITY_URL};
@@ -363,6 +363,10 @@ impl DashboardApp {
         }
         hits.push(now);
         true
+    }
+
+    pub(crate) async fn moderation(&self, user_id: u64) -> Moderation {
+        moderation(self.inner.lookup.as_ref(), self.cfg(), user_id).await
     }
 
     /// Liest die aktuelle Session aus dem Cookie und verlängert sie gleitend.
@@ -862,7 +866,8 @@ async fn index(State(app): State<DashboardApp>, headers: HeaderMap) -> Response 
     let viewer = match session {
         Some(session) => Viewer::Member {
             full: session.has_full_access(),
-            mod_audit: app.cfg().mod_audit_dir.is_some() && is_moderation_reason(&session.reason),
+            mod_audit: app.cfg().mod_audit_dir.is_some()
+                && app.moderation(session.user_id).await != Moderation::Refused,
             name: session.display_name,
         },
         None => Viewer::Anonymous,
@@ -2701,20 +2706,22 @@ mod tests {
     async fn test_app(
         cfg: DashboardConfig,
     ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
+        test_app_with_lookup(cfg, Arc::new(NoMemberLookup)).await
+    }
+
+    async fn test_app_with_lookup(
+        cfg: DashboardConfig,
+        lookup: Arc<dyn MemberLookup>,
+    ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
         let mut cfg = cfg;
         cfg.data_dir = dir.path().to_path_buf();
-        let app = DashboardApp::new(
-            cfg,
-            db.pool().clone(),
-            Arc::new(NoMemberLookup),
-            Arc::new(NoNameResolver),
-        )
-        .await
-        .expect("app");
+        let app = DashboardApp::new(cfg, db.pool().clone(), lookup, Arc::new(NoNameResolver))
+            .await
+            .expect("app");
         (dir, db, app)
     }
 
@@ -3581,12 +3588,55 @@ mod tests {
         (status, headers, body_string(response).await)
     }
 
-    async fn mod_audit_session(app: &DashboardApp, reason: &str) -> String {
+    const GUILD_ADMIN: u64 = 101;
+    const MODERATOR: u64 = 102;
+    const ACCESS_ROLE_ONLY: u64 = 103;
+    const NOT_A_MEMBER: u64 = 104;
+    const LOOKUP_DOWN: u64 = 105;
+
+    struct RoleLookup {
+        moderator_role_id: u64,
+        access_role_id: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl MemberLookup for RoleLookup {
+        async fn member_access(
+            &self,
+            _guild_id: Option<u64>,
+            user_id: u64,
+        ) -> Option<crate::authority::MemberAccessInfo> {
+            let role_ids = match user_id {
+                LOOKUP_DOWN => return None,
+                MODERATOR => vec![self.moderator_role_id],
+                ACCESS_ROLE_ONLY => vec![self.access_role_id],
+                _ => Vec::new(),
+            };
+            Some(crate::authority::MemberAccessInfo {
+                found: user_id != NOT_A_MEMBER,
+                display_name: None,
+                is_administrator: user_id == GUILD_ADMIN,
+                role_ids,
+            })
+        }
+    }
+
+    async fn mod_audit_app(
+        cfg: DashboardConfig,
+    ) -> (tempfile::TempDir, dl_central_db::TestDb, DashboardApp) {
+        let lookup = RoleLookup {
+            moderator_role_id: cfg.moderator_role_id,
+            access_role_id: *cfg.access_role_ids.first().expect("access role"),
+        };
+        test_app_with_lookup(cfg, Arc::new(lookup)).await
+    }
+
+    async fn mod_audit_session(app: &DashboardApp, user_id: u64, reason: &str) -> String {
         app.inner
             .sessions
             .create(
                 NewSession {
-                    user_id: 42,
+                    user_id,
                     username: "synthetic".to_string(),
                     display_name: "Synthetic".to_string(),
                     reason: reason.to_string(),
@@ -3611,7 +3661,8 @@ mod tests {
         }
         let mut cfg = twitch_link_cfg("http://127.0.0.1:9");
         cfg.mod_audit_dir = Some(folder.path().to_path_buf());
-        let (_dir, _db, app) = test_app(cfg).await;
+        let owner = cfg.owner_user_id;
+        let (_dir, _db, app) = mod_audit_app(cfg).await;
 
         for (path, _, _) in files {
             let (status, headers, body) = mod_audit_get(&app, path, None).await;
@@ -3624,51 +3675,66 @@ mod tests {
             assert!(!body.contains("synthetic"), "{path}");
         }
 
-        for (reason, allowed) in [
-            ("owner_override", true),
-            ("guild_admin", true),
-            ("moderator_role", true),
-            ("dashboard_access_role", false),
-            ("twitch_dashboard_import", false),
-            ("turnier_only", false),
-            ("moderator_role:1", false),
-            ("", false),
+        for (user_id, stored_reason, expected) in [
+            (owner, "twitch_dashboard_import", StatusCode::OK),
+            (GUILD_ADMIN, "guild_admin", StatusCode::OK),
+            (MODERATOR, "moderator_role", StatusCode::OK),
+            (MODERATOR, "twitch_dashboard_import", StatusCode::OK),
+            (
+                ACCESS_ROLE_ONLY,
+                "dashboard_access_role",
+                StatusCode::FORBIDDEN,
+            ),
+            (ACCESS_ROLE_ONLY, "moderator_role", StatusCode::FORBIDDEN),
+            (
+                NOT_A_MEMBER,
+                "twitch_dashboard_import",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                LOOKUP_DOWN,
+                "moderator_role",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
         ] {
-            let session_id = mod_audit_session(&app, reason).await;
+            let session_id = mod_audit_session(&app, user_id, stored_reason).await;
             for (path, file, content_type) in files {
                 let (status, headers, body) = mod_audit_get(&app, path, Some(&session_id)).await;
+                assert_eq!(status, expected, "{user_id} {path}");
                 assert_eq!(
                     headers[header::CACHE_CONTROL],
                     "no-store",
-                    "{reason} {path}"
+                    "{user_id} {path}"
                 );
-                if allowed {
-                    assert_eq!(status, StatusCode::OK, "{reason} {path}");
+                if expected == StatusCode::OK {
                     assert_eq!(body, format!("synthetic {file}"));
                     assert!(headers[header::CONTENT_TYPE]
                         .to_str()
                         .expect("content type")
                         .starts_with(content_type));
                 } else {
-                    assert_eq!(status, StatusCode::FORBIDDEN, "{reason} {path}");
-                    assert!(!body.contains("synthetic"), "{reason} {path}");
+                    assert!(!body.contains("synthetic"), "{user_id} {path}");
                 }
             }
             let (_, _, dashboard) = mod_audit_get(&app, "/admin", Some(&session_id)).await;
-            let shown = if allowed { "inline-flex" } else { "none" };
+            let shown = if expected == StatusCode::FORBIDDEN {
+                "none"
+            } else {
+                "inline-flex"
+            };
             assert!(
                 dashboard.contains(&format!(
                     "href=\"/admin/mod-audit/\" style=\"display:{shown}\""
                 )),
-                "{reason}"
+                "{user_id}"
             );
         }
     }
 
     #[tokio::test]
     async fn mod_audit_without_a_folder_serves_nothing() {
-        let (_dir, _db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
-        let session_id = mod_audit_session(&app, "moderator_role").await;
+        let (_dir, _db, app) = mod_audit_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = mod_audit_session(&app, MODERATOR, "moderator_role").await;
         let (status, _, _) =
             mod_audit_get(&app, "/admin/mod-audit/report.js", Some(&session_id)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

@@ -20,8 +20,30 @@ const REASON_OWNER: &str = "owner_override";
 const REASON_GUILD_ADMIN: &str = "guild_admin";
 const REASON_MODERATOR_ROLE: &str = "moderator_role";
 
-pub(crate) fn is_moderation_reason(reason: &str) -> bool {
-    [REASON_OWNER, REASON_GUILD_ADMIN, REASON_MODERATOR_ROLE].contains(&reason)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moderation {
+    Granted,
+    Refused,
+    Unknown,
+}
+
+pub(crate) async fn moderation(
+    lookup: &dyn MemberLookup,
+    cfg: &DashboardConfig,
+    user_id: u64,
+) -> Moderation {
+    if user_id == cfg.owner_user_id {
+        return Moderation::Granted;
+    }
+    let Some(info) = lookup.member_access(None, user_id).await else {
+        return Moderation::Unknown;
+    };
+    let reason = decide_access(cfg, user_id, &info).reason;
+    if [REASON_GUILD_ADMIN, REASON_MODERATOR_ROLE].contains(&reason) {
+        Moderation::Granted
+    } else {
+        Moderation::Refused
+    }
 }
 
 /// Rohe Zugriffs-Fakten eines Mitglieds (wie der Broker sie liefert).
