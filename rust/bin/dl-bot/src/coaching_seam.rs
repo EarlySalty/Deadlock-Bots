@@ -123,20 +123,24 @@ pub fn snowflake(value: &Value) -> Result<u64, String> {
         .ok_or_else(|| "Discord-ID nicht lesbar".to_string())
 }
 
-fn has_button(node: &Value, marker: &str) -> bool {
+fn has_marker(node: &Value, marker: &str) -> bool {
     match node {
-        Value::Array(items) => items.iter().any(|item| has_button(item, marker)),
+        Value::Array(items) => items.iter().any(|item| has_marker(item, marker)),
         Value::Object(map) => {
             ["custom_id", "url"]
                 .iter()
                 .any(|key| map.get(*key).and_then(Value::as_str) == Some(marker))
-                || map.values().any(|value| has_button(value, marker))
+                || map
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.lines().next() == Some(marker))
+                || map.values().any(|value| has_marker(value, marker))
         }
         _ => false,
     }
 }
 
-pub fn own_message_with_button(
+pub fn own_message_with_marker(
     messages: &[Value],
     bot_id: u64,
     marker: &str,
@@ -145,7 +149,7 @@ pub fn own_message_with_button(
     let bot_id = bot_id.to_string();
     for message in messages {
         if message["author"]["id"].as_str() != Some(bot_id.as_str())
-            || !has_button(&message["components"], marker)
+            || !has_marker(&message["components"], marker)
         {
             continue;
         }
@@ -910,13 +914,35 @@ mod tests {
         };
         let messages = [message(500, "2"), message(400, "1"), message(100, "1")];
         assert_eq!(
-            own_message_with_button(&messages, 1, link, 0),
+            own_message_with_marker(&messages, 1, link, 0),
             Ok(Some(400))
         );
-        assert_eq!(own_message_with_button(&messages, 1, link, 401), Ok(None));
+        assert_eq!(own_message_with_marker(&messages, 1, link, 401), Ok(None));
         assert_eq!(
-            own_message_with_button(&messages, 1, "coach_claim_7", 0),
+            own_message_with_marker(&messages, 1, "coach_claim_7", 0),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn own_text_is_found_only_by_its_exact_first_line() {
+        let message = |id: u64, content: &str| {
+            json!({
+                "id": id.to_string(),
+                "author": { "id": "1" },
+                "components": [{ "type": 17, "components": [
+                    { "type": 10, "content": content },
+                ] }],
+            })
+        };
+        let messages = [
+            message(500, "Hallo\n## Leitfaden"),
+            message(450, "## Leitfaden 2"),
+            message(400, "## Leitfaden\nText"),
+        ];
+        assert_eq!(
+            own_message_with_marker(&messages, 1, "## Leitfaden", 0),
+            Ok(Some(400))
         );
     }
 

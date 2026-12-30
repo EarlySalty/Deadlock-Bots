@@ -120,7 +120,7 @@ impl dl_activity::lfg_freetext::FreetextLfgPort for LfgFreetextGlue {
         text: &'static str,
     ) -> Result<(), String> {
         self.adapter
-            .send_raw_public(channel_id, &lfg_freetext_question_body(message_id, text))
+            .send_raw_bounded(channel_id, &lfg_freetext_question_body(message_id, text))
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -2795,7 +2795,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("components".into(), components);
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::MOD_REVIEW_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2817,7 +2817,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("content".into(), json!(text));
         match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(_) => Ok(()),
@@ -2845,7 +2845,7 @@ impl dl_moderation::ModPort for ModGlue {
         body.insert("embeds".into(), json!([embed]));
         let log_result = match self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &body)
             .await
         {
             Ok(message_id) => Ok(message_id),
@@ -2871,7 +2871,7 @@ impl dl_moderation::ModPort for ModGlue {
         original_body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         if let Err(err) = self
             .adapter
-            .send_raw_public_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
+            .send_raw_bounded_typed(dl_moderation::LOG_CHANNEL_ID, &original_body)
             .await
         {
             let classified = classify_discord_error(err.as_ref());
@@ -4325,7 +4325,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(_) => SurveyDmDelivery::Sent,
@@ -4337,7 +4337,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
         self.adapter
-            .send_raw_public(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
             .await
             .map(|_| ())
     }
@@ -4370,6 +4370,15 @@ pub struct FaqGlue {
 
 #[async_trait::async_trait]
 impl dl_community::faq::FaqPort for FaqGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
         author_is_admin(&self.adapter, guild_id, user_id)
     }
@@ -4409,7 +4418,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         components: Option<serde_json::Value>,
     ) -> Result<u64, String> {
         let body = faq_message_body(content, components);
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn channel_category(&self, guild_id: u64, channel_id: u64) -> Option<u64> {
@@ -4509,7 +4518,7 @@ impl dl_community::faq::FaqPort for FaqGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -4704,6 +4713,36 @@ impl dl_community::passive_help::ReadableChannels for MemberReadableChannels {
 
 #[async_trait::async_trait]
 impl dl_community::concierge::ConciergePort for ConciergeGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
+    async fn send_channel_once(
+        &self,
+        channel_id: u64,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<dl_community::concierge::ChannelDelivery, String> {
+        use dl_community::concierge::ChannelDelivery;
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelDelivery::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Concierge: Channel-Nachricht unklar zugestellt");
+                        Ok(ChannelDelivery::Unclear)
+                    }
+                }
+            }
+        }
+    }
+
     fn author_is_admin(&self, guild_id: Option<u64>, user_id: u64) -> bool {
         author_is_admin(&self.adapter, guild_id, user_id)
     }
@@ -4754,7 +4793,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         };
         match self
             .adapter
-            .send_raw_public_typed(channel.get(), &body)
+            .send_raw_bounded_typed(channel.get(), &body)
             .await
         {
             Ok(message_id) => ConciergeDmDelivery::Sent {
@@ -4909,7 +4948,7 @@ impl dl_community::concierge::ConciergePort for ConciergeGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn set_channel_read_only(
@@ -5192,6 +5231,15 @@ pub struct FeedbackGlue {
 
 #[async_trait::async_trait]
 impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     async fn send_dm_text(&self, user_id: u64, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
@@ -5217,7 +5265,7 @@ impl dl_community::feedback_hub::FeedbackPort for FeedbackGlue {
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_rich(
@@ -5766,7 +5814,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         body.insert("embeds".into(), json!([embed]));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5775,7 +5823,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
         self.adapter
-            .send_raw_public(channel_id, &body)
+            .send_raw_bounded(channel_id, &body)
             .await
             .map(|_| ())
     }
@@ -5789,12 +5837,21 @@ pub struct TeamApplicationGlue {
 
 #[async_trait::async_trait]
 impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlue {
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<u64>, String> {
+        find_own_marked_message(&self.adapter, channel_id, marker, Some(since)).await
+    }
+
     async fn post_panel(
         &self,
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -5830,7 +5887,7 @@ impl dl_community::team_applications::TeamApplicationPort for TeamApplicationGlu
         channel_id: u64,
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_moderator_application(
@@ -5965,27 +6022,58 @@ pub struct CoachingReqGlue {
 
 const OWN_MESSAGE_PAGE_SIZE: usize = 100;
 
-impl CoachingReqGlue {
-    async fn channel_page(
-        &self,
-        channel_id: u64,
-        before: Option<u64>,
-    ) -> Result<Vec<serde_json::Value>, String> {
-        let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
-        if let Some(before) = before {
-            params.push(("before", before.to_string()));
+async fn channel_page(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    before: Option<u64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
+    if let Some(before) = before {
+        params.push(("before", before.to_string()));
+    }
+    let request = serenity::http::Request::new(
+        serenity::http::Route::ChannelMessages {
+            channel_id: ChannelId::new(channel_id),
+        },
+        serenity::http::LightMethod::Get,
+    )
+    .params(Some(params));
+    adapter
+        .rest(|http| http.fire(request))
+        .await
+        .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+}
+
+async fn find_own_marked_message(
+    adapter: &DiscordAdapter,
+    channel_id: u64,
+    marker: &str,
+    not_before: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<u64>, String> {
+    let bot_id = adapter.resolve_bot_user_id().await?;
+    let floor = crate::coaching_seam::snowflake_floor(not_before);
+    let mut before: Option<u64> = None;
+    loop {
+        let messages = channel_page(adapter, channel_id, before).await?;
+        if let Some(found) =
+            crate::coaching_seam::own_message_with_marker(&messages, bot_id, marker, floor)?
+        {
+            return Ok(Some(found));
         }
-        let request = serenity::http::Request::new(
-            serenity::http::Route::ChannelMessages {
-                channel_id: ChannelId::new(channel_id),
-            },
-            serenity::http::LightMethod::Get,
-        )
-        .params(Some(params));
-        self.adapter
-            .rest(|http| http.fire(request))
-            .await
-            .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+        let Some(last) = messages.last() else {
+            return Ok(None);
+        };
+        if messages.len() < OWN_MESSAGE_PAGE_SIZE {
+            return Ok(None);
+        }
+        let oldest = crate::coaching_seam::snowflake(&last["id"])?;
+        if before.is_some_and(|previous| oldest >= previous) {
+            return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
+        }
+        if oldest < floor {
+            return Ok(None);
+        }
+        before = Some(oldest);
     }
 }
 
@@ -6005,7 +6093,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body: serde_json::Map<String, serde_json::Value>,
     ) -> Result<u64, String> {
         self.recipients.posts_allowed()?;
-        self.adapter.send_raw_public(channel_id, &body).await
+        self.adapter.send_raw_bounded(channel_id, &body).await
     }
 
     async fn edit_panel(
@@ -6296,31 +6384,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         marker: &str,
         not_before: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<u64>, String> {
-        let bot_id = self.adapter.resolve_bot_user_id().await?;
-        let floor = crate::coaching_seam::snowflake_floor(not_before);
-        let mut before: Option<u64> = None;
-        loop {
-            let messages = self.channel_page(channel_id, before).await?;
-            if let Some(found) =
-                crate::coaching_seam::own_message_with_button(&messages, bot_id, marker, floor)?
-            {
-                return Ok(Some(found));
-            }
-            let Some(last) = messages.last() else {
-                return Ok(None);
-            };
-            if messages.len() < OWN_MESSAGE_PAGE_SIZE {
-                return Ok(None);
-            }
-            let oldest = crate::coaching_seam::snowflake(&last["id"])?;
-            if before.is_some_and(|previous| oldest >= previous) {
-                return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
-            }
-            if oldest < floor {
-                return Ok(None);
-            }
-            before = Some(oldest);
-        }
+        find_own_marked_message(&self.adapter, channel_id, marker, not_before).await
     }
 
     async fn find_created_threads(
@@ -6675,7 +6739,7 @@ impl dl_community::retention::RetentionPort for RetentionGlue {
         body.insert("content".into(), json!(text));
         if let Err(err) = self
             .adapter
-            .send_raw_public(dl_community::retention::LOG_CHANNEL_ID, &body)
+            .send_raw_bounded(dl_community::retention::LOG_CHANNEL_ID, &body)
             .await
         {
             tracing::warn!(
@@ -12301,6 +12365,28 @@ mod tests {
     fn lfg_member_count_filtert_bots() {
         let members = visible_lfg_member_ids(&[(1, false), (2, true), (3, false)]);
         assert_eq!(members, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn concierge_send_without_connection_is_not_sent_and_stays_retryable() {
+        use dl_community::concierge::{ChannelDelivery, ConciergePort};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling listener");
+        let addr = listener.local_addr().expect("listener address");
+        let adapter =
+            DiscordAdapter::local_simulator_with_timeout(addr, Duration::from_millis(500));
+        let glue = ConciergeGlue {
+            adapter,
+            asker_scope: crate::asker_scope::AskerScopeLimits::default(),
+        };
+        assert!(matches!(
+            glue.send_channel_once(42, Map::new()).await,
+            Ok(ChannelDelivery::Unclear)
+        ));
+        drop(listener);
+        assert!(glue.send_channel_once(42, Map::new()).await.is_err());
     }
 
     #[tokio::test]
