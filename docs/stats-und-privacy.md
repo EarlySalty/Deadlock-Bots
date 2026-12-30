@@ -28,7 +28,7 @@ Für neue Scoutvorschläge bleibt die eigene Einwilligungsepoche mit ihrer Herku
 
 Patchnotes-Freigaben und Guild-Einstellungen bleiben erhalten. Der Löschantrag entfernt daraus deine Freigabe- beziehungsweise letzte Änderungsakteur-ID.
 
-Daneben existiert das Retention-System. Wenn du früher regelmäßig im Voice aktiv warst und dann lange wegbleibst, kann der Bot dir eine freundliche „Wir vermissen dich"-DM schicken. Wenn du diese DMs nicht willst, nutze `/retention-optout`. Mit `/retention-optin` kannst du sie später wieder erlauben. In solchen DMs gibt es auch einen Feedback-Button, falls du rückmelden willst, warum du weniger aktiv bist.
+Daneben existiert das Retention-System. Wenn du früher regelmäßig im Voice aktiv warst und dann lange wegbleibst, kann der Bot dir eine freundliche „Wir vermissen dich"-DM schicken. Wenn du diese DMs nicht willst, nutze `/retention-optout`. Mit `/retention-optin` hebst du diese Abmeldung wieder auf, bei aktivem Datenschutz-Opt-out erst nach `/datenschutz-optin`. Eine globale Sperre für Bot-DMs bleibt dabei bestehen; die Antwort des Bots nennt dir dann den nächsten Schritt. Ist das Limit von einer solchen DM pro Person schon erreicht, kommt auch nach `/retention-optin` keine weitere. In solchen DMs gibt es auch einen Feedback-Button, falls du rückmelden willst, warum du weniger aktiv bist.
 
 ## Kosten / Premium
 kostenlos
@@ -48,8 +48,8 @@ Außerdem speichert der Bot deine Nachrichten auf dem Server dauerhaft: Text, Be
 - Join-Quellen, Website-Zugänge und ähnliche Herkunftsdaten können ebenfalls analytisch erfasst werden, solange kein Opt-out gesetzt ist.
 
 ## Für Devs (knapp)
-- Rust live: Public-Stats-Service `dl-stats` (Web-API inkl. `/api/public/me/*` + Discord-OAuth), Prefix-Stats in `dl-activity/src/stats_cmd.rs` + `text_stats.rs`, Privacy in `dl-community/src/privacy_ui.rs` + `privacy.rs` (Export mit Schwärzung, Erasure inkl. Turnier-Scope, Opt-out-Tombstone `core.user_privacy`), Retention in `dl-community/src/retention.rs`
+- Rust live: Public-Stats-Service `dl-stats` (Web-API inkl. `/api/public/me/*` + Discord-OAuth), Prefix-Stats in `dl-activity/src/stats_cmd.rs` + `text_stats.rs`, Privacy in `dl-community/src/privacy_ui.rs` + `privacy.rs` (Export mit Schwärzung, Erasure inkl. Turnier-Scope, Opt-out-Tombstone `core.user_privacy`), Retention in `dl-community/src/retention.rs` (Antworten von `/retention-optin`: `retention.rs:1540-1695`, Limit: `retention.rs:41`)
 - Voice- und Steam-Systeme respektieren das Privacy-Opt-out beim Schreiben (`dl-voice/src/tracker.rs`, Steam-Leave-Cleanup)
 - Nachrichtenarchiv: `dl-activity/src/message_archive` (Opt-out-Prüfung `store.rs:179`, `:331`, `:479`). Aktiv nur mit Schlüssel `MESSAGE_ARCHIVE_KEY_V<n>` (`rust/bin/dl-bot/src/main.rs:58-83`), Default nicht gesetzt, Live-Stand 2026-12-11 aktiv (`.tasks/2026-12-10-discord-message-history/PROOF.md:8`)
-- Export als ZIP in Teilen: `dl-community/src/privacy_ui.rs:151-227`, Archiv in Export und Löschung: `privacy.rs:4371` und `:353`
-- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1441-1464`
+- Export als ZIP in Teilen: `dl-community/src/privacy_ui.rs:161-237`, Archiv in Export und Löschung: `privacy.rs:4460` und `:353`
+- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1483-1506`
