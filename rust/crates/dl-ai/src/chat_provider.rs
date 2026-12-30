@@ -488,6 +488,25 @@ impl LlmProviderConfig {
         ))
     }
 
+    pub fn build_gateway_provider_within(
+        &self,
+        use_case: LlmUseCase,
+        total: Duration,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Arc<dyn ChatProvider> {
+        let provider = default_provider_for(use_case);
+        let overrides = crate::configured_chat::Overrides::from_lookup(use_case, provider, &lookup);
+        let gateway = crate::gateway_chat::GatewayChatProvider::within(
+            crate::gateway_chat::gateway_base_url(&lookup),
+            use_case.as_str(),
+            crate::gateway_chat::CallLimits {
+                total,
+                per_provider: total * 3 / 5,
+            },
+        ) as Arc<dyn ChatProvider>;
+        crate::usage::wrap(overrides.wrap(gateway), format!("{use_case:?}"))
+    }
+
     /// Startinventar: baut jeden Anwendungsfall einmal probeweise auf.
     ///
     /// Nur der echte Bauweg zeigt, dass ein Pfad keinen Schluessel hat. Die
@@ -624,7 +643,9 @@ fn wraps_transparency(use_case: LlmUseCase) -> bool {
 
 fn default_provider_for(use_case: LlmUseCase) -> LlmProviderKind {
     match use_case {
-        LlmUseCase::ModerationText | LlmUseCase::ModerationVerify => LlmProviderKind::Gateway,
+        LlmUseCase::BrainFollowupAddressee
+        | LlmUseCase::ModerationText
+        | LlmUseCase::ModerationVerify => LlmProviderKind::Gateway,
         _ => LlmProviderKind::Fireworks,
     }
 }
@@ -1894,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn inventory_routes_moderation_through_the_gateway_and_keeps_fireworks_elsewhere() {
+    fn inventory_routes_gateway_use_cases_and_keeps_fireworks_elsewhere() {
         let cfg = LlmProviderConfig::default();
         let ready = cfg.inventory(|key| (key == "FIREWORK_API_KEY").then(|| "fw-key".into()));
         assert!(ready.iter().all(|status| status.usable()));
@@ -1916,6 +1937,10 @@ mod tests {
         );
         assert_eq!(
             default_provider_for(LlmUseCase::ModerationVerify),
+            LlmProviderKind::Gateway
+        );
+        assert_eq!(
+            default_provider_for(LlmUseCase::BrainFollowupAddressee),
             LlmProviderKind::Gateway
         );
         assert!(!wraps_transparency(LlmUseCase::BrainFollowupAddressee));
@@ -1946,13 +1971,11 @@ mod tests {
 
     #[test]
     fn every_gateway_use_case_has_a_slot_in_the_shipped_gateway_config() {
-        let config: toml::Value =
-            toml::from_str(include_str!("../../../../config/dl-ai-gateway.toml"))
-                .expect("Gateway-Konfiguration");
-        let slots = config
-            .get("slots")
-            .and_then(toml::Value::as_table)
-            .expect("Slots");
+        let slots = crate::tool_chat::GatewayConfig::parse(include_str!(
+            "../../../../config/dl-ai-gateway.toml"
+        ))
+        .expect("Gateway-Konfiguration")
+        .slots;
         let wanted = LlmUseCase::all()
             .iter()
             .filter(|use_case| default_provider_for(**use_case) == LlmProviderKind::Gateway)

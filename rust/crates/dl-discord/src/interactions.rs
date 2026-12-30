@@ -258,6 +258,8 @@ const EPHEMERAL_DEFER_IDS: &[&str] = &[
     "tv_rank_pref",
     "tv_rank_pref_sel",
     "tv_rename_modal",
+    "tv_lane_rename_modal",
+    "tv_panel_post",
     "tv_tag_filter",
     "tv_tagf_age",
     "tv_tagf_tone",
@@ -286,7 +288,17 @@ const UPDATE_DEFER_IDS: &[&str] = &[
     "tv_prefs_apply_lane",
 ];
 
+pub const LANE_ACTION_PREFIX: &str = "tv_lane:";
+
+pub fn parse_lane_action(custom_id: &str) -> Option<(u64, &str)> {
+    let rest = custom_id.strip_prefix(LANE_ACTION_PREFIX)?;
+    let (lane, action) = rest.split_once(':')?;
+    let lane_id = lane.parse::<u64>().ok().filter(|id| *id != 0)?;
+    (!action.is_empty()).then_some((lane_id, action))
+}
+
 pub fn component_immediate_defer(custom_id: &str) -> ImmediateDefer {
+    let custom_id = parse_lane_action(custom_id).map_or(custom_id, |(_, action)| action);
     let listed = |ids: &[&str], prefixes: &[&str]| {
         ids.contains(&custom_id) || prefixes.iter().any(|prefix| custom_id.starts_with(prefix))
     };

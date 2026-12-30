@@ -58,7 +58,7 @@ pub const BRAIN_PRIVACY_CHECK_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_PRIVACY_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
 pub const BRAIN_DAILY_ADMISSION_DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const BRAIN_DAILY_ADMISSION_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
-pub const BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS: u64 = 12_000;
 pub const BRAIN_FOLLOWUP_CHECK_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 500..=15_000;
 pub const DISCORD_RATE_LIMIT_WAIT_BUDGET_MS: u64 = 2 * DISCORD_REQUEST_TIMEOUT_MS;
 pub const DISCORD_CALL_TIMEOUT_MS: u64 =
@@ -361,6 +361,7 @@ section!(CommunityOptions {
     coaching_precheck_timeout_ms: u64,
     coaching_recipient_allowlist: CoachingRecipientAllowlist,
     coaching_takeaway_reminder_enabled: bool,
+    voice_lane_panel_enabled: bool,
 });
 
 section!(ModerationOptions {

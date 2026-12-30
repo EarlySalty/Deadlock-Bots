@@ -291,6 +291,31 @@ fn chat_text_generator(
     chat_text_generator_with(use_case, json_mode, operating_value)
 }
 
+fn followup_classifier(
+    budget: std::time::Duration,
+    lookup: impl Fn(&str) -> Option<String> + Copy,
+) -> Option<Arc<dyn dl_ai::TextGenerator>> {
+    let use_case = dl_ai::LlmUseCase::BrainFollowupAddressee;
+    let config = match dl_ai::LlmProviderConfig::from_env(lookup) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(
+                use_case = use_case.as_str(),
+                %error,
+                "LLM-Anbieterkonfiguration abgelehnt — Feature laeuft ohne KI"
+            );
+            return None;
+        }
+    };
+    let provider = config.build_gateway_provider_within(use_case, budget, lookup);
+    tracing::info!(
+        use_case = use_case.as_str(),
+        budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+        "LLM ueber den geprueften Anbieterweg verdrahtet"
+    );
+    Some(dl_ai::ChatTextGenerator::new_json(provider, use_case) as Arc<dyn dl_ai::TextGenerator>)
+}
+
 fn chat_text_generator_with(
     use_case: dl_ai::LlmUseCase,
     json_mode: bool,
@@ -390,6 +415,14 @@ fn brain_answer_timeout(options: &dl_core::runtime_config::AiOptions) -> std::ti
         options
             .brain_api_timeout_ms
             .unwrap_or(dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS),
+    )
+}
+
+fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        options
+            .brain_followup_check_timeout_ms
+            .unwrap_or(dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS),
     )
 }
 
@@ -834,12 +867,18 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     supporter_config.log_effective();
     let supporter_links = supporter::links::HttpSupporterLinks::new(&supporter_config)
         .context("HTTP-Client für die Unterstützer-Knöpfe")?;
+    let voice_lane_panel_enabled = operating
+        .runtime
+        .community
+        .voice_lane_panel_enabled
+        .unwrap_or(false);
     let serversync_concrete = serversync::ServerSyncService::new(
         central_pool.clone(),
         adapter.clone(),
         discord_token.clone(),
         serversync::GUILD_ID,
         supporter_links.clone(),
+        voice_lane_panel_enabled,
     )
     .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
@@ -1123,11 +1162,27 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let (lfg_panel_channel_id, lfg_panel_channel_reason) = lfg_panel_channel_id_from_env();
     let (lfg_forum_channel_id, lfg_forum_channel_reason) = lfg_forum_channel_id_from_env();
     let lfg_cutover_active = lfg_cutover_active(lfg_forum_cutover_enabled, lfg_forum_channel_id);
-    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::new(
+    let bot_maintains_lane_chats = dl_voice::voice_surfaces::VoiceSurface::LaneChats
+        .maintainer(voice_lane_panel_enabled)
+        == dl_voice::voice_surfaces::SurfaceMaintainer::BotLanePanels;
+    let lane_panels = bot_maintains_lane_chats.then(|| {
+        dl_voice::tempvoice::lane_panel::service::LanePanels::new(
+            tempvoice.clone(),
+            cache_snapshot.clone(),
+            lfg_forum_channel_id.filter(|_| lfg_cutover_active),
+        )
+    });
+    dl_voice::tempvoice::lane_panel::my_lane::register(
+        &mut router,
+        tempvoice.clone(),
+        lane_panels.clone(),
+    );
+    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::with_lane_panels(
         tempvoice.clone(),
         cache_snapshot.clone(),
         lfg_cutover_active,
         router_lobby_fill_enabled,
+        lane_panels,
     );
 
     // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
@@ -1160,16 +1215,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         router_lobby_fill_enabled,
         "Router: Lobby-Fill-Konfiguration geladen"
     );
-    dl_voice::router::register(&mut router, lane_router.clone());
+    dl_voice::router::register(&mut router, lane_router.clone(), voice_lane_panel_enabled);
 
     retired_buttons::register(&mut router, central_pool.clone());
 
-    let router_interface =
-        dl_voice::router::RouterInterface::new(central_pool.clone(), router_glue.clone());
+    let router_interface = dl_voice::router::RouterInterface::with_open_panel(
+        central_pool.clone(),
+        router_glue.clone(),
+        voice_lane_panel_enabled,
+    );
     router_interface.ensure_panel().await;
-    serversync_concrete
-        .set_router_interface(router_interface.clone())
-        .await;
     if lfg_forum_cutover_enabled && !lfg_cutover_active {
         let reason = lfg_forum_channel_reason
             .as_deref()
@@ -1378,18 +1433,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 daily_limit: brain_daily_limit.clone(),
                 privacy_gate: brain_privacy_gate.clone(),
                 privacy_budget: brain_privacy_budget,
-                followup_budget: std::time::Duration::from_millis(
-                    options.brain_followup_check_timeout_ms.unwrap_or(
-                        dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS,
-                    ),
-                ),
+                followup_budget: followup_budget(options),
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
-                followup_classifier: chat_text_generator(
-                    dl_ai::LlmUseCase::BrainFollowupAddressee,
-                    true,
-                ),
+                followup_classifier: followup_classifier(followup_budget(options), operating_value),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
@@ -1833,6 +1881,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .with_public_access(
                 dl_core::runtime_config::secret_value("DISCORD_PUBLIC_FACTS_TOKEN"),
                 tempvoice.clone(),
+                voice_lane_panel_enabled,
             )?,
     );
     let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);

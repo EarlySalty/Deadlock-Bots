@@ -149,3 +149,38 @@ pub fn guild_tables() -> Vec<String> {
         .map(|(table, _)| table)
         .collect()
 }
+
+const LAST_BEFORE_REGISTRY: i64 = 20261229180000;
+
+pub fn created_tables(tokens: &[String]) -> Vec<String> {
+    let mut tables = Vec::new();
+    for start in (0..tokens.len()).filter(|start| tokens[*start] == "create") {
+        let mut words = tokens[start + 1..]
+            .iter()
+            .map(String::as_str)
+            .skip_while(|word| ["or", "replace", "global", "local", "unlogged"].contains(word));
+        if words.next() != Some("table") {
+            continue;
+        }
+        let mut words = words.skip_while(|word| ["if", "not", "exists"].contains(word));
+        let Some(name) = words.next() else {
+            continue;
+        };
+        if words.next() == Some("partition") {
+            continue;
+        }
+        tables.push(match name.contains('.') {
+            true => name.to_string(),
+            false => format!("public.{name}"),
+        });
+    }
+    tables
+}
+
+pub fn tables_created_since_registry() -> Vec<String> {
+    migrations()
+        .into_iter()
+        .filter(|(version, _)| *version > LAST_BEFORE_REGISTRY)
+        .flat_map(|(_, tokens)| created_tables(&tokens))
+        .collect()
+}

@@ -182,6 +182,16 @@ impl SlotRouter {
         request: &ToolChatRequest,
         budget: Option<Duration>,
     ) -> Result<Routed, RouteError> {
+        self.complete_capped(slot, request, budget, None).await
+    }
+
+    pub async fn complete_capped(
+        &self,
+        slot: &str,
+        request: &ToolChatRequest,
+        budget: Option<Duration>,
+        provider_cap: Option<Duration>,
+    ) -> Result<Routed, RouteError> {
         let configured = self.slots.get(slot).ok_or(RouteError::UnknownSlot)?;
         let slot_deadline = configured
             .first()
@@ -202,7 +212,7 @@ impl SlotRouter {
         for (index, target) in targets.iter().enumerate() {
             let last_target = index + 1 == targets.len();
             match self
-                .attempt_with_retries(slot, target, request, deadline, last_target)
+                .attempt_with_retries(slot, target, request, (deadline, provider_cap), last_target)
                 .await
             {
                 Ok(response) => {
@@ -286,9 +296,12 @@ impl SlotRouter {
         slot: &str,
         target: &Target,
         request: &ToolChatRequest,
-        deadline: Instant,
+        limits: (Instant, Option<Duration>),
         last_target: bool,
     ) -> Result<ToolChatResponse, BackendError> {
+        let (deadline, provider_cap) = limits;
+        let provider_deadline =
+            provider_cap.map_or(deadline, |cap| deadline.min(Instant::now() + cap));
         let retryable = |kind: FailureKind| {
             if last_target {
                 kind.retryable_without_fallback()
@@ -302,7 +315,7 @@ impl SlotRouter {
                 .retry_backoff
                 .saturating_mul(2u32.saturating_pow(tries - 1));
             match self
-                .attempt(slot, target, request, deadline, last_target)
+                .attempt(slot, target, request, provider_deadline, last_target)
                 .await
             {
                 Err(error)
@@ -310,7 +323,7 @@ impl SlotRouter {
                         && tries < target.attempts
                         && Instant::now()
                             .checked_add(wait)
-                            .is_some_and(|resume| resume < deadline) =>
+                            .is_some_and(|resume| resume < provider_deadline) =>
                 {
                     tracing::warn!(
                         slot,
@@ -784,6 +797,134 @@ mod tests {
             providers,
             ledger,
         )
+    }
+
+    struct HangingBackend;
+
+    #[async_trait]
+    impl ToolBackend for HangingBackend {
+        async fn complete(
+            &self,
+            _request: &ToolChatRequest,
+            _target: &CallTarget,
+        ) -> Result<ToolChatResponse, BackendError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_provider_leaves_time_for_the_next_one_when_the_caller_caps_providers() {
+        let next = FakeBackend::new(vec![Ok(answer("from second"))]);
+        let providers = BTreeMap::from([
+            (
+                "plan".to_owned(),
+                ProviderHandle::new(Arc::new(HangingBackend), 1, Duration::from_millis(50)),
+            ),
+            (
+                "fake".to_owned(),
+                ProviderHandle::new(next, 1, Duration::from_millis(50)),
+            ),
+        ]);
+        let mut first = target("plan", "m1");
+        first.timeout = Duration::from_secs(30);
+        first.attempts = 2;
+        first.retry_backoff = Duration::from_secs(1);
+        let router = SlotRouter::new(
+            BTreeMap::from([("slot_a".to_owned(), vec![first, target("fake", "m2")])]),
+            providers,
+            Arc::new(FakeLedger::default()),
+        );
+        let routed = router
+            .complete_capped(
+                "slot_a",
+                &request(None),
+                Some(Duration::from_secs(12)),
+                Some(Duration::from_secs(7)),
+            )
+            .await
+            .expect("fallback within the budget");
+        assert_eq!(routed.provider, "fake");
+    }
+
+    struct LateBackend {
+        delay: Duration,
+        outcome: Result<ToolChatResponse, BackendError>,
+        calls: Mutex<usize>,
+    }
+
+    impl LateBackend {
+        fn new(delay: Duration, outcome: Result<ToolChatResponse, BackendError>) -> Arc<Self> {
+            Arc::new(Self {
+                delay,
+                outcome,
+                calls: Mutex::new(0),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.lock().map(|calls| *calls).unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl ToolBackend for LateBackend {
+        async fn complete(
+            &self,
+            _request: &ToolChatRequest,
+            _target: &CallTarget,
+        ) -> Result<ToolChatResponse, BackendError> {
+            if let Ok(mut calls) = self.calls.lock() {
+                *calls += 1;
+            }
+            tokio::time::sleep(self.delay).await;
+            self.outcome.clone()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_retryable_failures_share_one_time_limit_per_provider() {
+        for (failure_after, expected_tries) in [(5000, 2), (6500, 1)] {
+            let overloaded = LateBackend::new(
+                Duration::from_millis(failure_after),
+                Err(BackendError::new(
+                    FailureKind::Overloaded,
+                    "upstream_overloaded",
+                )),
+            );
+            let next = LateBackend::new(Duration::from_secs(3), Ok(answer("from second")));
+            let first = Target {
+                timeout: Duration::from_secs(30),
+                attempts: 2,
+                retry_backoff: Duration::from_secs(1),
+                ..target("plan", "m1")
+            };
+            let router = SlotRouter::new(
+                BTreeMap::from([("slot_a".to_owned(), vec![first, target("fake", "m2")])]),
+                BTreeMap::from([
+                    (
+                        "plan".to_owned(),
+                        ProviderHandle::new(overloaded.clone(), 1, Duration::from_millis(50)),
+                    ),
+                    (
+                        "fake".to_owned(),
+                        ProviderHandle::new(next.clone(), 1, Duration::from_millis(50)),
+                    ),
+                ]),
+                Arc::new(FakeLedger::default()),
+            );
+            let started = Instant::now();
+            let routed = router
+                .complete_capped(
+                    "slot_a",
+                    &request(None),
+                    Some(Duration::from_secs(12)),
+                    Some(Duration::from_secs(7)),
+                )
+                .await
+                .expect("fallback within the budget");
+            assert_eq!(routed.provider, "fake", "{failure_after}");
+            assert_eq!(overloaded.calls(), expected_tries, "{failure_after}");
+            assert!(started.elapsed() <= Duration::from_secs(12));
+        }
     }
 
     #[tokio::test]

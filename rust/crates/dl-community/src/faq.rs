@@ -3365,6 +3365,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "testing")]
     fn panel_port() -> Arc<MockPanelPort> {
         Arc::new(MockPanelPort {
             posts: std::sync::Mutex::new(0),
@@ -3455,6 +3456,7 @@ mod tests {
         (started, release)
     }
 
+    #[cfg(feature = "testing")]
     async fn db_with_kv() -> dl_central_db::testing::TestDb {
         dl_central_db::testing::test_pool()
             .await
