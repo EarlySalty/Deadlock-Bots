@@ -491,7 +491,7 @@ pub fn voice_guide_detail_text_for(
             format!("\n{ROUTER_OPEN_GUIDE_CONTROLS}"),
             ROUTER_OPEN_GUIDE_BUTTONS,
             String::new(),
-            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann) oder schreib in <#1376335502919335936>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+            "„Gesuch posten“ im Textchat deiner Lane (Modus, Rang, Wann) oder schreib in <#1376335502919335936>.",
         )
     } else {
         (
@@ -499,7 +499,7 @@ pub fn voice_guide_detail_text_for(
             String::new(),
             ROUTER_PANEL_GUIDE_BUTTONS,
             format!(" 💾 Speichern merkt sich {preset_saved} der Lane, in der du sitzt. Laden legt genau das wieder drauf."),
-            "Gesuch per Klick (Modus, Rang, Wann) oder schreib in <#1376335502919335936>; 🔔 benachrichtigt dich bei passenden Gesuchen.",
+            "Gesuch per Klick (Modus, Rang, Wann) oder schreib in <#1376335502919335936>.",
         )
     };
     format!(
