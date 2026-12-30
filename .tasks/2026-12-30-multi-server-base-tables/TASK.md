@@ -50,13 +50,14 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 - Every reference to a per-server table needs its own restriction in its own query block. Subqueries, CTE bodies and each `UNION`, `INTERSECT` or `EXCEPT` branch are separate blocks, as is the `SELECT` of an `INSERT ... SELECT`.
 - A restriction is `=`, `IN`, `= ANY` or `IS NOT DISTINCT FROM` on `guild_id` (also row tuples) in `WHERE`, `ON` or `HAVING` against a value, or equality with the `guild_id` of a reference that is already restricted. A qualified column resolves in its own block first, then in the enclosing ones.
 - An unqualified `guild_id` counts only when its block reads exactly one relation and that is a per-server table. `guild_id` of a table outside the per-server list never counts.
-- The `ON` of a `LEFT` or `RIGHT` join restricts only the joined side, that of a `FULL` join nothing.
+- The `ON` of a `LEFT` join restricts only the joined side, that of a `RIGHT` join only the side before it, that of a `FULL` join nothing.
 - An `INSERT` target is restricted only by naming `guild_id` in its column list.
 - Under `OR` every branch must restrict. So `($1 IS NULL OR guild_id = $1)` and `guild_id = $1 OR guild_id IS NULL` do not count and sit in the baseline; the second one is a choice made here.
 - A call, `CASE`, array or subquery result built from a `guild_id` column is not a value, so `guild_id = COALESCE($1, guild_id)` does not count.
 - A literal that only names a per-server table inside a SQL string keeps the whole-statement rule.
 - `config_snapshot ->> 'guild_id' = $1` does not count, only the column does.
 - No per-server table lives in schema `public` (its three registry rows have scope `product`), so unschemed names need no rule.
+- The guard knows neither columns nor views. An unqualified `guild_id` in a subquery on a per-server table without that column would count although it binds to the outer query (no accepted statement does this today), and a read through a view such as `activity.at_risk_members` is not checked.
 
 ## What the query guard treats as test code
 
