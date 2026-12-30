@@ -7,10 +7,10 @@ const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
 
 const ROLLBACKS: [&str; 11] = [
-    include_str!("../../rollbacks/20261230140300_guild_registry_owners_rollback.sql"),
-    include_str!("../../rollbacks/20261230140200_guild_operator_tables_rollback.sql"),
-    include_str!("../../rollbacks/20261230140100_guild_row_columns_rollback.sql"),
-    include_str!("../../rollbacks/20261230140000_guild_person_tables_rollback.sql"),
+    include_str!("../../rollbacks/20261230160300_guild_registry_owners_rollback.sql"),
+    include_str!("../../rollbacks/20261230160200_guild_operator_tables_rollback.sql"),
+    include_str!("../../rollbacks/20261230160100_guild_row_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261230160000_guild_person_tables_rollback.sql"),
     include_str!("../../rollbacks/20261230130900_guild_table_registry_rollback.sql"),
     include_str!("../../rollbacks/20261230130500_portal_rollback.sql"),
     include_str!("../../rollbacks/20261230130400_guild_moderation_rollback.sql"),
