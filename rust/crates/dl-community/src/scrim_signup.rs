@@ -350,16 +350,16 @@ fn choose_rank(
             verified: true,
         });
     }
-    if let Some(rank) = rank_from_role_ids(role_ids) {
-        return Some(RankChoice {
+    if let Some(typed) = manual_rank {
+        return normalize_rank(typed).map(|rank| RankChoice {
             rank,
-            source: RANK_SOURCE_ROLE,
+            source: RANK_SOURCE_SELF,
             verified: false,
         });
     }
-    manual_rank.and_then(normalize_rank).map(|rank| RankChoice {
+    rank_from_role_ids(role_ids).map(|rank| RankChoice {
         rank,
-        source: RANK_SOURCE_SELF,
+        source: RANK_SOURCE_ROLE,
         verified: false,
     })
 }
@@ -916,8 +916,21 @@ mod tests {
     }
 
     #[test]
-    fn rank_takeover_nimmt_rolle_vor_manuell() {
+    fn rank_takeover_nimmt_manuell_vor_selbst_gewaehlter_rolle() {
         let choice = choose_rank(None, &[1492959474468655134], Some("initiate")).expect("rank");
+        assert_eq!(
+            choice,
+            RankChoice {
+                rank: "initiate".to_string(),
+                source: RANK_SOURCE_SELF,
+                verified: false,
+            }
+        );
+    }
+
+    #[test]
+    fn rank_takeover_nutzt_rolle_nur_bei_leerem_feld() {
+        let choice = choose_rank(None, &[1492959474468655134], None).expect("rank");
         assert_eq!(
             choice,
             RankChoice {
@@ -926,5 +939,10 @@ mod tests {
                 verified: false,
             }
         );
+        assert_eq!(
+            choose_rank(None, &[1492959474468655134], Some("Fantom")),
+            None
+        );
+        assert_eq!(choose_rank(None, &[], None), None);
     }
 }
