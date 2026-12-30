@@ -19,7 +19,7 @@ pub const MODERATION_IMAGE_SLOT: &str = "moderation_image";
 pub const GATEWAY_PROVIDER_LABEL: &str = "dl_ai_gateway";
 const SLOT_HEADER: &str = "x-dl-ai-slot";
 const TIMEOUT_HEADER: &str = "x-dl-ai-timeout-ms";
-const ATTEMPT_TIMEOUT_HEADER: &str = "x-dl-ai-attempt-timeout-ms";
+const PROVIDER_TIMEOUT_HEADER: &str = "x-dl-ai-provider-timeout-ms";
 const GATEWAY_IMAGES_PER_REQUEST: usize = 2;
 const MAX_GATEWAY_IMAGE_BASE64_BYTES: u64 = 10_000_000;
 const MAX_GATEWAY_IMAGE_BYTES: u64 = MAX_GATEWAY_IMAGE_BASE64_BYTES / 4 * 3;
@@ -180,7 +180,7 @@ async fn post(
     if let Some(limits) = limits {
         request = request
             .header(TIMEOUT_HEADER, millis(limits.total))
-            .header(ATTEMPT_TIMEOUT_HEADER, millis(limits.per_provider));
+            .header(PROVIDER_TIMEOUT_HEADER, millis(limits.per_provider));
     }
     let response = request.json(body).send().await.map_err(|error| {
         if error.is_timeout() {

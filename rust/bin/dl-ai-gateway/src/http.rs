@@ -17,7 +17,7 @@ use tracing::Instrument;
 
 pub const SLOT_HEADER: &str = "x-dl-ai-slot";
 pub const TIMEOUT_HEADER: &str = "x-dl-ai-timeout-ms";
-pub const ATTEMPT_TIMEOUT_HEADER: &str = "x-dl-ai-attempt-timeout-ms";
+pub const PROVIDER_TIMEOUT_HEADER: &str = "x-dl-ai-provider-timeout-ms";
 
 static MESSAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -228,8 +228,8 @@ async fn messages(
         Ok(budget) => budget,
         Err(reason) => return invalid(reason),
     };
-    let attempt_cap = match budget_of(&headers, ATTEMPT_TIMEOUT_HEADER) {
-        Ok(attempt_cap) => attempt_cap,
+    let provider_cap = match budget_of(&headers, PROVIDER_TIMEOUT_HEADER) {
+        Ok(provider_cap) => provider_cap,
         Err(reason) => return invalid(reason),
     };
     let started = Instant::now();
@@ -237,7 +237,7 @@ async fn messages(
     let span =
         tracing::info_span!("ai_gateway_call", gateway_observation = %observation_id, slot = %slot);
     let outcome = router
-        .complete_capped(&slot, &request, budget, attempt_cap)
+        .complete_capped(&slot, &request, budget, provider_cap)
         .instrument(span)
         .await;
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -240,6 +240,14 @@ impl GatewayConfig {
             if block.providers.is_empty() {
                 return invalid(format!("software.{software} needs at least one provider"));
             }
+            if let Some(name) = block
+                .providers
+                .iter()
+                .flat_map(|row| std::iter::once(&row.provider).chain(&row.background_provider))
+                .find(|name| !self.providers.contains_key(*name))
+            {
+                return invalid(format!("software.{software} uses unknown provider {name}"));
+            }
             let known = |label: &String| {
                 block.labels.contains(label) || block.background.contains_key(label)
             };
@@ -900,6 +908,24 @@ refresh_timeout_ms = 10000
             .iter()
             .all(|target| !config.providers[&target.provider].kind.is_paid()));
         assert!(order(&config, "brain_answer").contains(&"anthropic_api".to_owned()));
+    }
+
+    #[test]
+    fn a_misspelled_provider_in_a_software_row_is_rejected() {
+        for field in ["provider", "background_provider"] {
+            let mut config: toml::Table = toml::from_str(SHIPPED).expect("toml");
+            config["software"]["brain"]["providers"]
+                .as_array_mut()
+                .expect("provider rows")[0]
+                .as_table_mut()
+                .expect("row")
+                .insert(field.to_owned(), "claude_plna".into());
+            let text = toml::to_string(&config).expect("serialised config");
+            assert!(
+                matches!(GatewayConfig::parse(&text), Err(ConfigError::Invalid(_))),
+                "{field}"
+            );
+        }
     }
 
     #[test]

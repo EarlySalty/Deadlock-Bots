@@ -7,7 +7,7 @@ Branch `earlysalty/brain-followup-gateway`. Not merged, not deployed, nothing po
 - `config/dl-ai-gateway.toml` has one `[software.brain]` block with one ordered provider list: claude_plan, anthropic_api, antigravity_plan.
 - All online Brain labels share that list. Forum extract and synthesis sit in the same block as background jobs with their old models, deadlines and concurrency pool; a paid provider is never used for them.
 - `brain_core_v2_shadow` dropped: removed in Deadlock-Brain commit d585c7064, not in the live `brain-serve.json`, last record 2026-12-13.
-- New header `x-dl-ai-attempt-timeout-ms` caps one provider try, so a hanging first provider leaves time for the next.
+- New header `x-dl-ai-provider-timeout-ms` sets one time limit per provider (queue wait, all tries and backoffs), so a slow or hanging first provider leaves time for the next. A retry only starts if it can begin before that limit.
 - Privacy text in `assets/regelwerk_texts.toml` and its compile default corrected. Publishing stays manual and was not done.
 
 ## How to change the provider order
@@ -29,7 +29,7 @@ The 34 test calls are recorded in `llm_usage` under `moderation_text` and `brain
 
 ## Choices made by the worker (not the user's)
 - Follow-up budget default 12000 ms (was 5000); per-provider cap 3/5 of it, 7200 ms.
-- The new attempt timeout header.
+- The new provider timeout header.
 - A `[slots.brain_*]` entry next to the block is a config error.
 - A background job without a free provider is not served.
 - The `request_timeout_seconds` setting for this use case is read-only and unused.
