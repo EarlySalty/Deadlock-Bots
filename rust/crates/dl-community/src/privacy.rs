@@ -4039,6 +4039,7 @@ const fn party(owner: &'static str, fields: &'static [&'static str]) -> Party {
 struct ExportPrivacy {
     relation: &'static str,
     parties: &'static [Party],
+    subject_ids: &'static [Party],
     lists: &'static [&'static str],
     cleared: &'static [&'static str],
     notes: &'static [(&'static str, Option<&'static str>)],
@@ -4050,6 +4051,7 @@ impl ExportPrivacy {
     const NONE: Self = Self {
         relation: "",
         parties: &[],
+        subject_ids: &[],
         lists: &[],
         cleared: &[],
         notes: &[],
@@ -4183,6 +4185,7 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
             party("admin_id", &["admin_id"]),
             party("target_discord_id", &["target_discord_id"]),
         ],
+        subject_ids: &[party("target_discord_id", &["steam_id64", "account_id"])],
         ..ExportPrivacy::NONE
     },
     ExportPrivacy {
@@ -4217,7 +4220,7 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
     ExportPrivacy {
         relation: "bot.action_outbox",
         parties: &[party("user_id", &["user_id"])],
-        notes: &[("idempotency_key", None), ("anchor", None), ("error", None)],
+        notes: &[("anchor", None), ("error", None)],
         json: &["payload"],
         ..ExportPrivacy::NONE
     },
@@ -4432,21 +4435,6 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
         ..ExportPrivacy::NONE
     },
     ExportPrivacy {
-        relation: "scrim.ai_runs",
-        notes: &[("idempotency_key", None)],
-        ..ExportPrivacy::NONE
-    },
-    ExportPrivacy {
-        relation: "steam.v1_workflows",
-        notes: &[("workflow_key", None)],
-        ..ExportPrivacy::NONE
-    },
-    ExportPrivacy {
-        relation: "steam.v1_operations",
-        notes: &[("workflow_key", None), ("idempotency_key", None)],
-        ..ExportPrivacy::NONE
-    },
-    ExportPrivacy {
         relation: "scrim.replacement_needs",
         parties: &[party(
             "created_by_user_id",
@@ -4455,6 +4443,14 @@ const EXPORT_PRIVACY: &[ExportPrivacy] = &[
         notes: &[("reason", Some("created_by_user_id"))],
         ..ExportPrivacy::NONE
     },
+];
+
+const MASKED_KEY_COLUMNS: [&str; 5] = [
+    "block_key",
+    "correlation_id",
+    "idempotency_key",
+    "request_id",
+    "workflow_key",
 ];
 
 const MODULE_EXPORT_PREFIXES: [&str; 2] = ["invite_privacy.", "clip_studio."];
@@ -4804,6 +4800,18 @@ impl ExportPrivacy {
                 }
             }
         }
+        for party in self.subject_ids {
+            if is_own(row, party.owner) {
+                continue;
+            }
+            for &column in party.fields {
+                if let Some(value) = row.get_mut(column) {
+                    if is_withholdable(value) {
+                        *value = redact_foreign_scalars(value, refs);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -4813,15 +4821,23 @@ fn apply_export_privacy(
     refs: &[String],
 ) {
     for (key, value) in tables.iter_mut() {
-        let Some(ExportSource::Rows(relation)) = export_key_source(key) else {
-            continue;
+        let rule = match export_key_source(key) {
+            Some(ExportSource::Rows(relation)) => export_privacy_for(relation),
+            _ => None,
         };
-        let (Some(rule), Value::Array(rows)) = (export_privacy_for(relation), value) else {
+        let Value::Array(rows) = value else {
             continue;
         };
         for row in rows {
             if let Value::Object(row) = row {
-                rule.apply(row, user_key, refs);
+                for column in MASKED_KEY_COLUMNS {
+                    if let Some(Value::String(text)) = row.get_mut(column) {
+                        *text = mask_foreign_refs(text, refs);
+                    }
+                }
+                if let Some(rule) = rule {
+                    rule.apply(row, user_key, refs);
+                }
             }
         }
     }
@@ -7089,6 +7105,12 @@ mod tests {
             }
             let mut classified = rule.map(rule_columns).unwrap_or_default();
             classified.extend(
+                MASKED_KEY_COLUMNS
+                    .iter()
+                    .copied()
+                    .filter(|column| columns.contains(column)),
+            );
+            classified.extend(
                 SHARED_EXPORT_COLUMNS
                     .iter()
                     .filter(|(name, _)| *name == relation)
@@ -7522,6 +7544,34 @@ mod tests {
             (
                 "steam.v1_operations",
                 json!({"aggregate_kind": "player", "aggregate_id": THEIR_STEAM.to_string(), "subject_kind": "discord_user", "subject_id": me, "workflow_key": format!("invite:{THEIR_STEAM}"), "idempotency_key": format!("invite:{them}"), "payload": {"discord_user_id": me, "note": "Eigen-auftrag", "target_id": them}, "result_payload": {"discord_user_id": me, "inviter_id": them}}),
+            ),
+            (
+                "activity.user_co_players",
+                json!({"user_id": ME, "co_player_id": THEM, "user_display_name": "Eigen-ich-user", "co_player_display_name": "Fremd-mitspieler-user"}),
+            ),
+            (
+                "activity.user_co_players",
+                json!({"user_id": THEM, "co_player_id": ME, "user_display_name": "Fremd-anderer-user", "co_player_display_name": "Eigen-co-user"}),
+            ),
+            (
+                "activity.guild_co_players",
+                json!({"user_id": ME, "co_player_id": THEM, "user_display_name": "Eigen-ich-guild", "co_player_display_name": "Fremd-mitspieler-guild"}),
+            ),
+            (
+                "activity.guild_co_players",
+                json!({"user_id": THEM, "co_player_id": ME, "user_display_name": "Fremd-anderer-guild", "co_player_display_name": "Eigen-co-guild"}),
+            ),
+            (
+                "steam.invite_requests",
+                json!({"steam_id64": THEIR_STEAM, "account_id": 31337, "target_discord_id": THEM, "admin_id": ME}),
+            ),
+            (
+                "scrim.announcement_drafts",
+                json!({"scope": "block", "block_key": format!("block:{THEM}"), "idempotency_key": format!("announce:{THEM}"), "created_by_user_id": me, "created_by_display_name": "Eigen-ersteller", "approved_by_user_id": them, "approved_by_display_name": "Fremd-freigeber"}),
+            ),
+            (
+                "scrim.announcement_drafts",
+                json!({"scope": "block", "block_key": format!("block:freigabe:{THEM}"), "idempotency_key": format!("approve:{THEM}"), "created_by_user_id": them, "created_by_display_name": "Fremd-ersteller", "approved_by_user_id": me, "approved_by_display_name": "Eigen-freigeber"}),
             ),
         ];
 

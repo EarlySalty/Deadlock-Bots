@@ -4,6 +4,8 @@ Source of truth: `EXPORT_PRIVACY` and `SPECIAL_EXPORT_KEYS` in `rust/crates/dl-c
 
 Own values are compared with the requester's Discord id (as text); JSON and free text also keep the requester's steam ids. Null stays null. A rule whose owner column is missing from a row treats the row as foreign.
 
+On top of the relation rules, every exported row masks foreign mentions and ids in the caller-built key columns of `MASKED_KEY_COLUMNS`: `block_key`, `correlation_id`, `idempotency_key`, `request_id`, `workflow_key`.
+
 ## Relations with a rule
 
 | Relation | Export keys | Rule |
@@ -15,7 +17,7 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | activity.voice_feedback_requests | voice_feedback_requests.user_id | lists, keep own entries only: co_player_names; mask foreign mentions and ids in text: error_message |
 | activity.voice_mate_ratings | voice_mate_ratings.rater_user_id, voice_mate_ratings_as_mate.mate_user_id | unless requester = `rater_user_id`: redact rater_user_id, comment; unless requester = `mate_user_id`: redact mate_user_id |
 | activity.voice_session_log | voice_session_log.user_id | cleared: co_player_ids |
-| bot.action_outbox | action_outbox.payload.requester_id, action_outbox.user_id | unless requester = `user_id`: redact user_id; recursive JSON redaction: payload; mask foreign mentions and ids in text: idempotency_key, anchor, error |
+| bot.action_outbox | action_outbox.payload.requester_id, action_outbox.user_id | unless requester = `user_id`: redact user_id; recursive JSON redaction: payload; mask foreign mentions and ids in text: anchor, error |
 | bot.ai_decision_ledger | ai_decision_ledger.subject_user_id | recursive JSON redaction: payload; mask foreign mentions and ids in text: input_summary, reason, action_taken, outcome |
 | bot.claimed_threads | claimed_threads.assigned_user_id | unless requester = `assigned_user_id`: redact assigned_user_id; unless requester = `claimed_by_id`: redact claimed_by_id |
 | bot.concierge_pate_requests | concierge_pate_requests_pate.pate_id, concierge_pate_requests_user.user_id | unless requester = `user_id`: redact user_id; unless requester = `pate_id`: redact pate_id |
@@ -44,7 +46,7 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | scrim.replacement_needs | scrim_replacement_needs.created_by_user_id.redacted, scrim_replacement_needs.participant_id | unless requester = `created_by_user_id`: redact created_by_user_id, created_by_display_name; mask foreign mentions and ids in text: reason (unless requester = `created_by_user_id`) |
 | steam.beta_invite_audit | beta_invite_audit.discord_id, beta_invite_audit:steam_id64 | unless requester = `discord_id`: redact discord_id, discord_name |
 | steam.bot_event_log | bot_event_log.discord_id, bot_event_log:steam_id | unless requester = `discord_id`: redact discord_id; recursive JSON redaction: detail; mask foreign mentions and ids in text: reason |
-| steam.invite_requests | invite_requests:steam_id64, invite_requests_target.target_discord_id | unless requester = `admin_id`: redact admin_id; unless requester = `target_discord_id`: redact target_discord_id |
+| steam.invite_requests | invite_requests:steam_id64, invite_requests_target.target_discord_id | unless requester = `admin_id`: redact admin_id; unless requester = `target_discord_id`: redact target_discord_id, and keep steam_id64 and account_id only when they are the requester's own |
 | steam.steam_beta_invites | steam_beta_invites.discord_id, steam_beta_invites:steam_id64 | unless requester = `discord_id`: redact discord_id |
 | steam.steam_friendship_miss_tracker | steam_friendship_miss_tracker.user_id, steam_friendship_miss_tracker:steam_id | unless requester = `user_id`: redact user_id |
 | turnier.audit_log | turnier_audit_log.user_id | recursive JSON redaction: details |
@@ -55,9 +57,6 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | voice.guild_lane_bans | guild_lane_bans.banned_id, guild_lane_bans.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `banned_id`: redact banned_id |
 | voice.tempvoice_bans | tempvoice_bans.banned_id, tempvoice_bans.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `banned_id`: redact banned_id |
 | voice.tempvoice_lanes | tempvoice_lanes.owner_id | unless requester = `owner_id`: redact owner_id; unless requester = `initial_owner_id`: redact initial_owner_id |
-| scrim.ai_runs | scrim_ai_runs.subject_id (projected) | mask foreign mentions and ids in text: idempotency_key; subject projection on the row |
-| steam.v1_operations | steam_v1_operations.aggregate_id (projected), steam_v1_operations.payload (projected), steam_v1_operations.result_payload (projected), steam_v1_operations.subject_id (projected) | mask foreign mentions and ids in text: workflow_key, idempotency_key; subject projection on the row and JSON |
-| steam.v1_workflows | steam_v1_workflows.aggregate_id (projected), steam_v1_workflows.payload (projected), steam_v1_workflows.subject_id (projected) | mask foreign mentions and ids in text: workflow_key; subject projection on the row and JSON |
 
 ## Relations without a rule
 
@@ -146,8 +145,9 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | portal.legal_approvals | portal_legal_approvals.approved_by | only the requester: own identity, own content or system data |
 | portal.provision_plans | portal_provision_plans.created_by | only the requester: own identity, own content or system data |
 | portal.sessions | portal_sessions.user_id | only the requester: own identity, own content or system data |
+| scrim.ai_runs | scrim_ai_runs.subject_id (projected) | subject projection on the row; idempotency_key through the key mask |
 | scrim.announcement_approvals | scrim_announcement_approvals.decided_by_user_id.redacted | only the requester's own decisions; decision_data hashed |
-| scrim.announcement_drafts | scrim_announcement_drafts.approved_by_user_id.redacted, scrim_announcement_drafts.created_by_user_id.redacted | projected SQL already redacts the other actor, title, body and payload |
+| scrim.announcement_drafts | scrim_announcement_drafts.approved_by_user_id.redacted, scrim_announcement_drafts.created_by_user_id.redacted | projected SQL redacts the other actor, title, body and payload; block_key and idempotency_key through the key mask |
 | scrim.audit_actor_pseudonyms | scrim_audit_actor_pseudonyms.actor_ref | requester's own pseudonym mapping |
 | scrim.command_receipts | scrim_command_receipts.payload (projected), scrim_command_receipts.result_payload (projected) | only the requester: own identity, own content or system data |
 | scrim.effect_receipts | scrim_effect_receipts.receipt_payload (projected) | only the requester: own identity, own content or system data |
@@ -194,6 +194,8 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | steam.v1_deliveries | steam_v1_deliveries.payload (projected) | only the requester: own identity, own content or system data |
 | steam.v1_operation_events | steam_v1_operation_events.payload (projected) | only the requester: own identity, own content or system data |
 | steam.v1_operation_results | steam_v1_operation_results.result_payload (projected) | only the requester: own identity, own content or system data |
+| steam.v1_operations | steam_v1_operations.aggregate_id (projected), steam_v1_operations.payload (projected), steam_v1_operations.result_payload (projected), steam_v1_operations.subject_id (projected) | subject projection on the row and JSON; workflow_key and idempotency_key through the key mask |
+| steam.v1_workflows | steam_v1_workflows.aggregate_id (projected), steam_v1_workflows.payload (projected), steam_v1_workflows.subject_id (projected) | subject projection on the row and JSON; workflow_key through the key mask |
 | tierlist.meta_tier_lists | tierlist_meta_tier_lists.owner_id | only the requester: own identity, own content or system data |
 | tierlist.meta_votes | tierlist_meta_votes.user_id | only the requester: own identity, own content or system data |
 | turnier.checkins | turnier_checkins.discord_id | only the requester: own identity, own content or system data |
@@ -230,6 +232,13 @@ Own values are compared with the requester's Discord id (as text); JSON and free
 | voice.voice_pair_guard_locks | voice_pair_guard_locks.blocked_user_id | only the requester: own identity, own content or system data |
 | voice.voice_stats | voice_stats.user_id | only the requester: own identity, own content or system data |
 
+Id-like columns that stay visible:
+
+- `core.dev_access_grants.external_id`: the row is selected by `target_user_id` only, so it is the requester's own access.
+- `scrim.status_publication_approvals.target_id`: `target_kind` names a match, match request, team or replacement, never a person.
+- `match_id`, `team_id`, `need_id`, `candidate_id`, `request_id` numbers and other row ids are internal ids, not person identifiers. `participant_id` of another person is redacted by the projected replacement queries.
+- Twitch streamer ids and logins name public channels.
+
 Other export sections: `invite_privacy.*` and `clip_studio.*` come from their own modules, which already strip foreign ids. `kv` holds the requester's own entries; concierge claims keep their existing redaction. `steam_ids` and `user_privacy` are own data. Erasure is unchanged.
 
 ## Own choices (not requested explicitly)
@@ -239,7 +248,7 @@ Other export sections: `invite_privacy.*` and `clip_studio.*` come from their ow
 - Public streamer channel ids and logins stay.
 - `user_mod_tags.reason` and `guild_user_mod_tags.reason` stay hidden from the setter (existing behaviour and test).
 - `pug_requests.decline_reason` and `team_applications.status_note` stay with their author and are mention-masked for the subject.
-- Masking id runs in `idempotency_key`, `workflow_key` and `anchor` also removes message ids from the requester's own rows (for example `lfg:{message_id}:…`).
+- Masking id runs in the key columns and in `anchor` also removes message ids from the requester's own rows (for example `lfg:{message_id}:…`).
 - A new free-text column about others in a relation with only one person column is not detected by the classification check.
 
 ## Gate ledger lines (not written to the ledger: outside the fixer's files)
