@@ -80,6 +80,8 @@ Expected visible changes on deploy: none. This is proven from code and tests, no
 - 3b is one code commit, one heading fix and the task documents on 3a. Both branches need their own
   gate, 3a first.
 - Retired static router panel writer: removed as on the source branch.
+- Deleted the own local scratch branch `scratch/lane-panel-tree` (fbb5ca91, never pushed); its package
+  content is in cd0a65bc.
 
 ## Removed tests
 
