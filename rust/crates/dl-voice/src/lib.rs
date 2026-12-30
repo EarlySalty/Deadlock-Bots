@@ -29,3 +29,4 @@ pub mod status;
 pub mod tempvoice;
 pub mod tracker;
 pub mod voice_pair_guard;
+pub mod voice_surfaces;

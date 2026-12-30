@@ -873,6 +873,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         discord_token.clone(),
         serversync::GUILD_ID,
         supporter_links.clone(),
+        false,
     )
     .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
@@ -1193,16 +1194,16 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         router_lobby_fill_enabled,
         "Router: Lobby-Fill-Konfiguration geladen"
     );
-    dl_voice::router::register(&mut router, lane_router.clone());
+    dl_voice::router::register(&mut router, lane_router.clone(), false);
 
     retired_buttons::register(&mut router, central_pool.clone());
 
-    let router_interface =
-        dl_voice::router::RouterInterface::new(central_pool.clone(), router_glue.clone());
+    let router_interface = dl_voice::router::RouterInterface::with_open_panel(
+        central_pool.clone(),
+        router_glue.clone(),
+        false,
+    );
     router_interface.ensure_panel().await;
-    serversync_concrete
-        .set_router_interface(router_interface.clone())
-        .await;
     if lfg_forum_cutover_enabled && !lfg_cutover_active {
         let reason = lfg_forum_channel_reason
             .as_deref()
@@ -1859,6 +1860,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             .with_public_access(
                 dl_core::runtime_config::secret_value("DISCORD_PUBLIC_FACTS_TOKEN"),
                 tempvoice.clone(),
+                false,
             )?,
     );
     let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);
