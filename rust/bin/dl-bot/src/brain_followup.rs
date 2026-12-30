@@ -40,6 +40,169 @@ pub(super) struct Line {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct History {
+    pub lines: Vec<Line>,
+    pub latest_message_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    ForBrain,
+    NotForBrain,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rule {
+    Question,
+    NotForBrain,
+    Unclear,
+}
+
+const LEADING_FILLERS: &[&str] = &[
+    "danke", "okay", "ok", "also", "und", "and", "aber", "but", "so", "hey", "yo", "ja", "ne",
+    "nee", "cool", "nice", "thanks",
+];
+const QUESTION_WORDS: &[&str] = &[
+    "was", "wie", "wieviel", "wieso", "weshalb", "warum", "wann", "wo", "woher", "wohin", "welche",
+    "welcher", "welches", "welchen", "welchem", "womit", "wofür", "wogegen", "what", "how", "why",
+    "when", "where", "which",
+];
+const REQUEST_STARTS: &[&str] = &[
+    "erklär",
+    "erkläre",
+    "zeig",
+    "zeige",
+    "sag",
+    "gib",
+    "nenn",
+    "nenne",
+    "vergleich",
+    "vergleiche",
+    "kannst du",
+    "kennst du",
+    "weißt du",
+    "gibt es",
+    "can you",
+    "could you",
+    "tell me",
+    "explain",
+    "show me",
+    "give me",
+    "is there",
+];
+const VERBS_WITH_QUESTION_MARK: &[&str] = &[
+    "ist", "sind", "hat", "gibt", "kann", "soll", "sollte", "sollten", "lohnt", "macht", "is",
+    "are", "does", "do", "can", "should",
+];
+const CONTINUATION_STARTS: &[&str] = &[
+    "ab", "bei", "mit", "gegen", "für", "danach", "at", "with", "against", "for",
+];
+const ROOM_WORDS: &[&str] = &[
+    "jemand",
+    "irgendwer",
+    "irgendjemand",
+    "ihr",
+    "euch",
+    "leute",
+    "bock",
+    "lust",
+    "voice",
+    "vc",
+    "lobby",
+    "zocken",
+    "mitspielen",
+    "kommst",
+    "bist",
+    "spielst",
+    "anyone",
+    "anybody",
+    "guys",
+    "everyone",
+    "here",
+];
+const EXCLAMATION_STARTS: &[&str] = &[
+    "was ein",
+    "was eine",
+    "was für ein spiel",
+    "wie geil",
+    "wie nice",
+    "wie krass",
+    "wie cool",
+    "wie schlecht",
+    "what a",
+];
+const THANKS_WORDS: &[&str] = &["danke", "dankeschön", "thx", "thanks", "ty", "merci"];
+const LAUGHTER_WORDS: &[&str] = &["lol", "lmao", "rofl", "xd", "haha", "hahaha", "hehe"];
+const REACTION_WORDS: &[&str] = &[
+    "nice", "geil", "krass", "cool", "ja", "nein", "jo", "nö", "ok", "okay", "gg", "wow", "oha",
+    "uff", "rip",
+];
+
+fn message_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter(|token| !token.starts_with("<:") && !token.starts_with("<a:"))
+        .flat_map(|token| token.split(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn is_reaction(words: &[String], asks: bool) -> bool {
+    if asks {
+        return false;
+    }
+    words.iter().any(|word| {
+        THANKS_WORDS.contains(&word.as_str()) || LAUGHTER_WORDS.contains(&word.as_str())
+    }) || words
+        .iter()
+        .all(|word| REACTION_WORDS.contains(&word.as_str()))
+}
+
+fn starts_like_question(words: &[String], question_mark: bool) -> bool {
+    let skipped = words
+        .iter()
+        .take_while(|word| LEADING_FILLERS.contains(&word.as_str()))
+        .count();
+    let (fillers, rest) = words.split_at(skipped);
+    let Some(first) = rest.first().map(String::as_str) else {
+        return false;
+    };
+    let joined = format!("{} ", rest.join(" "));
+    let starts = |phrases: &[&str]| {
+        phrases
+            .iter()
+            .any(|phrase| joined.starts_with(&format!("{phrase} ")))
+    };
+    if !question_mark && starts(EXCLAMATION_STARTS) {
+        return false;
+    }
+    let continues = fillers.iter().any(|word| word == "und" || word == "and");
+    (continues && CONTINUATION_STARTS.contains(&first))
+        || (words.len() > 1
+            && (QUESTION_WORDS.contains(&first)
+                || starts(REQUEST_STARTS)
+                || (question_mark && VERBS_WITH_QUESTION_MARK.contains(&first))))
+}
+
+pub(super) fn rule_for(text: &str) -> Rule {
+    let text = text.trim();
+    let words = message_words(text);
+    let question_mark = text.ends_with('?');
+    let question = starts_like_question(&words, question_mark);
+    if is_reaction(&words, question || question_mark) {
+        return Rule::NotForBrain;
+    }
+    let quoted = text.starts_with(['>', '*', '`']);
+    let to_the_room = words.iter().any(|word| ROOM_WORDS.contains(&word.as_str()));
+    if question && !quoted && !to_the_room {
+        Rule::Question
+    } else {
+        Rule::Unclear
+    }
+}
+
 #[derive(Deserialize)]
 struct MessageIdentity {
     id: MessageId,
@@ -70,7 +233,7 @@ pub(super) async fn recent_lines(
     event: &MessageEvent,
     brain_reply_ids: &[u64],
     deadline: tokio::time::Instant,
-) -> Option<Vec<Line>> {
+) -> Option<History> {
     if brain_reply_ids.is_empty() {
         return None;
     }
@@ -107,7 +270,36 @@ pub(super) async fn recent_lines(
             return None;
         }
     };
-    Some(context_from_messages(messages, event, brain_reply_ids))
+    let own_bot_id = adapter.bot_user_id_cell().get().copied();
+    Some(History {
+        latest_message_id: latest_message_id(&messages, event, brain_reply_ids, own_bot_id),
+        lines: context_from_messages(messages, event, brain_reply_ids),
+    })
+}
+
+fn in_window(id: MessageId, event: &MessageEvent) -> bool {
+    let age = event.message_created_at.timestamp() - id.created_at().unix_timestamp();
+    id.get() < event.message_id
+        && (0..super::BRAIN_CONVERSATION_TTL.as_secs() as i64).contains(&age)
+}
+
+fn latest_message_id(
+    messages: &[ChannelMessage],
+    event: &MessageEvent,
+    brain_reply_ids: &[u64],
+    own_bot_id: Option<u64>,
+) -> Option<u64> {
+    messages
+        .iter()
+        .map(|message| &message.identity)
+        .filter(|message| {
+            let human = !message.author.bot && message.webhook_id.is_none();
+            let brain = brain_reply_ids.contains(&message.id.get())
+                || own_bot_id == Some(message.author.id.get());
+            in_window(message.id, event) && (human || brain)
+        })
+        .map(|message| message.id.get())
+        .max()
 }
 
 fn context_from_messages(
@@ -129,12 +321,7 @@ fn context_from_messages(
     };
     messages
         .into_iter()
-        .filter(|message| {
-            let id = message.identity.id;
-            let age = event.message_created_at.timestamp() - id.created_at().unix_timestamp();
-            id.get() < event.message_id
-                && (0..super::BRAIN_CONVERSATION_TTL.as_secs() as i64).contains(&age)
-        })
+        .filter(|message| in_window(message.identity.id, event))
         .filter_map(|message| {
             let speaker_id = speaker(&message.identity)?;
             let author_id =
@@ -210,7 +397,7 @@ pub(super) async fn is_addressed_to_brain(
     previous_question: &str,
     recent_chat: &[Line],
     deadline: tokio::time::Instant,
-) -> bool {
+) -> Verdict {
     let recent_chat: Vec<_> = recent_chat
         .iter()
         .map(|line| {
@@ -241,19 +428,19 @@ pub(super) async fn is_addressed_to_brain(
     };
     let raw = match tokio::time::timeout_at(deadline, classifier.generate_text(request)).await {
         Ok(Some(raw)) => raw,
-        Ok(None) => return false,
-        Err(_) => {
-            tracing::warn!("brain_followup_classifier_timeout");
-            return false;
-        }
+        Ok(None) => return unavailable("provider"),
+        Err(_) => return unavailable("timeout"),
     };
     match serde_json::from_str::<Decision>(&raw) {
-        Ok(decision) => decision.for_brain,
-        Err(_) => {
-            tracing::warn!("brain_followup_classifier_invalid_json");
-            false
-        }
+        Ok(Decision { for_brain: true }) => Verdict::ForBrain,
+        Ok(Decision { for_brain: false }) => Verdict::NotForBrain,
+        Err(_) => unavailable("invalid_json"),
     }
+}
+
+pub(super) fn unavailable(reason: &'static str) -> Verdict {
+    tracing::warn!(reason, "brain_followup_classifier_unavailable");
+    Verdict::Unavailable
 }
 
 #[cfg(test)]
@@ -376,7 +563,7 @@ mod tests {
             budget,
         )
         .await;
-        assert!(result);
+        assert_eq!(result, Verdict::ForBrain);
         let seen = classifier.0.lock().await;
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["current_message_from_requester"], "Mirage");
@@ -412,11 +599,88 @@ mod tests {
         let budget = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
 
         let result = recent_lines(&adapter, &event, &[later_brain_reply_id], budget).await;
-        assert_eq!(result, Some(Vec::new()));
+        assert_eq!(result, Some(History::default()));
 
         let empty_ids = recent_lines(&adapter, &event, &[], budget).await;
         assert_eq!(empty_ids, None);
 
         server.abort();
+    }
+
+    #[test]
+    fn rules_decide_clear_cases_without_a_classifier() {
+        for text in [
+            "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
+            "Und ab Minute 10",
+            "und gegen Haze",
+            "Danke, und was ist mit Mirage",
+            "Welche Items passen dazu",
+            "Kannst du mir das Build erklären",
+            "Ist Ivy gerade stark?",
+            "What items should I buy",
+            "How do I counter Haze?",
+        ] {
+            assert_eq!(rule_for(text), Rule::Question, "{text}");
+        }
+        for text in [
+            "danke für die Info",
+            "thx man",
+            "haha ok",
+            "nice",
+            "😂😂",
+            "<:kek:123456789012345678>",
+            "lol das war nichts",
+        ] {
+            assert_eq!(rule_for(text), Rule::NotForBrain, "{text}");
+        }
+        for text in [
+            "Kommst du gleich ins Voice?",
+            "Wer hat Bock auf eine Runde?",
+            "Was geht bei euch heute",
+            "Was ein Spiel",
+            "Dann kann ich dir das zeigen",
+            "Ist Ivy gerade stark",
+            "Da oben rechts hast du so ne ID",
+            "*wie immer nichts gesehen*",
+            "was?",
+            "Mirage",
+        ] {
+            assert_eq!(rule_for(text), Rule::Unclear, "{text}");
+        }
+    }
+
+    #[test]
+    fn latest_message_counts_humans_and_own_bot_but_no_other_bot() {
+        let mut event = super::super::tests::test_message_event(Some(1), "Und dann?");
+        event.message_id = 1574412402706092033;
+        event.message_created_at = chrono::DateTime::from_timestamp(
+            MessageId::new(event.message_id)
+                .created_at()
+                .unix_timestamp(),
+            0,
+        )
+        .expect("Valid fixture timestamp");
+        let brain_reply = 1574412135960674345_u64;
+        let latest = |newer: Value| {
+            let messages: Vec<ChannelMessage> = serde_json::from_value(json!([
+                {"id": brain_reply.to_string(), "author": {"id": "42", "bot": true}},
+                newer,
+            ]))
+            .expect("Valid Discord history fixture");
+            latest_message_id(&messages, &event, &[brain_reply], Some(42))
+        };
+        let newer = 1574412396632608911_u64;
+        assert_eq!(
+            latest(json!({"id": newer.to_string(), "author": {"id": "7", "bot": true}})),
+            Some(brain_reply)
+        );
+        assert_eq!(
+            latest(json!({"id": newer.to_string(), "author": {"id": "42", "bot": true}})),
+            Some(newer)
+        );
+        assert_eq!(
+            latest(json!({"id": newer.to_string(), "author": {"id": "4"}})),
+            Some(newer)
+        );
     }
 }
