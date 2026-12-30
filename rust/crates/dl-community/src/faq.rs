@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use dl_central_db::kv;
 use dl_discord::{
-    BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
+    BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer, InteractionHandler,
+    InteractionRouter,
 };
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -2354,7 +2355,7 @@ Ich kann mich an unsere Unterhaltung erinnern - du kannst auch Rückfragen stell
 
 pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
     let handler = Arc::new(FaqHandler { faq });
-    router.on_command(
+    router.on_command_with_defer(
         "faq",
         CommandSpec {
             definition: json!({
@@ -2364,9 +2365,10 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
                 "dm_permission": false,
             }),
         },
+        ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "faqpanel",
         CommandSpec {
             definition: json!({
@@ -2377,6 +2379,7 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
                 "default_member_permissions": "8", // Administrator
             }),
         },
+        ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_custom_id("faq_chat:start", handler.clone());
@@ -2864,6 +2867,18 @@ mod tests {
         assert!(message.contains("Urteil: no"));
         assert!(message.contains("<#10>"));
         assert!(message.contains("Kandidat:\nAntwort"));
+    }
+
+    #[tokio::test]
+    async fn faq_commands_request_a_private_immediate_defer() {
+        let mut router = InteractionRouter::new();
+        register(&mut router, FaqChat::new(lazy_pool(), ticket_port()));
+        for command in ["faq", "faqpanel"] {
+            assert_eq!(
+                router.command_immediate_defer(command),
+                ImmediateDefer::Ephemeral
+            );
+        }
     }
 
     #[tokio::test]

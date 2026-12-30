@@ -171,6 +171,134 @@ pub enum ImmediateDefer {
     None,
     Ephemeral,
     Public,
+    Update,
+}
+
+const EPHEMERAL_DEFER_PREFIXES: &[&str] = &[
+    "aimod:accept:",
+    "aimod:ban:",
+    "aimod:denysubmit:",
+    "aimod:untimeout:",
+    "aimod:unban:",
+    "coach_claim_",
+    "coach_handoff_claim_",
+    "coach_handoff_notime_",
+    "coach_notime_",
+    "coach_release_",
+    "coach_cancel_",
+    "coaching_complete_",
+    "devzugang:ok:",
+    "devzugang:no:",
+    SCAM_REVOKE_PREFIX,
+    TWITCH_LIVE_TRACKING_PREFIX,
+    SPAM_LEARNING_PREFIX,
+    CREW_BAN_PREFIX,
+    SLM_LINK_PREFIX,
+    SLM_REJECT_PREFIX,
+    SLM_MANUAL_SUBMIT_PREFIX,
+    STEAM_PLUS_PREFIX,
+    "turnier-lobby:create:",
+    "turnier-proposal:y:",
+    "turnier-proposal:n-modal:",
+    "turnier-proposal:change-modal:",
+    "scrimreq:v1:",
+    "scrimrepl:v1:",
+    "scrimlobby:v1:create:",
+    "pug:time:",
+    "pug:req:approve:",
+    "pug:req:reason:",
+    "pug:t:",
+    "pug:pick:",
+    "pug:pickmenu:",
+    "support:tier:",
+    "faq_chat:close",
+    "lfg:open_lane:",
+    "lfg:join:",
+    "router_spawn_",
+    "router_mode_",
+    "tv_moderation:",
+];
+
+const EPHEMERAL_DEFER_IDS: &[&str] = &[
+    STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
+    "support:tip",
+    "support:manage",
+    "support:twitch",
+    "twitch_link_panel:open",
+    "welcome:team",
+    "steam:openid",
+    "privacy:confirm",
+    "privacy:export",
+    "streamer_suggest_modal_v1",
+    "faq_chat:start",
+    "lfg:publish_lane",
+    "router_autojoin_toggle",
+    "router_automove_feedback:modal",
+    "tv_prefs_name_limit_modal",
+    "tv_rank_gate",
+    "tv_rank_gate_rank",
+    "tv_rank_gate_tolerance",
+    "tv_rank_gate_confirm",
+    "tv_region_de",
+    "tv_region_e",
+    "tv_owner_claim",
+    "tv_limit_modal",
+    "tv_kick",
+    "tv_kick_sel",
+    "tv_ban",
+    "tv_ban_sel",
+    "tv_unban",
+    "tv_unban_sel",
+    "tv_tpl_duo",
+    "tv_tpl_trio",
+    "tv_tpl_reset",
+    "tv_preset_save_modal",
+    "tv_preset_load",
+    "tv_preset_pick",
+    "tv_rank_pref",
+    "tv_rank_pref_sel",
+    "tv_rename_modal",
+    "tv_tag_filter",
+    "tv_tagf_age",
+    "tv_tagf_tone",
+    "tv_tagf_rb",
+    "tv_lurker",
+    "tv_mode_switch_select",
+    "tv_minrank",
+    "tv_subrank_perm",
+    "tv_subrank",
+];
+
+const UPDATE_DEFER_PREFIXES: &[&str] = &["pug:pickpage:", "lfg:create:mode:", "lfg:post:"];
+
+const UPDATE_DEFER_IDS: &[&str] = &[
+    "lfg:watch:activate",
+    "router_dm_done",
+    "router_automove_feedback:dm_optout:global",
+    "tv_prefs_open",
+    "tv_prefs_mode_casual",
+    "tv_prefs_mode_ranked",
+    "tv_prefs_mode_street_brawl",
+    "tv_prefs_rank",
+    "tv_prefs_rank_main",
+    "tv_prefs_rank_sub",
+    "tv_prefs_delete",
+    "tv_prefs_apply_lane",
+];
+
+pub fn component_immediate_defer(custom_id: &str) -> ImmediateDefer {
+    let listed = |ids: &[&str], prefixes: &[&str]| {
+        ids.contains(&custom_id) || prefixes.iter().any(|prefix| custom_id.starts_with(prefix))
+    };
+    if listed(UPDATE_DEFER_IDS, UPDATE_DEFER_PREFIXES) {
+        ImmediateDefer::Update
+    } else if listed(EPHEMERAL_DEFER_IDS, EPHEMERAL_DEFER_PREFIXES)
+        || STEAM_DEFERRED_COMPONENT_IDS.contains(&custom_id)
+    {
+        ImmediateDefer::Ephemeral
+    } else {
+        ImmediateDefer::None
+    }
 }
 
 #[derive(Debug, Clone)]

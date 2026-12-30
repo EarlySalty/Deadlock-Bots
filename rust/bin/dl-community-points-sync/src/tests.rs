@@ -606,7 +606,9 @@ async fn consent_rohdaten_bindung_nulltag_fehler_ohne_cursorfortschritt() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("Listener");
-    let address = listener.local_addr().unwrap();
+    let address = listener
+        .local_addr()
+        .expect("Testfixture muss erfolgreich sein");
     let app = Router::new()
         .route(VIEWER_ACTIVITY_PATH, get(activity_handler))
         .with_state(fixture.clone());
@@ -618,13 +620,13 @@ async fn consent_rohdaten_bindung_nulltag_fehler_ohne_cursorfortschritt() {
         pool,
         client: &client,
         activity_url: reqwest::Url::parse(&format!("http://{address}{VIEWER_ACTIVITY_PATH}"))
-            .unwrap(),
+            .expect("Testfixture muss erfolgreich sein"),
         token: TOKEN,
     };
     let today = berlin_day(Utc::now());
     let old_wire: ViewerWire = serde_json::from_value(viewer_json("111", &Utc::now().to_rfc3339()))
         .expect("Viewer-Testdaten entsprechen dem Wirevertrag");
-    let mut old = viewer_row(&old_wire).unwrap();
+    let mut old = viewer_row(&old_wire).expect("Testfixture muss erfolgreich sein");
     old.day = today;
     assert_eq!(
         sink.apply(&[old.clone()], Some("bound-cursor"))
@@ -635,31 +637,59 @@ async fn consent_rohdaten_bindung_nulltag_fehler_ohne_cursorfortschritt() {
     let values: (i32, i32) = sqlx::query_as("SELECT watch_minutes, points_discovery FROM community_points.twitch_viewer_daily WHERE twitch_user_id = '111'")
         .fetch_one(pool).await.expect("Gespeicherte neue Werte");
     assert_eq!(values, (2, 0));
-    let consent = load_viewer_consents(pool).await.unwrap().remove(0);
-    let queries = fixture.lock().unwrap().queries.clone();
+    let consent = load_viewer_consents(pool)
+        .await
+        .expect("Testfixture muss erfolgreich sein")
+        .remove(0);
+    let queries = fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .queries
+        .clone();
     assert_eq!(queries[0]["twitch_user_id"], "111");
     assert_eq!(
         timestamp(&queries[0]["activity_since"]),
         Some(consent.activity_since)
     );
-    fixture.lock().unwrap().mismatch = true;
+    fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .mismatch = true;
     assert!(sink
         .apply(&[old.clone()], Some("falsche-bindung"))
         .await
         .is_err());
     assert_eq!(
-        load_cursor(pool, CURSOR_VIEWERS).await.unwrap().as_deref(),
+        load_cursor(pool, CURSOR_VIEWERS)
+            .await
+            .expect("Testfixture muss erfolgreich sein")
+            .as_deref(),
         Some("bound-cursor")
     );
-    fixture.lock().unwrap().mismatch = false;
-    fixture.lock().unwrap().unavailable = true;
+    fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .mismatch = false;
+    fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .unavailable = true;
     assert!(sink.apply(&[old], Some("remoteausfall")).await.is_err());
     assert_eq!(
-        load_cursor(pool, CURSOR_VIEWERS).await.unwrap().as_deref(),
+        load_cursor(pool, CURSOR_VIEWERS)
+            .await
+            .expect("Testfixture muss erfolgreich sein")
+            .as_deref(),
         Some("bound-cursor")
     );
-    fixture.lock().unwrap().unavailable = false;
-    fixture.lock().unwrap().empty = true;
+    fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .unavailable = false;
+    fixture
+        .lock()
+        .expect("Testfixture muss erfolgreich sein")
+        .empty = true;
     // Kein normaler Tagescursor nötig: neuer Nullstand wird unabhängig ersetzt.
     assert_eq!(
         sink.refresh_current_day()
@@ -672,7 +702,7 @@ async fn consent_rohdaten_bindung_nulltag_fehler_ohne_cursorfortschritt() {
     )
     .fetch_one(pool)
     .await
-    .unwrap();
+    .expect("Testfixture muss erfolgreich sein");
     assert_eq!(count, 0);
     assert!(fetch_viewer_activity(
         &client,

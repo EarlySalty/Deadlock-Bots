@@ -2216,6 +2216,24 @@ mod tests {
     ];
     const GOLDEN_CASE_COUNT: usize = 224;
 
+    fn golden_data_missing(test: &str, names: &[&str]) -> bool {
+        let missing = names
+            .iter()
+            .filter(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+            .copied()
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return false;
+        }
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "NOT RUN: {test} braucht {}",
+            missing.join(", ")
+        );
+        true
+    }
+
     fn required_env_path(name: &str) -> Result<PathBuf> {
         let path = std::env::var_os(name)
             .map(PathBuf::from)
@@ -2497,6 +2515,12 @@ mod tests {
     #[test]
     #[ignore = "benoetigt DL_DOCS_PATH und DL_GOLDEN_DIR"]
     fn golden_retrieval_corpus() -> Result<()> {
+        if golden_data_missing(
+            "golden_retrieval_corpus",
+            &["DL_DOCS_PATH", "DL_GOLDEN_DIR"],
+        ) {
+            return Ok(());
+        }
         let docs_path = required_env_path("DL_DOCS_PATH")?;
         let golden_dir = required_env_path("DL_GOLDEN_DIR")?;
         let cases = load_golden_cases(&golden_dir, &docs_path)?;
@@ -2584,6 +2608,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "benoetigt DL_DOCS_PATH, DL_GOLDEN_DIR und laufende DL_GOLDEN_API_URL"]
     async fn golden_live_api() -> Result<()> {
+        if golden_data_missing(
+            "golden_live_api",
+            &["DL_DOCS_PATH", "DL_GOLDEN_DIR", "DL_GOLDEN_API_URL"],
+        ) {
+            return Ok(());
+        }
         let docs_path = required_env_path("DL_DOCS_PATH")?;
         let golden_dir = required_env_path("DL_GOLDEN_DIR")?;
         let url = std::env::var("DL_GOLDEN_API_URL").context("DL_GOLDEN_API_URL fehlt")?;

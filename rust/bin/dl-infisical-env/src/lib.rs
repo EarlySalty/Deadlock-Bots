@@ -234,6 +234,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "Legt ausschließlich den eigenen engen Discord-Zugang im bestehenden Infisical an."]
     async fn engen_discord_zugang_in_infisical_anlegen() {
+        if std::env::var("DL_LIVE_ACTION").as_deref()
+            != Ok("engen_discord_zugang_in_infisical_anlegen")
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "NOT RUN: engen_discord_zugang_in_infisical_anlegen schreibt in das produktive Infisical; Freigabe mit DL_LIVE_ACTION=engen_discord_zugang_in_infisical_anlegen"
+            );
+            return;
+        }
         dl_token_secrets::ensure_discord_public_facts_secret(std::path::Path::new(
             "/etc/deadlock-brain/infisical.json",
         ))
