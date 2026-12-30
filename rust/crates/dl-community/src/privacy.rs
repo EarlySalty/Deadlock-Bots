@@ -3788,6 +3788,8 @@ async fn select_rows_user(
     }
 }
 
+const CLIP_CREATOR_DM_PREFIX: &str = "clip_studio:creator_dm:";
+
 async fn kv_value(pool: &PgPool, ns: &str, key: &str) -> CommunityDbResult<Option<Value>> {
     let raw = kv::get(pool, ns, key).await?;
     Ok(raw.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s))))
@@ -4513,6 +4515,17 @@ pub async fn delete_user_data(
 
         let deleted_claims = delete_concierge_claims(&mut tx, user_id).await?;
         counts.insert("kv_concierge_claims".to_string(), deleted_claims);
+        let deleted_creator_dms =
+            sqlx::query("DELETE FROM bot.kv_store WHERE starts_with(ns, $1) AND k = $2")
+                .bind(CLIP_CREATOR_DM_PREFIX)
+                .bind(user_id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        counts.insert(
+            "kv_clip_studio_creator_dm".to_string(),
+            i64::try_from(deleted_creator_dms).unwrap_or(i64::MAX),
+        );
     }
     if relations.contains(LAUNCH_STEPS_REL) {
         let deleted = delete_launch_step_markers(&mut tx, &user_id.to_string()).await?;
@@ -4866,6 +4879,17 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         })
         .collect::<Vec<_>>();
         kv_out.insert("concierge_claims".into(), Value::Array(claims));
+        let creator_dms: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('ns', ns, 'value', v)
+               FROM bot.kv_store
+              WHERE starts_with(ns, $1) AND k = $2
+              ORDER BY ns",
+        )
+        .bind(CLIP_CREATOR_DM_PREFIX)
+        .bind(&uid_key)
+        .fetch_all(pool)
+        .await?;
+        kv_out.insert("clip_studio_creator_dm".into(), Value::Array(creator_dms));
     }
     if relations.contains(LAUNCH_STEPS_REL) {
         tbl.insert(
@@ -11259,6 +11283,39 @@ mod tests {
         .await
         .expect("remaining claims");
         assert_eq!(remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn clip_studio_dm_markers_are_exported_and_erased_with_the_creator() {
+        let db = mk_db().await;
+        sqlx::query(
+            "INSERT INTO bot.kv_store(ns, k, v) VALUES
+             ('clip_studio:creator_dm:5', '42', '2026-12-30T10:00:00Z'),
+             ('clip_studio:creator_dm:5', '99', '2026-12-30T10:00:00Z')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("markers");
+
+        let export = export_user_data(db.pool(), 42, 1_000)
+            .await
+            .expect("privacy export");
+        let markers = export["kv"]["clip_studio_creator_dm"]
+            .as_array()
+            .expect("marker array");
+        assert_eq!(markers.len(), 1);
+
+        let summary = delete_user_data(db.pool(), 42, "test".to_string(), 1_000)
+            .await
+            .expect("privacy delete");
+        assert_eq!(summary.counts.get("kv_clip_studio_creator_dm"), Some(&1));
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT k FROM bot.kv_store WHERE ns LIKE 'clip_studio:creator_dm:%'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("remaining markers");
+        assert_eq!(remaining, ["99"]);
     }
 
     #[tokio::test]

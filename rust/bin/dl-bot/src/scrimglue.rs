@@ -67,6 +67,11 @@ const SCRIM_VOICE_CHANNEL_NAME: &str = "Scrim Team";
 const SCRIM_GOLD_ACCENT: u32 = 0xC8A86B;
 const DISCORD_EFFECT_MAX_BODY_BYTES: usize = 32 * 1024;
 const DIRECT_DISCORD_EFFECT_LEASE_OWNER: &str = "dlbots:scrim_direct_dispatch";
+const REMINDER_HELD_ERROR_CODE: &str = "err_discord_reminder_held";
+const DISCORD_EFFECT_ATTEMPT_LIMIT: i32 = 60;
+const LOBBY_RETRY_SECONDS: i64 = 300;
+const LOBBY_RETRY_NS: &str = "scrim_lobby_retry";
+const MATCH_REQUEST_RETRY_NS: &str = "scrim_request_retry";
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScrimVoiceConfig {
@@ -160,8 +165,34 @@ struct ClaimedMatchRequest {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+struct MatchRequestRetry {
+    targets: Vec<(i64, i64)>,
+    failed: bool,
+}
+
+impl MatchRequestRetry {
+    fn encode(&self) -> String {
+        json!({ "targets": self.targets, "failed": self.failed }).to_string()
+    }
+
+    fn decode(raw: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let targets = value["targets"]
+            .as_array()?
+            .iter()
+            .filter_map(|target| Some((target[0].as_i64()?, target[1].as_i64()?)))
+            .collect();
+        Some(Self {
+            targets,
+            failed: value["failed"].as_bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct ClaimedMatchRequestBatch {
     batch_id: i64,
+    retry: Option<MatchRequestRetry>,
     template: String,
     deadline_at: DateTime<Utc>,
     requests: Vec<ClaimedMatchRequest>,
@@ -176,6 +207,7 @@ struct MatchRequestPost {
 
 struct MatchRequestSendResult {
     retry_later: bool,
+    unreached: Vec<(i64, i64)>,
     posts: Vec<MatchRequestPost>,
     errors: Vec<String>,
 }
@@ -183,6 +215,19 @@ struct MatchRequestSendResult {
 struct LobbyCodeSyncResult {
     message_ids: BTreeMap<u64, u64>,
     errors: Vec<String>,
+    unreached: usize,
+}
+
+#[derive(Debug)]
+struct TeamUpsert {
+    errors: Vec<String>,
+    unreached: usize,
+}
+
+impl TeamUpsert {
+    fn only_unreached(&self) -> bool {
+        !self.errors.is_empty() && self.unreached == self.errors.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -939,7 +984,7 @@ async fn handle_lobby_card(
         pending_prefix: format!("scrim_lobby_card:{}", claim.match_id),
         marker: format!("{SCRIM_LOBBY_PREFIX}{}", claim.match_id),
     };
-    let errors = upsert_team_messages(
+    let upsert = upsert_team_messages(
         pool,
         adapter,
         &mut stored,
@@ -948,8 +993,12 @@ async fn handle_lobby_card(
         &card,
     )
     .await;
+    let retry = lobby_retry_open(pool, claim.match_id, "card", upsert.only_unreached()).await?;
+    let errors = upsert.errors;
     let state = if errors.is_empty() {
         STATE_CARD_POSTED
+    } else if retry {
+        STATE_CARD_REQUESTED
     } else {
         STATE_CARD_POST_FAILED
     };
@@ -958,7 +1007,7 @@ async fn handle_lobby_card(
     {
         return Ok(());
     }
-    if !errors.is_empty() {
+    if !errors.is_empty() && !retry {
         post_log(
             adapter,
             lobby_card_failure_message(claim.match_id, &errors.join("; ")),
@@ -967,6 +1016,29 @@ async fn handle_lobby_card(
         .await;
     }
     Ok(())
+}
+
+async fn lobby_retry_open(
+    pool: &PgPool,
+    match_id: i64,
+    kind: &str,
+    only_unreached: bool,
+) -> anyhow::Result<bool> {
+    use dl_community::panel_post;
+    let ns = format!("{LOBBY_RETRY_NS}:{kind}:{match_id}");
+    if only_unreached {
+        panel_post::mark_pending(pool, &ns)
+            .await
+            .map_err(|err| anyhow!(err))?;
+        let since = panel_post::pending_since(pool, &ns)
+            .await
+            .map_err(|err| anyhow!(err))?;
+        if since.is_some_and(|since| (Utc::now() - since).num_seconds() < LOBBY_RETRY_SECONDS) {
+            return Ok(true);
+        }
+    }
+    panel_post::clear_pending(pool, &ns).await;
+    Ok(false)
 }
 
 async fn load_match_team_names(pool: &PgPool, match_id: i64) -> anyhow::Result<(String, String)> {
@@ -1028,8 +1100,13 @@ async fn handle_lobby_code(
     match sync_lobby_code_messages(pool, adapter, claim.match_id, &claim.team_channels, &code).await
     {
         Ok(result) => {
+            let only_unreached =
+                !result.errors.is_empty() && result.unreached == result.errors.len();
+            let retry = lobby_retry_open(pool, claim.match_id, "code", only_unreached).await?;
             let state = if result.errors.is_empty() {
                 STATE_LOBBY_POSTED
+            } else if retry {
+                STATE_LOBBY_OPEN
             } else {
                 STATE_LOBBY_POST_FAILED
             };
@@ -1056,7 +1133,7 @@ async fn handle_lobby_code(
                     claim.match_id,
                 )
                 .await;
-            } else {
+            } else if !retry {
                 post_log(
                     adapter,
                     lobby_code_failure_message(claim.match_id, &result.errors.join("; "), line!()),
@@ -1088,12 +1165,24 @@ async fn claim_next_pending_match_request_batch(
     pool: &PgPool,
 ) -> anyhow::Result<Option<ClaimedMatchRequestBatch>> {
     let mut tx = pool.begin().await?;
+    fail_overdue_match_request_batches(&mut tx).await?;
     let row = sqlx::query(
         r#"
         WITH candidate AS (
             SELECT id
-              FROM scrim.match_request_batches
-             WHERE status = $1
+              FROM scrim.match_request_batches due
+             WHERE (
+                    status = $1
+                    OR (
+                        status = $3
+                        AND EXISTS (
+                            SELECT 1
+                              FROM bot.kv_store retry
+                             WHERE retry.ns = $4
+                               AND retry.k = due.id::text
+                        )
+                    )
+               )
                AND deadline_at > now()
                AND (updated_at <= created_at OR updated_at <= now() - interval '1 minute')
              ORDER BY created_at, id
@@ -1107,11 +1196,17 @@ async fn claim_next_pending_match_request_batch(
          WHERE b.id = candidate.id
         RETURNING b.id::bigint AS batch_id,
                   b.template,
-                  b.deadline_at
+                  b.deadline_at,
+                  (SELECT retry.v
+                     FROM bot.kv_store retry
+                    WHERE retry.ns = $4
+                      AND retry.k = b.id::text) AS retry
         "#,
     )
     .bind(MATCH_REQUEST_STATUS_DRAFT)
     .bind(MATCH_REQUEST_STATUS_POSTING)
+    .bind(MATCH_REQUEST_STATUS_POST_FAILED)
+    .bind(MATCH_REQUEST_RETRY_NS)
     .fetch_optional(&mut *tx)
     .await
     .context("Scrim-Match-Abfrage-Claim fehlgeschlagen")?;
@@ -1121,6 +1216,15 @@ async fn claim_next_pending_match_request_batch(
         return Ok(None);
     };
     let batch_id: i64 = row.get("batch_id");
+    let retry = row
+        .get::<Option<String>, _>("retry")
+        .as_deref()
+        .and_then(MatchRequestRetry::decode);
+    let resend_status = if retry.is_some() {
+        MATCH_REQUEST_STATUS_POST_FAILED
+    } else {
+        MATCH_REQUEST_STATUS_DRAFT
+    };
     let request_rows = sqlx::query(
         r#"
         SELECT mr.id::bigint AS request_id,
@@ -1140,7 +1244,7 @@ async fn claim_next_pending_match_request_batch(
         "#,
     )
     .bind(i32::try_from(batch_id)?)
-    .bind(MATCH_REQUEST_STATUS_DRAFT)
+    .bind(resend_status)
     .fetch_all(&mut *tx)
     .await
     .context("Scrim-Match-Abfragen laden")?;
@@ -1152,9 +1256,19 @@ async fn claim_next_pending_match_request_batch(
         let team_a_name: String = row.get("team_a_name");
         let team_b_id: Option<i64> = row.get("team_b_id");
         let team_b_name: Option<String> = row.get("team_b_name");
+        let request_id: i64 = row.get("request_id");
+        let wanted = |team_id: i64| {
+            retry
+                .as_ref()
+                .is_none_or(|retry| retry.targets.contains(&(request_id, team_id)))
+        };
+        if !wanted(team_a_id) && !team_b_id.is_some_and(wanted) {
+            continue;
+        }
         let mut targets = Vec::new();
         let mut missing_targets = Vec::new();
-        if let Some(channel_id) = valid_channel_id(row.get("team_a_channel_id")) {
+        if !wanted(team_a_id) {
+        } else if let Some(channel_id) = valid_channel_id(row.get("team_a_channel_id")) {
             targets.push(MatchRequestTarget {
                 team_id: team_a_id,
                 team_name: team_a_name.clone(),
@@ -1164,7 +1278,10 @@ async fn claim_next_pending_match_request_batch(
         } else {
             missing_targets.push(team_a_name.clone());
         }
-        if let (Some(team_id), Some(team_name)) = (team_b_id, team_b_name.clone()) {
+        if let (Some(team_id), Some(team_name)) = (
+            team_b_id.filter(|team_id| wanted(*team_id)),
+            team_b_name.clone(),
+        ) {
             if let Some(channel_id) = valid_channel_id(row.get("team_b_channel_id")) {
                 targets.push(MatchRequestTarget {
                     team_id,
@@ -1177,7 +1294,7 @@ async fn claim_next_pending_match_request_batch(
             }
         }
         requests.push(ClaimedMatchRequest {
-            request_id: row.get("request_id"),
+            request_id,
             slot_options: row.get("slot_options"),
             targets,
             missing_targets,
@@ -1186,6 +1303,7 @@ async fn claim_next_pending_match_request_batch(
 
     Ok(Some(ClaimedMatchRequestBatch {
         batch_id,
+        retry,
         template: row.get("template"),
         deadline_at: row.get("deadline_at"),
         requests,
@@ -1198,19 +1316,7 @@ async fn handle_match_request_batch(
     batch: ClaimedMatchRequestBatch,
 ) -> anyhow::Result<()> {
     let result = send_match_request_batch(adapter, &batch).await;
-    if !result.posts.is_empty() {
-        save_match_request_posts(
-            pool,
-            batch.batch_id,
-            &result.posts,
-            if result.errors.is_empty() {
-                MATCH_REQUEST_STATUS_OPEN
-            } else {
-                MATCH_REQUEST_STATUS_POST_FAILED
-            },
-        )
-        .await?;
-    }
+    settle_match_request_batch(pool, &batch, &result).await?;
     if result.errors.is_empty() {
         post_log(
             adapter,
@@ -1219,18 +1325,37 @@ async fn handle_match_request_batch(
         )
         .await;
     } else {
-        if result.posts.is_empty() && result.retry_later {
-            rearm_match_request_batch(pool, batch.batch_id).await?;
-        } else if result.posts.is_empty() {
-            set_match_request_batch_status(pool, batch.batch_id, MATCH_REQUEST_STATUS_POST_FAILED)
-                .await?;
-        }
         post_log(
             adapter,
             match_request_failure_message(batch.batch_id, &result.errors.join("; "), line!()),
             batch.batch_id,
         )
         .await;
+    }
+    Ok(())
+}
+
+async fn settle_match_request_batch(
+    pool: &PgPool,
+    batch: &ClaimedMatchRequestBatch,
+    result: &MatchRequestSendResult,
+) -> anyhow::Result<()> {
+    let failed = batch.retry.as_ref().is_some_and(|retry| retry.failed)
+        || result.errors.len() > result.unreached.len();
+    if batch.retry.is_none() && result.posts.is_empty() && result.retry_later {
+        rearm_match_request_batch(pool, batch.batch_id).await?;
+    } else {
+        let status = if failed || !result.unreached.is_empty() {
+            MATCH_REQUEST_STATUS_POST_FAILED
+        } else {
+            MATCH_REQUEST_STATUS_OPEN
+        };
+        let retry = (!result.unreached.is_empty()).then(|| MatchRequestRetry {
+            targets: result.unreached.clone(),
+            failed,
+        });
+        save_match_request_posts(pool, batch.batch_id, &result.posts, status, retry.as_ref())
+            .await?;
     }
     Ok(())
 }
@@ -1250,20 +1375,28 @@ async fn claim_next_pending_match_request_reminder(
                r.discord_channel_id,
                r.source_message_id,
                mr.status AS request_status,
-               t.name AS team_name,
-               r.scheduled_for <= now() - interval '30 minutes' AS expired
+               t.name AS team_name
           FROM scrim.match_request_reminders r
           JOIN scrim.match_requests mr ON mr.id = r.request_id
           JOIN scrim.teams t ON t.id = r.team_id
          WHERE r.status = $1
            AND r.scheduled_for <= now()
            AND (r.last_error IS NULL OR r.updated_at <= now() - interval '1 minute')
+           AND NOT EXISTS (
+                SELECT 1
+                  FROM scrim.match_request_reminder_effects link
+                  JOIN scrim.outbox_effects effect ON effect.id = link.outbox_effect_id
+                 WHERE link.reminder_id = r.id
+                   AND effect.state <> 'cancelled'
+                   AND (effect.state <> 'retry' OR effect.last_error_code IS DISTINCT FROM $2)
+           )
          ORDER BY r.scheduled_for, r.id
          LIMIT 1
          FOR UPDATE OF r, mr SKIP LOCKED
         "#,
     )
     .bind(MATCH_REQUEST_REMINDER_STATUS_APPROVED)
+    .bind(REMINDER_HELD_ERROR_CODE)
     .fetch_optional(&mut *tx)
     .await
     .context("Scrim-Reminder-Claim fehlgeschlagen")?;
@@ -1288,20 +1421,6 @@ async fn claim_next_pending_match_request_reminder(
             team_id,
             action = "cancelled",
             reason = "request_closed",
-            "Scrim-Reminder nicht gepostet"
-        );
-        return Ok(None);
-    }
-    if row.get::<bool, _>("expired") {
-        cancel_match_request_reminder(&mut tx, reminder_id, "Erinnerungszeitpunkt verstrichen")
-            .await?;
-        tx.commit().await?;
-        tracing::warn!(
-            reminder_id,
-            request_id,
-            team_id,
-            action = "cancelled",
-            reason = "too_late",
             "Scrim-Reminder nicht gepostet"
         );
         return Ok(None);
@@ -1437,7 +1556,7 @@ async fn cancel_unsent_reminder_effect(
           FROM scrim.match_request_reminder_effects link
          WHERE link.reminder_id = $1
            AND effect.id = link.outbox_effect_id
-           AND effect.state = 'retry'
+           AND effect.state IN ('pending', 'retry')
         "#,
     )
     .bind(reminder_id)
@@ -1598,37 +1717,60 @@ async fn enqueue_match_request_reminder_effect(
     let payload_hash = scrim_payload_hash(payload);
     let idempotency_key = format!("scrimreminder:v1:{reminder_id}");
     let mut tx = pool.begin().await?;
-    let leased_again: Option<i64> = sqlx::query_scalar(
+    let held = sqlx::query_as::<_, (i64, Vec<u8>)>(
         r#"
-        UPDATE scrim.outbox_effects effect
-           SET state = 'leased',
-               lease_owner = $2,
-               lease_until = now() + interval '30 seconds',
-               attempts = attempts + 1,
-               next_attempt_at = NULL,
-               updated_at = now()
+        SELECT effect.id, effect.payload_hash
           FROM scrim.match_request_reminder_effects link
+          JOIN scrim.outbox_effects effect ON effect.id = link.outbox_effect_id
          WHERE link.reminder_id = $1
-           AND effect.id = link.outbox_effect_id
            AND effect.state = 'retry'
-        RETURNING effect.id
+           AND effect.last_error_code = $2
+         FOR UPDATE OF effect
         "#,
     )
     .bind(reminder_id)
-    .bind(DIRECT_DISCORD_EFFECT_LEASE_OWNER)
+    .bind(REMINDER_HELD_ERROR_CODE)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(outbox_id) = leased_again {
-        tx.commit().await?;
-        return Ok(outbox_id);
+    if let Some((outbox_id, held_hash)) = held {
+        let unchanged = held_hash == payload_hash;
+        sqlx::query(
+            r#"
+            UPDATE scrim.outbox_effects
+               SET state = CASE WHEN $3 THEN 'leased' ELSE 'cancelled' END,
+                   lease_owner = CASE WHEN $3 THEN $2 END,
+                   lease_until = CASE WHEN $3 THEN now() + interval '30 seconds' END,
+                   attempts = attempts + CASE WHEN $3 THEN 1 ELSE 0 END,
+                   next_attempt_at = NULL,
+                   updated_at = now()
+             WHERE id = $1
+            "#,
+        )
+        .bind(outbox_id)
+        .bind(DIRECT_DISCORD_EFFECT_LEASE_OWNER)
+        .bind(unchanged)
+        .execute(&mut *tx)
+        .await?;
+        if unchanged {
+            tx.commit().await?;
+            return Ok(outbox_id);
+        }
     }
     let outbox_id: i64 = sqlx::query_scalar(
         r#"
+        WITH next_generation AS (
+            SELECT COALESCE(MAX(idempotency_generation) + 1, 0) AS generation
+              FROM scrim.outbox_effects
+             WHERE effect_type = 'discord_scrim_effect'
+               AND idempotency_key = $1
+        )
         INSERT INTO scrim.outbox_effects(
             effect_type, idempotency_key, idempotency_generation, payload_hash,
             payload, state, lease_owner, lease_until, attempts, command_receipt_id, remote_system
         )
-        VALUES('discord_scrim_effect', $1, 0, $2, $3::jsonb, 'leased', $4, now() + interval '30 seconds', 1, NULL, 'discord')
+        SELECT 'discord_scrim_effect', $1, generation, $2, $3::jsonb,
+               'leased', $4, now() + interval '30 seconds', 1, NULL, 'discord'
+          FROM next_generation
         RETURNING id
         "#,
     )
@@ -1642,6 +1784,8 @@ async fn enqueue_match_request_reminder_effect(
         r#"
         INSERT INTO scrim.match_request_reminder_effects(reminder_id, outbox_effect_id)
         VALUES($1, $2)
+        ON CONFLICT (reminder_id)
+        DO UPDATE SET outbox_effect_id = EXCLUDED.outbox_effect_id, reconciled_at = NULL
         "#,
     )
     .bind(reminder_id)
@@ -1666,7 +1810,7 @@ async fn release_unsent_match_request_reminder(
                lease_owner = NULL,
                lease_until = NULL,
                next_attempt_at = now() + interval '1 minute',
-               last_error_code = 'err_discord_not_connected',
+               last_error_code = $3,
                last_error_hash = $2,
                updated_at = now()
          WHERE id = $1
@@ -1675,6 +1819,7 @@ async fn release_unsent_match_request_reminder(
     )
     .bind(outbox_id)
     .bind(scrim_payload_hash(&json!({"error": error})))
+    .bind(REMINDER_HELD_ERROR_CODE)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -2291,6 +2436,44 @@ async fn reconcile_discord_effect_links_tx(
     .bind(outbox_id)
     .execute(&mut **tx)
     .await?;
+    close_linked_reminder_tx(tx, outbox_id).await
+}
+
+async fn close_linked_reminder_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    outbox_id: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE scrim.match_request_reminders r
+           SET status = CASE WHEN effect.state = 'delivered' THEN $2 ELSE $3 END,
+               discord_message_id = CASE
+                   WHEN effect.state = 'delivered'
+                       THEN split_part(effect.remote_message_id, ':', 3)::bigint
+                   ELSE r.discord_message_id
+               END,
+               posted_at = CASE WHEN effect.state = 'delivered' THEN now() ELSE r.posted_at END,
+               last_error = CASE effect.state
+                   WHEN 'delivered' THEN NULL
+                   WHEN 'uncertain' THEN 'Sendestatus unklar, bitte im Teamkanal nachsehen'
+                   ELSE 'Nicht gesendet'
+               END,
+               updated_at = now()
+          FROM scrim.match_request_reminder_effects link
+          JOIN scrim.outbox_effects effect ON effect.id = link.outbox_effect_id
+         WHERE effect.id = $1
+           AND r.id = link.reminder_id
+           AND r.status IN ($4, $5)
+           AND effect.state IN ('delivered', 'uncertain', 'dead')
+        "#,
+    )
+    .bind(outbox_id)
+    .bind(MATCH_REQUEST_REMINDER_STATUS_POSTED)
+    .bind(MATCH_REQUEST_REMINDER_STATUS_FAILED)
+    .bind(MATCH_REQUEST_REMINDER_STATUS_APPROVED)
+    .bind(MATCH_REQUEST_REMINDER_STATUS_POSTING)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -2424,7 +2607,7 @@ async fn send_match_request_batch(
 ) -> MatchRequestSendResult {
     let mut posts = Vec::new();
     let mut errors = Vec::new();
-    let mut unreached = 0;
+    let mut unreached = Vec::new();
     if batch.requests.is_empty() {
         errors.push("keine Match-Abfragen".to_string());
     }
@@ -2475,14 +2658,17 @@ async fn send_match_request_batch(
                     message_id,
                 }),
                 Err(err) => {
-                    unreached += usize::from(err.not_connected);
+                    if err.not_connected {
+                        unreached.push((request.request_id, target.team_id));
+                    }
                     errors.push(format!("post {}: {}", target.channel_id, err.text));
                 }
             }
         }
     }
-    let retry_later = unreached > 0 && unreached == errors.len();
+    let retry_later = !unreached.is_empty() && unreached.len() == errors.len();
     MatchRequestSendResult {
+        unreached,
         posts,
         errors,
         retry_later,
@@ -2494,6 +2680,7 @@ async fn save_match_request_posts(
     batch_id: i64,
     posts: &[MatchRequestPost],
     status: &str,
+    retry: Option<&MatchRequestRetry>,
 ) -> anyhow::Result<()> {
     let mut by_request = BTreeMap::<i64, Map<String, Value>>::new();
     for post in posts {
@@ -2511,8 +2698,7 @@ async fn save_match_request_posts(
         sqlx::query(
             r#"
             UPDATE scrim.match_requests
-               SET team_query_message_ids = $2::jsonb,
-                   status = $3,
+               SET team_query_message_ids = COALESCE(team_query_message_ids, '{}'::jsonb) || $2::jsonb,
                    posted_at = COALESCE(posted_at, now()),
                    updated_at = now()
              WHERE id = $1
@@ -2520,38 +2706,100 @@ async fn save_match_request_posts(
         )
         .bind(i32::try_from(request_id)?)
         .bind(Value::Object(message_ids))
-        .bind(status)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if status != MATCH_REQUEST_STATUS_OPEN {
-        sqlx::query(
-            r#"
-            UPDATE scrim.match_requests
-               SET status = $2,
-                   updated_at = now()
-             WHERE batch_id = $1
-               AND status <> $2
-            "#,
-        )
-        .bind(i32::try_from(batch_id)?)
-        .bind(status)
         .execute(&mut *tx)
         .await?;
     }
     sqlx::query(
         r#"
-        UPDATE scrim.match_request_batches
+        UPDATE scrim.match_requests
            SET status = $2,
                updated_at = now()
-         WHERE id = $1
+         WHERE batch_id = $1
+           AND status <> $2
+           AND status NOT IN ('closed', 'cancelled')
         "#,
     )
     .bind(i32::try_from(batch_id)?)
     .bind(status)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        r#"
+        UPDATE scrim.match_request_batches
+           SET status = $2,
+               updated_at = now()
+         WHERE id = $1
+           AND status <> 'closed'
+        "#,
+    )
+    .bind(i32::try_from(batch_id)?)
+    .bind(status)
+    .execute(&mut *tx)
+    .await?;
+    match retry {
+        Some(retry) => {
+            sqlx::query(
+                r#"
+                INSERT INTO bot.kv_store(ns, k, v)
+                VALUES($1, $2, $3)
+                ON CONFLICT (ns, k) DO UPDATE SET v = EXCLUDED.v
+                "#,
+            )
+            .bind(MATCH_REQUEST_RETRY_NS)
+            .bind(batch_id.to_string())
+            .bind(retry.encode())
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {
+            sqlx::query("DELETE FROM bot.kv_store WHERE ns = $1 AND k = $2")
+                .bind(MATCH_REQUEST_RETRY_NS)
+                .bind(batch_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     tx.commit().await?;
+    Ok(())
+}
+
+async fn fail_overdue_match_request_batches(
+    tx: &mut Transaction<'_, Postgres>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        WITH overdue AS (
+            UPDATE scrim.match_request_batches
+               SET status = $2,
+                   updated_at = now()
+             WHERE status = $1
+               AND deadline_at <= now()
+               AND updated_at > created_at
+            RETURNING id
+        )
+        UPDATE scrim.match_requests
+           SET status = $2,
+               updated_at = now()
+         WHERE batch_id IN (SELECT id FROM overdue)
+           AND status = $1
+        "#,
+    )
+    .bind(MATCH_REQUEST_STATUS_DRAFT)
+    .bind(MATCH_REQUEST_STATUS_POST_FAILED)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        r#"
+        DELETE FROM bot.kv_store retry
+         USING scrim.match_request_batches b
+         WHERE retry.ns = $1
+           AND retry.k = b.id::text
+           AND b.deadline_at <= now()
+        "#,
+    )
+    .bind(MATCH_REQUEST_RETRY_NS)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -2570,40 +2818,6 @@ async fn rearm_match_request_batch(pool: &PgPool, batch_id: i64) -> anyhow::Resu
     .bind(MATCH_REQUEST_STATUS_POSTING)
     .execute(pool)
     .await?;
-    Ok(())
-}
-
-async fn set_match_request_batch_status(
-    pool: &PgPool,
-    batch_id: i64,
-    status: &str,
-) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        r#"
-        UPDATE scrim.match_request_batches
-           SET status = $2,
-               updated_at = now()
-         WHERE id = $1
-        "#,
-    )
-    .bind(i32::try_from(batch_id)?)
-    .bind(status)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        r#"
-        UPDATE scrim.match_requests
-           SET status = $2,
-               updated_at = now()
-         WHERE batch_id = $1
-        "#,
-    )
-    .bind(i32::try_from(batch_id)?)
-    .bind(status)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -3408,11 +3622,12 @@ async fn sync_lobby_code_messages(
         pending_prefix: format!("scrim_lobby_code:{match_id}:{}", code.trim()),
         marker: lobby_code_message(code),
     };
-    let errors =
+    let upsert =
         upsert_team_messages(pool, adapter, &mut stored, team_channels, &body, &message).await;
     Ok(LobbyCodeSyncResult {
         message_ids: stored,
-        errors,
+        errors: upsert.errors,
+        unreached: upsert.unreached,
     })
 }
 
@@ -3428,12 +3643,15 @@ async fn upsert_team_messages(
     team_channels: &[u64],
     body: &Map<String, Value>,
     message: &TeamMessageMarker,
-) -> Vec<String> {
+) -> TeamUpsert {
     let mut errors = Vec::new();
+    let mut unreached = 0;
     for &channel_id in team_channels {
         if let Some(message_id) = stored.get(&channel_id).copied() {
             if let Err(err) = adapter.edit_raw_public(channel_id, message_id, body).await {
-                errors.push(format!("edit {channel_id}/{message_id}: {err}"));
+                let err = scrim_send_error(*err);
+                unreached += usize::from(err.not_connected);
+                errors.push(format!("edit {channel_id}/{message_id}: {}", err.text));
             }
         } else {
             let pending_ns = format!("{}:{channel_id}", message.pending_prefix);
@@ -3450,11 +3668,14 @@ async fn upsert_team_messages(
                 Ok(message_id) => {
                     stored.insert(channel_id, message_id);
                 }
-                Err(err) => errors.push(format!("post {channel_id}: {err}")),
+                Err(err) => {
+                    unreached += usize::from(err.not_connected);
+                    errors.push(format!("post {channel_id}: {}", err.text));
+                }
             }
         }
     }
-    errors
+    TeamUpsert { errors, unreached }
 }
 
 async fn save_lobby_code_message_ids(
@@ -3869,6 +4090,9 @@ async fn post_to_targets_or_log(
 
     let body = message_body(&content);
     for channel_id in channel_ids {
+        if let Err(err) = cancel_queued_result_post(pool, match_id, *channel_id).await {
+            tracing::warn!(%err, match_id, channel_id, "Vorgemerkter Scrim-Ergebnis-Post konnte nicht verworfen werden");
+        }
         if let Err(failure) = send_scrim_post(adapter, *channel_id, &body).await {
             let err = failure.text;
             tracing::warn!(%err, match_id, channel_id, "Scrim-Match-Discord-Post fehlgeschlagen");
@@ -3887,6 +4111,32 @@ async fn post_to_targets_or_log(
             .await;
         }
     }
+}
+
+fn result_post_key(match_id: i64, channel_id: u64) -> String {
+    format!("scrimresult:v1:match:{match_id}:channel:{channel_id}")
+}
+
+async fn cancel_queued_result_post(
+    pool: &PgPool,
+    match_id: i64,
+    channel_id: u64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE scrim.outbox_effects
+           SET state = 'cancelled',
+               next_attempt_at = NULL,
+               updated_at = now()
+         WHERE effect_type = 'discord_scrim_effect'
+           AND idempotency_key = $1
+           AND state IN ('pending', 'retry')
+        "#,
+    )
+    .bind(result_post_key(match_id, channel_id))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn queue_unsent_result_post(
@@ -3913,9 +4163,7 @@ async fn queue_unsent_result_post(
           FROM next_generation
         "#,
     )
-    .bind(format!(
-        "scrimresult:v1:match:{match_id}:channel:{channel_id}"
-    ))
+    .bind(result_post_key(match_id, channel_id))
     .bind(scrim_payload_hash(&payload))
     .bind(&payload)
     .execute(pool)
@@ -3946,22 +4194,47 @@ fn message_body(content: &str) -> Map<String, Value> {
     body
 }
 
-struct ScrimSendError {
-    text: String,
-    not_connected: bool,
+pub(crate) struct ScrimSendError {
+    pub(crate) text: String,
+    pub(crate) not_connected: bool,
+}
+
+impl ScrimSendError {
+    pub(crate) fn terminal(text: String) -> Self {
+        Self {
+            text,
+            not_connected: false,
+        }
+    }
+
+    pub(crate) fn from_dm(failure: &DmError) -> Self {
+        let refused = matches!(
+            failure.discord(),
+            Some(serenity::Error::Http(
+                serenity::http::HttpError::UnsuccessfulRequest(_)
+            ))
+        );
+        Self {
+            not_connected: failure.failure_kind() == DmFailureKind::NotSent && !refused,
+            text: failure.to_string(),
+        }
+    }
 }
 
 fn scrim_send_error(err: serenity::Error) -> ScrimSendError {
-    let failure = DmError::send_message(err);
-    let refused = matches!(
-        failure.discord(),
-        Some(serenity::Error::Http(
-            serenity::http::HttpError::UnsuccessfulRequest(_)
-        ))
-    );
-    ScrimSendError {
-        not_connected: failure.failure_kind() == DmFailureKind::NotSent && !refused,
-        text: failure.to_string(),
+    ScrimSendError::from_dm(&DmError::send_message(err))
+}
+
+fn scrim_dm_failure(err: DmError) -> ScrimDmFailure {
+    if matches!(err, DmError::OptedOut) {
+        return ScrimDmFailure::OptedOut;
+    }
+    let failure = ScrimSendError::from_dm(&err);
+    let text = format!("Discord-DM fehlgeschlagen: {}", failure.text);
+    if failure.not_connected {
+        ScrimDmFailure::NotConnected(text)
+    } else {
+        ScrimDmFailure::Uncertain(text)
     }
 }
 
@@ -4025,7 +4298,7 @@ trait ScrimDiscordEffectSender: Send + Sync {
         channel_id: u64,
         message_id: u64,
         body: &Map<String, Value>,
-    ) -> Result<(), String>;
+    ) -> Result<(), ScrimSendError>;
 }
 
 #[async_trait::async_trait]
@@ -4068,10 +4341,7 @@ impl ScrimDiscordEffectSender for dl_discord::DiscordAdapter {
                 dm_channel_id: delivery.channel_id.to_string(),
                 message_id: delivery.message_id.to_string(),
             }),
-            Err(dl_discord::dm_gate::DmError::OptedOut) => Err(ScrimDmFailure::OptedOut),
-            Err(err) => Err(ScrimDmFailure::Uncertain(format!(
-                "Discord-DM fehlgeschlagen: {err}"
-            ))),
+            Err(err) => Err(scrim_dm_failure(err)),
         }
     }
 
@@ -4080,10 +4350,10 @@ impl ScrimDiscordEffectSender for dl_discord::DiscordAdapter {
         channel_id: u64,
         message_id: u64,
         body: &Map<String, Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ScrimSendError> {
         self.edit_raw_public(channel_id, message_id, body)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| scrim_send_error(*err))
     }
 }
 
@@ -4102,6 +4372,7 @@ struct DiscordDmReceipt {
 #[derive(Debug)]
 enum ScrimDmFailure {
     OptedOut,
+    NotConnected(String),
     Uncertain(String),
 }
 
@@ -4128,10 +4399,116 @@ async fn process_one_discord_outbox(
     sender: &dyn ScrimDiscordEffectSender,
 ) -> anyhow::Result<()> {
     mark_expired_discord_effect_leases_uncertain(pool, sender).await?;
-    let Some(effect) = claim_next_discord_effect(pool).await? else {
+    let legacy = scrim_runtime_is_legacy(pool).await?;
+    close_stale_reminders(pool, sender, legacy).await?;
+    cancel_superseded_discord_edits(pool).await?;
+    let Some(effect) = claim_next_discord_effect(pool, legacy).await? else {
         return Ok(());
     };
     deliver_claimed_discord_effect(pool, sender, effect).await
+}
+
+async fn scrim_runtime_is_legacy(pool: &PgPool) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let legacy = lock_transition_and_require_legacy(&mut tx).await?;
+    tx.commit().await?;
+    Ok(legacy)
+}
+
+async fn close_stale_reminders(
+    pool: &PgPool,
+    sender: &dyn ScrimDiscordEffectSender,
+    legacy: bool,
+) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let stale = sqlx::query_as::<_, (i64, i64, String)>(
+        r#"
+        WITH due AS (
+            SELECT r.id,
+                   r.request_id,
+                   r.scheduled_for <= now() - interval '30 minutes' AS expired,
+                   mr.status NOT IN ($2, $3) AS closed,
+                   EXISTS (
+                        SELECT 1
+                          FROM scrim.match_request_reminders newer
+                         WHERE newer.request_id = r.request_id
+                           AND newer.team_id = r.team_id
+                           AND newer.id > r.id
+                           AND newer.scheduled_for <= now()
+                           AND newer.status IN ('approved', 'posting', 'posted')
+                   ) AS superseded,
+                   EXISTS (
+                        SELECT 1
+                          FROM scrim.match_request_reminder_effects link
+                          JOIN scrim.outbox_effects effect ON effect.id = link.outbox_effect_id
+                         WHERE link.reminder_id = r.id
+                           AND effect.state IN ('pending', 'retry')
+                   ) AS queued
+              FROM scrim.match_request_reminders r
+              JOIN scrim.match_requests mr ON mr.id = r.request_id
+             WHERE r.status = $1
+               AND r.scheduled_for <= now()
+               FOR UPDATE OF r SKIP LOCKED
+        )
+        SELECT id::bigint,
+               request_id::bigint,
+               CASE
+                   WHEN expired THEN 'Erinnerungszeitpunkt verstrichen'
+                   WHEN closed THEN 'Terminabfrage geschlossen'
+                   ELSE 'Durch eine neuere Erinnerung ersetzt'
+               END
+          FROM due
+         WHERE (queued AND (expired OR closed OR superseded))
+            OR ($4 AND expired)
+         ORDER BY id
+        "#,
+    )
+    .bind(MATCH_REQUEST_REMINDER_STATUS_APPROVED)
+    .bind(MATCH_REQUEST_STATUS_OPEN)
+    .bind(MATCH_REQUEST_STATUS_POST_FAILED)
+    .bind(legacy)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (reminder_id, _, reason) in &stale {
+        cancel_match_request_reminder(&mut tx, *reminder_id, reason).await?;
+    }
+    tx.commit().await?;
+    for (reminder_id, request_id, reason) in stale {
+        tracing::warn!(reminder_id, request_id, %reason, "Scrim-Reminder nicht gepostet");
+        let content = format!(
+            "Scrim-Erinnerung nicht gesendet: {reason}. reminder_id={reminder_id} request_id={request_id}"
+        );
+        if let Err(err) = sender.post_log(&content).await {
+            tracing::warn!(%err, reminder_id, "Scrim-Reminder-Log-Post fehlgeschlagen");
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_superseded_discord_edits(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE scrim.outbox_effects older
+           SET state = 'cancelled',
+               next_attempt_at = NULL,
+               updated_at = now()
+         WHERE older.effect_type = 'discord_scrim_effect'
+           AND older.state = 'retry'
+           AND older.payload ->> 'operation' = 'edit'
+           AND EXISTS (
+                SELECT 1
+                  FROM scrim.outbox_effects newer
+                 WHERE newer.effect_type = older.effect_type
+                   AND newer.id > older.id
+                   AND newer.state IN ('pending', 'leased', 'retry', 'delivered', 'uncertain')
+                   AND newer.payload ->> 'channel_id' = older.payload ->> 'channel_id'
+                   AND newer.payload ->> 'message_id' = older.payload ->> 'message_id'
+           )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn mark_expired_discord_effect_leases_uncertain(
@@ -4172,6 +4549,7 @@ async fn mark_expired_discord_effect_leases_uncertain(
             "leased outbox effect expired before delivery proof",
         )
         .await?;
+        close_linked_reminder_tx(&mut tx, id).await?;
     }
     tx.commit().await?;
     for row in rows {
@@ -4195,18 +4573,17 @@ async fn mark_expired_discord_effect_leases_uncertain(
     Ok(())
 }
 
-async fn claim_next_discord_effect(pool: &PgPool) -> anyhow::Result<Option<ClaimedDiscordEffect>> {
+async fn claim_next_discord_effect(
+    pool: &PgPool,
+    legacy: bool,
+) -> anyhow::Result<Option<ClaimedDiscordEffect>> {
     let row = sqlx::query(
         r#"
         WITH candidate AS (
             SELECT id
               FROM scrim.outbox_effects due
              WHERE effect_type = 'discord_scrim_effect'
-               AND NOT EXISTS (
-                    SELECT 1
-                      FROM scrim.match_request_reminder_effects reminder
-                     WHERE reminder.outbox_effect_id = due.id
-               )
+               AND NOT ($1 AND state = 'retry' AND last_error_code IS NOT DISTINCT FROM $2)
                AND (
                     state = 'pending'
                     OR (state = 'retry' AND next_attempt_at <= now())
@@ -4227,6 +4604,8 @@ async fn claim_next_discord_effect(pool: &PgPool) -> anyhow::Result<Option<Claim
         RETURNING effect.id, effect.attempts, effect.payload_hash, effect.payload
         "#,
     )
+    .bind(legacy)
+    .bind(REMINDER_HELD_ERROR_CODE)
     .fetch_optional(pool)
     .await?;
     let Some(row) = row else {
@@ -4623,8 +5002,8 @@ async fn deliver_claimed_discord_effect(
                         )
                         .await?;
                     }
-                    Err(err) if err.not_connected && effect.attempts < 60 => {
-                        retry_discord_effect(pool, effect.id, &err.text).await?;
+                    Err(err) if err.not_connected => {
+                        retry_or_give_up_discord_effect(pool, sender, &effect, &err.text).await?;
                     }
                     Err(err) => {
                         mark_discord_effect_uncertain(
@@ -4658,6 +5037,9 @@ async fn deliver_claimed_discord_effect(
                             "empfaenger hat bot-dms abbestellt",
                         )
                         .await?;
+                    }
+                    Err(ScrimDmFailure::NotConnected(err)) => {
+                        retry_or_give_up_discord_effect(pool, sender, &effect, &err).await?;
                     }
                     Err(ScrimDmFailure::Uncertain(err)) => {
                         mark_discord_effect_uncertain(
@@ -4693,13 +5075,17 @@ async fn deliver_claimed_discord_effect(
                             )
                             .await?;
                         }
+                        Err(err) if err.not_connected => {
+                            retry_or_give_up_discord_effect(pool, sender, &effect, &err.text)
+                                .await?;
+                        }
                         Err(err) => {
                             mark_discord_effect_uncertain(
                                 pool,
                                 sender,
                                 &effect,
                                 "err_discord_edit_uncertain",
-                                &err,
+                                &err.text,
                             )
                             .await?;
                         }
@@ -4857,8 +5243,40 @@ async fn mark_discord_effect_dead(
         error,
     )
     .await?;
+    close_linked_reminder_tx(&mut tx, outbox_id).await?;
     tx.commit().await?;
     tracing::warn!(outbox_effect_id = outbox_id, error_code, error = %error.chars().take(200).collect::<String>(), "Scrim-Discord-Outbox-Payload dead");
+    Ok(())
+}
+
+async fn retry_or_give_up_discord_effect(
+    pool: &PgPool,
+    sender: &dyn ScrimDiscordEffectSender,
+    effect: &ClaimedDiscordEffect,
+    error: &str,
+) -> anyhow::Result<()> {
+    if effect.attempts < DISCORD_EFFECT_ATTEMPT_LIMIT {
+        return retry_discord_effect(pool, effect.id, error).await;
+    }
+    mark_discord_effect_dead(
+        pool,
+        effect.id,
+        effect.attempts,
+        &effect.payload_hash,
+        "err_discord_not_connected",
+        error,
+    )
+    .await?;
+    let content = format!(
+        "Scrim-Nachricht nicht gesendet: Auch nach {} Versuchen gab es keine Verbindung zu Discord, es wird nicht weiter versucht. outbox_effect_id={} effect_type={} cause={}",
+        effect.attempts,
+        effect.id,
+        effect.effect_type,
+        short_error(error)
+    );
+    if let Err(err) = sender.post_log(&content).await {
+        tracing::warn!(%err, outbox_effect_id = effect.id, "Scrim-Discord-Outbox-Log-Post fehlgeschlagen");
+    }
     Ok(())
 }
 
@@ -4925,6 +5343,7 @@ async fn mark_discord_effect_uncertain(
         error,
     )
     .await?;
+    close_linked_reminder_tx(&mut tx, effect.id).await?;
     tx.commit().await?;
     report_uncertain_discord_effect(
         sender,
@@ -5848,7 +6267,7 @@ fn missing_target_message(match_id: i64, message_kind: &str, _source_line: u32) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
@@ -5857,14 +6276,15 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     #[derive(Default)]
-    struct FakeDiscord {
+    pub(crate) struct FakeDiscord {
+        edits: std::sync::atomic::AtomicUsize,
         posted: std::sync::Mutex<Vec<Value>>,
         sequence: std::sync::atomic::AtomicU64,
         lose_answers: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeDiscord {
-        fn posts(&self) -> usize {
+        pub(crate) fn posts(&self) -> usize {
             self.posted.lock().expect("posted").len()
         }
     }
@@ -5886,6 +6306,30 @@ mod tests {
                         axum::Json(json!({ "id": "1", "username": "bot", "discriminator": "0", "avatar": null })),
                     );
                 }
+                if method == Method::POST && path == "/users/@me/channels" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({ "id": "100", "type": 1, "recipients": [{ "id": "555", "username": "user", "discriminator": "0", "avatar": null }] })),
+                    );
+                }
+                if method == Method::PATCH && path.contains("/messages/") {
+                    state.edits.fetch_add(1, SeqCst);
+                    let lost = state
+                        .lose_answers
+                        .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                        .is_ok();
+                    if lost {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "message": "lost", "code": 0 })));
+                    }
+                    return (StatusCode::OK, axum::Json(json!({
+                        "id": "9001", "channel_id": "100", "content": "",
+                        "author": { "id": "1", "username": "bot", "discriminator": "0", "avatar": null },
+                        "timestamp": "2026-12-22T12:00:00Z", "edited_timestamp": null,
+                        "tts": false, "mention_everyone": false, "mentions": [],
+                        "mention_roles": [], "attachments": [], "embeds": [],
+                        "pinned": false, "type": 0,
+                    })));
+                }
                 if method == Method::GET && path.ends_with("/messages") {
                     let mut messages = state.posted.lock().expect("posted").clone();
                     messages.reverse();
@@ -5906,13 +6350,15 @@ mod tests {
                         "mention_roles": [], "attachments": [], "embeds": [],
                         "pinned": false, "type": 0,
                     });
-                    if !path.contains(&LOG_CHANNEL_ID.to_string()) {
+                    let log_post = path.contains(&LOG_CHANNEL_ID.to_string());
+                    if !log_post {
                         state.posted.lock().expect("posted").push(message.clone());
                     }
-                    let lost = state
-                        .lose_answers
-                        .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
-                        .is_ok();
+                    let lost = !log_post
+                        && state
+                            .lose_answers
+                            .fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                            .is_ok();
                     if lost {
                         return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "message": "lost", "code": 0 })));
                     }
@@ -5925,11 +6371,230 @@ mod tests {
         addr
     }
 
+    async fn make_retries_due(pool: &PgPool) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE scrim.outbox_effects SET next_attempt_at = now() - interval '1 second' WHERE state = 'retry'",
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn leave_legacy_runtime(pool: &PgPool) -> anyhow::Result<()> {
+        sqlx::query(
+            "SELECT applied FROM scrim.transition_runtime_control(0, 'draining', 'turniere', '42', 'Coach', 'runtime:test', 'runtime:test', '{}'::jsonb)",
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_reminder_effect_of_another_writer_is_delivered() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        reminder_fixture(pool).await?;
+        let payload = discord_effect_payload(
+            "match_request_reminder",
+            "post",
+            100,
+            None,
+            &match_request_reminder_body("Erinnerung", 9001, &[555]),
+        );
+        let outbox_id =
+            insert_discord_effect(pool, "turniere:reminder:80", &payload, "pending").await?;
+        sqlx::query(
+            "INSERT INTO scrim.match_request_reminder_effects(reminder_id, outbox_effect_id) VALUES(80, $1)",
+        )
+        .bind(outbox_id)
+        .execute(pool)
+        .await?;
+
+        assert!(claim_next_pending_match_request_reminder(pool)
+            .await?
+            .is_none());
+        let sender = RecordingDiscordSender::new(false);
+        process_one_discord_outbox(pool, &sender).await?;
+
+        assert_eq!(sender.sent.lock().await.len(), 1);
+        assert_eq!(match_request_reminder_status(pool, 80).await?, "posted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn held_reminder_is_delivered_by_the_outbox_after_legacy() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        reminder_fixture(pool).await?;
+        let claim = claim_next_pending_match_request_reminder(pool)
+            .await?
+            .expect("claim");
+        handle_match_request_reminder(pool, &refused_adapter(), claim).await?;
+        make_retries_due(pool).await?;
+
+        let sender = RecordingDiscordSender::new(false);
+        process_one_discord_outbox(pool, &sender).await?;
+        assert!(sender.sent.lock().await.is_empty());
+
+        leave_legacy_runtime(pool).await?;
+        process_one_discord_outbox(pool, &sender).await?;
+        process_one_discord_outbox(pool, &sender).await?;
+        assert_eq!(sender.sent.lock().await.len(), 1);
+        assert_eq!(match_request_reminder_status(pool, 80).await?, "posted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_dm_and_refused_edit_are_sent_later_once() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(pool).await?;
+        let dm = discord_dm_effect_payload(
+            "replacement_request",
+            555,
+            &replacement_request_body(77, "Kannst du einspringen?"),
+        );
+        let edit = discord_effect_payload(
+            "match_status",
+            "edit",
+            100,
+            Some(9001),
+            &match_status_body("Stand"),
+        );
+        insert_discord_effect(pool, "test:dm", &dm, "pending").await?;
+        insert_discord_effect(pool, "test:edit", &edit, "pending").await?;
+
+        let refused = refused_adapter();
+        refused.link_dm_gate(pool.clone());
+        process_one_discord_outbox(pool, refused.as_ref()).await?;
+        process_one_discord_outbox(pool, refused.as_ref()).await?;
+        assert_eq!(outbox_states(pool, "test:").await?, ["retry", "retry"]);
+
+        make_retries_due(pool).await?;
+        let state = Arc::new(FakeDiscord::default());
+        let working = working_adapter(&state).await;
+        working.link_dm_gate(pool.clone());
+        for _ in 0..3 {
+            process_one_discord_outbox(pool, working.as_ref()).await?;
+        }
+        assert_eq!(
+            outbox_states(pool, "test:").await?,
+            ["delivered", "delivered"]
+        );
+        assert_eq!(state.posts(), 1);
+        assert_eq!(state.edits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        insert_discord_effect(pool, "lost:dm", &dm, "pending").await?;
+        insert_discord_effect(pool, "lost:edit", &edit, "pending").await?;
+        state
+            .lose_answers
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..4 {
+            process_one_discord_outbox(pool, working.as_ref()).await?;
+            make_retries_due(pool).await?;
+        }
+        assert_eq!(
+            outbox_states(pool, "lost:").await?,
+            ["uncertain", "uncertain"]
+        );
+        assert_eq!(state.edits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrected_result_replaces_the_queued_one() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        for text in ["Ergebnis 1:0", "Ergebnis 0:1"] {
+            post_to_targets_or_log(
+                pool,
+                &refused_adapter(),
+                &[100],
+                text.to_string(),
+                "match_result",
+                7,
+            )
+            .await;
+        }
+        make_retries_due(pool).await?;
+        let sender = RecordingDiscordSender::new(false);
+        for _ in 0..3 {
+            process_one_discord_outbox(pool, &sender).await?;
+        }
+        let sent = sender.sent.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert!(format!("{:?}", sent[0]).contains("Ergebnis 0:1"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_match_request_batch_retries_only_the_missing_team() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match_request_batch(pool, 30).await?;
+        let batch = claim_next_pending_match_request_batch(pool)
+            .await?
+            .expect("batch");
+        let partial = MatchRequestSendResult {
+            retry_later: false,
+            unreached: vec![(31, 2)],
+            posts: vec![MatchRequestPost {
+                request_id: 31,
+                team_id: 1,
+                channel_id: 100,
+                message_id: 9001,
+            }],
+            errors: vec!["post 200: not connected".to_string()],
+        };
+        settle_match_request_batch(pool, &batch, &partial).await?;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM scrim.match_request_batches WHERE id = 30")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(status, MATCH_REQUEST_STATUS_POST_FAILED);
+
+        sqlx::query(
+            "UPDATE scrim.match_request_batches SET updated_at = now() - interval '2 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        let state = Arc::new(FakeDiscord::default());
+        let working = working_adapter(&state).await;
+        let batch = claim_next_pending_match_request_batch(pool)
+            .await?
+            .expect("retry claim");
+        handle_match_request_batch(pool, &working, batch).await?;
+        assert_eq!(state.posts(), 1);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM scrim.match_request_batches WHERE id = 30")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(status, MATCH_REQUEST_STATUS_OPEN);
+        let served: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scrim.match_requests m, jsonb_object_keys(m.team_query_message_ids) WHERE m.id = 31",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(served, 2);
+        assert!(claim_next_pending_match_request_batch(pool)
+            .await?
+            .is_none());
+        Ok(())
+    }
+
     fn refused_adapter() -> Arc<dl_discord::DiscordAdapter> {
         dl_discord::DiscordAdapter::local_simulator(std::net::SocketAddr::from(([127, 0, 0, 1], 1)))
     }
 
-    async fn working_adapter(state: &Arc<FakeDiscord>) -> Arc<dl_discord::DiscordAdapter> {
+    pub(crate) async fn working_adapter(
+        state: &Arc<FakeDiscord>,
+    ) -> Arc<dl_discord::DiscordAdapter> {
         dl_discord::DiscordAdapter::local_simulator(fake_discord_server(state.clone()).await)
     }
 
@@ -5948,6 +6613,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_reminder(pool, 80, 31, 1, "frist_bald", &[501], &[555]).await
@@ -5970,12 +6636,12 @@ mod tests {
         let mut stored = BTreeMap::new();
 
         let first = upsert_team_messages(pool, &adapter, &mut stored, &[100], &body, &marker).await;
-        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first.errors.len(), 1, "{first:?}");
         assert!(stored.is_empty());
 
         let second =
             upsert_team_messages(pool, &adapter, &mut stored, &[100], &body, &marker).await;
-        assert!(second.is_empty(), "{second:?}");
+        assert!(second.errors.is_empty(), "{second:?}");
         assert!(stored.contains_key(&100));
         assert_eq!(state.posts(), 1);
         Ok(())
@@ -6030,10 +6696,13 @@ mod tests {
         .execute(pool)
         .await?;
 
+        let sender = RecordingDiscordSender::new(false);
+        close_stale_reminders(pool, &sender, true).await?;
         assert!(claim_next_pending_match_request_reminder(pool)
             .await?
             .is_none());
         assert_eq!(match_request_reminder_status(pool, 80).await?, "cancelled");
+        assert_eq!(sender.logs.lock().await.len(), 1);
         Ok(())
     }
 
@@ -6078,7 +6747,7 @@ mod tests {
         Ok(())
     }
 
-    fn losing_answers(count: usize) -> Arc<FakeDiscord> {
+    pub(crate) fn losing_answers(count: usize) -> Arc<FakeDiscord> {
         let state = Arc::new(FakeDiscord::default());
         state
             .lose_answers
@@ -6207,6 +6876,7 @@ mod tests {
                 },
             ],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
@@ -6388,13 +7058,13 @@ mod tests {
             channel_id: u64,
             message_id: u64,
             body: &Map<String, Value>,
-        ) -> Result<(), String> {
+        ) -> Result<(), ScrimSendError> {
             self.sent.lock().await.push((
                 channel_id,
                 json!({"message_id": message_id, "body": Value::Object(body.clone())}),
             ));
             if self.fail_send {
-                Err("discord edit timeout".to_string())
+                Err(ScrimSendError::terminal("discord edit timeout".to_string()))
             } else {
                 Ok(())
             }
@@ -7432,6 +8102,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
@@ -7541,6 +8212,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_reminder(pool, 80, 31, 1, "antwort_fehlt", &[501, 502], &[555, 666])
@@ -7573,6 +8245,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_reminder(pool, 80, 31, 1, "antwort_fehlt", &[501], &[555]).await?;
@@ -7601,6 +8274,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_reminder(pool, 80, 31, 1, "antwort_fehlt", &[501], &[555]).await?;
@@ -7634,6 +8308,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_reminder(pool, 80, 31, 1, "antwort_fehlt", &[501], &[]).await?;
@@ -7661,6 +8336,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
 
@@ -7724,6 +8400,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
 
@@ -7778,6 +8455,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
 
@@ -7839,6 +8517,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_POST_FAILED,
+            None,
         )
         .await?;
 
@@ -7885,6 +8564,7 @@ mod tests {
                 },
             ],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
@@ -7983,6 +8663,7 @@ mod tests {
                 },
             ],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
@@ -8084,6 +8765,7 @@ mod tests {
                 },
             ],
             MATCH_REQUEST_STATUS_OPEN,
+            None,
         )
         .await?;
         insert_match_request_response(pool, 31, 1, 501, 555, 0, (Some(9001), Some(100))).await?;
@@ -8360,7 +9042,7 @@ mod tests {
         )
         .await?;
 
-        assert!(claim_next_discord_effect(pool).await?.is_none());
+        assert!(claim_next_discord_effect(pool, true).await?.is_none());
         Ok(())
     }
 
@@ -8736,6 +9418,7 @@ mod tests {
                 message_id: 9001,
             }],
             MATCH_REQUEST_STATUS_POST_FAILED,
+            None,
         )
         .await?;
 
@@ -8760,14 +9443,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_match_request_batch_status_markiert_requests_mit() -> TestResult {
+    async fn failed_match_request_batch_marks_its_requests() -> TestResult {
         let db = dl_central_db::testing::test_pool().await?;
         let pool = db.pool();
         insert_team(pool, 1, Some(100)).await?;
         insert_team(pool, 2, None).await?;
         insert_match_request_batch(pool, 60).await?;
 
-        set_match_request_batch_status(pool, 60, MATCH_REQUEST_STATUS_POST_FAILED).await?;
+        save_match_request_posts(pool, 60, &[], MATCH_REQUEST_STATUS_POST_FAILED, None).await?;
 
         assert_eq!(
             match_request_batch_status(pool, 60).await?,

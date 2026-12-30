@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use dl_central_db::kv;
 use dl_clip_studio::model::{failure_code, shown_credit_name, ClipState, PublicationState};
 use dl_clip_studio::store::{clips, publications};
 use dl_clip_studio::voting;
@@ -13,6 +14,7 @@ use super::media::Outcome;
 use super::Studio;
 
 const DM_FEATURE: &str = "clip_studio_creator";
+const CREATOR_DM_NS: &str = "clip_studio:creator_dm";
 const CHANNEL_MISSING: &str = "Kanal nicht eingestellt";
 const LEGACY_PANEL_VIEW: &str = "clip_submission_v1";
 const PANEL_VIEW: &str = "clip_studio_submit_panel";
@@ -82,7 +84,8 @@ async fn post(
         body,
         marker,
     )
-    .await?;
+    .await
+    .map_err(|error| error.text)?;
     Ok(Outcome::Done)
 }
 
@@ -149,14 +152,17 @@ async fn notify_once(
     recipient: i64,
     body: &Map<String, Value>,
 ) -> Result<(), String> {
-    if panel_post::pending_since(&studio.pool, pending_ns)
-        .await?
-        .is_some()
-    {
+    let key = recipient.to_string();
+    let noted = kv::get(&studio.pool, pending_ns, &key)
+        .await
+        .map_err(|error| error.to_string())?;
+    if noted.is_some() {
         return Ok(());
     }
     let user_id = u64::try_from(recipient).map_err(|error| error.to_string())?;
-    panel_post::mark_pending(&studio.pool, pending_ns).await?;
+    kv::set_if_absent(&studio.pool, pending_ns, &key, &Utc::now().to_rfc3339())
+        .await
+        .map_err(|error| error.to_string())?;
     let Err(error) = studio
         .adapter
         .deliver_dm(user_id, DmIntent::Proactive(DM_FEATURE), body)
@@ -168,7 +174,9 @@ async fn notify_once(
     if error.failure_kind() == DmFailureKind::Unclear {
         return Ok(());
     }
-    panel_post::clear_pending(&studio.pool, pending_ns).await;
+    kv::delete(&studio.pool, pending_ns, &key)
+        .await
+        .map_err(|error| error.to_string())?;
     let refused = matches!(error, DmError::OptedOut)
         || matches!(
             error.discord(),
@@ -210,7 +218,7 @@ pub async fn notify_creators(
     );
     let mut outcome = Ok(Outcome::Done);
     for recipient in recipients {
-        let pending_ns = format!("{}:{recipient}", job_marker(job_id));
+        let pending_ns = format!("{CREATOR_DM_NS}:{job_id}");
         if let Err(error) = notify_once(studio, &pending_ns, recipient, &body).await {
             outcome = Err(error);
         }
@@ -272,7 +280,7 @@ pub async fn post_result(
     };
     let result_url = studio
         .cfg
-        .page_url(&format!("/abstimmung/{publication_id}"));
+        .page_url(&format!("/abstimmung/{publication_id}#ergebnis"));
     let body = message(content, vec![("Ergebnis ansehen", result_url.clone())]);
     let channel_id = studio.settings().announce_channel_id;
     let outcome = post(studio, job_id, channel_id, &body, &result_url).await?;
@@ -311,15 +319,17 @@ pub async fn team_notify(
         ),
         _ => return Ok(Outcome::Done),
     };
-    let body = message(
-        text.clone(),
-        vec![("Im Studio öffnen", studio.cfg.page_url("/studio"))],
-    );
+    let studio_url = studio.cfg.page_url(&format!("/studio#job-{job_id}"));
+    let body = message(text, vec![("Im Studio öffnen", studio_url.clone())]);
     let channel_id = studio.settings().team_channel_id;
-    post(studio, job_id, channel_id, &body, &text).await
+    post(studio, job_id, channel_id, &body, &studio_url).await
 }
 
-pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, String> {
+pub async fn submit_panel(
+    studio: &Studio,
+    job_id: i64,
+    channel_id: i64,
+) -> Result<Outcome, String> {
     let settings = studio.settings();
     if settings.submit_channel_id != Some(channel_id) {
         return Ok(Outcome::Done);
@@ -332,7 +342,7 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
         format!("{pitch}\n\nEinreichen geht über die Website. Melde dich dort mit Discord an."),
         Vec::new(),
     );
-    let submit_url = studio.cfg.page_url("/einreichen");
+    let submit_url = studio.cfg.page_url(&format!("/einreichen#panel-{job_id}"));
     let row = vec![
         link_button("Clip einreichen", &submit_url),
         dl_community::streamer_suggest::panel_button(),
@@ -344,7 +354,7 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
     let Some(target) = channel(Some(channel_id)) else {
         return Ok(Outcome::Done);
     };
-    let pending_ns = format!("clip_studio:submit_panel:{channel_id}");
+    let pending_ns = format!("{}:panel", job_marker(job_id));
     let message_id = crate::modglue::send_once_by_marker(
         &studio.pool,
         &studio.adapter,
@@ -353,7 +363,8 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
         &body,
         &submit_url,
     )
-    .await?;
+    .await
+    .map_err(|error| error.text)?;
     sqlx::query(
         "INSERT INTO bot.persistent_views (message_id, channel_id, guild_id, view_type)
          VALUES ($1, $2, $3, $4) ON CONFLICT (message_id) DO NOTHING",
@@ -421,4 +432,114 @@ async fn retire_panels(studio: &Studio) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, RwLock};
+
+    use dl_clip_studio::consent;
+    use dl_clip_studio::model::{MediaFacts, NewClip, SourceKind};
+    use dl_clip_studio::store::settings;
+    use dl_core::runtime_config::ClipStudioOptions;
+    use dl_discord::DiscordAdapter;
+    use sqlx::PgPool;
+    use tokio::sync::Notify;
+
+    use super::super::{assets, auth, events, Config};
+    use super::*;
+    use crate::scrimglue::tests::{losing_answers, working_adapter};
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    const GUILD: i64 = 4242;
+
+    async fn studio(pool: &PgPool, adapter: Arc<DiscordAdapter>) -> anyhow::Result<Studio> {
+        let cfg = Config::from_options(
+            &ClipStudioOptions {
+                enabled: Some(true),
+                guild_id: Some(GUILD as u64),
+                storage_root: Some(PathBuf::from("/nonexistent")),
+                ..ClipStudioOptions::default()
+            },
+            GUILD as u64,
+            "http://127.0.0.1:1".into(),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("disabled"))?;
+        settings::ensure(pool, GUILD).await?;
+        sqlx::query("UPDATE clip_studio.settings SET team_channel_id = 100 WHERE guild_id = $1")
+            .bind(GUILD)
+            .execute(pool)
+            .await?;
+        let current = settings::ensure(pool, GUILD).await?;
+        Ok(Studio {
+            pool: pool.clone(),
+            adapter,
+            cfg,
+            settings: RwLock::new(current),
+            events: events::Bus::new(),
+            limiter: auth::Limiter::default(),
+            http: reqwest::Client::new(),
+            session_secret: None,
+            internal_token: String::new(),
+            vt_key: None,
+            assets: assets::Assets::new(),
+            media_wake: Notify::new(),
+            fast_wake: Notify::new(),
+            members_reconciled: AtomicBool::new(true),
+        })
+    }
+
+    async fn ready_clip(studio: &Studio, external_id: &str) -> anyhow::Result<i64> {
+        let license = studio
+            .settings()
+            .license_version
+            .ok_or_else(|| anyhow::anyhow!("license"))?;
+        let grant = consent::grant_manual(&studio.pool, 555, &license).await?;
+        let id = clips::insert(
+            &studio.pool,
+            &NewClip {
+                guild_id: GUILD,
+                source_kind: SourceKind::File,
+                source_url: None,
+                external_id: Some(external_id.into()),
+                creator_discord_id: Some(555),
+                broadcaster_id: None,
+                credit_name: "Nani".into(),
+                credit_hidden: false,
+                profile_url: None,
+                consent_id: grant.id,
+                source_created_at: None,
+            },
+        )
+        .await?;
+        let facts = MediaFacts {
+            width: 1920,
+            height: 1080,
+            duration_ms: 12_000,
+            sha256: [external_id.len() as u8; 32],
+            media_path: format!("{id}.mp4"),
+        };
+        clips::set_media(&studio.pool, id, 1, &facts, ClipState::Ready).await?;
+        Ok(id)
+    }
+
+    #[tokio::test]
+    async fn two_clips_of_one_creator_each_get_their_own_notice() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let state = losing_answers(0);
+        let studio = studio(db.pool(), working_adapter(&state).await).await?;
+        let first = ready_clip(&studio, "a").await?;
+        let second = ready_clip(&studio, "bb").await?;
+
+        dl_community::panel_post::mark_pending(db.pool(), &job_marker(1))
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        team_notify(&studio, 2, second, Utc::now()).await?;
+        team_notify(&studio, 1, first, Utc::now()).await?;
+        assert_eq!(state.posts(), 2);
+        Ok(())
+    }
 }

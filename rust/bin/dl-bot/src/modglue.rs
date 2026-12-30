@@ -5952,15 +5952,23 @@ pub(crate) async fn send_once_by_marker(
     channel_id: u64,
     body: &serde_json::Map<String, serde_json::Value>,
     marker: &str,
-) -> Result<u64, String> {
+) -> Result<u64, crate::scrimglue::ScrimSendError> {
+    use crate::scrimglue::ScrimSendError;
     use dl_community::panel_post;
-    if let Some(since) = panel_post::pending_since(pool, pending_ns).await? {
-        let found = find_own_marked_message(adapter, channel_id, marker, Some(since)).await?;
+    if let Some(since) = panel_post::pending_since(pool, pending_ns)
+        .await
+        .map_err(ScrimSendError::terminal)?
+    {
+        let found = find_own_marked_message(adapter, channel_id, marker, Some(since))
+            .await
+            .map_err(ScrimSendError::terminal)?;
         if let Some(message_id) = found {
             return Ok(message_id);
         }
     }
-    panel_post::mark_pending(pool, pending_ns).await?;
+    panel_post::mark_pending(pool, pending_ns)
+        .await
+        .map_err(ScrimSendError::terminal)?;
     match adapter.send_raw_bounded_typed(channel_id, body).await {
         Ok(message_id) => Ok(message_id),
         Err(error) => {
@@ -5968,7 +5976,7 @@ pub(crate) async fn send_once_by_marker(
             if error.failure_kind() == DmFailureKind::NotSent {
                 panel_post::clear_pending(pool, pending_ns).await;
             }
-            Err(error.to_string())
+            Err(ScrimSendError::from_dm(&error))
         }
     }
 }

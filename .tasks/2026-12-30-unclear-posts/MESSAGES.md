@@ -16,3 +16,28 @@ Dieser Branch fügt keinen neuen Absender hinzu. Er verhindert, dass ein Post na
 | FAQ-, Feedback- und Team-Panel, Paten-Panel, Paten-Leitfaden | nächster Lauf postet neu | nächster Lauf liest den Channel und übernimmt die vorhandene Nachricht |
 | Patenschaft-Nachricht und Abschlussnachricht | Vormerkung zurück, neuer Versuch | bleibt als erledigt vermerkt, keine Wiederholung |
 | Übrige Posts über `modglue.rs` | wie bisher | Zeitlimit 45 s, keine Wiederholung |
+
+### Teil 3: Clip Studio und Scrims
+
+„Keine Verbindung“ heißt: die Sendung hat den Bot nachweislich nicht verlassen. „Unklar“ heißt: Discord hat nicht geantwortet, die Nachricht kann angekommen sein.
+
+| Sendung | Bei keiner Verbindung | Bei unklarem Ausgang | Bei klarer Ablehnung |
+|---|---|---|---|
+| Clip Studio: gemeinsamer Post-Weg für Ankündigung, Ergebnis und Team-Hinweis | Auftrag läuft später erneut, höchstens bis zur Altersgrenze für Posts (24 h) | nächster Lauf liest den Channel und übernimmt genau diese Nachricht | Auftrag läuft erneut wie bisher |
+| Clip Studio: Einreichungs-Panel | wie oben | wie oben, Erkennung über den Job im Button-Link | wie oben |
+| Clip Studio: DM an die Einreichenden | Auftrag läuft später erneut | keine Wiederholung | keine Wiederholung, auch bei Opt-out |
+| Scrim-Erinnerung | neuer Versuch jede Minute, höchstens 30 Minuten nach dem geplanten Zeitpunkt; verlässt der Bot den Legacy-Betrieb, stellt die Outbox sie zu | keine Wiederholung, Erinnerung gilt als fehlgeschlagen | keine Wiederholung |
+| Scrim-Terminstatus | neuer Versuch | keine Wiederholung | keine Wiederholung |
+| Scrim-Terminabfrage | nur die nicht erreichten Teams, jede Minute bis zur Antwortfrist | keine Wiederholung | keine Wiederholung |
+| Lobby-Karte und Lobby-Code | neuer Versuch für 5 Minuten, danach als fehlgeschlagen vermerkt | fehlgeschlagen; ein späterer Anlauf liest zuerst den Channel | fehlgeschlagen |
+| Scrim-Ergebnis | Outbox versucht es bis zu 60-mal im Minutenabstand (rund 1 Stunde); ein neueres Ergebnis ersetzt das wartende | keine Wiederholung | keine Wiederholung |
+| Outbox: verzögerte Posts, Änderungen und DMs | bis zu 60 Versuche, danach „nicht gesendet“ im Scrim-Log; eine neuere Änderung derselben Nachricht ersetzt die wartende | keine Wiederholung, Hinweis im Scrim-Log | keine Wiederholung |
+
+Neue Texte im Scrim-Log-Channel (nur Orga):
+
+| Nachricht | Auslöser |
+|---|---|
+| „Scrim-Erinnerung nicht gesendet: {Grund}. reminder_id=… request_id=…“ mit Grund „Erinnerungszeitpunkt verstrichen“, „Terminabfrage geschlossen“ oder „Durch eine neuere Erinnerung ersetzt“ | fällige Erinnerung wird verworfen |
+| „Scrim-Nachricht nicht gesendet: Auch nach {n} Versuchen gab es keine Verbindung zu Discord, es wird nicht weiter versucht. …“ | Outbox gibt nach 60 Versuchen auf |
+
+Geänderte Link-Ziele (sichtbarer Text unverändert): „Im Studio öffnen“ → `/studio#job-{Job}`, „Ergebnis ansehen“ → `/abstimmung/{Video}#ergebnis`, „Clip einreichen“ → `/einreichen#panel-{Job}`.

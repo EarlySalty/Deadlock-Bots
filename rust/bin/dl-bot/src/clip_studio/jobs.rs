@@ -121,7 +121,7 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
         kind::TEAM_NOTIFY => {
             discord::team_notify(studio, job.id, job.ref_id, job.scheduled_at).await
         }
-        kind::SUBMIT_PANEL => discord::submit_panel(studio, job.ref_id).await,
+        kind::SUBMIT_PANEL => discord::submit_panel(studio, job.id, job.ref_id).await,
         other => {
             tracing::error!(kind = other, "Clip Studio: unbekannter Auftrag");
             Ok(Outcome::Done)
