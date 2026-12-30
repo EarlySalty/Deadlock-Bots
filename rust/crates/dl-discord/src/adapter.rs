@@ -609,7 +609,8 @@ impl DiscordAdapter {
         body: &Map<String, Value>,
     ) -> Result<u64, Box<serenity::Error>> {
         let message = self
-            .rest(|http| http.send_message(ChannelId::new(channel_id), Vec::new(), body))
+            .http
+            .send_message(ChannelId::new(channel_id), Vec::new(), body)
             .await?;
         Ok(message.id.get())
     }
@@ -641,9 +642,7 @@ impl DiscordAdapter {
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, String> {
-        self.send_raw(channel_id, body)
-            .await
-            .map_err(|err| describe_send_error(*err))
+        self.send_raw_bounded(channel_id, body).await
     }
 
     pub async fn send_raw_dm_public(
@@ -670,7 +669,7 @@ impl DiscordAdapter {
         channel_id: u64,
         body: &Map<String, Value>,
     ) -> Result<u64, Box<serenity::Error>> {
-        self.send_raw(channel_id, body).await
+        self.send_raw_bounded_typed(channel_id, body).await
     }
 
     /// Sendet eine lokale Datei als Attachment und liefert die Discord-Message-ID.
@@ -1821,10 +1820,9 @@ mod tests {
             tokio::time::timeout(limit, adapter.community_voice_invite_valid(1, 42, "x")).await?;
         drop(held);
         server.abort();
-        assert_eq!(
-            send_raw.err().as_deref(),
-            Some(DISCORD_CALL_TIMEOUT_MESSAGE)
-        );
+        assert!(send_raw
+            .err()
+            .is_some_and(|err| err.contains(DISCORD_CALL_TIMEOUT_MESSAGE)));
         assert!(edit_raw
             .err()
             .is_some_and(|err| err.to_string().contains(DISCORD_CALL_TIMEOUT_MESSAGE)));

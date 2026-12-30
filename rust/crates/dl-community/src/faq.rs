@@ -5209,7 +5209,7 @@ mod tests {
             "CREATE FUNCTION bot.refuse_panel_id() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN RAISE EXCEPTION 'write refused'; END $$; \
              CREATE TRIGGER refuse_panel_id BEFORE INSERT OR UPDATE ON bot.kv_store \
-             FOR EACH ROW EXECUTE FUNCTION bot.refuse_panel_id();",
+             FOR EACH ROW WHEN (NEW.k = 'panel_msg_id') EXECUTE FUNCTION bot.refuse_panel_id();",
         )
         .execute(pool)
         .await
