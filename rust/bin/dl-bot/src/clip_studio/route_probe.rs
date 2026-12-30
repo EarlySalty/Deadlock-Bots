@@ -100,6 +100,9 @@ fn matches(expect: Expect, status: StatusCode) -> bool {
 pub fn spawn(origin: String, timeout: Duration) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(timeout)
             .redirect(Policy::none())
             .build()

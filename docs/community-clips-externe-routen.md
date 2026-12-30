@@ -9,6 +9,8 @@ The Clip Studio pages (`rust/bin/dl-bot/src/clip_studio/pages/mod.rs`) link to r
 | `/brand/nav.js` | brand navigation (`data-footer="false"`) | Website | 200 |
 | `/api/auth/discord/login?next=<path>` | login button and gate notices | Website | 302 to Discord OAuth |
 | `/beitreten/` | "Server beitreten" for signed-in non-members | Website | 200 |
+| `/twitch/impressum` | "Impressum" link in the page footer | not verified | not checked |
+| `/twitch/datenschutz` | "Datenschutz" link in the page footer | not verified | not checked |
 | `/community-clips*` | public mount of all Clip Studio pages and `/community-clips/api/*` | Caddy, proxy to dl-bot `127.0.0.1:8809` | see evidence below |
 
 Degradation: `static/ccs.css` declares the same token values under `:where(:root)`, which has zero specificity, so `/brand/tokens.css` wins when it loads and the pages keep colours and fonts when it does not. Without `/brand/nav.js` the page loses only the brand menu; the Clip Studio header with its own links stays. If one of these routes moves, change `pages/mod.rs` and this table in the same change.
@@ -34,7 +36,7 @@ Login, join, the brand assets and the `/community-clips` proxy mount stay owned 
 
 ## Monitoring probe in dl-bot
 
-All five paths are constants in `rust/bin/dl-bot/src/clip_studio/route_probe.rs` (`LOGIN`, `JOIN`, `BRAND_TOKENS_CSS`, `BRAND_NAV_CSS`, `BRAND_NAV_JS`); `pages/` only references those constants. The probe is monitoring only: pages always render the normal login and join links, and health never answers 503.
+The probe covers six paths, defined as constants in `rust/bin/dl-bot/src/clip_studio/route_probe.rs` (`LOGIN`, `JOIN`, `BRAND_TOKENS_CSS`, `BRAND_NAV_CSS`, `BRAND_NAV_JS`, `BRAND_WORLD_CSS`; list `ROUTES`, lines 34 to 65). The footer links `IMPRINT` (`/twitch/impressum`) and `PRIVACY` (`/twitch/datenschutz`) are constants in the same file (lines 9 and 10) and are not probed. `pages/` references these constants. The probe is monitoring only: pages always render the normal login and join links, and health never answers 503.
 
 - Every ten minutes dl-bot requests each route against `public_origin` (2xx expected, a redirect for the login, redirects not followed). One pass tries a route up to three times with a 5 s and 10 s backoff.
 - A route counts as missing only after three consecutive failed passes (about 30 minutes). One success resets the count, so a single blip shows nothing.

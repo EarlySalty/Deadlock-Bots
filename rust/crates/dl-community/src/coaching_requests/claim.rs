@@ -967,7 +967,8 @@ impl CoachingRequests {
             .await
         {
             ActiveRoleRemoval::CheckFailed(_) => ROLE_CHECK_FAILED_NOTE,
-            _ => "",
+            ActiveRoleRemoval::Failed(_) => ROLE_REMOVE_FAILED_NOTE,
+            ActiveRoleRemoval::Removed | ActiveRoleRemoval::Kept => "",
         }
     }
 

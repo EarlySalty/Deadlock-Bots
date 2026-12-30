@@ -82,6 +82,8 @@ env -u DATABASE_URL SQLX_OFFLINE=true cargo build --workspace
 
 ## ETL und Ledger
 
+> Removed on 2026-12-30: the import is finished and its crates are gone. Last commit with the code: `219d4973`.
+
 SP0 migriert noch keine Echtdaten — es baut nur das Framework für verlustfreie ETL, das ab SP1 die Alt-SQLite-Datenbanken überführt. Kernidee: Jede Quell-Spalte muss im Ledger bewusst als gemappt oder gedroppt erfasst sein, und die Verifikations-Gates brechen ab, sobald etwas still verloren ginge. Die Negativtests belegen, dass diese Gates wirklich greifen — ein grün-gewaschenes Gate fällt im Test durch.
 
 | Feld | Wert |

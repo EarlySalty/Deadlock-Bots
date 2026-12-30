@@ -5611,6 +5611,9 @@ impl DiscordRestResponse {
 
 pub(crate) fn discord_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(Duration::from_millis(
             dl_core::runtime_config::DISCORD_REQUEST_TIMEOUT_MS,
         ))
@@ -6971,34 +6974,78 @@ pub fn register_commands(
 ) {
     let handler = Arc::new(ServerSyncCommand { service, owner_id });
     let spec = command_spec();
-    router.on_command("serversync snapshot", spec.clone(), handler.clone());
-    router.on_command("serversync rollback-export", spec.clone(), handler.clone());
-    router.on_command("serversync diff", spec.clone(), handler.clone());
-    router.on_command("serversync restore", spec.clone(), handler.clone());
-    router.on_command(
+    router.on_command_with_defer(
+        "serversync snapshot",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
+        "serversync rollback-export",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
+        "serversync diff",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
+        "serversync restore",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
         "serversync onboarding-preview",
         spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command(
+    router.on_command_with_defer(
         "serversync serverguide-preview",
         spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command("serversync archive-enable", spec.clone(), handler.clone());
-    router.on_command("serversync archive-disable", spec.clone(), handler.clone());
-    router.on_command(
+    router.on_command_with_defer(
+        "serversync archive-enable",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
+        "serversync archive-disable",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
         "serversync regelwerk-publish",
         spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command("serversync onboarding-apply", spec.clone(), handler.clone());
-    router.on_command(
+    router.on_command_with_defer(
+        "serversync onboarding-apply",
+        spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer(
         "serversync serverguide-apply",
         spec.clone(),
+        dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command("serversync apply", spec, handler);
+    router.on_command_with_defer(
+        "serversync apply",
+        spec,
+        dl_discord::ImmediateDefer::Ephemeral,
+        handler,
+    );
 }
 
 pub fn register_regelwerk_components(router: &mut dl_discord::InteractionRouter) {
@@ -10672,6 +10719,32 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             attachment_or_db_notice("large.json".to_string(), too_large, "Artefakt", 7);
         assert!(attachments.is_empty());
         assert!(notice.contains("Artefakt liegt in der DB (id 7)"));
+    }
+
+    #[test]
+    fn every_serversync_command_requests_a_private_immediate_defer() {
+        let mut router = dl_discord::InteractionRouter::new();
+        register_commands(&mut router, Arc::new(MockServerSync::default()), Some(1));
+        for command in [
+            "snapshot",
+            "rollback-export",
+            "diff",
+            "restore",
+            "onboarding-preview",
+            "serverguide-preview",
+            "archive-enable",
+            "archive-disable",
+            "regelwerk-publish",
+            "onboarding-apply",
+            "serverguide-apply",
+            "apply",
+        ] {
+            assert_eq!(
+                router.command_immediate_defer(&format!("serversync {command}")),
+                dl_discord::ImmediateDefer::Ephemeral,
+                "{command}"
+            );
+        }
     }
 
     #[tokio::test]

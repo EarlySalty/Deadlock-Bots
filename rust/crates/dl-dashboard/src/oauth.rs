@@ -104,6 +104,9 @@ impl OAuthClient {
         api_base: impl Into<String>,
     ) -> Self {
         let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(HTTP_TIMEOUT)
             .build()
             .expect("reqwest-Client bauen");
