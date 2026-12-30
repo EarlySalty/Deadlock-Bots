@@ -1659,6 +1659,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
                     has_embeds: message.has_embeds,
                     has_components: message.has_components,
                     embed_titles: message.embed_titles,
+                    custom_ids: message.custom_ids,
                 },
             )
             .collect())
