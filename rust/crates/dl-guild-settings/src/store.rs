@@ -215,7 +215,7 @@ fn apply(
     Ok(merged)
 }
 
-fn assign_lane_kind(list: &List, value: &mut Value) -> Result<(), StoreError> {
+pub(crate) fn assign_lane_kind(list: &List, value: &mut Value) -> Result<(), StoreError> {
     if list.field != "staging" {
         return Ok(());
     }
@@ -343,8 +343,48 @@ pub async fn update(
     patch: Patch,
     editor: Editor,
 ) -> Result<Stored, StoreError> {
+    write(
+        pool,
+        guild_id,
+        feature,
+        Some(expected_revision),
+        patch,
+        editor,
+    )
+    .await
+}
+
+pub(crate) async fn create(
+    pool: &PgPool,
+    guild_id: i64,
+    feature: FeatureKey,
+    patch: Patch,
+    editor: Editor,
+) -> Result<Stored, StoreError> {
+    write(pool, guild_id, feature, None, patch, editor).await
+}
+
+async fn write(
+    pool: &PgPool,
+    guild_id: i64,
+    feature: FeatureKey,
+    expected_revision: Option<i64>,
+    patch: Patch,
+    editor: Editor,
+) -> Result<Stored, StoreError> {
     require_feature_row(feature)?;
     let mut tx = pool.begin().await?;
+    if expected_revision.is_none() {
+        sqlx::query(
+            "INSERT INTO guild_config.feature (guild_id, feature, enabled) VALUES ($1, $2, false) \
+             ON CONFLICT (guild_id, feature) DO NOTHING",
+        )
+        .bind(guild_id)
+        .bind(feature.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| invalid_field(error, "feature"))?;
+    }
     let row: Option<(bool, i64)> = sqlx::query_as(
         "SELECT enabled, revision FROM guild_config.feature \
          WHERE guild_id = $1 AND feature = $2 FOR UPDATE",
@@ -354,7 +394,7 @@ pub async fn update(
     .fetch_optional(&mut *tx)
     .await?;
     let (was_enabled, current_revision) = row.ok_or(StoreError::NotFound)?;
-    if current_revision != expected_revision {
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
         tracing::info!(
             guild_id,
             feature = feature.as_str(),

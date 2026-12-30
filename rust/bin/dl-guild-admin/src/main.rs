@@ -1,3 +1,4 @@
+mod home_settings;
 mod multi_server;
 mod test_home;
 
@@ -12,6 +13,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    HomeSettings {
+        #[command(subcommand)]
+        action: home_settings::Action,
+    },
     MultiServer {
         #[command(subcommand)]
         action: multi_server::Action,
@@ -30,6 +35,9 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let pool = dl_central_db::connect_pool(&dl_central_db::dsn_from_env()?).await?;
     match cli.command {
+        Command::HomeSettings { action } => {
+            println!("{}", home_settings::run(&pool, action).await?);
+        }
         Command::MultiServer { action } => {
             println!("{}", multi_server::run(&pool, action).await?);
         }

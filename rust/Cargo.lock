@@ -1667,6 +1667,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dl-central-db",
+ "dl-core",
  "dl-guild-settings",
  "sqlx",
  "tokio",

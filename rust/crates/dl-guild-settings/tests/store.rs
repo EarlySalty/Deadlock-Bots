@@ -517,6 +517,8 @@ async fn recording_starts_only_when_activity_stats_is_switched_on() {
     assert_ne!(recording_start(&db).await, before);
 }
 
+type OwnerLogRow = (Option<i64>, String, Value, Value, Option<i64>, String);
+
 #[tokio::test]
 async fn multi_server_changes_are_logged_once_per_changed_value() {
     let db = test_pool().await.expect("test database");
@@ -542,7 +544,7 @@ async fn multi_server_changes_are_logged_once_per_changed_value() {
             .await
             .is_err()
     );
-    let rows: Vec<(Option<i64>, String, Value, Value, Option<i64>, String)> = sqlx::query_as(
+    let rows: Vec<OwnerLogRow> = sqlx::query_as(
         "SELECT guild_id, setting, old_value, new_value, actor_id, source \
          FROM guild_config.owner_change_log ORDER BY id",
     )
