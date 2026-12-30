@@ -727,7 +727,10 @@ async fn search_messages(
         {
             Ok(raw) => raw,
             Err(error) if round == 0 => return Err(error),
-            Err(_) => break,
+            Err(error) => {
+                tracing::warn!(channel_id, %error, "MCP: Suche unvollständig");
+                break;
+            }
         };
         let mut page = raw
             .as_array()
