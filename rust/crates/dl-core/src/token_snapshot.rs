@@ -46,6 +46,8 @@ mod tests {
         process::{Command, Stdio},
     };
 
+    const CHILD_TEST: &str = "token_snapshot::tests::child_fifo_contract";
+
     #[test]
     fn real_fifo_snapshot_is_single_read_and_missing_values_fail_closed() {
         let directory = tempfile::tempdir().expect("private FIFO test fixture");
@@ -57,11 +59,8 @@ mod tests {
             .args(["-c", "exec 3<&0; exec \"$@\"", "private-fifo-test"])
             .arg(std::env::current_exe().expect("private FIFO test fixture"));
         command
-            .args([
-                "--ignored",
-                "--exact",
-                "token_snapshot::tests::child_fifo_contract",
-            ])
+            .args(["--ignored", "--exact", CHILD_TEST])
+            .env("DL_TEST_CHILD", CHILD_TEST)
             .current_dir(directory.path())
             .stdin(Stdio::piped());
         let mut child = command.spawn().expect("private FIFO test fixture");
@@ -79,6 +78,14 @@ mod tests {
     #[test]
     #[ignore = "isolierter Kindprozess mit echter privater FIFO"]
     fn child_fifo_contract() {
+        if std::env::var("DL_TEST_CHILD").as_deref() != Ok(CHILD_TEST) {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DELEGATED: child_fifo_contract läuft als Kindprozess von real_fifo_snapshot_is_single_read_and_missing_values_fail_closed"
+            );
+            return;
+        }
         let config = std::env::current_dir()
             .expect("private FIFO test fixture")
             .join("bot.toml");

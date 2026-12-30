@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dl_discord::{CommandSpec, InteractionHandler, InteractionRouter, VoiceEvent};
+use dl_discord::{CommandSpec, ImmediateDefer, InteractionHandler, InteractionRouter, VoiceEvent};
 use serde_json::json;
 
 pub mod audio;
@@ -153,8 +153,13 @@ fn record_command_spec() -> CommandSpec {
 
 fn register_record_commands(router: &mut InteractionRouter, handler: Arc<dyn InteractionHandler>) {
     let spec = record_command_spec();
-    router.on_command("record start", spec.clone(), handler.clone());
-    router.on_command("record stop", spec, handler);
+    router.on_command_with_defer(
+        "record start",
+        spec.clone(),
+        ImmediateDefer::Ephemeral,
+        handler.clone(),
+    );
+    router.on_command_with_defer("record stop", spec, ImmediateDefer::Ephemeral, handler);
 }
 
 #[cfg(test)]
@@ -642,6 +647,12 @@ mod tests {
 
         assert!(router.resolve_command("record start").is_some());
         assert!(router.resolve_command("record stop").is_some());
+        for command in ["record start", "record stop"] {
+            assert_eq!(
+                router.command_immediate_defer(command),
+                ImmediateDefer::Ephemeral
+            );
+        }
         let definitions = router.command_definitions();
         assert_eq!(definitions, vec![record_command_spec().definition]);
     }

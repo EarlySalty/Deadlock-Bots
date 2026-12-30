@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod dispatcher;
 pub mod dm_gate;
 pub mod gateway;
+pub mod guild_scope;
 pub mod interactions;
 pub mod invite_tracker;
 pub mod member_chunks;
@@ -29,6 +30,7 @@ pub use dispatcher::{
     ChannelEvent, Dispatcher, GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment,
     MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent, VoiceEvent,
 };
+pub use guild_scope::GuildScope;
 pub use interactions::{
     BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, ImmediateDefer,
     InteractionHandler, InteractionRouter, ModalField, ModalSpec, ResponseMessageHook,

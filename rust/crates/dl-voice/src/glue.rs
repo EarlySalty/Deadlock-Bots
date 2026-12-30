@@ -41,6 +41,19 @@ const FORBIDDEN_INHERITED_ALLOW: u64 = Permissions::MUTE_MEMBERS.bits()
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const SERENITY_429_RETRY_AFTER_FALLBACK_SECONDS: f64 = 1.0;
 
+fn gone_is_done(err: serenity::Error) -> Result<(), String> {
+    match err {
+        serenity::Error::Http(err)
+            if err
+                .status_code()
+                .is_some_and(|status| status.as_u16() == 404) =>
+        {
+            Ok(())
+        }
+        err => Err(err.to_string()),
+    }
+}
+
 pub fn merge_connect_overwrite(
     existing_allow: u64,
     existing_deny: u64,
@@ -236,7 +249,7 @@ fn build_connect_batch_payload(
         ));
     }
 
-    for guild_id in adapter.cache().guilds() {
+    for guild_id in adapter.scoped_guild_ids() {
         let Some(guild) = adapter.cache().guild(guild_id) else {
             continue;
         };
@@ -653,8 +666,7 @@ impl CacheSnapshot {
     fn channel_guild_id(&self, channel_id: u64) -> Option<u64> {
         let channel_id = ChannelId::new(channel_id);
         self.adapter
-            .cache()
-            .guilds()
+            .scoped_guild_ids()
             .into_iter()
             .find_map(|guild_id| {
                 self.adapter.cache().guild(guild_id).and_then(|guild| {
@@ -1630,7 +1642,7 @@ impl crate::tempvoice::interface::TempVoiceInterfacePort for CacheSnapshot {
 impl crate::stats::StatsPort for CacheSnapshot {
     async fn resolve_names(&self, user_ids: &[u64]) -> std::collections::HashMap<u64, String> {
         let mut out = std::collections::HashMap::new();
-        let guilds = self.adapter.cache().guilds();
+        let guilds = self.adapter.scoped_guild_ids();
         for &user_id in user_ids {
             let target = UserId::new(user_id);
             for gid in &guilds {
@@ -1787,7 +1799,7 @@ pub struct StatusGlue {
 impl crate::status::StatusPort for StatusGlue {
     async fn monitored_channels(&self) -> Vec<(u64, u64, String, Vec<u64>)> {
         let mut result = Vec::new();
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1830,7 +1842,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_info(&self, channel_id: u64) -> Option<(u64, String, Vec<u64>)> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1852,7 +1864,7 @@ impl crate::status::StatusPort for StatusGlue {
     }
 
     async fn channel_status(&self, channel_id: u64) -> Option<String> {
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };
@@ -1880,22 +1892,6 @@ impl crate::status::StatusPort for StatusGlue {
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
-    }
-
-    async fn resolved_base_name(
-        &self,
-        guild_id: u64,
-        channel_id: u64,
-        fallback_base: &str,
-    ) -> Option<String> {
-        let Some(engine) = &self.tempvoice else {
-            return None;
-        };
-        engine
-            .status_base_name(guild_id, channel_id)
-            .await
-            .filter(|base| !base.trim().is_empty())
-            .or_else(|| Some(fallback_base.to_string()))
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
@@ -2099,7 +2095,7 @@ impl crate::rank::RankPort for RankGlue {
             )
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .or_else(gone_is_done)
     }
 
     async fn rename(&self, channel_id: u64, name: &str) -> Result<(), String> {
@@ -2969,7 +2965,7 @@ pub struct RenameExecGlue {
 impl crate::rename_queue::RenameExec for RenameExecGlue {
     async fn current_name(&self, channel_id: u64) -> Option<String> {
         let cid = ChannelId::new(channel_id);
-        for guild_id in self.adapter.cache().guilds() {
+        for guild_id in self.adapter.scoped_guild_ids() {
             let Some(guild) = self.adapter.cache().guild(guild_id) else {
                 continue;
             };

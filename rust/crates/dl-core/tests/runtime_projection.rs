@@ -108,6 +108,7 @@ fn every_path_setting_refuses_empty_values_and_files_refuse_folders() {
     let folders = [
         "start.mcp_export_dir",
         "dashboard.data_dir",
+        "dashboard.mod_audit_dir",
         "dashboard.repostats_base",
         "dashboard.insights_archive_dir",
         "web.static_dir",

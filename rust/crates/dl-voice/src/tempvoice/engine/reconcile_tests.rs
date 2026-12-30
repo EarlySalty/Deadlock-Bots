@@ -403,7 +403,7 @@ async fn abgeschaltetes_rang_gate_oeffnet_gesperrte_lanes_genau_einmal() {
 
     port.cache_unavailable.store(true, Ordering::Relaxed);
     engine.lift_rank_gates(&mut lifted).await;
-    assert!(engine.rank_gate_active(4242).await);
+    assert!(engine.rank_gate_active(4242).await.expect("gate"));
     port.cache_unavailable.store(false, Ordering::Relaxed);
 
     engine.lift_rank_gates(&mut lifted).await;
@@ -413,8 +413,8 @@ async fn abgeschaltetes_rang_gate_oeffnet_gesperrte_lanes_genau_einmal() {
     assert_eq!(batches.len(), before + 1);
     assert_eq!(batches[before].channel_id, 4242);
     assert!(batches[before].cleared.contains(&guild_id));
-    assert!(!engine.rank_gate_active(4242).await);
-    assert!(engine.rank_gate_active(5555).await);
-    assert!(engine.rank_gate_active(6666).await);
-    assert!(engine.rank_gate_active(staging).await);
+    assert!(!engine.rank_gate_active(4242).await.expect("gate"));
+    assert!(engine.rank_gate_active(5555).await.expect("gate"));
+    assert!(engine.rank_gate_active(6666).await.expect("gate"));
+    assert!(engine.rank_gate_active(staging).await.expect("gate"));
 }
