@@ -5945,6 +5945,34 @@ async fn channel_page(
         .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
 }
 
+pub(crate) async fn send_once_by_marker(
+    pool: &sqlx::PgPool,
+    adapter: &DiscordAdapter,
+    pending_ns: &str,
+    channel_id: u64,
+    body: &serde_json::Map<String, serde_json::Value>,
+    marker: &str,
+) -> Result<u64, String> {
+    use dl_community::panel_post;
+    if let Some(since) = panel_post::pending_since(pool, pending_ns).await? {
+        let found = find_own_marked_message(adapter, channel_id, marker, Some(since)).await?;
+        if let Some(message_id) = found {
+            return Ok(message_id);
+        }
+    }
+    panel_post::mark_pending(pool, pending_ns).await?;
+    match adapter.send_raw_bounded_typed(channel_id, body).await {
+        Ok(message_id) => Ok(message_id),
+        Err(error) => {
+            let error = DmError::send_message(*error);
+            if error.failure_kind() == DmFailureKind::NotSent {
+                panel_post::clear_pending(pool, pending_ns).await;
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
 pub(crate) async fn find_own_marked_message(
     adapter: &DiscordAdapter,
     channel_id: u64,

@@ -64,42 +64,6 @@ fn job_marker(job_id: i64) -> String {
     format!("clip_studio:post:{job_id}")
 }
 
-async fn send_once(
-    studio: &Studio,
-    pending_ns: &str,
-    channel_id: u64,
-    body: &Map<String, Value>,
-    marker: &str,
-) -> Result<u64, String> {
-    if let Some(since) = panel_post::pending_since(&studio.pool, pending_ns).await? {
-        let found = crate::modglue::find_own_marked_message(
-            &studio.adapter,
-            channel_id,
-            marker,
-            Some(since),
-        )
-        .await?;
-        if let Some(message_id) = found {
-            return Ok(message_id);
-        }
-    }
-    panel_post::mark_pending(&studio.pool, pending_ns).await?;
-    match studio
-        .adapter
-        .send_raw_bounded_typed(channel_id, body)
-        .await
-    {
-        Ok(message_id) => Ok(message_id),
-        Err(error) => {
-            let error = DmError::send_message(*error);
-            if error.failure_kind() == DmFailureKind::NotSent {
-                panel_post::clear_pending(&studio.pool, pending_ns).await;
-            }
-            Err(error.to_string())
-        }
-    }
-}
-
 async fn post(
     studio: &Studio,
     job_id: i64,
@@ -110,7 +74,15 @@ async fn post(
     let Some(channel_id) = channel(channel_id) else {
         return Ok(Outcome::Retry(CHANNEL_MISSING.into()));
     };
-    send_once(studio, &job_marker(job_id), channel_id, body, marker).await?;
+    crate::modglue::send_once_by_marker(
+        &studio.pool,
+        &studio.adapter,
+        &job_marker(job_id),
+        channel_id,
+        body,
+        marker,
+    )
+    .await?;
     Ok(Outcome::Done)
 }
 
@@ -373,7 +345,15 @@ pub async fn submit_panel(studio: &Studio, channel_id: i64) -> Result<Outcome, S
         return Ok(Outcome::Done);
     };
     let pending_ns = format!("clip_studio:submit_panel:{channel_id}");
-    let message_id = send_once(studio, &pending_ns, target, &body, &submit_url).await?;
+    let message_id = crate::modglue::send_once_by_marker(
+        &studio.pool,
+        &studio.adapter,
+        &pending_ns,
+        target,
+        &body,
+        &submit_url,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO bot.persistent_views (message_id, channel_id, guild_id, view_type)
          VALUES ($1, $2, $3, $4) ON CONFLICT (message_id) DO NOTHING",
