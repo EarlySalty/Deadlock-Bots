@@ -2460,17 +2460,6 @@ impl CoachingRequests {
                     continue;
                 }
             };
-            match self
-                .ended_request_must_keep_role(row.bot_request_id, row.discord_user_id)
-                .await
-            {
-                Ok(false) => {}
-                Ok(true) => continue,
-                Err(err) => {
-                    tracing::warn!(%err, request_id = row.bot_request_id, "Coaching-Rolle bleibt, offene Anfragen unklar");
-                    continue;
-                }
-            }
             if !self
                 .remove_role_logged(
                     guild_id,
@@ -2575,25 +2564,14 @@ impl CoachingRequests {
                     continue;
                 }
             };
-            let newer_reward = match self
-                .other_reward_window_open(&session_id, user_id_i64, now)
+            if !self
+                .remove_role_logged(
+                    guild_id,
+                    user_id,
+                    COACHING_REWARD_ROLE_ID,
+                    "Coaching Reward-Rolle abgelaufen (5 Tage)",
+                )
                 .await
-            {
-                Ok(open) => open,
-                Err(err) => {
-                    tracing::warn!(%err, %session_id, "Reward-Rolle bleibt, neuere Sessions unklar");
-                    continue;
-                }
-            };
-            if !newer_reward
-                && !self
-                    .remove_role_logged(
-                        guild_id,
-                        user_id,
-                        COACHING_REWARD_ROLE_ID,
-                        "Coaching Reward-Rolle abgelaufen (5 Tage)",
-                    )
-                    .await
             {
                 continue;
             }
@@ -2612,50 +2590,6 @@ impl CoachingRequests {
                 tracing::warn!(%err, %session_id, "reward_role_removed_at konnte nicht gespeichert werden");
             }
         }
-    }
-
-    async fn ended_request_must_keep_role(
-        &self,
-        request_id: i32,
-        user_id: i64,
-    ) -> Result<bool, String> {
-        let ended = sqlx::query_scalar::<_, bool>(
-            "SELECT COALESCE(status, '') IN ('completed', 'cancelled', 'invalid') FROM coaching.requests WHERE bot_request_id = $1",
-        )
-        .bind(request_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| err.to_string())?;
-        if !ended {
-            return Ok(false);
-        }
-        self.user_has_other_open_activity(user_id, request_id).await
-    }
-
-    async fn other_reward_window_open(
-        &self,
-        session_id: &str,
-        user_id: i64,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, String> {
-        sqlx::query_scalar::<_, bool>(
-            r#"
-            SELECT EXISTS (
-                SELECT 1
-                  FROM coaching.sessions
-                 WHERE discord_user_id = $1
-                   AND id <> $2
-                   AND reward_role_removed_at IS NULL
-                   AND reward_role_expires_at >= $3
-            )
-            "#,
-        )
-        .bind(user_id)
-        .bind(session_id)
-        .bind(now)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| err.to_string())
     }
 
     /// Survey-Poll (Python `_scan_active_sessions`, 60-s-Loop): alle aktiven
