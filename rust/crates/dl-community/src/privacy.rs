@@ -1267,6 +1267,146 @@ const USER_TABLES: &[TableSpec] = &[
         "user_id",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "guild_voice_stats",
+        "user_id",
+        "voice.guild_voice_stats",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_text_stats",
+        "user_id",
+        "activity.guild_text_stats",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_activity_patterns",
+        "user_id",
+        "activity.guild_activity_patterns",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_retention_tracking",
+        "user_id",
+        "activity.guild_retention_tracking",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_concierge_profiles",
+        "user_id",
+        "bot.guild_concierge_profiles",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_feedback",
+        "user_id",
+        "voice.guild_router_feedback",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_prefs",
+        "user_id",
+        "voice.guild_router_prefs",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_router_intro",
+        "user_id",
+        "voice.guild_router_intro",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_bans",
+        "owner_id",
+        "voice.guild_lane_bans",
+        "owner_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_bans",
+        "banned_id",
+        "voice.guild_lane_bans",
+        "banned_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_owner_prefs",
+        "owner_id",
+        "voice.guild_lane_owner_prefs",
+        "owner_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_rank_prefs",
+        "user_id",
+        "voice.guild_lane_rank_prefs",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_lane_presets",
+        "user_id",
+        "voice.guild_lane_presets",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_user_tags",
+        "user_id",
+        "core.guild_user_tags",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_user_mod_tags",
+        "user_id",
+        "core.guild_user_mod_tags",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_nudge_state",
+        "user_id",
+        "steam.guild_nudge_state",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_beta_invite_tickets",
+        "discord_id",
+        "steam.guild_beta_invite_tickets",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_beta_invite_poll",
+        "discord_id",
+        "steam.guild_beta_invite_poll",
+        "discord_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_dm_response_tracking",
+        "user_id",
+        "bot.guild_dm_response_tracking",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_pending_verify",
+        "user_id",
+        "bot.guild_pending_verify",
+        "user_id",
+        ColumnType::I64,
+    ),
 ];
 
 const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
@@ -1424,6 +1564,20 @@ const NULLABLE_USER_COLUMNS: &[TableSpec] = &[
         "approved_by",
         ColumnType::I64,
     ),
+    TableSpec::new(
+        "guild_user_mod_tags",
+        "set_by",
+        "core.guild_user_mod_tags",
+        "set_by",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_config_owner_change_log",
+        "actor_id",
+        "guild_config.owner_change_log",
+        "actor_id",
+        ColumnType::I64,
+    ),
 ];
 
 const STEAM_SIDE_TABLES: &[TableSpec] = &[
@@ -1499,6 +1653,13 @@ const STEAM_SIDE_TABLES: &[TableSpec] = &[
         "steam.bot_event_log",
         "steam_id",
         ColumnType::I64,
+    ),
+    TableSpec::new(
+        "guild_voice_watch",
+        "steam_id",
+        "voice.guild_voice_watch",
+        "steam_id",
+        ColumnType::Text,
     ),
 ];
 
@@ -1627,6 +1788,40 @@ const REDACTED_TEXT_USER_COLUMNS: &[RedactionSpec] = &[
 const USER_CO_PLAYERS_REL: &str = "activity.user_co_players";
 const KV_REL: &str = "bot.kv_store";
 const BRAIN_DAILY_USAGE_REL: &str = "bot.brain_daily_usage";
+const GUILD_CO_PLAYERS_REL: &str = "activity.guild_co_players";
+const GUILD_BRAIN_DAILY_USAGE_REL: &str = "bot.guild_brain_daily_usage";
+
+const CO_PLAYER_TABLES: [(&str, &str, &str); 2] = [
+    (
+        "user_co_players",
+        USER_CO_PLAYERS_REL,
+        "DELETE FROM activity.user_co_players WHERE user_id = $1 OR co_player_id = $1",
+    ),
+    (
+        "guild_co_players",
+        GUILD_CO_PLAYERS_REL,
+        "DELETE FROM activity.guild_co_players WHERE user_id = $1 OR co_player_id = $1",
+    ),
+];
+
+const BRAIN_USAGE_TABLES: [(&str, &str, &str, &str); 2] = [
+    (
+        "brain_daily_usage.subject_id",
+        BRAIN_DAILY_USAGE_REL,
+        "DELETE FROM bot.brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.day), '[]'::jsonb)
+           FROM bot.brain_daily_usage AS usage
+          WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
+    ),
+    (
+        "guild_brain_daily_usage.subject_id",
+        GUILD_BRAIN_DAILY_USAGE_REL,
+        "DELETE FROM bot.guild_brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
+        "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.guild_id, usage.day), '[]'::jsonb)
+           FROM bot.guild_brain_daily_usage AS usage
+          WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
+    ),
+];
 const STREAMER_LINK_STATE_REL: &str = "bot.streamer_link_state";
 const KV_NATIVE_ONBOARDING_COMPLETED_NS: &str = "native_onboarding:completed";
 const KV_CONCIERGE_T0_NS: &str = "concierge:t0";
@@ -2130,6 +2325,8 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             USER_CO_PLAYERS_REL,
             KV_REL,
             BRAIN_DAILY_USAGE_REL,
+            GUILD_CO_PLAYERS_REL,
+            GUILD_BRAIN_DAILY_USAGE_REL,
             STREAMER_LINK_STATE_REL,
             USER_PRIVACY_REL,
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
@@ -4356,18 +4553,16 @@ pub async fn delete_user_data(
         counts.insert(spec.count_key(), n);
     }
 
-    if relations.contains(BRAIN_DAILY_USAGE_REL) {
-        let deleted = sqlx::query(
-            "DELETE FROM bot.brain_daily_usage WHERE scope = 'discord_user' AND subject_id = $1",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        counts.insert(
-            "brain_daily_usage.subject_id".to_string(),
-            rows_to_i64(deleted),
-        );
+    for (key, relation, delete_sql, _) in BRAIN_USAGE_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let deleted = sqlx::query(delete_sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        counts.insert(key.to_string(), rows_to_i64(deleted));
     }
 
     if relations.contains(STREAMER_LINK_STATE_REL) {
@@ -4395,17 +4590,15 @@ pub async fn delete_user_data(
         counts.insert(spec.count_key(), n);
     }
 
-    if relations.contains(USER_CO_PLAYERS_REL) {
-        let result = sqlx::query(
-            "DELETE FROM activity.user_co_players WHERE user_id = $1 OR co_player_id = $1",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        counts.insert(
-            "user_co_players".to_string(),
-            rows_to_i64(result.rows_affected()),
-        );
+    for (key, relation, delete_sql) in CO_PLAYER_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let result = sqlx::query(delete_sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        counts.insert(key.to_string(), rows_to_i64(result.rows_affected()));
     }
 
     for sid in &steam_ids {
@@ -4630,16 +4823,15 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         tbl.insert(key, value);
     }
 
-    if relations.contains(BRAIN_DAILY_USAGE_REL) {
-        let rows: Value = sqlx::query_scalar(
-            "SELECT COALESCE(jsonb_agg(to_jsonb(usage) ORDER BY usage.day), '[]'::jsonb)
-               FROM bot.brain_daily_usage AS usage
-              WHERE usage.scope = 'discord_user' AND usage.subject_id = $1",
-        )
-        .bind(user_id)
-        .fetch_one(pool)
-        .await?;
-        tbl.insert("brain_daily_usage.subject_id".into(), rows);
+    for (key, relation, _, select_sql) in BRAIN_USAGE_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let rows: Value = sqlx::query_scalar(select_sql)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+        tbl.insert(key.into(), rows);
     }
 
     if relations.contains(STREAMER_LINK_STATE_REL) {
@@ -4701,37 +4893,30 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         tbl.insert("faq_chat_messages.session_id".into(), rows);
     }
 
-    if relations.contains(USER_CO_PLAYERS_REL) {
-        let rows = select_rows_i64(
+    for (key, relation, _) in CO_PLAYER_TABLES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let mut rows = select_rows_i64(
             pool,
-            TableSpec::new(
-                "user_co_players",
-                "user_id",
-                USER_CO_PLAYERS_REL,
-                "user_id",
-                ColumnType::I64,
-            ),
+            TableSpec::new(key, "user_id", relation, "user_id", ColumnType::I64),
             user_id,
         )
         .await?;
         let mut other_side = select_rows_i64(
             pool,
             TableSpec::new(
-                "user_co_players",
+                key,
                 "co_player_id",
-                USER_CO_PLAYERS_REL,
+                relation,
                 "co_player_id",
                 ColumnType::I64,
             ),
             user_id,
         )
         .await?;
-        let mut rows = rows;
         rows.append(&mut other_side);
-        tbl.insert(
-            "user_co_players".into(),
-            Value::Array(redact_co_players(rows, user_id)),
-        );
+        tbl.insert(key.into(), Value::Array(redact_co_players(rows, user_id)));
     }
 
     for sid in &steam_ids {
@@ -4759,11 +4944,15 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
             }
         }
     }
-    if let Some(Value::Array(rows)) = tbl.get_mut("tempvoice_bans.owner_id") {
-        redact_other_id(rows, user_id, "banned_id");
-    }
-    if let Some(Value::Array(rows)) = tbl.get_mut("tempvoice_bans.banned_id") {
-        redact_other_id(rows, user_id, "owner_id");
+    for (key, other) in [
+        ("tempvoice_bans.owner_id", "banned_id"),
+        ("tempvoice_bans.banned_id", "owner_id"),
+        ("guild_lane_bans.owner_id", "banned_id"),
+        ("guild_lane_bans.banned_id", "owner_id"),
+    ] {
+        if let Some(Value::Array(rows)) = tbl.get_mut(key) {
+            redact_other_id(rows, user_id, other);
+        }
     }
     if let Some(Value::Array(rows)) = tbl.get_mut("concierge_patenschaften_user.user_id") {
         redact_other_id(rows, user_id, "pate_id");
@@ -4957,6 +5146,7 @@ mod privacy_contract_tests {
             "actor_ref".to_string(),
         ));
         out.insert((USER_CO_PLAYERS_REL.to_string(), "user_id".to_string()));
+        out.insert((GUILD_CO_PLAYERS_REL.to_string(), "user_id".to_string()));
         // Eigene Export-/Erasurebehandlung mit DB-Regressionen in invite_privacy.
         out.extend(
             crate::invite_privacy::HANDLED_COLUMNS

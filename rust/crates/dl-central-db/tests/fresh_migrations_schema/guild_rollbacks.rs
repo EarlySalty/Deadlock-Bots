@@ -3,9 +3,14 @@ use std::borrow::Cow;
 use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
 
-const LAST_BEFORE: i64 = 20261229180000;
+const LAST_BEFORE: i64 = 20261230120000;
+const BASE_SCHEMA: i64 = 20261230130900;
 
-const ROLLBACKS: [&str; 7] = [
+const ROLLBACKS: [&str; 11] = [
+    include_str!("../../rollbacks/20261230140300_guild_registry_owners_rollback.sql"),
+    include_str!("../../rollbacks/20261230140200_guild_operator_tables_rollback.sql"),
+    include_str!("../../rollbacks/20261230140100_guild_row_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261230140000_guild_person_tables_rollback.sql"),
     include_str!("../../rollbacks/20261230130900_guild_table_registry_rollback.sql"),
     include_str!("../../rollbacks/20261230130500_portal_rollback.sql"),
     include_str!("../../rollbacks/20261230130400_guild_moderation_rollback.sql"),
@@ -263,19 +268,18 @@ async fn assert_usage_view(pool: &PgPool) {
     assert_eq!(shared, 2);
 }
 
-#[tokio::test]
-#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
-async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
-    let admin_dsn = dl_central_db::testing::test_dsn().expect("bestätigte Wegwerf-DB");
+async fn upgrade_from<C, F>(version: i64, check: C)
+where
+    C: FnOnce(PgPool) -> F,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let admin_dsn = crate::test_dsn();
     let admin = connect_pool(&admin_dsn)
         .await
         .expect("connect admin database");
-    let name = format!("dlcentral_scope_{}", std::process::id());
-    execute(&admin, &format!("CREATE DATABASE {name}")).await;
-    let (base, _) = admin_dsn
-        .rsplit_once('/')
-        .expect("DSN contains database path");
-    let pool = connect_pool(&format!("{base}/{name}"))
+    let name = crate::fresh_db_name();
+    crate::create_fresh_db(&admin, &name).await;
+    let pool = connect_pool(&crate::swap_db(&admin_dsn, &name))
         .await
         .expect("connect fresh database");
 
@@ -283,24 +287,133 @@ async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     old.migrations = Cow::Owned(
         old.migrations
             .iter()
-            .filter(|migration| migration.version <= LAST_BEFORE)
+            .filter(|migration| migration.version <= version)
             .cloned()
             .collect(),
     );
-    old.run(&pool).await.expect("schema of main");
-    seed_todays_rows(&pool).await;
-
-    sqlx::migrate!("./migrations")
-        .run(&pool)
-        .await
-        .expect("new migrations on existing data");
-
-    assert_revision_counts_saves_once(&pool).await;
-    assert_sender_rules(&pool).await;
-    assert_home_rules(&pool).await;
-    assert_install_rules(&pool).await;
-    assert_usage_view(&pool).await;
+    let outcome = match old.run(&pool).await {
+        Ok(()) => tokio::spawn(check(pool.clone())).await,
+        Err(err) => {
+            crate::drop_db(&admin, &name).await;
+            panic!("schema up to {version}: {err}");
+        }
+    };
 
     pool.close().await;
-    execute(&admin, &format!("DROP DATABASE {name} WITH (FORCE)")).await;
+    crate::drop_db(&admin, &name).await;
+    if let Err(err) = outcome {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+async fn migrate_all(pool: &PgPool) {
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .expect("new migrations on existing data");
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
+    upgrade_from(LAST_BEFORE, |pool| async move {
+        seed_todays_rows(&pool).await;
+        migrate_all(&pool).await;
+        assert_revision_counts_saves_once(&pool).await;
+        assert_sender_rules(&pool).await;
+        assert_home_rules(&pool).await;
+        assert_install_rules(&pool).await;
+        assert_usage_view(&pool).await;
+    })
+    .await;
+}
+
+const CHANGED_TABLES: [&str; 11] = [
+    "activity.voice_feedback_responses",
+    "activity.voice_mate_ratings",
+    "bot.survey_waves",
+    "bot.survey_responses",
+    "bot.claimed_threads",
+    "bot.notification_log",
+    "bot.faq_chat_messages",
+    "voice.rename_requests",
+    "voice.tempvoice_lane_tag_filter",
+    "guild_config.activity_stats",
+    "patchnotes.guild_settings",
+];
+
+async fn seed_changed_tables(pool: &PgPool) {
+    execute(
+        pool,
+        "INSERT INTO activity.voice_feedback_responses (id, user_id, received_at) VALUES (1, 2, now());
+         INSERT INTO activity.voice_mate_ratings (rater_user_id, mate_user_id, rating) VALUES (2, 3, 'ok');
+         INSERT INTO bot.survey_waves (id, config_snapshot) OVERRIDING SYSTEM VALUE VALUES (1, '{}');
+         INSERT INTO bot.survey_responses (wave_id, user_id) VALUES (1, 2);
+         INSERT INTO bot.claimed_threads (thread_id) VALUES (4);
+         INSERT INTO bot.notification_log (user_id, rank) VALUES (2, 'x');
+         INSERT INTO bot.faq_chat_sessions (session_id, user_id, channel_id, guild_id, expires_at)
+         VALUES ('s', 2, 5, 6, now());
+         INSERT INTO bot.faq_chat_messages (session_id, role, content) VALUES ('s', 'user', 'x');
+         INSERT INTO voice.rename_requests (channel_id, new_name) VALUES (5, 'x');
+         INSERT INTO voice.tempvoice_lane_tag_filter (channel_id) VALUES (5);
+         INSERT INTO guild_config.activity_stats (guild_id) VALUES (6);
+         INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id, channel_id, enabled)
+         VALUES (20, 1, 5, true)",
+    )
+    .await;
+}
+
+async fn enabled_since(pool: &PgPool, guild_id: i64) -> Option<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT enabled_at::text FROM patchnotes.guild_settings WHERE guild_id = {guild_id}"
+    ))
+    .fetch_one(pool)
+    .await
+    .expect("enabled_at")
+}
+
+async fn upsert_enabled(pool: &PgPool, guild_id: i64, enabled: bool) {
+    execute(
+        pool,
+        &format!(
+            "INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id, channel_id, enabled)
+             VALUES ({guild_id}, 1, 5, {enabled})
+             ON CONFLICT (guild_id) DO UPDATE SET enabled = EXCLUDED.enabled"
+        ),
+    )
+    .await;
+}
+
+async fn assert_enabled_at_rules(pool: &PgPool) {
+    upsert_enabled(pool, 20, true).await;
+    assert_eq!(enabled_since(pool, 20).await, None);
+    upsert_enabled(pool, 20, false).await;
+    assert_eq!(enabled_since(pool, 20).await, None);
+    upsert_enabled(pool, 20, true).await;
+    let switched_on = enabled_since(pool, 20).await;
+    assert!(switched_on.is_some());
+    upsert_enabled(pool, 20, false).await;
+    assert_eq!(enabled_since(pool, 20).await, switched_on);
+    upsert_enabled(pool, 21, false).await;
+    assert_eq!(enabled_since(pool, 21).await, None);
+    upsert_enabled(pool, 22, true).await;
+    assert!(enabled_since(pool, 22).await.is_some());
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn zusatzspalten_lassen_bestandszeilen_stehen() {
+    upgrade_from(BASE_SCHEMA, |pool| async move {
+        seed_changed_tables(&pool).await;
+        migrate_all(&pool).await;
+        for table in CHANGED_TABLES {
+            let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .expect("row count");
+            assert_eq!(rows, 1, "{table}");
+        }
+        assert_enabled_at_rules(&pool).await;
+    })
+    .await;
 }

@@ -140,6 +140,11 @@ fn is_guild_column(token: &str) -> bool {
     token == "guild_id" || token.ends_with(".guild_id")
 }
 
+fn is_other_server_column(token: &str) -> bool {
+    let name = token.rsplit('.').next().unwrap_or(token);
+    name.ends_with("_guild_id") && name != "home_guild_id"
+}
+
 fn items(tokens: &[String]) -> Vec<&[String]> {
     let mut depth = 0_usize;
     let mut parts = Vec::new();
@@ -160,7 +165,10 @@ fn items(tokens: &[String]) -> Vec<&[String]> {
 }
 
 fn computed(tokens: &[String]) -> Operand {
-    match tokens.iter().any(|token| is_guild_column(token)) {
+    match tokens
+        .iter()
+        .any(|token| is_guild_column(token) || is_other_server_column(token))
+    {
         true => Operand::Opaque,
         false => Operand::Value,
     }

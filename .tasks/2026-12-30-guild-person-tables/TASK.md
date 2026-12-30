@@ -1,0 +1,67 @@
+# Per-server person tables and rest of the additive schema (package P1b)
+
+## Goal
+
+Additive tables and columns that later packages need. Behaviour on the home server stays unchanged, and every running program keeps working.
+
+## Boundaries
+
+`rust/crates/dl-central-db/**`, `rust/crates/dl-community/src/privacy.rs`, `rust/crates/dl-clip-studio/src/privacy.rs` (column lists only). No writers or readers, no data copy, no deploy, no migration on the live database.
+
+## Acceptance
+
+All migrations run on an empty database and on the previous schema with rows in every changed table, every rollback script runs twice and the next migrator run applies nothing, every base table has a registry row.
+
+## Block 1
+
+- `20261230140000`: 23 per-server person tables.
+- `20261230140100`: nullable `guild_id` on nine row-id tables, `guild_config.activity_stats.recording_started_at`, `patchnotes.guild_settings.enabled_at` with its trigger.
+- `20261230140200`: `guild_config.panel`, `core.guild_job_runs`, `guild_config.home_compare_runs`, `guild_config.home_compare_items`, `guild_config.owner_change_log`.
+- `20261230140300`: one owner label per table, purge rules for the tables that now carry a server column.
+- `guild_get_kv`, `guild_set_kv`, `guild_delete_kv` with key `g:<guild_id>:<key>`.
+- Privacy export and erasure cover the new person columns.
+- Left over from the P1a review: owner labels, rows kept although the table has a server column, the upgrade test, and the restriction rule for columns such as `origin_guild_id`.
+
+## Edge values
+
+No program writes any new column yet, so each rule below is what the later writer and reader have to follow.
+
+| Column | Empty, null, zero | Reader |
+|---|---|---|
+| `guild_id` on new per-server tables | not null, zero and negative rejected | purge by registry, privacy by person |
+| `guild_id` on the nine row-id tables | null = written without a server, today always the home server | a purge of another server never matches null |
+| `recording_started_at` | null = unknown | none yet |
+| `enabled_at` | null = unknown (rows enabled before the migration); insert with `enabled = false` stays null; switching off keeps the old time | none yet |
+| `panel.message_id` | null = not posted yet | none yet |
+| `guild_job_runs.last_run_on` | not null; no row = never ran | none yet |
+| `home_compare_items.legacy_value`, `stored_value` | null = value absent on that side | none yet |
+| `owner_change_log.guild_id` | null = global setting or purged server | none yet |
+| `owner_change_log.old_value`, `new_value` | null = setting unset | none yet |
+| `owner_change_log.actor_id` | null = erased person | privacy export and erasure |
+| `guild_user_mod_tags.set_by` | null = erased person | privacy export and erasure |
+
+## `SELECT *` on changed tables
+
+Probe on one open connection (throwaway database, not committed): a prepared `SELECT *` fails after `ADD COLUMN` with `cached plan must not change result type`, three times in a row; a prepared column list keeps working; a new connection sees both columns.
+
+Search for `SELECT *`, `RETURNING *`, `to_jsonb` and `row_to_json` on the eleven changed tables in this repository, Deadlock-Turniere, Website, the Steam bot, the Twitch bot, the patchnotes bot, Deadlock-Brain, server-dashboard and uplink: no `SELECT *` and no `RETURNING *` on them. The privacy export builds JSON from whole rows, so the new columns appear in the export; its result type does not change. The two format-built `SELECT *` statements in `dl-community/src/privacy.rs` are wrapped in `row_to_json(...)::text`, so their result type stays `text`.
+
+No service has to restart because of these columns.
+
+## Own decisions
+
+- `core.guild_user_mod_tags.set_by` is nullable, unlike the old column, so erasure can clear it.
+- Steam ids in the privacy registry use `user_id`; `domain_id` requires a database constraint on the column.
+- `core.ai_price_table`, `core.foreign_brain_budget` and `moderation.guild_scam_hash_exceptions` name `dl-bot`, the running service.
+
+## Checks on block 1
+
+- `cargo fmt --check` for `dl-central-db` and `dl-community`: clean.
+- `cargo-slot clippy --workspace --all-targets -- -D warnings`: exit 0.
+- DB tests through `test-db-run`, `--include-ignored`: `dl-central-db` green after fixing the four findings of the first run, `dl-community` 842 passed, `dl-moderation` 145 passed, `dl-activity` 145 passed, `dl-voice` 527 passed (`testing` features). `dl-activity` and `dl-voice` ran with `--test-threads=4`; with full parallelism the throwaway server ran out of lock slots while migrating.
+- The upgrade test from the previous schema with rows and the rollback-twice test are part of `dl-central-db`.
+
+## Unproven
+
+- No program uses the new tables or columns yet; writers and readers come in a later package.
+- Nothing ran against the live database.

@@ -13,11 +13,10 @@ mod support;
 
 use restriction::restricts_guild;
 use source::{parse, test_only_files, Parsed};
-use support::{guild_tables, migrations, registry, sql_tokens};
+use support::{created_tables, guild_tables, registry, sql_tokens, tables_created_since_registry};
 
 const EXCEPTIONS: &str = include_str!("guild_scope_exceptions.txt");
 const BASELINE: &str = include_str!("guild_scope_baseline.txt");
-const LAST_BEFORE_REGISTRY: i64 = 20261229180000;
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
@@ -137,6 +136,8 @@ fn listed(content: &str) -> BTreeMap<(String, String), String> {
 fn owner(file: &str) -> &'static str {
     const OWNERS: &[(&str, &str)] = &[
         ("dl-central-db", "P1"),
+        ("dl-guild-settings", "P2"),
+        ("dl-guild-admin", "P2"),
         ("dl-verbinder", "P1"),
         ("twitch_invite_sync", "P4"),
         ("patchnotes_dispatch", "P14"),
@@ -678,31 +679,6 @@ const SCOPED: &[&str] = &[
     "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 FOR UPDATE",
 ];
 
-fn created_tables(tokens: &[String]) -> Vec<String> {
-    let mut tables = Vec::new();
-    for start in (0..tokens.len()).filter(|start| tokens[*start] == "create") {
-        let mut words = tokens[start + 1..]
-            .iter()
-            .map(String::as_str)
-            .skip_while(|word| ["or", "replace", "global", "local", "unlogged"].contains(word));
-        if words.next() != Some("table") {
-            continue;
-        }
-        let mut words = words.skip_while(|word| ["if", "not", "exists"].contains(word));
-        let Some(name) = words.next() else {
-            continue;
-        };
-        if words.next() == Some("partition") {
-            continue;
-        }
-        tables.push(match name.contains('.') {
-            true => name.to_string(),
-            false => format!("public.{name}"),
-        });
-    }
-    tables
-}
-
 #[test]
 fn neue_tabellen_stehen_in_der_registry() {
     let sample = sql_tokens(
@@ -712,10 +688,8 @@ fn neue_tabellen_stehen_in_der_registry() {
     assert_eq!(created_tables(&sample), ["public.a", "s.b"]);
 
     let registry = registry();
-    let missing: Vec<String> = migrations()
+    let missing: Vec<String> = tables_created_since_registry()
         .into_iter()
-        .filter(|(version, _)| *version > LAST_BEFORE_REGISTRY)
-        .flat_map(|(_, tokens)| created_tables(&tokens))
         .filter(|table| !registry.contains_key(table))
         .collect();
     assert!(
