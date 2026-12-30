@@ -56,6 +56,21 @@ fn contains_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| text.contains(w))
 }
 
+fn rank_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        !(c.is_alphabetic()
+            || c.is_ascii_digit()
+            || c == '+'
+            || ('\u{300}'..='\u{36f}').contains(&c))
+    })
+    .filter(|word| !word.is_empty())
+}
+
+fn mentions_rank(text: &str) -> bool {
+    contains_any(text, &RANK_TOKENS)
+        || rank_words(text).any(|word| dl_core::ranks::by_chat_word(word).is_some())
+}
+
 fn parse_user_target(token: &str) -> Option<u64> {
     if let Some(inner) = token.strip_prefix("<@").and_then(|s| s.strip_suffix('>')) {
         return inner.strip_prefix('!').unwrap_or(inner).parse::<u64>().ok();
@@ -117,7 +132,7 @@ pub fn keyword_lfg_intent(message: &str) -> bool {
         return false;
     }
     // Rang + Spielwunsch
-    if contains_any(&text, &RANK_TOKENS)
+    if mentions_rank(&text)
         && (text.contains("bock") || text.contains("lust"))
         && contains_any(
             &text,
@@ -1224,10 +1239,7 @@ pub fn parse_rank_from_message(content_lower: &str) -> (String, i64, Option<i64>
             _ => None,
         }
     };
-    let tokens: Vec<&str> = content_lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '+')
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<&str> = rank_words(content_lower).collect();
     let mut best: (String, i64, Option<i64>) = (String::new(), 0, None);
     for (index, token) in tokens.iter().enumerate() {
         let Some(rank) = dl_core::ranks::by_chat_word(token) else {
@@ -1841,6 +1853,23 @@ mod tests {
             parse_rank_from_message("von seeker bis phantom"),
             ("Phantom".to_string(), 9, None)
         );
+    }
+
+    #[test]
+    fn kurzformen_und_umlaute_in_suchnachrichten() {
+        let short = "bin mys 3, lust auf ne runde?";
+        assert!(keyword_lfg_intent(short));
+        assert_eq!(
+            parse_rank_from_message(short),
+            ("Mystic".to_string(), 5, Some(3))
+        );
+        for umlaut in [
+            "suche leute für ranked, keine bösen randoms",
+            "suche leute für ranked, keine bo\u{308}sen randoms",
+        ] {
+            assert!(keyword_lfg_intent(umlaut));
+            assert_eq!(parse_rank_from_message(umlaut), (String::new(), 0, None));
+        }
     }
 
     #[test]
