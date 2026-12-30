@@ -50,8 +50,16 @@ fn tournament_value(value: Value) -> Value {
     base
 }
 
+fn snapshot_value(value: Value) -> Value {
+    let mut base = json!({ "requests": [], "tournaments": [], "anchors": [], "gone": [] });
+    if let (Some(target), Some(patch)) = (base.as_object_mut(), value.as_object()) {
+        target.extend(patch.clone());
+    }
+    base
+}
+
 fn snapshot(value: Value) -> SyncSnapshot {
-    serde_json::from_value(value).expect("snapshot fixture")
+    serde_json::from_value(snapshot_value(value)).expect("snapshot fixture")
 }
 
 fn all_text(value: &Value) -> String {
@@ -1222,6 +1230,7 @@ async fn malformed_pug_replies_have_safe_diagnostic_categories() {
                     StatusCode::OK,
                     r#"{"presets":[{"id":"private-fixture","name":null}]}"#,
                 ),
+                Some("empty-success") => (StatusCode::OK, "{}"),
                 Some("empty-error") => (StatusCode::BAD_REQUEST, ""),
                 Some("short-error") => (StatusCode::NOT_FOUND, r#"{}"#),
                 Some("message-only") => (StatusCode::CONFLICT, r#"{"message":"private-fixture"}"#),
@@ -1238,6 +1247,7 @@ async fn malformed_pug_replies_have_safe_diagnostic_categories() {
     });
     for (token, category) in [
         ("bad-success", "malformed_success"),
+        ("empty-success", "malformed_success"),
         ("empty-error", "malformed_rejection"),
         ("short-error", "malformed_rejection"),
         ("message-only", "malformed_rejection"),
@@ -1316,7 +1326,7 @@ async fn tournament_fetch_uses_the_single_tournament_sync_filter() {
                 } else {
                     Vec::new()
                 };
-                Json(json!({ "tournaments": tournaments }))
+                Json(snapshot_value(json!({ "tournaments": tournaments })))
             },
         ),
     );
@@ -1369,7 +1379,11 @@ async fn pick_menu_buttons_browse_the_live_tournament_without_acting() {
     let app = Router::new()
         .route(
             "/internal/turnier/v1/pug/sync",
-            get(|| async { Json(json!({ "tournaments": [tournament_value(pick_value(60))] })) }),
+            get(|| async {
+                Json(snapshot_value(
+                    json!({ "tournaments": [tournament_value(pick_value(60))] }),
+                ))
+            }),
         )
         .route(
             "/internal/turnier/v1/pug/tournaments/{id}/actions",
@@ -1457,5 +1471,135 @@ async fn pick_menu_buttons_browse_the_live_tournament_without_acting() {
         .contains("nicht mehr"));
 
     assert_eq!(posts.lock().map(|count| *count).unwrap_or(1), 0);
+    server.abort();
+}
+
+#[test]
+fn pug_command_requests_a_private_immediate_defer() {
+    let service = super::PugService::from_env(|_| None).expect("service");
+    let mut router = dl_discord::InteractionRouter::new();
+    service.register(&mut router);
+    assert_eq!(
+        router.command_immediate_defer(super::COMMAND),
+        dl_discord::ImmediateDefer::Ephemeral
+    );
+}
+
+async fn handler_answering(
+    status: StatusCode,
+    body: Value,
+) -> (PugHandler, tokio::task::JoinHandle<()>) {
+    let app = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { (status, Json(body)) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let handler = PugHandler {
+        client: PugClient::new(
+            format!("http://{address}"),
+            "token".into(),
+            Duration::from_secs(10),
+        )
+        .expect("client"),
+        wake: Arc::new(tokio::sync::Notify::new()),
+    };
+    (handler, server)
+}
+
+async fn answer_text(handler: &PugHandler, click: dl_discord::BridgeInteraction) -> String {
+    use dl_discord::InteractionHandler;
+    handler.handle(click).await.content.expect("answer")
+}
+
+fn time_submit() -> dl_discord::BridgeInteraction {
+    let mut click = component_click("pug:time:12", 33);
+    click.options.insert("datum".into(), json!("05.12.2099"));
+    click.options.insert("uhrzeit".into(), json!("20:00"));
+    click
+}
+
+async fn woken(handler: &PugHandler) -> bool {
+    tokio::time::timeout(Duration::from_millis(50), handler.wake.notified())
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn unclear_write_answers_say_unknown_and_wake_the_mirror() {
+    for (status, body) in [
+        (StatusCode::BAD_GATEWAY, json!("upstream")),
+        (StatusCode::OK, json!({})),
+    ] {
+        let (handler, server) = handler_answering(status, body).await;
+        for click in [
+            time_submit(),
+            component_click("pug:req:approve:77", 33),
+            component_click("pug:t:signup:501", 33),
+        ] {
+            let id = click.custom_id.clone();
+            let text = answer_text(&handler, click).await;
+            assert!(text.contains("Es ist unklar"), "{id}: {text}");
+            assert!(woken(&handler).await, "{id}");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_action_is_not_reported_as_done() {
+    let (handler, server) = handler_answering(StatusCode::OK, json!({ "ok": false })).await;
+    let text = answer_text(&handler, component_click("pug:t:signup:501", 33)).await;
+    assert!(text.contains("Es ist unklar"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejected_or_unsent_writes_say_nothing_was_saved() {
+    let (mut handler, server) = handler_answering(StatusCode::BAD_REQUEST, json!({})).await;
+    let rejected = answer_text(&handler, time_submit()).await;
+    assert!(rejected.contains("Es wurde nichts gespeichert"));
+    assert!(!woken(&handler).await);
+    handler.client = PugClient::new(
+        "http://127.0.0.1:9".into(),
+        " ".into(),
+        Duration::from_secs(10),
+    )
+    .expect("client");
+    let unsent = answer_text(&handler, time_submit()).await;
+    assert!(unsent.contains("Es wurde nichts gespeichert"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn decisions_made_by_someone_else_are_not_claimed() {
+    let mut request = pending_request();
+    request["state"] = json!("declined");
+    request["decided_by"] = json!("123456789012345678");
+    request["decline_reason"] = json!("Kein Platz");
+    let answer = json!({ "request": request, "tournament": null });
+    let (handler, server) = handler_answering(StatusCode::OK, answer).await;
+    let decline = |user_id, reason: &str| {
+        let mut click = component_click("pug:req:reason:77", user_id);
+        click.options.insert("grund".into(), json!(reason));
+        click
+    };
+    assert_eq!(
+        answer_text(&handler, decline(33, "Anderer Grund")).await,
+        "Diese Anfrage wurde schon von <@123456789012345678> abgelehnt. Deine Begründung wurde nicht gespeichert."
+    );
+    assert_eq!(
+        answer_text(&handler, decline(33, "")).await,
+        "Diese Anfrage wurde schon von <@123456789012345678> abgelehnt."
+    );
+    assert_eq!(
+        answer_text(&handler, decline(123456789012345678, "Kein Platz")).await,
+        "Abgelehnt. Die Anfrage ist aktualisiert."
+    );
     server.abort();
 }

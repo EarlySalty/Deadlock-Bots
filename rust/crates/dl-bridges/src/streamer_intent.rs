@@ -16,7 +16,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use dl_central_db::lock_user_privacy_and_is_opted_out;
 use dl_discord::{
-    BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
+    BridgeInteraction, BridgeReply, CommandSpec, ImmediateDefer, InteractionHandler,
+    InteractionRouter,
 };
 use serde_json::{json, Value};
 use sqlx::{PgExecutor, PgPool, Row};
@@ -433,7 +434,7 @@ fn streamer_reply(recorded: Option<IntentRecord>) -> String {
 /// Registriert die `/streamer`-Slash-Command.
 pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
     let handler = Arc::new(StreamerHandler { intents });
-    router.on_command(
+    router.on_command_with_defer(
         "streamer",
         CommandSpec {
             definition: json!({
@@ -442,6 +443,7 @@ pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
                 "type": 1,
             }),
         },
+        ImmediateDefer::Ephemeral,
         handler,
     );
 }
@@ -622,6 +624,31 @@ async fn link_new_streamers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn streamer_command_defers_and_makes_no_promise_after_failed_write() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://127.0.0.1:1/none")
+            .expect("lazy pool");
+        let mut router = InteractionRouter::new();
+        register(&mut router, StreamerIntents::new(pool));
+        assert_eq!(
+            router.command_immediate_defer("streamer"),
+            ImmediateDefer::Ephemeral
+        );
+        let reply = router
+            .resolve_command("streamer")
+            .expect("handler")
+            .handle(BridgeInteraction {
+                command: "streamer".into(),
+                user_id: 42,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        assert!(reply.ephemeral);
+        assert_eq!(reply.content, Some(streamer_reply(None)));
+    }
     #[cfg(feature = "testing")]
     use crate::matcher::tests::{matcher_with_intents, member, put_pending, submit_of};
 
