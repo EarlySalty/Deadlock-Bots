@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT COUNT(*) AS \"sessions!\",\n                       to_char(MAX(ended_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS \"last_session?\",\n                       COALESCE(SUM(duration_seconds), 0)::BIGINT AS \"total_seconds!\",\n                       COALESCE(SUM(points), 0)::BIGINT AS \"total_points!\"\n                  FROM activity.voice_session_log\n                 WHERE user_id = $1\n                   AND guild_id = $2\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sessions!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_session?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "total_seconds!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "total_points!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "738597110acf855d803ae677e9409e6b980491bbba41df798f233f446db80550"
+}

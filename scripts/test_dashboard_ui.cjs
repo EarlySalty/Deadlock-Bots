@@ -234,7 +234,11 @@ function deliver(viewer = 'member', data = {}, without = []) {
     return html.replace(/<script src=[^>]+><\/script>/g, '').replace('</body>', () => deferredTags(without) + '</body>').replace(/\{\{([A-Z_]+)\}\}/g, (found, name) => name in values ? values[name] : found);
 }
 const PART_PATHS = {server_stats:'/api/server-stats', member_events:'/api/member-events', clips:'/api/clips/overview', scrims:'/api/scrims', scrim_defaults:'/api/scrims/match-requests/defaults', scrim_runtime:'/api/scrim-runtime-control', brain:'/api/brain/overview'};
-const fullPageData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
+const FACT_PATHS = {overview:'/api/insights/overview', weeklyGrowth:'/api/insights/growth?interval=weekly', dailyGrowth:'/api/insights/growth?interval=daily&to='+dayBefore(1), dailyEngagement:'/api/insights/engagement?interval=daily&to='+dayBefore(1), retention:'/api/insights/retention?interval=weekly', dailyVoice:'/api/voice-history', voiceRanking:'/api/voice-history', chatRanking:'/api/message-activity', leaving:'/api/leave-timing', away:'/api/user-retention'};
+const FACT_REQUEST = /^\/api\/(insights\/|voice-history\?range=(31|30&top=5)&|message-activity\?days=30&limit=5&|leave-timing\?guild_id=|user-retention\?guild_id=)/;
+const factsData = () => ({today:new Date().toISOString().slice(0,10), guild:'1289721245281292288', bodies:Object.fromEntries(Object.entries(FACT_PATHS).map(([name, url]) => [name, richPayload(url)]))});
+const partData = () => Object.fromEntries(Object.entries(PART_PATHS).map(([part, url]) => [part, richPayload(url)]));
+const fullPageData = () => ({...partData(), facts:factsData()});
 const PLACEHOLDER = /sobald|erscheint zusammen|Noch nicht geprüft|liegen noch nicht vor/;
 function assertNoPlaceholders() {
     const {document} = new JSDOM(html).window;
@@ -246,7 +250,7 @@ function assertNoPlaceholders() {
     assert.doesNotMatch(deferredTags(), PLACEHOLDER, 'the tab scripts write no placeholder sentence');
 }
 function openDelivered({viewer = 'member', data = fullPageData(), hash = '', auth = 'ok', failing = [], library = true, holding = [], bodies = {}, without = [], stalled = false} = {}) {
-    const page = {calls:[], writes:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
+    const page = {calls:[], requests:[], writes:[], errors:[], aborts:[], timers:[], failing:new Set(failing), denied:new Set(), expired:new Set(), holding:new Set(holding), held:[]};
     const virtualConsole = new VirtualConsole();
     virtualConsole.on('jsdomError', error => page.errors.push(error.message));
     page.dom = new JSDOM(deliver(viewer, data, without), {
@@ -280,6 +284,7 @@ function openDelivered({viewer = 'member', data = fullPageData(), hash = '', aut
             window.fetch = async function(url,options={}) {
                 const uri = new URL(url,'https://admin.example.test');
                 page.calls.push(uri.pathname);
+                page.requests.push(uri.pathname+uri.search);
                 if (options.method && options.method !== 'GET') page.writes.push(options.method+' '+uri.pathname);
                 const isAuth = uri.pathname === '/api/auth/me';
                 if (isAuth && auth === 'slow') return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
@@ -330,15 +335,56 @@ function assertClipCounts(page, label) {
 const PART_HASHES = {clips:'#clips', scrim_defaults:'#scrims', scrim_runtime:'#scrims'};
 const FACT_BLOCKS = ['facts-week-body','facts-members','facts-messages','facts-voice','facts-sources','facts-retention','facts-leaving','facts-chat','facts-talk','facts-away'];
 const factsTexts = document => Object.fromEntries(FACT_BLOCKS.map(id => [id, document.getElementById(id).textContent]));
+async function checkDeliveredFacts() {
+    const factRequests = page => page.requests.filter(url => FACT_REQUEST.test(url)).map(url => url.split('?')[0]);
+    const seeded = openDelivered();
+    await paintReady();
+    const {document} = seeded.dom.window;
+    for (const [id, text] of Object.entries(factsTexts(document))) assert.ok(text.trim() && !/nicht geladen/.test(text), id+' is delivered with the page: '+text);
+    await settled(seeded);
+    assert.deepEqual(factRequests(seeded), [], 'delivered facts are not fetched again');
+    seeded.dom.window.close();
+    for (const hash of ['#clips', '#audit']) {
+        for (const data of [fullPageData(), partData()]) {
+            const page = openDelivered({hash, data});
+            await settled(page);
+            const early = factRequests(page);
+            assert.deepEqual(early, [], hash+': facts are not requested while another tab is first');
+            clickTab(page, 'overview');
+            assert.equal(visible(page, 'overview'), Boolean(data.facts), hash+': delivered facts open the overview at once, missing ones load first');
+            await settled(page);
+            assert.ok(factRequests(page).length > 0, hash+': opening the overview loads or refreshes the facts');
+            assert.ok(visible(page, 'overview'), hash+': the overview opens');
+            assert.deepEqual(page.errors, []);
+            page.dom.window.close();
+        }
+    }
+    const partial = fullPageData();
+    delete partial.facts.bodies.leaving;
+    const missing = openDelivered({data:partial, failing:['/api/leave-timing']});
+    await settled(missing);
+    assert.deepEqual(factRequests(missing), ['/api/leave-timing'], 'only the missing source is fetched');
+    assert.ok(visible(missing, 'overview'), 'the overview opens with the failure text');
+    assert.match(factsTexts(missing.dom.window.document)['facts-leaving'], /Austritte konnten nicht geladen werden/);
+    missing.dom.window.close();
+    for (const change of [{today:'2000-01-01'}, {guild:'1'}]) {
+        const data = fullPageData();
+        Object.assign(data.facts, change);
+        const page = openDelivered({data});
+        await settled(page);
+        assert.equal(factRequests(page).length, Object.keys(FACT_PATHS).length, 'facts for another day or server are each fetched once: '+JSON.stringify(change));
+        page.dom.window.close();
+    }
+}
 async function checkOverviewFacts() {
-    const page = openDelivered({bodies:{'/api/leave-timing':payload('/api/leave-timing')}});
+    const page = openDelivered({data:partData(), bodies:{'/api/leave-timing':payload('/api/leave-timing')}});
     const {document} = page.dom.window;
     await settled(page);
     for (const [id, text] of Object.entries(factsTexts(document))) assert.ok(text.trim() && !/nicht geladen/.test(text), id+' shows figures: '+text);
     assert.equal(document.querySelectorAll('.tab-panel[data-tab="overview"] canvas').length, 3, 'three curves are drawn');
     assert.doesNotMatch(document.querySelector('.tab-panel[data-tab="overview"]').textContent, /undefined|NaN|null/, 'no raw values');
     assert.match(factsTexts(document)['facts-leaving'], /Im ersten Monat2 · 50 %/);
-    assert.match(factsTexts(document)['facts-leaving'], /4 Austritte in den letzten 30 Tagen\. 1 davon/);
+    assert.match(factsTexts(document)['facts-leaving'], /4 Austritte in den letzten 30 Tagen\. Bei 1 davon ist weder eine Nachricht noch ein Voice-Besuch aufgezeichnet\./);
     assert.doesNotMatch(factsTexts(document)['facts-leaving'], /Beitritt unbekannt/, 'an empty unknown group is not listed');
     assert.equal(page.dom.window.document.querySelectorAll('.tab-panel[data-tab="overview"] details').length, 0, 'nothing on the start page is collapsed');
     for (const link of [...document.querySelectorAll('.tab-panel[data-tab="overview"] a.detail-link')]) {
@@ -354,13 +400,13 @@ async function checkOverviewFacts() {
     }
     assert.deepEqual(page.errors, [], 'facts: no script errors');
     page.dom.window.close();
-    const failing = openDelivered({failing:['/api/leave-timing']});
+    const failing = openDelivered({data:partData(), failing:['/api/leave-timing']});
     await settled(failing);
     const texts = factsTexts(failing.dom.window.document);
     assert.match(texts['facts-leaving'], /Austritte konnten nicht geladen werden/);
     for (const [id, text] of Object.entries(texts)) if (id !== 'facts-leaving') assert.doesNotMatch(text, /nicht geladen/, id+' stays when one source fails');
     failing.dom.window.close();
-    const empty = openDelivered({bodies:{
+    const empty = openDelivered({data:partData(), bodies:{
         '/api/leave-timing':{days:30,total:0,never_active:0,stayed:{under_day:0,under_month:0,under_half_year:0,under_year:0,over_year:0,unknown:0}}, '/api/user-retention':{recently_away:[]}, '/api/message-activity':{top_users:[]},
         '/api/voice-history':{daily:[],top_users:[]}, '/api/insights/growth':{live:{periods:[]}}, '/api/insights/engagement':{live:{periods:[]}},
         '/api/insights/retention':{live:{cohorts:[]}}, '/api/insights/overview':{live:{period:{start:'2026-12-28',end:'2027-01-04'},cards:[{key:'new_members',value:3,previous:0,change_pct:null},{key:'contributors',value:null,previous:null,change_pct:null}]}},
@@ -792,9 +838,7 @@ async function requestsOfTab(data, name) {
     return paths;
 }
 function settledMarkup(panel) {
-    const copy = panel.cloneNode(true);
-    for (const id of ['facts-week-title', ...FACT_BLOCKS]) copy.querySelector('#' + id)?.replaceChildren();
-    return copy.innerHTML;
+    return panel.innerHTML;
 }
 async function changesAfterOpening(page, name) {
     const before = settledMarkup(panelOf(page, name));
@@ -1888,6 +1932,7 @@ async function tab(name) {document.querySelector('.tab-btn[data-tab="'+name+'"]'
     const nonRead=calls.filter(call=>call.method!=='GET');assert.equal(nonRead.length,6,'only the two explicit Scrim submits, two CSV fixture uploads and two project counts mutate');
     assert.ok(calls.every(call=>!/^\/api\/(status|cogs|logs|standalone|bot\/restart|dashboard\/restart)/.test(call.url)),'removed Legacy routes are never called');
     await checkDeliveredPage();
+    await checkDeliveredFacts();
     await checkOverviewFacts();
     await checkChartLibrary();
     assertNoPlaceholders();

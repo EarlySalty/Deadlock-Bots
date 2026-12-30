@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::db::DashboardDbResult;
-use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
+use crate::web::{err_text, ok_json, DashboardApp};
 
 const WEBSITE_SLUGS: [&str; 6] = [
     "landing",
@@ -51,16 +51,6 @@ fn effective_bucket(c: &join_source::Classified, timestamp: Option<&str>) -> Str
         }
     }
     c.bucket.clone()
-}
-
-fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, Response> {
-    match params.get("guild_id").map(|s| s.trim()) {
-        None | Some("") => Ok(None),
-        Some(raw) => raw
-            .parse::<i64>()
-            .map(|v| (v != 0).then_some(v))
-            .map_err(|_| invalid_input("guild_id must be an integer")),
-    }
 }
 
 struct JoinRow {
@@ -101,11 +91,11 @@ pub async fn server_stats(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
-    let guild = match parse_guild_filter(&params) {
-        Ok(v) => v,
+    let guild = match crate::analytics::server_guild(&params) {
+        Ok(v) => Some(v),
         Err(resp) => return resp,
     };
-    crate::public::fresh_guild_stats(&app, guild).await;
+    crate::public::fresh_guild_stats(&app, broker_guild(guild)).await;
     match load_server_stats(&app, guild).await {
         Ok(data) => ok_json(data),
         Err(resp) => resp,
@@ -642,8 +632,12 @@ fn sort_by_count(mut entries: Vec<Value>, label_key: &str) -> Vec<Value> {
     entries
 }
 
+fn broker_guild(guild: Option<i64>) -> Option<i64> {
+    guild.filter(|id| *id != crate::analytics::main_guild())
+}
+
 fn known_public_links(app: &DashboardApp, guild: Option<i64>) -> Option<Vec<Value>> {
-    let (data, _) = app.guild_stats_known(guild)?;
+    let (data, _) = app.guild_stats_known(broker_guild(guild))?;
     let code = data
         .get("vanity_url_code")
         .and_then(Value::as_str)

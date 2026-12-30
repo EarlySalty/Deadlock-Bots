@@ -16,7 +16,9 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::db::{i64_to_i32, DashboardDbResult};
-use crate::names::{discord_id_json, display_name_or_default, resolve_with_history, search_users};
+use crate::names::{
+    discord_id_json, display_name_or_default, resolve_with_history, search_users, NameResolver,
+};
 use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
 // ── Parameter-Helfer (Fehlertexte wortgleich) ───────────────────────────────
@@ -43,6 +45,14 @@ fn parse_guild_filter(params: &HashMap<String, String>) -> Result<Option<i64>, R
             .map(|v| (v != 0).then_some(v))
             .map_err(|_| invalid_input("guild_id must be an integer")),
     }
+}
+
+pub(crate) fn main_guild() -> i64 {
+    dl_squads::lagebild::MAIN_GUILD_ID as i64
+}
+
+pub(crate) fn server_guild(params: &HashMap<String, String>) -> Result<i64, Response> {
+    Ok(parse_guild_filter(params)?.unwrap_or_else(main_guild))
 }
 
 const DEFAULT_VOICE_RANGE_DAYS: i64 = 14;
@@ -160,7 +170,7 @@ pub async fn member_events(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let guild = match parse_guild_filter(&params) {
+    let guild = match server_guild(&params) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -169,7 +179,7 @@ pub async fn member_events(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let result = load_member_events(app.pool(), guild, event_filter.as_deref(), limit).await;
+    let result = load_member_events(app.pool(), Some(guild), event_filter.as_deref(), limit).await;
 
     match result {
         Ok(payload) => ok_json(payload),
@@ -208,11 +218,19 @@ pub async fn message_activity(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    message_activity_data(&app, params, app.names().as_ref()).await
+}
+
+pub(crate) async fn message_activity_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+    names: &dyn NameResolver,
+) -> Response {
     let limit = match parse_limit(&params, 20, 100) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let guild = match parse_guild_filter(&params) {
+    let guild = match server_guild(&params) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -230,12 +248,7 @@ pub async fn message_activity(
     let read: DashboardDbResult<(Vec<MaRow>, MaSummary)> = async {
         if days > 0 {
             let cutoff = Utc::now() - Duration::days(days);
-            return Ok(load_windowed_chat(
-                app.pool(),
-                guild.unwrap_or(dl_squads::lagebild::MAIN_GUILD_ID as i64),
-                cutoff,
-                limit,
-            ).await?);
+            return Ok(load_windowed_chat(app.pool(), guild, cutoff, limit).await?);
         }
         let rows = sqlx::query!(
             r#"
@@ -247,7 +260,7 @@ pub async fn message_activity(
              ORDER BY message_count DESC
              LIMIT $2
             "#,
-            guild,
+            Some(guild),
             limit,
         )
         .fetch_all(app.pool());
@@ -260,7 +273,7 @@ pub async fn message_activity(
               FROM activity.message_activity
              WHERE ($1::BIGINT IS NULL OR guild_id = $1)
             "#,
-            guild,
+            Some(guild),
         )
         .fetch_one(app.pool());
         let (rows, summary) = tokio::try_join!(rows, summary)?;
@@ -301,7 +314,7 @@ pub async fn message_activity(
         .iter()
         .filter_map(|r| u64::try_from(r.user_id).ok())
         .collect();
-    let names = resolve_with_history(app.pool(), app.names().as_ref(), &ids).await;
+    let names = resolve_with_history(app.pool(), names, &ids).await;
 
     let users: Vec<Value> = rows
         .iter()
@@ -426,7 +439,12 @@ async fn load_leave_timing(
                     AND NOT EXISTS (SELECT 1 FROM activity.message_metadata_events e \
                                      WHERE e.user_id = l.user_id AND e.guild_id = l.guild_id) \
                     AND NOT EXISTS (SELECT 1 FROM activity.voice_session_log v \
-                                     WHERE v.user_id = l.user_id AND v.guild_id = l.guild_id) AS silent \
+                                     WHERE v.user_id = l.user_id AND v.guild_id = l.guild_id) \
+                    AND NOT EXISTS (SELECT 1 FROM activity.voice_metadata_events w \
+                                     WHERE w.user_id = l.user_id AND w.guild_id = l.guild_id) \
+                    AND NOT EXISTS (SELECT 1 FROM activity.journey_user_state s \
+                                     WHERE s.user_id = l.user_id AND s.guild_id = l.guild_id \
+                                       AND (s.first_voice_at IS NOT NULL OR s.first_message_at IS NOT NULL)) AS silent \
                FROM activity.member_events l \
               WHERE l.guild_id = $1 AND l.event_type = 'leave' AND l.occurred_at >= $2 \
                 AND NOT EXISTS (SELECT 1 FROM core.user_privacy \
@@ -459,9 +477,15 @@ pub async fn leave_timing(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
-    let guild = match parse_guild_filter(&params) {
-        Ok(Some(guild)) => guild,
-        Ok(None) => return invalid_input("guild_id is required"),
+    leave_timing_data(&app, params).await
+}
+
+pub(crate) async fn leave_timing_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+) -> Response {
+    let guild = match server_guild(&params) {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
     let cutoff = Utc::now() - Duration::days(LEAVE_WINDOW_DAYS);
@@ -894,6 +918,7 @@ WITH candidates AS (
       ) latest ON TRUE
      WHERE urt.avg_weekly_sessions >= $1 AND urt.total_active_days >= $2
        AND urt.last_active_at <= $3 AND urt.opted_out = FALSE
+       AND urt.guild_id = $5
 )"#
     };
 }
@@ -921,6 +946,12 @@ SELECT jsonb_build_object(
        )
   FROM candidates
  WHERE membership_status = 'present'
+   AND NOT EXISTS (SELECT 1 FROM core.user_privacy p
+                    WHERE p.user_id = candidates.user_id
+                      AND (p.opted_out = TRUE OR p.deleted_at IS NOT NULL))
+   AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory b
+                    WHERE b.guild_id = $5 AND b.user_id = candidates.user_id
+                      AND b.is_bot)
  ORDER BY days_inactive, last_active_at DESC, user_id
  LIMIT 5
 "#
@@ -946,7 +977,11 @@ struct VoiceStatsData {
     top_points: Vec<Value>,
 }
 
-async fn load_daily_voice(pool: &PgPool, cutoff: DateTime<Utc>) -> sqlx::Result<Vec<VhDaily>> {
+async fn load_daily_voice(
+    pool: &PgPool,
+    guild: i64,
+    cutoff: DateTime<Utc>,
+) -> sqlx::Result<Vec<VhDaily>> {
     let daily = sqlx::query!(
         r#"
             SELECT (started_at AT TIME ZONE 'UTC')::date::text AS "day!",
@@ -955,10 +990,12 @@ async fn load_daily_voice(pool: &PgPool, cutoff: DateTime<Utc>) -> sqlx::Result<
                    COUNT(DISTINCT user_id) AS "users!"
               FROM activity.voice_session_log
              WHERE started_at >= $1
+               AND guild_id = $2
              GROUP BY (started_at AT TIME ZONE 'UTC')::date
              ORDER BY (started_at AT TIME ZONE 'UTC')::date DESC
             "#,
         cutoff,
+        guild,
     )
     .fetch_all(pool)
     .await?
@@ -995,11 +1032,23 @@ pub async fn voice_history(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    voice_history_data(&app, params, app.names().as_ref()).await
+}
+
+pub(crate) async fn voice_history_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+    names: &dyn NameResolver,
+) -> Response {
+    let guild = match server_guild(&params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if let Some(query) = params.get("search") {
         if query.chars().count() > 100 {
             return err_text(400, "Bitte höchstens 100 Zeichen für die Suche eingeben.");
         }
-        return match search_users(app.pool(), app.names().as_ref(), query).await {
+        return match search_users(app.pool(), names, guild, query).await {
             Ok(users) => ok_json(json!({ "users": users, "query": query.trim() })),
             Err(err) => {
                 tracing::error!(%err, "Discord-Namenssuche fehlgeschlagen");
@@ -1047,7 +1096,7 @@ pub async fn voice_history(
     let mode_sql = mode.clone();
 
     let read: DashboardDbResult<VhData> = async {
-        let daily = load_daily_voice(app.pool(), cutoff);
+        let daily = load_daily_voice(app.pool(), guild, cutoff);
 
         let top = sqlx::query!(
             r#"
@@ -1058,6 +1107,13 @@ pub async fn voice_history(
               FROM activity.voice_session_log
              WHERE started_at >= $1
                AND ($2::BIGINT IS NULL OR user_id = $2)
+               AND guild_id = $4
+               AND NOT EXISTS (SELECT 1 FROM core.user_privacy p
+                                WHERE p.user_id = voice_session_log.user_id
+                                  AND (p.opted_out = TRUE OR p.deleted_at IS NOT NULL))
+               AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory b
+                                WHERE b.guild_id = voice_session_log.guild_id
+                                  AND b.user_id = voice_session_log.user_id AND b.is_bot)
              GROUP BY user_id
              ORDER BY SUM(duration_seconds) DESC, SUM(points) DESC
              LIMIT $3
@@ -1065,6 +1121,7 @@ pub async fn voice_history(
             cutoff,
             user_id,
             top_limit,
+            guild,
         )
         .fetch_all(app.pool());
 
@@ -1077,6 +1134,7 @@ pub async fn voice_history(
                   FROM activity.voice_session_log
                  WHERE started_at >= $2
                    AND ($3::BIGINT IS NULL OR user_id = $3)
+                   AND guild_id = $4
             ),
             grouped AS (
                 SELECT CASE
@@ -1100,6 +1158,7 @@ pub async fn voice_history(
             mode_sql,
             cutoff,
             user_id,
+            guild,
         )
         .fetch_all(app.pool());
         let (daily, top, buckets) = tokio::try_join!(daily, top, buckets)?;
@@ -1135,9 +1194,11 @@ pub async fn voice_history(
                   FROM activity.voice_session_log
                  WHERE started_at >= $1
                    AND user_id = $2
+                   AND guild_id = $3
                 "#,
                 cutoff,
                 uid,
+                guild,
             )
             .fetch_one(app.pool());
             let lifetime = sqlx::query!(
@@ -1160,6 +1221,7 @@ pub async fn voice_history(
                 last_session: range_row.last_session,
             };
             let lifetime = lifetime
+                .filter(|_| guild == main_guild())
                 .map(|row| VhLifetime {
                     total_seconds: row.total_seconds,
                     total_points: row.total_points,
@@ -1168,11 +1230,15 @@ pub async fn voice_history(
             let lifetime_row = sqlx::query!(
                 r#"
                 SELECT COUNT(*) AS "sessions!",
-                       to_char(MAX(ended_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "last_session?"
+                       to_char(MAX(ended_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS "last_session?",
+                       COALESCE(SUM(duration_seconds), 0)::BIGINT AS "total_seconds!",
+                       COALESCE(SUM(points), 0)::BIGINT AS "total_points!"
                   FROM activity.voice_session_log
                  WHERE user_id = $1
+                   AND guild_id = $2
                 "#,
                 uid,
+                guild,
             )
             .fetch_one(app.pool());
             let recent = sqlx::query!(
@@ -1186,11 +1252,13 @@ pub async fn voice_history(
                        co_player_ids::text AS "co_player_ids?"
                   FROM activity.voice_session_log
                  WHERE user_id = $1
+                   AND guild_id = $3
                  ORDER BY ended_at DESC, id DESC
                  LIMIT $2
                 "#,
                 uid,
                 recent_limit,
+                guild,
             )
             .fetch_all(app.pool());
             let (lifetime_row, recent) = tokio::try_join!(lifetime_row, recent)?;
@@ -1209,6 +1277,13 @@ pub async fn voice_history(
                     co_player_ids: row.co_player_ids,
                 })
                 .collect();
+            let lifetime = lifetime.or_else(|| {
+                (guild != main_guild()).then(|| VhLifetime {
+                    total_seconds: lifetime_row.total_seconds,
+                    total_points: lifetime_row.total_points,
+                    last_update: None,
+                })
+            });
             Some(VhUserData {
                 range,
                 lifetime,
@@ -1251,7 +1326,7 @@ pub async fn voice_history(
             name_ids.push(u);
         }
     }
-    let name_map = resolve_with_history(app.pool(), app.names().as_ref(), &name_ids).await;
+    let name_map = resolve_with_history(app.pool(), names, &name_ids).await;
 
     // buckets bauen + nach mode auffüllen.
     let mut raw_buckets: Vec<(String, Value, i64, i64)> = data
@@ -1374,7 +1449,7 @@ pub async fn voice_history(
             let co_names = if all_co.is_empty() {
                 HashMap::new()
             } else {
-                resolve_with_history(app.pool(), app.names().as_ref(), &all_co).await
+                resolve_with_history(app.pool(), names, &all_co).await
             };
 
             let recent: Vec<Value> = u
@@ -1452,10 +1527,26 @@ pub async fn voice_history(
 
 /// `GET /api/user-retention` — inaktive Stammnutzer mit Mitgliedschaftsstatus.
 /// Die Übersicht folgt dem Aktivitätszeitraum, unabhängig vom DM-Sendebudget.
-pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap) -> Response {
+pub async fn user_retention(
+    State(app): State<DashboardApp>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    user_retention_data(&app, params, app.names().as_ref()).await
+}
+
+pub(crate) async fn user_retention_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+    names: &dyn NameResolver,
+) -> Response {
+    let guild = match server_guild(&params) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     const MIN_WEEKLY: f64 = 0.5;
     const MIN_DAYS: i64 = 3;
     const INACTIVITY: i64 = 14;
@@ -1469,7 +1560,9 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             r#"
             SELECT COUNT(*) AS "count!"
               FROM activity.user_retention_tracking
-            "#
+             WHERE guild_id = $1
+            "#,
+            guild,
         )
         .fetch_one(app.pool());
         let opted_out = sqlx::query_scalar!(
@@ -1477,7 +1570,9 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             SELECT COUNT(*) AS "count!"
               FROM activity.user_retention_tracking
              WHERE opted_out = TRUE
-            "#
+               AND guild_id = $1
+            "#,
+            guild,
         )
         .fetch_one(app.pool());
         let regular_active = sqlx::query_scalar!(
@@ -1486,9 +1581,11 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
               FROM activity.user_retention_tracking
              WHERE avg_weekly_sessions >= $1
                AND total_active_days >= $2
+               AND guild_id = $3
             "#,
             MIN_WEEKLY,
             min_days,
+            guild,
         )
         .fetch_one(app.pool());
         let (total_tracked, opted_out, regular_active) =
@@ -1498,7 +1595,9 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             SELECT COUNT(*) AS "count!"
               FROM activity.user_retention_messages
              WHERE message_type = 'miss_you'
-            "#
+               AND guild_id = $1
+            "#,
+            guild,
         )
         .fetch_one(app.pool());
         let feedback_received = sqlx::query_scalar!(
@@ -1506,7 +1605,9 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             SELECT COUNT(*) AS "count!"
               FROM activity.user_retention_messages
              WHERE message_type = 'feedback'
-            "#
+               AND guild_id = $1
+            "#,
+            guild,
         )
         .fetch_one(app.pool());
         let cands = sqlx::query_scalar::<_, Value>(RETENTION_CANDIDATES_SQL)
@@ -1514,12 +1615,14 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
             .bind(min_days)
             .bind(inactive_cutoff)
             .bind(now)
+            .bind(guild)
             .fetch_all(app.pool());
         let recently_away = sqlx::query_scalar::<_, Value>(RETENTION_RECENTLY_AWAY_SQL)
             .bind(MIN_WEEKLY)
             .bind(min_days)
             .bind(inactive_cutoff)
             .bind(now)
+            .bind(guild)
             .fetch_all(app.pool());
         let (miss_you_sent, feedback_received, mut cands, recently_away) =
             tokio::try_join!(miss_you_sent, feedback_received, cands, recently_away)?;
@@ -1563,7 +1666,7 @@ pub async fn user_retention(State(app): State<DashboardApp>, headers: HeaderMap)
         .chain(data.recently_away.iter())
         .filter_map(|c| c["user_id"].as_str().and_then(|id| id.parse::<u64>().ok()))
         .collect();
-    let names = resolve_with_history(app.pool(), app.names().as_ref(), &ids).await;
+    let names = resolve_with_history(app.pool(), names, &ids).await;
     for c in data
         .candidates
         .iter_mut()
@@ -1771,6 +1874,7 @@ mod tests {
             .bind(3_i32)
             .bind(now - Duration::days(14))
             .bind(now)
+            .bind(1_i64)
             .fetch_all(db.pool())
             .await
             .expect("gültige Testdaten");
@@ -1842,7 +1946,8 @@ mod tests {
                FROM (VALUES (201,1,'join',9600),(201,1,'leave',9500),(201,1,'join',50),(201,1,'leave',40), \
                             (202,1,'join',480),(202,1,'leave',24),(203,1,'leave',24), \
                             (204,1,'leave',24),(205,1,'leave',24),(206,2,'leave',24), \
-                            (207,1,'leave',24),(208,1,'join',9600),(208,1,'leave',24)) v(u,g,e,h)",
+                            (207,1,'leave',24),(208,1,'join',9600),(208,1,'leave',24), \
+                            (209,1,'leave',24),(210,1,'leave',24),(211,1,'leave',24)) v(u,g,e,h)",
         )
         .bind(now)
         .execute(db.pool())
@@ -1869,6 +1974,22 @@ mod tests {
         .execute(db.pool())
         .await
         .expect("Nachrichten");
+        sqlx::query(
+            "INSERT INTO activity.voice_metadata_events(user_id,guild_id,channel_id,event_type,occurred_at) \
+             VALUES (209,1,5,'join',$1 - interval '2 days'),(211,2,5,'join',$1 - interval '2 days')",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Voice-Ereignisse");
+        sqlx::query(
+            "INSERT INTO activity.journey_user_state(user_id,guild_id,first_voice_at) \
+             VALUES (210,1,$1 - interval '2 days'),(211,2,$1 - interval '2 days')",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("Werdegang");
 
         let timing = load_leave_timing(db.pool(), 1, now - Duration::days(30))
             .await
@@ -1876,14 +1997,14 @@ mod tests {
         assert_eq!(
             timing,
             LeaveTiming {
-                total: 5,
-                never_active: 4,
+                total: 8,
+                never_active: 5,
                 under_day: 1,
                 under_month: 1,
                 under_half_year: 1,
                 under_year: 0,
                 over_year: 1,
-                unknown: 1,
+                unknown: 4,
             }
         );
     }
@@ -1919,6 +2040,7 @@ mod tests {
             .bind(3_i32)
             .bind(now - Duration::days(14))
             .bind(now)
+            .bind(1_i64)
             .fetch_all(db.pool())
             .await
             .expect("lange weg");
@@ -1969,6 +2091,7 @@ mod tests {
             .bind(3_i32)
             .bind(now - Duration::days(14))
             .bind(now)
+            .bind(1_i64)
             .fetch_all(db.pool())
             .await
             .expect("query candidates");

@@ -8246,6 +8246,7 @@ let seededMemberEvents = null;
 let seededScrims = null;
 let seededScrimRuntime = null;
 let seededBrain = null;
+let seededFacts = null;
 let serverLinkKnown = false;
 function resetServerStats() {
     memberEventTotals = null;
@@ -8264,7 +8265,7 @@ async function loadServerStatsRun(isCurrent) {
         'Die Kennzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
             const seeded = seededServerStats;
             seededServerStats = null;
-            const data = seeded || await fetchJSON('/api/server-stats');
+            const data = seeded || await fetchJSON(`/api/server-stats?${guildParam()}`);
             if (!isCurrent()) return;
             memberEventTotals = data.member_events || {};
             renderServerStats(data);
@@ -8275,14 +8276,14 @@ async function loadServerStatsRun(isCurrent) {
             'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
                 const seeded = seededMemberEvents;
                 seededMemberEvents = null;
-                const [data] = await Promise.all([seeded || fetchJSON('/api/member-events?limit=50'), statsLoad]);
+                const [data] = await Promise.all([seeded || fetchJSON(`/api/member-events?limit=50&${guildParam()}`), statsLoad]);
                 if (!isCurrent()) return;
                 renderMemberEvents(data, memberEventTotals);
                 renderOverviewMoves(data);
             }, undefined, isCurrent),
         loadPart('message-activity', [messageActivityContainer],
             'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
-                const data = await fetchJSON('/api/message-activity?limit=20');
+                const data = await fetchJSON(`/api/message-activity?limit=20&${guildParam()}`);
                 if (isCurrent()) renderMessageActivity(data);
             }, undefined, isCurrent),
     ]);
@@ -8648,11 +8649,18 @@ function weekCard({ label, value, previous, moreIsGood = true, note, failed }) {
     return card;
 }
 
+function selectedGuild() {
+    return document.getElementById('insights-guildId').value.trim();
+}
+
+function guildParam() {
+    return `guild_id=${encodeURIComponent(selectedGuild())}`;
+}
+
 function factRequests() {
-    const guild = document.getElementById('insights-guildId').value.trim();
     const today = isoDay(Date.now());
     const window30 = `from=${addDays(today, -FACT_DAYS)}&to=${addDays(today, -1)}`;
-    const insights = (name, interval, range = '') => `/api/insights/${name}?interval=${interval}&guild_id=${encodeURIComponent(guild)}${range && `&${range}`}`;
+    const insights = (name, interval, range = '') => `/api/insights/${name}?interval=${interval}&${guildParam()}${range && `&${range}`}`;
     return {
         today,
         overview: insights('overview', 'weekly'),
@@ -8660,12 +8668,27 @@ function factRequests() {
         dailyGrowth: insights('growth', 'daily', window30),
         dailyEngagement: insights('engagement', 'daily', window30),
         retention: insights('retention', 'weekly'),
-        dailyVoice: `/api/voice-history?range=${FACT_DAYS + 1}&mode=hour`,
-        voiceRanking: `/api/voice-history?range=${FACT_DAYS}&top=${FACT_RANKS}&mode=hour`,
-        chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}&guild_id=${encodeURIComponent(guild)}`,
-        leaving: `/api/leave-timing?guild_id=${encodeURIComponent(guild)}`,
-        away: '/api/user-retention',
+        dailyVoice: `/api/voice-history?range=${FACT_DAYS + 1}&mode=hour&${guildParam()}`,
+        voiceRanking: `/api/voice-history?range=${FACT_DAYS}&top=${FACT_RANKS}&mode=hour&${guildParam()}`,
+        chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}&${guildParam()}`,
+        leaving: `/api/leave-timing?${guildParam()}`,
+        away: `/api/user-retention?${guildParam()}`,
     };
+}
+
+function factsMatch(facts, urls) {
+    return facts?.today === urls.today && facts.guild === selectedGuild();
+}
+
+function factsDelivered(urls) {
+    return factsMatch(seededFacts, urls) && Object.keys(urls).every(name => name === 'today' || name in seededFacts.bodies);
+}
+
+function takeSeededFacts(urls) {
+    const facts = seededFacts;
+    seededFacts = null;
+    if (!factsMatch(facts, urls)) return [];
+    return Object.entries(facts.bodies).map(([name, body]) => [urls[name], Promise.resolve(body)]);
 }
 
 function factDays(today) {
@@ -8681,9 +8704,11 @@ function sumValues(values) {
 }
 
 async function factWeek(read, urls) {
+    const compared = read(urls.overview);
+    const beside = Promise.allSettled([read(urls.weeklyGrowth), read(urls.dailyVoice)]);
     let overview;
     try {
-        overview = await read(urls.overview);
+        overview = await compared;
     } catch (error) {
         if (error.status !== 400) throw error;
         return () => {
@@ -8691,7 +8716,7 @@ async function factWeek(read, urls) {
             document.getElementById('facts-week-body').replaceChildren(overviewNote(error.message));
         };
     }
-    const [growth, voice] = await Promise.allSettled([read(urls.weeklyGrowth), read(urls.dailyVoice)]);
+    const [growth, voice] = await beside;
     const { start, end } = overview.live.period;
     const before = addDays(start, -7);
     const kpi = (key, note) => {
@@ -8712,7 +8737,7 @@ async function factWeek(read, urls) {
         { label: 'Ausgetretene Mitglieder', value: leaves(start), previous: leaves(before), moreIsGood: false, failed: growth.status === 'rejected' },
         kpi('contributors', 'Mindestens 3 Nachrichten geschrieben oder im Voice gewesen.'),
         kpi('messages_total'),
-        { label: 'Stunden im Voice', value: hours(start), previous: hours(before), failed: voice.status === 'rejected', note: 'Zählt nur Zeit zu zweit oder mehr, ohne Stummschaltung.' },
+        { label: 'Stunden im Voice', value: hours(start), previous: hours(before), failed: voice.status === 'rejected', note: 'Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.' },
     ];
     return () => {
         document.getElementById('facts-week-title').textContent = weekTitle(start, end);
@@ -8810,7 +8835,7 @@ async function factVoice(read, urls) {
         drawTrend('facts-voice', days, values, {
             label: 'Stunden', color: DASHBOARD_CHART_COLORS.brass,
             summary: `${factNumber(total)} Stunden, im Schnitt ${factNumber(total / FACT_DAYS)} am Tag`,
-            note: 'Zählt nur Zeit zu zweit oder mehr, ohne Stummschaltung.',
+            note: 'Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.',
         });
     };
 }
@@ -8892,7 +8917,7 @@ async function factLeaving(read, urls) {
         return { name, amount: `${factNumber(data.stayed[key])} · ${factNumber(share)} %`, share };
     });
     return () => drawFactList('facts-leaving', rows, `In den letzten ${data.days} Tagen ist niemand gegangen.`,
-        `${factNumber(data.total)} Austritte in den letzten ${data.days} Tagen. ${factNumber(data.never_active)} davon haben nie geschrieben und waren nie im Voice.`);
+        `${factNumber(data.total)} Austritte in den letzten ${data.days} Tagen. Bei ${factNumber(data.never_active)} davon ist weder eine Nachricht noch ein Voice-Besuch aufgezeichnet.`);
 }
 
 function memberName(user) {
@@ -8909,7 +8934,7 @@ async function factTalk(read, urls) {
     const data = await read(urls.voiceRanking);
     const rows = data.top_users.slice(0, FACT_RANKS).map(user => ({ name: memberName(user), amount: `${voiceHours(user.total_seconds)} Std.` }));
     return () => drawFactList('facts-talk', rows, 'In den letzten 30 Tagen war niemand im Voice.',
-        'Letzte 30 Tage, Zeit zu zweit oder mehr, ohne Stummschaltung.');
+        'Letzte 30 Tage. Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.');
 }
 
 async function factAway(read, urls) {
@@ -8939,12 +8964,12 @@ function loadOverviewFacts() {
 }
 
 async function loadOverviewFactsRun(isCurrent) {
-    const requests = new Map();
+    const urls = factRequests();
+    const requests = new Map(takeSeededFacts(urls));
     const read = url => {
         if (!requests.has(url)) requests.set(url, fetchJSON(url, { trackAgentFailure: false }));
         return requests.get(url);
     };
-    const urls = factRequests();
     const results = await Promise.all(FACT_PARTS.map(([key, id, part, fallback]) => loadPart(`overview-${key}`,
         [document.getElementById(id)], `${fallback} Bitte neu laden.`, async () => {
             const draw = await part(read, urls);
@@ -11134,7 +11159,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             const part = (name, again) => firstParts[name]?.() || again();
             const serverStats = () => signal ? part('serverStats', () => serverStatsPoller.runNow()) : serverStatsFirst;
             const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
-            if (target === 'overview') return [attentionPoller.runNow(), serverStats()];
+            if (target === 'overview') return [...part('overview', () => [attentionPoller.runNow(), serverStats()]), overviewFactsPoller.runNow()];
             if (target === 'clips') return [clipsPoller.runNow()];
             if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStats()];
             if (target === 'insights') return [window.loadInsights?.(), serverLink(), part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
@@ -11255,8 +11280,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
             for (const name of delivered.complete) completeViews.add(name);
             firstParts = delivered.parts;
             for (const name of delivered.preload) firstView(name);
-            if (completeViews.has('overview')) show('overview');
-            else firstView('overview');
+            if (delivered.overview) firstView('overview').then(() => { if (!shown) show('overview'); });
             document.title = buttonFor('overview').textContent + ' · Discord-Verwaltung';
             activate(target, false, false);
         }
@@ -11355,14 +11379,15 @@ insightsRefreshButton.addEventListener("click", loadAll);
         if (data.brain) seededBrain = data.brain;
         seededServerStats = data.server_stats || null;
         seededMemberEvents = data.member_events || null;
+        seededFacts = data.facts || null;
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
         const items = known.flatMap(source => keepAttention(source, source.items(data[source.seed])));
         if (!missing.length) renderAttention(items, []);
         if (data.server_stats) serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         panel('overview').classList.add('ready');
-        if (data.server_stats && data.member_events && !missing.length) complete.add('overview');
-        return { complete, preload };
+        const figures = Boolean(data.server_stats && data.member_events && !missing.length);
+        return { complete, preload, figures, overview: figures && factsDelivered(factRequests()) };
     }
 
     const delivered = renderPageData();
@@ -11370,6 +11395,7 @@ insightsRefreshButton.addEventListener("click", loadAll);
     bootParts.serverStats = bootPart(() => serverStatsPoller.runNow());
     const serverStatsFirst = bootParts.serverStats();
     if (seededBrain) bootParts.brain = bootPart(() => window.loadBrain());
+    if (delivered.figures) bootParts.overview = () => [];
     delivered.parts = bootParts;
 
     if (serverStatsRefreshButton) {
@@ -11388,7 +11414,6 @@ insightsRefreshButton.addEventListener("click", loadAll);
         });
     }
     openDashboard(location.hash.slice(1), delivered);
-    overviewFactsPoller.runNow();
         </script>
 </body>
 </html>

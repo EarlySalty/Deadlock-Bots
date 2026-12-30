@@ -116,6 +116,7 @@ pub async fn resolve_with_history(
 pub async fn search_users(
     pool: &PgPool,
     resolver: &dyn NameResolver,
+    guild: i64,
     query: &str,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let query = query.trim();
@@ -125,8 +126,11 @@ pub async fn search_users(
     let sql = format!(
         "WITH names AS ({STORED_NAMES}), matches AS (\
            SELECT user_id, MAX(seen_at) AS seen_at FROM names \
-           WHERE user_id::text = $1 OR strpos(lower(name), lower($1)) > 0 \
-              OR user_id IN (SELECT discord_id FROM core.users WHERE strpos(lower(username), lower($1)) > 0) \
+           WHERE (user_id IN (SELECT user_id FROM activity.voice_session_log WHERE guild_id = $2) \
+              OR user_id IN (SELECT user_id FROM activity.member_events WHERE guild_id = $2) \
+              OR user_id IN (SELECT user_id FROM activity.guild_member_directory WHERE guild_id = $2)) \
+             AND (user_id::text = $1 OR strpos(lower(name), lower($1)) > 0 \
+              OR user_id IN (SELECT discord_id FROM core.users WHERE strpos(lower(username), lower($1)) > 0)) \
            GROUP BY user_id ORDER BY (user_id::text = $1) DESC, MAX(seen_at) DESC NULLS LAST, user_id LIMIT 20\
          ) SELECT matches.user_id, COALESCE(latest.name, 'Mitglied ' || matches.user_id::text) \
            FROM matches LEFT JOIN LATERAL (\
@@ -137,6 +141,7 @@ pub async fn search_users(
     );
     let rows = sqlx::query_as::<_, (i64, String)>(&sql)
         .bind(query)
+        .bind(guild)
         .fetch_all(pool)
         .await?;
     let ids: Vec<u64> = rows
@@ -203,7 +208,7 @@ mod identity_tests {
             names.get(&1_411_350_229_747_241_010).map(String::as_str),
             Some("Philipp")
         );
-        let found = search_users(db.pool(), &EmptyResolver, "alter name")
+        let found = search_users(db.pool(), &EmptyResolver, 1, "alter name")
             .await
             .expect("gültige Testdaten");
         assert_eq!(
@@ -212,11 +217,11 @@ mod identity_tests {
                 "user_id": "1411350229747241010", "display_name": "Philipp"
             })]
         );
-        assert!(search_users(db.pool(), &EmptyResolver, "%")
+        assert!(search_users(db.pool(), &EmptyResolver, 1, "%")
             .await
             .expect("gültige Testdaten")
             .is_empty());
-        assert!(search_users(db.pool(), &EmptyResolver, "")
+        assert!(search_users(db.pool(), &EmptyResolver, 1, "")
             .await
             .expect("gültige Testdaten")
             .is_empty());
@@ -240,7 +245,20 @@ mod identity_tests {
         .execute(db.pool())
         .await
         .expect("Testmitglied");
-        let found = search_users(db.pool(), &EmptyResolver, "SUCHBARER_LOGIN")
+        sqlx::query(
+            "INSERT INTO activity.guild_member_directory(guild_id,user_id,present,synced_at) \
+             VALUES(1,1411350229747241010,true,'2026-09-01T00:00:00Z')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("Testmitglied im Server");
+        assert!(
+            search_users(db.pool(), &EmptyResolver, 2, "SUCHBARER_LOGIN")
+                .await
+                .expect("Benutzernamensuche")
+                .is_empty()
+        );
+        let found = search_users(db.pool(), &EmptyResolver, 1, "SUCHBARER_LOGIN")
             .await
             .expect("Benutzernamensuche");
         assert_eq!(

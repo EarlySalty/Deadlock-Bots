@@ -3957,9 +3957,10 @@ mod tests {
         names
     }
 
-    const ALL_PARTS: [&str; 7] = [
+    const ALL_PARTS: [&str; 8] = [
         "brain",
         "clips",
+        "facts",
         "member_events",
         "scrim_defaults",
         "scrim_runtime",
@@ -4087,11 +4088,199 @@ mod tests {
             assert_eq!(delivered, body, "{part}");
         }
 
+        let guild = crate::analytics::main_guild();
+        assert_eq!(
+            part_names(&data["facts"]["bodies"]),
+            [
+                "away",
+                "chatRanking",
+                "dailyEngagement",
+                "dailyGrowth",
+                "dailyVoice",
+                "leaving",
+                "overview",
+                "retention",
+                "voiceRanking",
+                "weeklyGrowth"
+            ]
+        );
+        for (name, field, path) in [
+            (
+                "leaving",
+                None,
+                format!("/api/leave-timing?guild_id={guild}"),
+            ),
+            (
+                "dailyVoice",
+                Some("daily"),
+                format!("/api/voice-history?range=31&mode=hour&guild_id={guild}"),
+            ),
+            (
+                "chatRanking",
+                Some("top_users"),
+                format!("/api/message-activity?days=30&limit=5&guild_id={guild}"),
+            ),
+            (
+                "away",
+                Some("recently_away"),
+                format!("/api/user-retention?guild_id={guild}"),
+            ),
+        ] {
+            let (status, body) = api_body(&router, &full, &path).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            let delivered = &data["facts"]["bodies"][name];
+            match field {
+                Some(field) => assert_eq!(delivered[field], body[field], "{name}"),
+                None => assert_eq!(delivered, &body, "{name}"),
+            }
+        }
+
         let (_, html) = dashboard_page(&router, &limited).await;
         assert_eq!(
             part_names(&page_data_of(&html)),
-            ["member_events", "server_stats"]
+            ["facts", "member_events", "server_stats"]
         );
+    }
+
+    async fn api_body(router: &Router, session_id: &str, path: &str) -> (StatusCode, Value) {
+        let mut request = loopback_get(path);
+        request.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={session_id}")).expect("cookie"),
+        );
+        let response = router.clone().oneshot(request).await.expect("response");
+        let status = response.status();
+        let body = body_string(response).await;
+        (
+            status,
+            serde_json::from_str(&body).unwrap_or(Value::String(body)),
+        )
+    }
+
+    async fn seed_two_servers(pool: &sqlx::PgPool, main: i64, other: i64) {
+        for (guild, user, name, seconds) in [
+            (main, 501_i64, "Hauptserver", 3600_i64),
+            (other, 502, "Zweitserver", 7200),
+        ] {
+            for insert in [
+                "INSERT INTO activity.voice_session_log \
+                 (id,user_id,guild_id,channel_id,started_at,ended_at,duration_seconds,points,display_name) \
+                 VALUES ($1,$1,$2,5,now() - interval '1 day',now() - interval '23 hours',$4,1,$3)",
+                "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at,display_name) \
+                 VALUES ($1,$1,$2,'join',now() - interval '1 day',$3 || left($4::text,0))",
+                "INSERT INTO activity.message_activity(user_id,guild_id,channel_id,message_count,last_message_at) \
+                 VALUES ($1,$2,5,$4 / 1800,now() - length($3) * interval '0')",
+            ] {
+                sqlx::query(insert)
+                    .bind(user)
+                    .bind(guild)
+                    .bind(name)
+                    .bind(seconds)
+                    .execute(pool)
+                    .await
+                    .expect("Aktivität");
+            }
+            for insert in [
+                "INSERT INTO activity.user_retention_tracking \
+                 (user_id,guild_id,first_seen_at,last_active_at,total_active_days,avg_weekly_sessions,updated_at) \
+                 VALUES ($1,$2,now() - interval '200 days',now() - interval '30 days',10,2,now())",
+                "INSERT INTO activity.guild_member_directory(guild_id,user_id,present,synced_at) \
+                 VALUES ($2,$1,true,now())",
+            ] {
+                sqlx::query(insert)
+                    .bind(user)
+                    .bind(guild)
+                    .execute(pool)
+                    .await
+                    .expect("Mitgliedschaft");
+            }
+        }
+    }
+
+    fn overview_figures(path: &str, body: &Value) -> Value {
+        match path {
+            "/api/voice-history?range=30&top=5" => json!([body["top_users"], body["daily"]]),
+            "/api/voice-history?search=server" => body["users"].clone(),
+            "/api/user-retention" => json!([body["summary"], body["recently_away"]]),
+            "/api/member-events?limit=50" => body["events"].clone(),
+            "/api/server-stats" => json!([
+                body["total_messages"],
+                body["total_voice_hours"],
+                body["member_events"]
+            ]),
+            _ => body["summary"].clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn die_startseite_liest_nur_den_gewaehlten_server() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = dashboard_session(&app, "Admin", AccessLevel::Full).await;
+        let router = router(app);
+        let main = crate::analytics::main_guild();
+        seed_two_servers(db.pool(), main, 42).await;
+
+        for path in [
+            "/api/voice-history?range=30&top=5",
+            "/api/voice-history?search=server",
+            "/api/user-retention",
+            "/api/member-events?limit=50",
+            "/api/server-stats",
+            "/api/message-activity?limit=20",
+        ] {
+            let join = if path.contains('?') { '&' } else { '?' };
+            let scoped = |guild: &str| format!("{path}{join}guild_id={guild}");
+            let (status, absent) = api_body(&router, &session_id, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, own) = api_body(&router, &session_id, &scoped(&main.to_string())).await;
+            let (_, other) = api_body(&router, &session_id, &scoped("42")).await;
+            assert_eq!(
+                overview_figures(path, &absent),
+                overview_figures(path, &own),
+                "{path}"
+            );
+            assert_ne!(
+                overview_figures(path, &own),
+                overview_figures(path, &other),
+                "{path}"
+            );
+            let (own, other) = (own.to_string(), other.to_string());
+            assert!(
+                !own.contains("Zweitserver") && !own.contains("\"502\""),
+                "{path}: {own}"
+            );
+            assert!(
+                !other.contains("Hauptserver") && !other.contains("\"501\""),
+                "{path}: {other}"
+            );
+            let (status, _) = api_body(&router, &session_id, &scoped("abc")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+
+        let member = "/api/voice-history?range=30&user_id=502";
+        let (_, foreign) = api_body(&router, &session_id, member).await;
+        assert_eq!(foreign["user_summary"]["range_seconds"], 0);
+        assert_eq!(foreign["user_summary"]["lifetime_sessions"], 0);
+        assert_eq!(foreign["recent_sessions"], json!([]));
+        let (_, own) = api_body(&router, &session_id, &format!("{member}&guild_id=42")).await;
+        assert_eq!(own["user_summary"]["range_seconds"], 7200);
+        assert_eq!(own["user_summary"]["lifetime_seconds"], 7200);
+
+        for path in [
+            "/api/insights/overview",
+            "/api/insights/growth",
+            "/api/insights/engagement",
+            "/api/insights/retention",
+        ] {
+            let (status, absent) = api_body(&router, &session_id, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, own) = api_body(&router, &session_id, &format!("{path}?guild_id={main}")).await;
+            let (_, empty) = api_body(&router, &session_id, &format!("{path}?guild_id=")).await;
+            let (_, other) = api_body(&router, &session_id, &format!("{path}?guild_id=42")).await;
+            assert_eq!(absent, own, "{path}");
+            assert_eq!(absent, empty, "{path}");
+            assert!(other.is_object(), "{path}");
+        }
     }
 
     async fn server_stats_body(router: &Router, session_id: &str) -> Value {
@@ -4123,6 +4312,8 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
         let data = page_data_of(&html);
         assert!(data["server_stats"]["member_events"].is_object());
+        assert!(data["facts"]["bodies"]["voiceRanking"].is_object());
+        assert!(data["facts"]["bodies"]["away"].is_object());
         assert!(data["server_stats"]["member_sources_30d"]
             .get("public_links")
             .is_none());
@@ -4250,7 +4441,12 @@ mod tests {
                 .into_iter()
                 .filter(|name| !gone.contains(name))
                 .collect();
-            assert_eq!(part_names(&page_data_of(&html)), expected, "{table}");
+            let data = page_data_of(&html);
+            assert_eq!(part_names(&data), expected, "{table}");
+            if table == "voice_session_log" {
+                assert!(data["facts"]["bodies"].get("dailyVoice").is_none());
+                assert!(data["facts"]["bodies"].get("away").is_some());
+            }
             sqlx::query(&format!("ALTER TABLE {schema}.gone RENAME TO {table}"))
                 .execute(db.pool())
                 .await
@@ -4269,6 +4465,7 @@ mod tests {
             part_names(&page_data_of(&html)),
             [
                 "brain",
+                "facts",
                 "member_events",
                 "scrim_defaults",
                 "scrim_runtime",
