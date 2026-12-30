@@ -16,7 +16,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 
 - Migrations `20261230130000` to `20261230130500` and `20261230130900` in `rust/crates/dl-central-db/migrations`, each with `SET LOCAL lock_timeout`.
 - One rollback script per migration in `rust/crates/dl-central-db/rollbacks`. The scripts for `20261230130000` and `20261230130300` only raise a notice: the home server guard, the view, its index and the `llm_usage` CHECKs stay. Before rolling forward again, a new migration must recreate what a script dropped, because sqlx counts the migrations as applied.
-- Test `guild_scope_queries.rs` (rule in `guild_scope_queries/restriction.rs`, exceptions and baseline). It reads the per-server tables from every migration that writes the registry and fails without a database when a table created after `20261229180000` has no registry row.
+- Test `guild_scope_queries.rs` (rule in `guild_scope_queries/restriction.rs` and `blocks.rs`, exceptions and baseline). It reads the per-server tables from every migration that writes the registry and fails without a database when a table created after `20261229180000` has no registry row.
 - DB tests `fresh_migrations_schema/guild_registry.rs` and `guild_rollbacks.rs`, part of the target `fresh_migrations_schema` that `rust/scripts/central_fresh_schema.sh` runs. The registry test also compares the parsed per-server list with the database.
 - `portal.login_states` stores the code verifier encrypted (`key_version`, `verifier_enc`, rule in `docs/token-storage-db.md`). No code writes this table yet.
 - Privacy entries for new tables that hold a person.
@@ -26,7 +26,7 @@ All migrations run on an empty database, every rollback script runs twice and th
 | Number | Command (in `rust/crates/dl-central-db`) |
 |---|---|
 | 505 registry rows | `grep -cE "^\s+\('[a-z_]+', '[a-z_0-9]+'" migrations/20261230130900_guild_table_registry.sql` |
-| 889 baseline lines, 43 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
+| 901 baseline lines, 43 exception lines | `wc -l tests/guild_scope_baseline.txt tests/guild_scope_exceptions.txt` |
 | 44 feature keys | `sed -n 8,60p migrations/20261230130100_guild_config.sql \| grep -c "^            '"` |
 
 ## Not in this package
@@ -47,10 +47,16 @@ Person tables (spec 3.3), coaching, scrim and tournament tables (3.5), clip stud
 
 ## What the query guard counts
 
-- Counted: `=`, `IN`, `= ANY`, `IS NOT DISTINCT FROM` on `guild_id` (also row tuples) in `WHERE`, `ON` or `HAVING` against something that is not another `guild_id` column, or an `INSERT` column list with `guild_id`.
+- Every reference to a per-server table needs its own restriction in its own query block. Subqueries, CTE bodies and each `UNION`, `INTERSECT` or `EXCEPT` branch are separate blocks, as is the `SELECT` of an `INSERT ... SELECT`.
+- A restriction is `=`, `IN`, `= ANY` or `IS NOT DISTINCT FROM` on `guild_id` (also row tuples) in `WHERE`, `ON` or `HAVING` against a value, or equality with the `guild_id` of a reference that is already restricted. A qualified column resolves in its own block first, then in the enclosing ones.
+- An unqualified `guild_id` counts only when its block reads exactly one relation and that is a per-server table. `guild_id` of a table outside the per-server list never counts.
+- The `ON` of a `LEFT` or `RIGHT` join restricts only the joined side, that of a `FULL` join nothing.
+- An `INSERT` target is restricted only by naming `guild_id` in its column list.
 - Under `OR` every branch must restrict. So `($1 IS NULL OR guild_id = $1)` and `guild_id = $1 OR guild_id IS NULL` do not count and sit in the baseline; the second one is a choice made here.
-- One string literal is judged as a whole: one restricted `UNION` or CTE branch is enough.
+- A call, `CASE`, array or subquery result built from a `guild_id` column is not a value, so `guild_id = COALESCE($1, guild_id)` does not count.
+- A literal that only names a per-server table inside a SQL string keeps the whole-statement rule.
 - `config_snapshot ->> 'guild_id' = $1` does not count, only the column does.
+- No per-server table lives in schema `public` (its three registry rows have scope `product`), so unschemed names need no rule.
 
 ## What the query guard treats as test code
 
@@ -96,6 +102,8 @@ Only the privacy export and erasure reads the new tables today (`grep -rlE "guil
 ## Open
 
 - Install flow package: the privacy export of `core.guild_installs` returns the whole row, including the ids of other people (`owner_id`, `installed_by`, `deletion_requested_by`).
+- The privacy export of `portal.sessions` would include `session_hash` and `csrf_hash` once something writes the table.
+- `activity.user_activity_patterns`, `activity.user_co_players`, `activity.text_stats` and `voice.voice_stats` have no `guild_id` column, and the six tables purged via their parent have none either. A query on them leaves the baseline only with that column or as a reasoned exception.
 - `community.team_application_discord_erasure_queue` counts as a per-server table without a server column until the applications package adds one; its statements sit in the baseline.
 - Registry rows with scope `person` whose table shows no person column in the live catalog, left as they are: `core.dm_suppression_policy`, `steam.steam_lobbies`, `tierlist.tierlist_build_votes`; with only a key or JSON column that may hold a person: `bot.oauth_states`, `bot.streamer_link_state`, `steam.plus_billing_events`, `steam.steam_flow_throttle`.
 - Whether a server purge also clears `public.llm_usage.question_id` is not decided; the registry reason names the server reference and the request id.

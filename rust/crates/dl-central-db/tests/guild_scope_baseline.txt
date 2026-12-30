@@ -80,14 +80,18 @@ bin/dl-bot/src/scrimglue.rs	fcbda5bfb46e7e8a	P10
 bin/dl-bot/src/scrimglue.rs	fdcfaa678e94a70c	P10
 bin/dl-bot/src/twitch_invite_sync.rs	7ae9993dcc098fa8	P4
 bin/dl-bot/src/twitch_invite_sync.rs	b991ef21c91013c4	P4
+bin/dl-bot/src/vanity.rs	700aaee1af49242b	offen
 bin/dl-verbinder/src/lib.rs	491f078facfcb42c	P1
 bin/dl-verbinder/src/main.rs	1476993519bd87f0	P1
 bin/dl-verbinder/src/main.rs	19e26f9cd29e65f2	P1
 bin/dl-verbinder/src/main.rs	1a546ae96541e85e	P1
+bin/dl-verbinder/src/main.rs	3bb58bb8b97277a4	P1
 bin/dl-verbinder/src/main.rs	4a8211ef980e581b	P1
 bin/dl-verbinder/src/main.rs	60ad3fdf06b91c5d	P1
 bin/dl-verbinder/src/main.rs	6533f5ed3ccb7dcc	P1
 bin/dl-verbinder/src/main.rs	710f19d6258e15e7	P1
+bin/dl-verbinder/src/main.rs	847f16b2b5cde07c	P1
+bin/dl-verbinder/src/main.rs	cd87dd9b80d61abf	P1
 bin/dl-verbinder/src/main.rs	d0246a51a58bb5c0	P1
 bin/dl-verbinder/src/main.rs	fdc4f9f9226c82d4	P1
 crates/dl-activity/src/analyzer.rs	08a50d7c29605167	P7
@@ -102,6 +106,7 @@ crates/dl-activity/src/journey.rs	68fbdf05025fa4de	P7
 crates/dl-activity/src/journey.rs	9c8b90b8a1fe6001	P7
 crates/dl-activity/src/journey.rs	ac9387a295cf449f	P7
 crates/dl-activity/src/lfg.rs	5c50c9939128d471	P7
+crates/dl-activity/src/lfg_freetext.rs	2080aaaa501348e9	P7
 crates/dl-activity/src/outbox.rs	0116df29a8221cf7	P7
 crates/dl-activity/src/outbox.rs	391a9580195c644c	P7
 crates/dl-activity/src/outbox.rs	7c2116b25c52216f	P7
@@ -121,8 +126,10 @@ crates/dl-activity/src/stats_cmd.rs	d260449e23c5eadb	P7
 crates/dl-activity/src/stats_cmd.rs	d82f77ddf72eed1b	P7
 crates/dl-activity/src/survey_pulse.rs	26a6711bf36bf758	P7
 crates/dl-activity/src/survey_pulse.rs	38dd6f3c2e05be0e	P7
+crates/dl-activity/src/survey_pulse.rs	4d159b6f77fa3df5	P7
 crates/dl-activity/src/survey_pulse.rs	5af16551170ba71e	P7
 crates/dl-activity/src/survey_pulse.rs	74d3d642d4ba93c8	P7
+crates/dl-activity/src/survey_pulse.rs	bb77e8afa0d6b07b	P7
 crates/dl-activity/src/text_stats.rs	0c13d234f69c99a7	P7
 crates/dl-activity/src/text_stats.rs	364fbd465098e0be	P7
 crates/dl-activity/src/text_stats.rs	4403c4a06bfbc16b	P7
@@ -199,6 +206,7 @@ crates/dl-clip-studio/src/store/projects.rs	0541ce346f984ee4	P22
 crates/dl-clip-studio/src/store/projects.rs	1e9c9b101e0c5ceb	P22
 crates/dl-clip-studio/src/store/projects.rs	25966ac0020afba4	P22
 crates/dl-clip-studio/src/store/projects.rs	31ffd6b7076cf158	P22
+crates/dl-clip-studio/src/store/projects.rs	4845ea999f7cca2b	P22
 crates/dl-clip-studio/src/store/projects.rs	4e1f29974a46ddf4	P22
 crates/dl-clip-studio/src/store/projects.rs	58200878083db1c6	P22
 crates/dl-clip-studio/src/store/projects.rs	5b8026fbfcb871d3	P22
@@ -449,10 +457,12 @@ crates/dl-community/src/concierge.rs	5651c7499d7ac4f4	P10
 crates/dl-community/src/concierge.rs	574c46d898947a0e	P10
 crates/dl-community/src/concierge.rs	5f9c13ba5df1a71b	P10
 crates/dl-community/src/concierge.rs	60eb7a97c1fc2503	P10
+crates/dl-community/src/concierge.rs	6e2607acbc9b4dc6	P10
 crates/dl-community/src/concierge.rs	6fe63f316f589d85	P10
 crates/dl-community/src/concierge.rs	790b53042952f35c	P10
 crates/dl-community/src/concierge.rs	7a67967bc1bd0c80	P10
 crates/dl-community/src/concierge.rs	8770b4e2fc3336d5	P10
+crates/dl-community/src/concierge.rs	889a1ae58870c991	P10
 crates/dl-community/src/concierge.rs	8c5ecb5162578058	P10
 crates/dl-community/src/concierge.rs	8d27987cca5c6a9f	P10
 crates/dl-community/src/concierge.rs	8fd1ea34d91bccb4	P10
@@ -484,6 +494,7 @@ crates/dl-community/src/concierge.rs	f9800d9f18cb11e6	P10
 crates/dl-community/src/concierge.rs	fded65677a31866e	P10
 crates/dl-community/src/concierge.rs	fff3bfbf923858ff	P10
 crates/dl-community/src/faq.rs	07e94c4dc0806af4	P8
+crates/dl-community/src/faq.rs	0d5261093a2a2a83	P8
 crates/dl-community/src/faq.rs	15650dcbcce0688e	P8
 crates/dl-community/src/faq.rs	2685b2569bb939f5	P8
 crates/dl-community/src/faq.rs	26980a09243b6cfc	P8
@@ -708,6 +719,7 @@ crates/dl-moderation/src/store.rs	46f49497475fd8dd	P9
 crates/dl-moderation/src/store.rs	6bbfef9bccfffb03	P9
 crates/dl-moderation/src/store.rs	725d1ad6bb2bdb77	P9
 crates/dl-moderation/src/store.rs	72bbc2d61d88178b	P9
+crates/dl-moderation/src/store.rs	91b46146344ac632	P9
 crates/dl-moderation/src/store.rs	9ef540d586947560	P9
 crates/dl-moderation/src/store.rs	a3e05140c8de889d	P9
 crates/dl-moderation/src/store.rs	f3c9633428b797fd	P9

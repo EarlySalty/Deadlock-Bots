@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "guild_scope_queries/blocks.rs"]
+mod blocks;
 #[path = "guild_scope_queries/restriction.rs"]
 mod restriction;
 #[path = "guild_scope_queries/source.rs"]
@@ -552,6 +554,64 @@ const UNSCOPED: &[&str] = &[
     "SELECT 1 FROM voice.voice_stats WHERE user_id = $2 AND (guild_id = $1 OR $1 IS NULL)",
     "SELECT 1 FROM voice.voice_stats WHERE CASE WHEN $1 THEN guild_id = $2 ELSE TRUE END",
     "SELECT DISTINCT ON (user_id) guild_id = $1 FROM voice.voice_stats",
+    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1",
+    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1 \
+     WHERE b.x = $2 OR b.y = $3",
+    "SELECT 1 FROM core.other b WHERE b.x = $2 OR EXISTS \
+     (SELECT 1 FROM voice.voice_stats WHERE guild_id = $1)",
+    "SELECT EXISTS (SELECT 1 FROM core.other p WHERE p.user_id = r.user_id) FROM \
+     voice.voice_stats r WHERE r.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats r WHERE r.guild_id = $1 AND EXISTS (SELECT 1 FROM \
+     core.other o WHERE o.guild_id = o.guild_id)",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b ON a.id = b.id WHERE a.guild_id = \
+     $1",
+    "WITH c AS (SELECT user_id FROM core.other) SELECT 1 FROM voice.voice_stats a JOIN c ON \
+     c.user_id = a.user_id WHERE a.guild_id = $1",
+    "WITH c AS (SELECT user_id FROM core.other WHERE guild_id = $1) SELECT 1 FROM \
+     voice.voice_stats",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 UNION SELECT 1 FROM \
+     voice.voice_stats WHERE user_id = $2",
+    "SELECT 1 FROM voice.voice_stats UNION ALL SELECT 1 FROM core.other WHERE guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 INTERSECT SELECT 1 FROM core.other",
+    "(SELECT 1 FROM voice.voice_stats WHERE guild_id = $1) EXCEPT SELECT 1 FROM core.other",
+    "INSERT INTO voice.voice_stats (guild_id, user_id) SELECT $1, user_id FROM core.other",
+    "INSERT INTO voice.voice_stats (user_id) SELECT user_id FROM core.other WHERE guild_id \
+     = $1",
+    "INSERT INTO voice.voice_stats (guild_id) SELECT $1 FROM core.other ON CONFLICT \
+     (guild_id) DO UPDATE SET total = 0 WHERE guild_id = $1",
+    "UPDATE voice.voice_stats a SET total = b.total FROM core.other b WHERE a.guild_id = $1 \
+     AND a.user_id = b.user_id",
+    "DELETE FROM voice.voice_stats a USING core.other b WHERE b.guild_id = $1 AND a.user_id \
+     = b.user_id",
+    "SELECT 1 FROM voice.voice_stats a JOIN voice.voice_stats b ON a.user_id = b.user_id \
+     WHERE a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats x WHERE x.guild_id = $1 AND EXISTS (SELECT 1 FROM \
+     core.other x WHERE x.user_id = $2)",
+    "SELECT 1 FROM voice.voice_stats x WHERE EXISTS (SELECT 1 FROM public.people x WHERE \
+     x.guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats a LEFT JOIN core.other b ON b.guild_id = a.guild_id \
+     AND a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a LEFT OUTER JOIN core.other b ON b.guild_id = \
+     a.guild_id AND b.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a LEFT JOIN core.other b ON b.user_id = a.user_id \
+     WHERE a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a RIGHT JOIN core.other b ON b.guild_id = $1 AND \
+     a.guild_id = b.guild_id",
+    "SELECT 1 FROM voice.voice_stats a FULL JOIN core.other b ON b.guild_id = a.guild_id \
+     AND a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b ON a.id = b.id WHERE guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a JOIN public.people p ON p.id = a.id WHERE guild_id = \
+     $1",
+    "SELECT 1 FROM voice.voice_stats a JOIN public.people p ON p.guild_id = a.guild_id \
+     WHERE p.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a, core.other b WHERE a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = COALESCE($1, guild_id)",
+    "SELECT 1 FROM voice.voice_stats WHERE COALESCE($1, guild_id) = guild_id",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = (COALESCE($1, guild_id))",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = ANY(ARRAY[guild_id])",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = CASE WHEN $1 THEN $2 ELSE guild_id \
+     END",
+    "SELECT 1 FROM voice.voice_stats WHERE CASE WHEN $1 THEN guild_id END = guild_id",
 ];
 
 const SCOPED: &[&str] = &[
@@ -567,7 +627,6 @@ const SCOPED: &[&str] = &[
     "SELECT 1 FROM voice.voice_stats WHERE (guild_id, user_id) IN \
      (SELECT * FROM UNNEST($1::bigint[], $2::bigint[]))",
     "SELECT 1 FROM voice.voice_stats WHERE (user_id = $2 OR user_id = $3) AND (guild_id = $1)",
-    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1",
     "SELECT user_id FROM voice.voice_stats GROUP BY user_id, guild_id HAVING guild_id = $1",
     "SELECT EXISTS (SELECT 1 FROM voice.voice_stats WHERE guild_id = $1)",
     "UPDATE voice.voice_stats SET total = 0 WHERE guild_id = $1 RETURNING user_id",
@@ -579,12 +638,44 @@ const SCOPED: &[&str] = &[
      SELECT guild_id, user_id FROM core.other WHERE guild_id = $1",
     "SELECT 1 FROM voice.voice_stats WHERE (guild_id = $1 OR guild_id = $2)",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 AND ($2::text IS NULL OR state = $2)",
-    "SELECT 1 FROM core.other b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = $1 \
-     WHERE b.x = $2 OR b.y = $3",
     "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 \
      AND CASE WHEN user_id = $2 OR user_id = $3 THEN TRUE END",
-    "SELECT 1 FROM core.other b WHERE b.x = $2 OR EXISTS \
-     (SELECT 1 FROM voice.voice_stats WHERE guild_id = $1)",
+    "SELECT 1 FROM public.people b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = \
+     $1",
+    "SELECT 1 FROM public.people b JOIN voice.voice_stats a ON a.id = b.id AND a.guild_id = \
+     $1 WHERE b.x = $2 OR b.y = $3",
+    "SELECT 1 FROM public.people b WHERE b.x = $2 OR EXISTS (SELECT 1 FROM \
+     voice.voice_stats WHERE guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats r WHERE r.guild_id = $1 AND EXISTS (SELECT 1 FROM \
+     core.other o WHERE o.guild_id = r.guild_id AND o.user_id = r.user_id)",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b ON b.guild_id = a.guild_id WHERE \
+     a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats a JOIN core.other b ON a.guild_id = b.guild_id JOIN \
+     core.other c ON c.guild_id = b.guild_id WHERE a.guild_id = $1",
+    "WITH c AS (SELECT user_id FROM core.other WHERE guild_id = $1) SELECT 1 FROM \
+     voice.voice_stats a JOIN c ON c.user_id = a.user_id WHERE a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 UNION SELECT 1 FROM core.other \
+     WHERE guild_id = $1",
+    "INSERT INTO voice.voice_stats (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO UPDATE \
+     SET total = (SELECT 1 FROM core.other o WHERE o.guild_id = voice.voice_stats.guild_id)",
+    "UPDATE voice.voice_stats a SET total = b.total FROM core.other b WHERE a.guild_id = $1 \
+     AND b.guild_id = a.guild_id",
+    "DELETE FROM voice.voice_stats a USING core.other b WHERE b.guild_id = $1 AND \
+     a.guild_id = b.guild_id",
+    "SELECT 1 FROM voice.voice_stats a JOIN voice.voice_stats b ON a.guild_id = b.guild_id \
+     WHERE a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats x WHERE x.guild_id = $1 AND EXISTS (SELECT 1 FROM \
+     core.other x WHERE x.guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats a WHERE a.guild_id = $1 AND NOT EXISTS (SELECT 1 FROM \
+     core.other WHERE guild_id = $1)",
+    "SELECT 1 FROM voice.voice_stats a LEFT JOIN core.other b ON b.guild_id = a.guild_id \
+     AND b.user_id = a.user_id WHERE a.guild_id = $1",
+    "SELECT 1 FROM public.people p LEFT JOIN voice.voice_stats a ON a.id = p.id AND \
+     a.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats JOIN public.people p ON p.id = voice_stats.id WHERE \
+     voice_stats.guild_id = $1",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = COALESCE($1, core.home_guild_id())",
+    "SELECT 1 FROM voice.voice_stats WHERE guild_id = $1 FOR UPDATE",
 ];
 
 fn created_tables(tokens: &[String]) -> Vec<String> {

@@ -1,3 +1,4 @@
+use crate::blocks::{at, before, blocks, opens_block, relations, Blocks, Relation};
 use crate::support::{closing, sql_tokens};
 
 const CLAUSE_STARTS: [&str; 21] = [
@@ -28,20 +29,14 @@ const BEFORE_A_GROUP: [&str; 9] = [
     "where", "and", "or", "on", "having", "when", "then", "else", "row",
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Operand {
-    GuildColumn,
-    OtherGuildColumn,
+    Column(String),
+    Opaque,
     Value,
 }
 
-fn at(tokens: &[String], index: usize) -> &str {
-    tokens.get(index).map_or("", String::as_str)
-}
-
-fn before(tokens: &[String], index: usize) -> &str {
-    index.checked_sub(1).map_or("", |i| at(tokens, i))
-}
+type Check<'a> = dyn Fn(&Operand, &Operand, bool) -> bool + 'a;
 
 fn clause(tokens: &[String], index: usize) -> Option<bool> {
     match at(tokens, index) {
@@ -60,7 +55,8 @@ fn blocked_positions(tokens: &[String]) -> Vec<bool> {
         match at(tokens, index) {
             "(" => {
                 let outer = frames.last().copied().unwrap_or(false);
-                frames.push(outer || matches!(before(tokens, index), "not" | "filter"));
+                let negated = outer || matches!(before(tokens, index), "not" | "filter");
+                frames.push(negated && !opens_block(tokens, index));
             }
             ")" => {
                 frames.pop();
@@ -118,26 +114,26 @@ fn split(tokens: &[String], start: usize, end: usize, word: &str) -> Vec<(usize,
     parts
 }
 
-fn expression_restricts(tokens: &[String], start: usize, end: usize) -> bool {
+fn expression_restricts(tokens: &[String], start: usize, end: usize, check: &Check) -> bool {
     let any_of = split(tokens, start, end, "or");
     if any_of.len() > 1 {
         return any_of
             .iter()
-            .all(|(from, to)| expression_restricts(tokens, *from, *to));
+            .all(|(from, to)| expression_restricts(tokens, *from, *to, check));
     }
     let all_of = split(tokens, start, end, "and");
     if all_of.len() > 1 {
         return all_of
             .iter()
-            .any(|(from, to)| expression_restricts(tokens, *from, *to));
+            .any(|(from, to)| expression_restricts(tokens, *from, *to, check));
     }
     if at(tokens, start) == "(" && closing(tokens, start) + 1 == end {
         let subquery = matches!(at(tokens, start + 1), "select" | "with");
-        return !subquery && expression_restricts(tokens, start + 1, end - 1);
+        return !subquery && expression_restricts(tokens, start + 1, end - 1, check);
     }
     top_level(tokens, start, end)
         .into_iter()
-        .any(|index| restricts(tokens, index))
+        .any(|index| restricts(tokens, index, check))
 }
 
 fn is_guild_column(token: &str) -> bool {
@@ -163,11 +159,18 @@ fn items(tokens: &[String]) -> Vec<&[String]> {
     parts
 }
 
+fn computed(tokens: &[String]) -> Operand {
+    match tokens.iter().any(|token| is_guild_column(token)) {
+        true => Operand::Opaque,
+        false => Operand::Value,
+    }
+}
+
 fn single(item: &[String]) -> Operand {
     let cast_only = item.get(1).is_none_or(|token| token == "::");
     match item.first() {
-        Some(token) if is_guild_column(token) && cast_only => Operand::GuildColumn,
-        _ => Operand::Value,
+        Some(token) if is_guild_column(token) && cast_only => Operand::Column(token.clone()),
+        _ => computed(item),
     }
 }
 
@@ -177,13 +180,7 @@ fn projected(query: &[String]) -> Vec<Operand> {
         .iter()
         .position(|token| token == "from")
         .unwrap_or(list.len());
-    items(&list[..end])
-        .into_iter()
-        .map(|item| match single(item) {
-            Operand::GuildColumn => Operand::OtherGuildColumn,
-            other => other,
-        })
-        .collect()
+    items(&list[..end]).into_iter().map(computed).collect()
 }
 
 fn group(tokens: &[String], open: usize) -> &[String] {
@@ -199,16 +196,37 @@ fn grouped(inner: &[String]) -> Vec<Operand> {
     }
 }
 
+fn case_end(tokens: &[String], start: usize) -> usize {
+    let mut depth = 0_usize;
+    for index in start..tokens.len() {
+        match at(tokens, index) {
+            "case" => depth += 1,
+            "end" if depth == 1 => return index,
+            "end" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn case_start(tokens: &[String], end: usize) -> usize {
+    (0..end)
+        .rev()
+        .find(|start| at(tokens, *start) == "case" && case_end(tokens, *start) == end)
+        .unwrap_or(end)
+}
+
 fn right_operand(tokens: &[String], start: usize) -> Vec<Operand> {
     match at(tokens, start) {
         "(" => grouped(group(tokens, start)),
         "row" => grouped(group(tokens, start + 1)),
         "any" | "some" => match group(tokens, start + 1) {
             inner if at(inner, 0) == "select" => projected(inner),
-            _ => vec![Operand::Value],
+            inner => vec![computed(inner)],
         },
-        "all" => vec![Operand::OtherGuildColumn],
-        _ if at(tokens, start + 1) == "(" => vec![Operand::Value],
+        "all" => vec![Operand::Opaque],
+        "case" => vec![computed(&tokens[start..case_end(tokens, start)])],
+        _ if at(tokens, start + 1) == "(" => vec![computed(group(tokens, start + 1))],
         token => vec![single(&[token.to_string()])],
     }
 }
@@ -234,6 +252,10 @@ fn left_operand(tokens: &[String], operator: usize) -> (usize, Vec<Operand>) {
         return (0, vec![Operand::Value]);
     };
     let end = without_casts(tokens, last);
+    if at(tokens, end) == "end" {
+        let start = case_start(tokens, end);
+        return (start, vec![computed(&tokens[start..end])]);
+    }
     if at(tokens, end) != ")" {
         return (end, vec![single(&tokens[end..=end])]);
     }
@@ -243,12 +265,12 @@ fn left_operand(tokens: &[String], operator: usize) -> (usize, Vec<Operand>) {
         && !BEFORE_A_GROUP.contains(&name)
         && name != "not";
     if is_call {
-        return (open - 1, vec![Operand::Value]);
+        return (open - 1, vec![computed(group(tokens, open))]);
     }
     (open, grouped(group(tokens, open)))
 }
 
-fn restricts(tokens: &[String], operator: usize) -> bool {
+fn restricts(tokens: &[String], operator: usize, check: &Check) -> bool {
     let (membership, right_start) = match at(tokens, operator) {
         "=" => (false, operator + 1),
         "in" => (true, operator + 1),
@@ -267,13 +289,9 @@ fn restricts(tokens: &[String], operator: usize) -> bool {
     }
     let right = right_operand(tokens, right_start);
     (0..left.len().max(right.len())).any(|position| {
-        let one = left.get(position).copied().unwrap_or(Operand::Value);
-        let other = right.get(position).copied().unwrap_or(Operand::Value);
-        match (one, other) {
-            (Operand::GuildColumn, Operand::Value) => true,
-            (Operand::Value, Operand::GuildColumn) => !membership,
-            _ => false,
-        }
+        let one = left.get(position).unwrap_or(&Operand::Value);
+        let other = right.get(position).unwrap_or(&Operand::Value);
+        check(one, other, membership)
     })
 }
 
@@ -293,22 +311,160 @@ fn inserts_with_guild_id(tokens: &[String], reference: usize) -> bool {
             .any(|column| column.len() == 1 && column[0] == "guild_id")
 }
 
+struct Query<'a> {
+    tokens: Vec<String>,
+    tables: &'a [String],
+    blocks: Blocks,
+    relations: Vec<Relation>,
+    blocked: Vec<bool>,
+}
+
+fn compares_any_guild_column(one: &Operand, other: &Operand, membership: bool) -> bool {
+    match (one, other) {
+        (Operand::Column(_), Operand::Value) => true,
+        (Operand::Value, Operand::Column(_)) => !membership,
+        _ => false,
+    }
+}
+
+impl Query<'_> {
+    fn per_server(&self, relation: usize) -> bool {
+        self.tables.contains(&self.relations[relation].name)
+    }
+
+    fn only_relation(&self, block: usize) -> Option<usize> {
+        let mut own = (0..self.relations.len()).filter(|index| {
+            let relation = &self.relations[*index];
+            relation.block == block && !relation.insert_target
+        });
+        match (own.next(), own.next()) {
+            (Some(index), None) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn named_relation(&self, block: usize, qualifier: &str) -> Option<usize> {
+        let mut scope = Some(block);
+        while let Some(block) = scope {
+            let found = self.relations.iter().position(|relation| {
+                relation.block == block && relation.qualifiers.iter().any(|q| q == qualifier)
+            });
+            if found.is_some() {
+                return found;
+            }
+            scope = self.blocks.parents[block];
+        }
+        None
+    }
+
+    fn column_owner(&self, block: usize, column: &str) -> Option<usize> {
+        let owner = match column.strip_suffix(".guild_id") {
+            Some(qualifier) => self.named_relation(block, qualifier),
+            None => self.only_relation(block),
+        };
+        owner.filter(|relation| self.per_server(*relation))
+    }
+
+    fn join_covers(&self, on: usize, relation: usize) -> bool {
+        let block = self.blocks.owner[on];
+        let join = (0..on).rev().find(|index| {
+            self.tokens[*index] == "join"
+                && self.blocks.owner[*index] == block
+                && self.blocks.depth[*index] == self.blocks.depth[on]
+        });
+        let Some(join) = join else {
+            return true;
+        };
+        let kind = match before(&self.tokens, join) {
+            "outer" => before(&self.tokens, join - 1),
+            kind => kind,
+        };
+        let position = self.relations[relation].at;
+        match kind {
+            "left" => position > join && position < on,
+            "right" => position < join,
+            "full" => false,
+            _ => true,
+        }
+    }
+
+    fn clauses(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.tokens.len())
+            .filter(|index| clause(&self.tokens, *index) == Some(true) && !self.blocked[*index])
+    }
+
+    fn clause_restricts(&self, start: usize, check: &Check) -> bool {
+        let end = region_end(&self.tokens, start + 1);
+        expression_restricts(&self.tokens, start + 1, end, check)
+    }
+
+    fn is_restricted(&self, relation: usize, done: &[bool]) -> bool {
+        let block = self.relations[relation].block;
+        let owns = |column: &str| self.column_owner(block, column);
+        let check = |one: &Operand, other: &Operand, membership: bool| match (one, other) {
+            (Operand::Column(column), Operand::Value) => owns(column) == Some(relation),
+            (Operand::Value, Operand::Column(column)) => {
+                !membership && owns(column) == Some(relation)
+            }
+            (Operand::Column(one), Operand::Column(other)) if !membership => {
+                match (owns(one), owns(other)) {
+                    (Some(one), Some(other)) if one != other => {
+                        one == relation && done[other] || other == relation && done[one]
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        self.clauses()
+            .filter(|start| self.blocks.owner[*start] == block)
+            .filter(|start| self.tokens[*start] != "on" || self.join_covers(*start, relation))
+            .any(|start| self.clause_restricts(start, &check))
+    }
+
+    fn unrestricted(&self, references: &[usize]) -> Vec<usize> {
+        let mut done = vec![false; self.relations.len()];
+        for index in references {
+            let relation = &self.relations[*index];
+            done[*index] =
+                relation.insert_target && inserts_with_guild_id(&self.tokens, relation.at);
+        }
+        loop {
+            let next = references.iter().copied().find(|index| {
+                !done[*index]
+                    && !self.relations[*index].insert_target
+                    && self.is_restricted(*index, &done)
+            });
+            let Some(next) = next else {
+                break;
+            };
+            done[next] = true;
+        }
+        references
+            .iter()
+            .copied()
+            .filter(|index| !done[*index])
+            .collect()
+    }
+}
+
 pub fn restricts_guild(sql: &str, tables: &[String]) -> bool {
     let tokens = sql_tokens(sql);
-    let references: Vec<usize> = (0..tokens.len())
-        .filter(|index| tables.iter().any(|table| *table == tokens[*index]))
+    let blocks = blocks(&tokens);
+    let query = Query {
+        relations: relations(&tokens, &blocks, tables),
+        blocked: blocked_positions(&tokens),
+        tokens,
+        tables,
+        blocks,
+    };
+    let references: Vec<usize> = (0..query.relations.len())
+        .filter(|index| query.per_server(*index))
         .collect();
-    let only_inserts = !references.is_empty()
-        && references
-            .iter()
-            .all(|reference| inserts_with_guild_id(&tokens, *reference));
-    if only_inserts {
-        return true;
+    if references.is_empty() {
+        return query
+            .clauses()
+            .any(|start| query.clause_restricts(start, &compares_any_guild_column));
     }
-    let blocked = blocked_positions(&tokens);
-    (0..tokens.len()).any(|index| {
-        clause(&tokens, index) == Some(true)
-            && !blocked[index]
-            && expression_restricts(&tokens, index + 1, region_end(&tokens, index + 1))
-    })
+    query.unrestricted(&references).is_empty()
 }
