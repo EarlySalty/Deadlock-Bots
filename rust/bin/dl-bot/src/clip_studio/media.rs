@@ -16,6 +16,7 @@ use super::{upload, Studio};
 const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
 const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
+const DISK_FULL: &str = "Speicher voll";
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -386,7 +387,7 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded
         .and_then(parse_link)
         .ok_or_else(|| "Quelle nicht erlaubt".to_string())?;
     let Some(_reservation) = upload::reserve_import(studio).await else {
-        return Err("Speicher voll".to_string());
+        return Err(DISK_FULL.to_string());
     };
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
@@ -534,7 +535,12 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
             }
             Err(error) => {
                 tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
-                if attempts >= 3 {
+                let limit = if error == DISK_FULL {
+                    MAX_TRANSIENT_ATTEMPTS
+                } else {
+                    3
+                };
+                if attempts >= limit {
                     return reject(studio, &clip, "download_failed").await;
                 }
                 return Ok(Outcome::Retry(error));

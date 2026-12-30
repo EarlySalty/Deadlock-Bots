@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
 use super::{
-    assets, auth, events, http_client, public_router, seconds, Config, Studio, BASE,
+    assets, auth, events, http_client, public_router, seconds, upload, Config, Studio, BASE,
     DEFAULT_DOWNLOAD_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_JOB_MAX_AGE_SECS,
     DEFAULT_JOB_MAX_ATTEMPTS, DEFAULT_POST_MAX_AGE_SECS, DEFAULT_PROBE_TIMEOUT_SECS,
     DEFAULT_PUBLISH_TIMEOUT_SECS, DEFAULT_SCAN_TIMEOUT_SECS,
@@ -946,6 +946,19 @@ mod flow_tests {
             .await
             .expect("resume with room");
         assert_eq!(upload::pending_bytes(&studio).await, 700 * MIB);
+
+        let license = configure(db.pool()).await.expect("settings");
+        let link = clip(db.pool(), MEMBER, "voll", ClipState::Processing, &license)
+            .await
+            .expect("link clip");
+        assert!(matches!(
+            media::process(&studio, link, 3).await,
+            Ok(media::Outcome::Retry(_))
+        ));
+        assert!(matches!(
+            media::process(&studio, link, media::MAX_TRANSIENT_ATTEMPTS).await,
+            Ok(media::Outcome::Done)
+        ));
     }
 
     async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
