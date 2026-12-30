@@ -5611,6 +5611,9 @@ impl DiscordRestResponse {
 
 pub(crate) fn discord_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(
+            dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+        ))
         .timeout(Duration::from_millis(
             dl_core::runtime_config::DISCORD_REQUEST_TIMEOUT_MS,
         ))

@@ -1,6 +1,8 @@
 use clap::Parser;
 use std::{ffi::OsString, os::unix::process::CommandExt};
 
+const CONNECT_TIMEOUT_MS: u64 = 5_000;
+
 #[repr(C)]
 struct CapabilityHeader {
     version: u32,
@@ -103,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = dl_infisical_env::config_from_env()?;
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

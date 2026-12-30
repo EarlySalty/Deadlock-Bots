@@ -16,7 +16,7 @@ use dl_discord::{BridgeInteraction, BridgeReply, InteractionHandler, Interaction
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use crate::db::{advisory_lock, i64_to_i32, u64_to_i64};
+use crate::db::{advisory_lock, i64_to_i32, u64_to_i64, CommunityDbResult};
 
 pub const LOGS_CHANNEL_ID: u64 = 1374364800817303632;
 pub const SURVEY_BASE_URL: &str = "https://deutsche-deadlock-community.de/survey";
@@ -132,6 +132,7 @@ pub enum SurveyDmDelivery {
     Sent,
     Blocked,
     Failed(String),
+    Uncertain(String),
 }
 
 impl SurveyDmDelivery {
@@ -140,6 +141,7 @@ impl SurveyDmDelivery {
             Self::Sent => "sent",
             Self::Blocked => "blocked",
             Self::Failed(_) => "failed",
+            Self::Uncertain(_) => "uncertain",
         }
     }
 
@@ -148,6 +150,7 @@ impl SurveyDmDelivery {
             Self::Sent => "sent".to_string(),
             Self::Blocked => "blocked — erwartet, kein gemeinsamer Server mehr".to_string(),
             Self::Failed(err) => format!("failed — {}", short_log_error(err)),
+            Self::Uncertain(err) => format!("uncertain — {}", short_log_error(err)),
         }
     }
 }
@@ -172,7 +175,7 @@ pub trait SurveyPort: Send + Sync {
         embed: Value,
         components: Value,
     ) -> SurveyDmDelivery;
-    async fn post_log(&self, text: String);
+    async fn post_log(&self, text: String) -> Result<(), String>;
     async fn display_name(&self, guild_id: u64, user_id: u64) -> Option<String>;
 }
 
@@ -180,6 +183,23 @@ pub struct LeaveSurvey {
     pub pool: PgPool,
     pub port: Arc<dyn SurveyPort>,
     pub guild_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberRemoveOutcome {
+    LookupFailed,
+    Skipped,
+    Dispatched,
+}
+
+impl MemberRemoveOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LookupFailed => "lookup_failed",
+            Self::Skipped => "skipped",
+            Self::Dispatched => "dispatched",
+        }
+    }
 }
 
 impl LeaveSurvey {
@@ -196,15 +216,37 @@ impl LeaveSurvey {
     }
 
     pub async fn on_member_remove(self: &Arc<Self>, guild_id: u64, user_id: u64) {
+        let outcome = self.process_member_remove(guild_id, user_id).await;
+        tracing::debug!(
+            guild_id,
+            user_id,
+            outcome = outcome.as_str(),
+            "Leave-Survey: Member-Remove abgeschlossen"
+        );
+    }
+
+    async fn process_member_remove(
+        self: &Arc<Self>,
+        guild_id: u64,
+        user_id: u64,
+    ) -> MemberRemoveOutcome {
         let (Ok(guild_id_i64), Ok(user_id_i64)) = (
             u64_to_i64(guild_id, "guild_id"),
             u64_to_i64(user_id, "user_id"),
         ) else {
-            return;
+            return MemberRemoveOutcome::Skipped;
         };
-        // Opt-out + frischer Ban (15 s) + Survey-Sperre (30 Tage)
-        let opted_out = crate::privacy::is_opted_out(&self.pool, user_id_i64).await;
-        let recent_ban = sqlx::query_scalar!(
+        let opted_out = match crate::privacy::read_opted_out(&self.pool, user_id_i64).await {
+            Ok(opted_out) => opted_out,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Datenschutz-Prüfung fehlgeschlagen, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
+        if opted_out {
+            return MemberRemoveOutcome::Skipped;
+        }
+        let recent_ban = match sqlx::query_scalar!(
             r#"
             SELECT EXISTS(
                 SELECT 1
@@ -220,9 +262,15 @@ impl LeaveSurvey {
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(true);
+        {
+            Ok(exists) => exists,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Bann-Prüfung fehlgeschlagen, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
         let min_created = chrono::Utc::now() - chrono::Duration::days(MIN_DAYS_BETWEEN_SURVEYS);
-        let recent_survey = sqlx::query_scalar!(
+        let recent_survey = match sqlx::query_scalar!(
             r#"
             SELECT EXISTS(
                 SELECT 1
@@ -236,13 +284,24 @@ impl LeaveSurvey {
         )
         .fetch_one(&self.pool)
         .await
-        .unwrap_or(true);
-        let skip = opted_out || recent_ban || recent_survey;
-        if skip {
-            return;
+        {
+            Ok(exists) => exists,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Sperrprüfung fehlgeschlagen, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
+        if recent_ban || recent_survey {
+            return MemberRemoveOutcome::Skipped;
         }
 
-        let (days, bucket) = self.classify_user(guild_id, user_id).await;
+        let (days, bucket) = match self.classify_user(guild_id, user_id).await {
+            Ok(classified) => classified,
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Einstufung fehlgeschlagen, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
         let token = {
             // urlsafe base64 ohne Padding aus 16 Zufallsbytes (wie token_urlsafe(16))
             use base64::Engine;
@@ -254,7 +313,7 @@ impl LeaveSurvey {
             .await
             .unwrap_or_else(|| format!("User {user_id}"));
 
-        let survey_id = self
+        let survey_id = match self
             .insert_survey(
                 user_id_i64,
                 guild_id_i64,
@@ -263,8 +322,22 @@ impl LeaveSurvey {
                 days,
                 token.clone(),
             )
-            .await;
-        let Some(survey_id) = survey_id else { return };
+            .await
+        {
+            Ok(Some(survey_id)) => survey_id,
+            Ok(None) => {
+                tracing::warn!(
+                    guild_id,
+                    user_id,
+                    "Leave-Survey: Doppelter Survey-Token, kein Versand"
+                );
+                return MemberRemoveOutcome::Skipped;
+            }
+            Err(err) => {
+                tracing::warn!(%err, guild_id, user_id, "Leave-Survey: Survey konnte nicht gespeichert werden, kein Versand");
+                return MemberRemoveOutcome::LookupFailed;
+            }
+        };
 
         let description = bucket_description(bucket, &display);
         let survey_url = format!("{SURVEY_BASE_URL}?t={token}");
@@ -288,7 +361,7 @@ impl LeaveSurvey {
 
         let delivery = self.port.send_survey_dm(user_id, embed, components).await;
         let status = delivery.status();
-        let _ = sqlx::query!(
+        if let Err(err) = sqlx::query!(
             r#"
             UPDATE activity.member_leave_surveys
                SET dm_status = $1
@@ -298,13 +371,21 @@ impl LeaveSurvey {
             survey_id,
         )
         .execute(&self.pool)
-        .await;
+        .await
+        {
+            tracing::warn!(%err, survey_id, status, "Leave-Survey: DM-Status konnte nicht gespeichert werden");
+        }
         let dm_log = delivery.log_fragment();
-        self.port
+        if let Err(err) = self
+            .port
             .post_log(format!(
                 "👋 Leave-Survey für <@{user_id}> (Bucket {bucket}, {days} Tage, DM: {dm_log})"
             ))
-            .await;
+            .await
+        {
+            tracing::warn!(%err, survey_id, user_id, "Leave-Survey: Log konnte nicht gesendet werden");
+        }
+        MemberRemoveOutcome::Dispatched
     }
 
     async fn insert_survey(
@@ -315,12 +396,10 @@ impl LeaveSurvey {
         user_bucket: String,
         days_on_server: i64,
         survey_token: String,
-    ) -> Option<i64> {
-        let days_on_server = i64_to_i32(days_on_server, "days_on_server").ok()?;
-        let mut tx = self.pool.begin().await.ok()?;
-        advisory_lock(&mut tx, MEMBER_LEAVE_SURVEYS_ID_LOCK)
-            .await
-            .ok()?;
+    ) -> CommunityDbResult<Option<i64>> {
+        let days_on_server = i64_to_i32(days_on_server, "days_on_server")?;
+        let mut tx = self.pool.begin().await?;
+        advisory_lock(&mut tx, MEMBER_LEAVE_SURVEYS_ID_LOCK).await?;
         let duplicate = sqlx::query_scalar!(
             r#"
             SELECT EXISTS(
@@ -330,10 +409,9 @@ impl LeaveSurvey {
             survey_token,
         )
         .fetch_one(&mut *tx)
-        .await
-        .ok()?;
+        .await?;
         if duplicate {
-            return None;
+            return Ok(None);
         }
         let next_id = sqlx::query_scalar!(
             r#"
@@ -342,39 +420,37 @@ impl LeaveSurvey {
             "#
         )
         .fetch_one(&mut *tx)
-        .await
-        .ok()?;
-        sqlx::query!(
+        .await?;
+        sqlx::query(
             r#"
             INSERT INTO activity.member_leave_surveys(
                 id, user_id, guild_id, left_at, display_name, user_bucket,
                 days_on_server, survey_token, dm_status, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'failed', $4)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'uncertain', $4)
             "#,
-            next_id,
-            user_id,
-            guild_id,
-            chrono::Utc::now(),
-            display_name,
-            user_bucket,
-            days_on_server,
-            survey_token,
         )
+        .bind(next_id)
+        .bind(user_id)
+        .bind(guild_id)
+        .bind(chrono::Utc::now())
+        .bind(display_name)
+        .bind(user_bucket)
+        .bind(days_on_server)
+        .bind(survey_token)
         .execute(&mut *tx)
-        .await
-        .ok()?;
-        tx.commit().await.ok()?;
-        Some(next_id)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(next_id))
     }
 
-    async fn classify_user(&self, guild_id: u64, user_id: u64) -> (i64, &'static str) {
-        let (Ok(guild_id), Ok(user_id)) = (
-            u64_to_i64(guild_id, "guild_id"),
-            u64_to_i64(user_id, "user_id"),
-        ) else {
-            return (0, "C");
-        };
+    async fn classify_user(
+        &self,
+        guild_id: u64,
+        user_id: u64,
+    ) -> CommunityDbResult<(i64, &'static str)> {
+        let guild_id = u64_to_i64(guild_id, "guild_id")?;
+        let user_id = u64_to_i64(user_id, "user_id")?;
         let join_at = sqlx::query_scalar!(
             r#"
             SELECT MIN(occurred_at) AS "join_at?"
@@ -385,9 +461,7 @@ impl LeaveSurvey {
             guild_id,
         )
         .fetch_one(&self.pool)
-        .await
-        .ok()
-        .flatten();
+        .await?;
         let voice_sessions = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -397,8 +471,7 @@ impl LeaveSurvey {
             user_id,
         )
         .fetch_one(&self.pool)
-        .await
-        .unwrap_or(0);
+        .await?;
         let message_count = sqlx::query_scalar!(
             r#"
             SELECT message_count
@@ -409,9 +482,7 @@ impl LeaveSurvey {
             guild_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .flatten()
         .unwrap_or(0);
         let avg_weekly = sqlx::query_scalar!(
@@ -423,9 +494,7 @@ impl LeaveSurvey {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .flatten()
         .unwrap_or(0.0);
         let voice_seconds = sqlx::query_scalar!(
@@ -437,22 +506,12 @@ impl LeaveSurvey {
             user_id,
         )
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .unwrap_or(0);
-        let stats = (
-            join_at.map(|dt| dt.timestamp()),
-            voice_sessions,
-            message_count,
-            avg_weekly,
-            voice_seconds,
-        );
-        let (join_ts, voice_sessions, message_count, avg_weekly, voice_seconds) = stats;
-        let days = join_ts
-            .map(|ts| ((chrono::Utc::now().timestamp() - ts) / 86400).max(0))
+        let days = join_at
+            .map(|dt| ((chrono::Utc::now().timestamp() - dt.timestamp()) / 86400).max(0))
             .unwrap_or(0);
-        (
+        Ok((
             days,
             classify(
                 days,
@@ -461,7 +520,7 @@ impl LeaveSurvey {
                 avg_weekly,
                 voice_seconds,
             ),
-        )
+        ))
     }
 }
 
@@ -484,7 +543,7 @@ impl InteractionHandler for SurveyHandler {
                     "Diese Discord-ID kann nicht verarbeitet werden.",
                 );
             };
-            let survey_id = sqlx::query_scalar!(
+            let survey_id = match sqlx::query_scalar!(
                 r#"
                 SELECT id
                   FROM activity.member_leave_surveys
@@ -496,14 +555,21 @@ impl InteractionHandler for SurveyHandler {
             )
             .fetch_optional(&self.survey.pool)
             .await
-            .ok()
-            .flatten();
-            let Some(survey_id) = survey_id else {
-                return BridgeReply::ephemeral_text(
-                    "Zu dieser Auswahl wurde kein offener Survey gefunden.",
-                );
+            {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    return BridgeReply::ephemeral_text(
+                        "Zu dieser Auswahl wurde kein offener Survey gefunden.",
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(%err, user_id, "Leave-Survey: Offener Survey konnte nicht geladen werden");
+                    return BridgeReply::ephemeral_text(
+                        "Deine Auswahl konnte gerade nicht geladen werden. Bitte versuch es gleich noch einmal.",
+                    );
+                }
             };
-            let _ = sqlx::query!(
+            let reason_updated = match sqlx::query!(
                 r#"
                 UPDATE activity.member_leave_surveys
                    SET reason_code = $1
@@ -514,7 +580,26 @@ impl InteractionHandler for SurveyHandler {
                 user_id,
             )
             .execute(&self.survey.pool)
-            .await;
+            .await
+            {
+                Ok(done) => done.rows_affected(),
+                Err(err) => {
+                    tracing::warn!(%err, survey_id, user_id, "Leave-Survey: Grund konnte nicht gespeichert werden");
+                    return BridgeReply::ephemeral_text(
+                        "Deine Auswahl konnte gerade nicht gespeichert werden. Bitte versuch es gleich noch einmal.",
+                    );
+                }
+            };
+            if reason_updated == 0 {
+                tracing::warn!(
+                    survey_id,
+                    user_id,
+                    "Leave-Survey: Survey-Eintrag vor Grund-Speicherung nicht mehr vorhanden"
+                );
+                return BridgeReply::ephemeral_text(
+                    "Zu dieser Auswahl wurde kein offener Survey gefunden.",
+                );
+            }
             let question = follow_up_question(&reason_code);
             return BridgeReply {
                 modal: Some(ModalSpec {
@@ -565,7 +650,7 @@ impl InteractionHandler for SurveyHandler {
         let Ok(user_id) = u64_to_i64(interaction.user_id, "interaction.user_id") else {
             return BridgeReply::ephemeral_text("Diese Discord-ID kann nicht verarbeitet werden.");
         };
-        let _ = sqlx::query!(
+        let updated_rows = match sqlx::query!(
             r#"
             UPDATE activity.member_leave_surveys
                SET follow_up_question = $1,
@@ -582,15 +667,49 @@ impl InteractionHandler for SurveyHandler {
             user_id,
         )
         .execute(&self.survey.pool)
-        .await;
-        self.survey
+        .await
+        {
+            Ok(done) => done.rows_affected(),
+            Err(err) => {
+                tracing::warn!(%err, survey_id, user_id, "Leave-Survey: Antwort konnte nicht gespeichert werden");
+                return BridgeReply::ephemeral_text(
+                    "Dein Feedback konnte gerade nicht gespeichert werden. Bitte versuch es gleich noch einmal.",
+                );
+            }
+        };
+        let log_posted = match self
+            .survey
             .port
             .post_log(format!(
                 "📝 Leave-Survey-Antwort von <@{user_id}> (Survey {survey_id}, Grund {reason_code}):\n{}\n{}",
                 get_field("follow_up").unwrap_or_else(|| "—".to_string()),
                 get_field("extra").unwrap_or_else(|| "—".to_string()),
             ))
-            .await;
+            .await
+        {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, survey_id, user_id, "Leave-Survey: Antwort-Log konnte nicht gesendet werden");
+                false
+            }
+        };
+        if updated_rows == 0 {
+            tracing::warn!(
+                survey_id,
+                user_id,
+                log_posted,
+                "Leave-Survey: Survey-Eintrag für Modal-Antwort nicht gefunden"
+            );
+            return if log_posted {
+                BridgeReply::ephemeral_text(
+                    "Die zugehörige Umfrage war nicht mehr vorhanden, daher wurde deine Antwort nicht in der Datenbank gespeichert, aber ans Team weitergeleitet.",
+                )
+            } else {
+                BridgeReply::ephemeral_text(
+                    "Die zugehörige Umfrage war nicht mehr vorhanden, und deine Antwort konnte weder gespeichert noch ans Team weitergeleitet werden.",
+                )
+            };
+        }
         BridgeReply::ephemeral_text("Danke für dein ehrliches Feedback.")
     }
 }
@@ -679,6 +798,14 @@ mod tests {
             SurveyDmDelivery::Failed("  Discord\nFehler  ".to_string()).log_fragment(),
             "failed — Discord Fehler"
         );
+        assert_eq!(
+            SurveyDmDelivery::Uncertain("HTTP 503".to_string()).status(),
+            "uncertain"
+        );
+        assert_eq!(
+            SurveyDmDelivery::Uncertain("  HTTP\n503  ".to_string()).log_fragment(),
+            "uncertain — HTTP 503"
+        );
     }
 }
 
@@ -686,9 +813,27 @@ mod tests {
 mod pg_tests {
     use super::*;
     use dl_central_db::testing::test_pool;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    struct MockSurveyPort;
+    struct MockSurveyPort {
+        dm_calls: std::sync::atomic::AtomicUsize,
+        log_calls: std::sync::atomic::AtomicUsize,
+        fail_log: std::sync::atomic::AtomicBool,
+        delivery: Mutex<SurveyDmDelivery>,
+        logs: Mutex<Vec<String>>,
+    }
+
+    impl MockSurveyPort {
+        fn new() -> Self {
+            Self {
+                dm_calls: std::sync::atomic::AtomicUsize::new(0),
+                log_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_log: std::sync::atomic::AtomicBool::new(false),
+                delivery: Mutex::new(SurveyDmDelivery::Sent),
+                logs: Mutex::new(Vec::new()),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl SurveyPort for MockSurveyPort {
@@ -698,10 +843,20 @@ mod pg_tests {
             _embed: Value,
             _components: Value,
         ) -> SurveyDmDelivery {
-            SurveyDmDelivery::Sent
+            self.dm_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.delivery.lock().expect("delivery lock").clone()
         }
 
-        async fn post_log(&self, _text: String) {}
+        async fn post_log(&self, text: String) -> Result<(), String> {
+            self.log_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.logs.lock().expect("logs lock").push(text);
+            if self.fail_log.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("simulated log failure".to_string());
+            }
+            Ok(())
+        }
 
         async fn display_name(&self, _guild_id: u64, _user_id: u64) -> Option<String> {
             Some("Tester".to_string())
@@ -711,7 +866,11 @@ mod pg_tests {
     #[tokio::test]
     async fn insert_survey_blockiert_doppelten_survey_token() {
         let db = test_pool().await.expect("test_pool");
-        let survey = LeaveSurvey::new(db.pool().clone(), Arc::new(MockSurveyPort), "Test Guild");
+        let survey = LeaveSurvey::new(
+            db.pool().clone(),
+            Arc::new(MockSurveyPort::new()),
+            "Test Guild",
+        );
 
         let token = "leave-survey-dupe-token".to_string();
         let first = survey
@@ -735,8 +894,8 @@ mod pg_tests {
             )
             .await;
 
-        assert_eq!(first, Some(1));
-        assert_eq!(second, None);
+        assert_eq!(first.expect("first insert"), Some(1));
+        assert_eq!(second.expect("second insert"), None);
         let rows = sqlx::query_scalar!(
             r#"
             SELECT COUNT(*) AS "count!"
@@ -749,5 +908,165 @@ mod pg_tests {
         .await
         .expect("survey token row count");
         assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn fehlgeschlagene_einstufung_sendet_keine_dm_und_speichert_keinen_survey() {
+        let db = test_pool().await.expect("test_pool");
+        sqlx::query("DROP TABLE voice.voice_stats")
+            .execute(db.pool())
+            .await
+            .expect("drop voice_stats");
+        let mock = Arc::new(MockSurveyPort::new());
+        let survey = LeaveSurvey::new(db.pool().clone(), mock.clone(), "Test Guild");
+
+        assert!(survey.classify_user(1, 7099).await.is_err());
+        survey.on_member_remove(1, 7099).await;
+
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mock.log_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM activity.member_leave_surveys WHERE user_id = 7099",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("survey count");
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn modal_ohne_passende_zeile_meldet_wahrheitsgemaess_mit_und_ohne_log() {
+        let db = test_pool().await.expect("test_pool");
+        let mock = Arc::new(MockSurveyPort::new());
+        let survey = LeaveSurvey::new(db.pool().clone(), mock.clone(), "Test Guild");
+        let handler = SurveyHandler { survey };
+
+        let mut options = std::collections::HashMap::new();
+        options.insert(
+            "follow_up".to_string(),
+            Value::String("Zu laut".to_string()),
+        );
+        let forwarded = handler
+            .handle(BridgeInteraction {
+                user_id: 7111,
+                custom_id: "leave_survey:modal:99999:other".to_string(),
+                options: options.clone(),
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let forwarded_text = forwarded.content.as_deref().unwrap_or("");
+        assert!(
+            forwarded_text.contains("nicht in der Datenbank gespeichert"),
+            "text: {forwarded_text}"
+        );
+        assert!(
+            forwarded_text.contains("ans Team weitergeleitet"),
+            "text: {forwarded_text}"
+        );
+        assert!(!forwarded_text.contains("Danke"), "text: {forwarded_text}");
+
+        mock.fail_log
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = handler
+            .handle(BridgeInteraction {
+                user_id: 7111,
+                custom_id: "leave_survey:modal:99999:other".to_string(),
+                options,
+                ..BridgeInteraction::default()
+            })
+            .await;
+        let failed_text = failed.content.as_deref().unwrap_or("");
+        assert!(
+            failed_text.contains("weder gespeichert noch ans Team weitergeleitet"),
+            "text: {failed_text}"
+        );
+        assert!(!failed_text.contains("Danke"), "text: {failed_text}");
+    }
+
+    #[tokio::test]
+    async fn uncertain_survey_dm_persists_uncertain_status_and_team_log() {
+        let db = test_pool().await.expect("test_pool");
+        let mock = Arc::new(MockSurveyPort::new());
+        *mock.delivery.lock().expect("delivery lock") =
+            SurveyDmDelivery::Uncertain("HTTP 503".to_string());
+        let survey = LeaveSurvey::new(db.pool().clone(), mock.clone(), "Test Guild");
+
+        survey.on_member_remove(1, 7122).await;
+
+        let dm_status: Option<String> = sqlx::query_scalar(
+            "SELECT dm_status FROM activity.member_leave_surveys WHERE user_id = 7122",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("dm_status");
+        assert_eq!(dm_status.as_deref(), Some("uncertain"));
+        let logs = mock.logs.lock().expect("logs lock");
+        assert_eq!(logs.len(), 1);
+        assert!(
+            logs[0].contains("DM: uncertain — HTTP 503"),
+            "log: {}",
+            logs[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn fehlgeschlagene_datenschutzpruefung_ueberspringt_und_erlaubt_spaeteren_versuch() {
+        let db = test_pool().await.expect("test_pool");
+        let mock = Arc::new(MockSurveyPort::new());
+        let survey = LeaveSurvey::new(db.pool().clone(), mock.clone(), "Test Guild");
+
+        sqlx::query("ALTER TABLE core.user_privacy RENAME TO user_privacy_unavailable")
+            .execute(db.pool())
+            .await
+            .expect("rename user_privacy");
+
+        assert!(crate::privacy::read_opted_out(db.pool(), 7133)
+            .await
+            .is_err());
+        assert_eq!(
+            survey.process_member_remove(1, 7133).await,
+            MemberRemoveOutcome::LookupFailed
+        );
+
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(mock.log_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let rows_before = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM activity.member_leave_surveys WHERE user_id = 7133",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("survey count before restore");
+        assert_eq!(rows_before, 0);
+
+        sqlx::query("ALTER TABLE core.user_privacy_unavailable RENAME TO user_privacy")
+            .execute(db.pool())
+            .await
+            .expect("restore user_privacy");
+
+        sqlx::query(
+            "INSERT INTO core.user_privacy(user_id, opted_out, updated_at) VALUES (7134, TRUE, now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("seed opt-out");
+        assert_eq!(
+            survey.process_member_remove(1, 7134).await,
+            MemberRemoveOutcome::Skipped
+        );
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        assert_eq!(
+            survey.process_member_remove(1, 7133).await,
+            MemberRemoveOutcome::Dispatched
+        );
+        assert_eq!(mock.dm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mock.log_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let rows_after = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM activity.member_leave_surveys WHERE user_id = 7133",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("survey count after restore");
+        assert_eq!(rows_after, 1);
     }
 }

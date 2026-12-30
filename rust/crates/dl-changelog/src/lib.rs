@@ -103,6 +103,7 @@ pub struct SpamLearningV2 {
     pub verdict: String,
     pub ai_reason: String,
     pub learned: Vec<LearnedSpamRef>,
+    pub review_id: Option<i64>,
     /// Muster-Vorschlag für „Als Spam korrigieren" (≤ 78 Zeichen, vom
     /// Twitch-Bot mention-bereinigt) — None, wenn zu kurz.
     pub learn_pattern: Option<String>,
@@ -172,6 +173,7 @@ pub fn parse_spam_learning(raw: Option<&Value>) -> Option<SpamLearningV2> {
     if learned.len() != raw_entries.len() {
         return None;
     }
+    let review_id = parse_review_id(obj.get("review_id"))?;
     let learn_pattern =
         Some(trim_text(obj.get("learn_pattern"), 78)).filter(|p| p.chars().count() >= 4);
     let safe_feedback_pattern = match obj.get("safe_feedback_pattern") {
@@ -186,9 +188,24 @@ pub fn parse_spam_learning(raw: Option<&Value>) -> Option<SpamLearningV2> {
         verdict: trim_text(obj.get("verdict"), 20),
         ai_reason: trim_text(obj.get("ai_reason"), 200),
         learned,
+        review_id,
         learn_pattern,
         safe_feedback_pattern,
     })
+}
+
+fn parse_review_id(raw: Option<&Value>) -> Option<Option<i64>> {
+    match raw {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_i64().filter(|id| *id > 0).map(Some),
+    }
+}
+
+fn correct_custom_id(pattern_id: i64, review_id: Option<i64>) -> String {
+    match review_id {
+        Some(review_id) => format!("spam-learning:correct:spam:{pattern_id}:{review_id}"),
+        None => format!("spam-learning:correct:spam:{pattern_id}"),
+    }
 }
 
 fn parse_crew_radar(raw: Option<&Value>) -> Option<CrewRadar> {
@@ -244,7 +261,7 @@ fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
                 "type": 2,
                 "style": 3,
                 "label": "Als harmlos korrigieren",
-                "custom_id": format!("spam-learning:correct:spam:{}", learned.id),
+                "custom_id": correct_custom_id(learned.id, payload.review_id),
             })
         } else {
             let pattern = payload.safe_feedback_pattern.as_ref()?;
@@ -1085,6 +1102,44 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn spam_learning_v2_review_id_reist_im_korrektur_button() {
+        for (review_id, expected) in [
+            (json!(456), Some("spam-learning:correct:spam:123:456")),
+            (json!(null), Some("spam-learning:correct:spam:123")),
+            (json!(0), None),
+            (json!(-4), None),
+            (json!("456"), None),
+        ] {
+            let (app, mock) = test_app();
+            let (status, _) = post_json(
+                app,
+                "/changelog",
+                json!({
+                    "token": "test-token",
+                    "channel_id": "42",
+                    "title": "Spam bestätigt",
+                    "content": "x",
+                    "spam_learning": {
+                        "v": 2,
+                        "verdict": "spam",
+                        "learned": [{"table": "spam", "id": 123, "pattern": "eballo.com"}],
+                        "review_id": review_id,
+                    },
+                }),
+            )
+            .await;
+
+            assert_eq!(status, 200);
+            let sent = mock.sent.lock().expect("lock");
+            let custom_id = sent[0]
+                .3
+                .as_ref()
+                .and_then(|components| components[0]["components"][0]["custom_id"].as_str());
+            assert_eq!(custom_id, expected, "review_id {review_id}");
+        }
     }
 
     #[tokio::test]
