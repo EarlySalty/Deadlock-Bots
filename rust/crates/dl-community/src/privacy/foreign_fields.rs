@@ -316,7 +316,7 @@ mod tests {
          VALUES ({own}, {foreign}, 'ok', 'eigener kommentar'), ({foreign}, {own}, 'again', '{secret}')",
         "INSERT INTO activity.text_conversation_log(id, user_id, started_at, ended_at, message_count, points, co_participant_ids)
          VALUES (1, {own}, now(), now(), 4, 5, '[{foreign}]')",
-        "INSERT INTO activity.journey_events(user_id, guild_id, event_type, metadata) VALUES ({own}, 1, 'join', '{\"inviter_id\":{foreign},\"inviter_name\":\"{secret}\"}')",
+        "INSERT INTO activity.journey_events(user_id, guild_id, event_type, metadata) VALUES ({own}, 1, 'join', '{\"inviter_id\":{foreign},\"inviter_name\":\"{secret}\",\"own_steam\":{steam}}')",
         "INSERT INTO activity.journey_user_state(user_id, guild_id, metadata) VALUES ({own}, 1, '{\"pate\":\"<@{foreign}>\"}')",
         "INSERT INTO activity.member_events(id, user_id, guild_id, event_type, metadata)
          VALUES (1, {own}, 1, 'join', '{\"inviter_id\":\"{foreign}\",\"inviter_name\":\"{secret}\",\"invite_code\":\"eigener-code\"}')",
@@ -421,6 +421,13 @@ mod tests {
                 );
             }
         }
+
+        let journey = tables
+            .iter()
+            .filter(|(key, _)| key.starts_with("journey_events."))
+            .map(|(_, rows)| rows.to_string())
+            .collect::<String>();
+        assert!(journey.contains(&OWN_STEAM.to_string()), "{journey}");
 
         let full = exported.to_string();
         for foreign in [
