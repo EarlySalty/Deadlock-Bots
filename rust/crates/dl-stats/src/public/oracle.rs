@@ -25,24 +25,23 @@ impl<'c> RankResolver<'c> {
         if let Some(cached) = self.cache.get(&user_id) {
             return Ok(*cached);
         }
-        let raw = sqlx::query!(
+        let tier: Option<i32> = sqlx::query_scalar(
             r#"
-            SELECT deadlock_rank_name
+            SELECT deadlock_rank
             FROM core.steam_links
             WHERE discord_id = $1
               AND verified = TRUE
-              AND deadlock_rank_name IS NOT NULL
+              AND deadlock_rank IS NOT NULL
             ORDER BY primary_account DESC, deadlock_rank_updated_at DESC NULLS LAST
             LIMIT 1
             "#,
-            user_id,
         )
+        .bind(user_id)
         .fetch_optional(self.pool)
-        .await?
-        .and_then(|row| row.deadlock_rank_name);
-        let resolved = raw
-            .map(|s| s.to_lowercase())
-            .and_then(|name| RANK_ORDER.iter().find(|r| **r == name).copied());
+        .await?;
+        let resolved = tier
+            .and_then(|tier| dl_core::ranks::by_tier(i64::from(tier)))
+            .map(|rank| rank.key);
         self.cache.insert(user_id, resolved);
         Ok(resolved)
     }
