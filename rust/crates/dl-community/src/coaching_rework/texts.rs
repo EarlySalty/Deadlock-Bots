@@ -59,9 +59,9 @@ pub const ALREADY_CLAIMED: &str = "Diese Anfrage ist bereits vergeben.";
 
 pub const SESSION_NOT_ACTIVE: &str = "Diese Session läuft nicht mehr.";
 
-pub const THREAD_PANEL: &str = "{coach_mention} {spieler_mention} Hier läuft euer Coaching. Sprecht euch ab und findet einen Termin.
+pub const THREAD_PANEL_INTRO: &str = "Sprecht euch hier ab und findet einen Termin.";
 
-Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Coaching freigeben“ an einen anderen Coach weiter.";
+pub const THREAD_PANEL_RULES: &str = "Sobald ihr gemeinsam im Coaching-Voice wart, ist das Coaching abgeschlossen. Klappt es bei dir als Coach doch nicht, gib die Anfrage unten mit „Coaching freigeben“ an einen anderen Coach weiter.";
 
 pub const THREAD_NAME: &str = "Coaching {spieler}";
 
@@ -328,16 +328,6 @@ pub fn already_claimed() -> &'static str {
     ALREADY_CLAIMED
 }
 
-pub fn thread_panel(coach_mention: &str, spieler_mention: &str) -> String {
-    fill(
-        THREAD_PANEL,
-        &[
-            ("coach_mention", coach_mention),
-            ("spieler_mention", spieler_mention),
-        ],
-    )
-}
-
 pub fn thread_name(spieler: &str, hero: Option<&str>) -> String {
     let name = match hero.map(str::trim).filter(|hero| !hero.is_empty()) {
         Some(hero) => fill(THREAD_NAME_HERO, &[("spieler", spieler), ("held", hero)]),
@@ -423,7 +413,8 @@ mod tests {
             OWNER_FALLBACK_DM,
             HANDOFF_DECLINED,
             ALREADY_CLAIMED,
-            THREAD_PANEL,
+            THREAD_PANEL_INTRO,
+            THREAD_PANEL_RULES,
             THREAD_NAME,
             THREAD_NAME_HERO,
             CLAIM_SUCCESS,
