@@ -3795,12 +3795,41 @@ impl CoachingRequests {
         request_id_i32: i32,
     ) -> Result<LegacyCancelCommit, DbWriteError> {
         let now_dt = self.now();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-        let cancelled = sqlx::query(
+        let outcome = self.cancel_legacy_session(session_id, now_dt).await?;
+        if matches!(outcome, LegacyCancelCommit::Cancelled) {
+            self.mark_request_cancelled(request_id_i32, now_dt).await;
+        }
+        Ok(outcome)
+    }
+
+    async fn mark_request_cancelled(
+        &self,
+        request_id_i32: i32,
+        now_dt: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Err(err) = sqlx::query!(
+            r#"
+                    UPDATE coaching.requests
+                       SET status = 'cancelled',
+                           updated_at = $1
+                     WHERE bot_request_id = $2
+                    "#,
+            now_dt,
+            request_id_i32,
+        )
+        .execute(&self.pool)
+        .await
+        {
+            tracing::warn!(%err, request_id = request_id_i32, "Anfrage-Status nach Abbruch nicht gespeichert, der Abgleich holt ihn nach");
+        }
+    }
+
+    async fn cancel_legacy_session(
+        &self,
+        session_id: &str,
+        now_dt: chrono::DateTime<chrono::Utc>,
+    ) -> Result<LegacyCancelCommit, DbWriteError> {
+        let cancelled = match sqlx::query(
             r#"
             UPDATE coaching.sessions
                SET status = 'cancelled',
@@ -3812,37 +3841,22 @@ impl CoachingRequests {
         )
         .bind(now_dt)
         .bind(session_id)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await
-        .map_err(|err| DbWriteError::Refused(err.to_string()))?
-        .rows_affected();
-        if cancelled == 0 {
-            tx.rollback()
-                .await
-                .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-            return Ok(LegacyCancelCommit::NotActive);
-        }
-        sqlx::query!(
-            r#"
-                    UPDATE coaching.requests
-                       SET status = 'cancelled',
-                           updated_at = $1
-                     WHERE bot_request_id = $2
-                    "#,
-            now_dt,
-            request_id_i32,
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| DbWriteError::Refused(err.to_string()))?;
-        if let Err(err) = tx.commit().await {
-            let classified = classify_write_error(err);
-            if let DbWriteError::Unknown(detail) = classified {
-                return self
-                    .verify_legacy_cancel_after_unknown(session_id, detail)
-                    .await;
+        {
+            Ok(result) => result.rows_affected(),
+            Err(err) => {
+                let classified = classify_write_error(err);
+                if let DbWriteError::Unknown(detail) = classified {
+                    return self
+                        .verify_legacy_cancel_after_unknown(session_id, detail)
+                        .await;
+                }
+                return Err(classified);
             }
-            return Err(classified);
+        };
+        if cancelled == 0 {
+            return Ok(LegacyCancelCommit::NotActive);
         }
         #[cfg(test)]
         if self
@@ -3871,7 +3885,7 @@ impl CoachingRequests {
             .fail_next_unknown_verify_read
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            tracing::warn!(%session_id, "Abbruch-Prüfung nach Commit-Fehler fehlgeschlagen");
+            tracing::warn!(%session_id, "Abbruch-Prüfung nach unklarem Speichern fehlgeschlagen");
             return Err(DbWriteError::Unknown(detail));
         }
         match sqlx::query_scalar::<_, Option<String>>(
@@ -3885,7 +3899,7 @@ impl CoachingRequests {
             Ok(Some(_)) => Err(DbWriteError::Refused(detail)),
             Ok(None) => Err(DbWriteError::Unknown(detail)),
             Err(verify_err) => {
-                tracing::warn!(%verify_err, %session_id, "Abbruch-Prüfung nach Commit-Fehler fehlgeschlagen");
+                tracing::warn!(%verify_err, %session_id, "Abbruch-Prüfung nach unklarem Speichern fehlgeschlagen");
                 Err(DbWriteError::Unknown(detail))
             }
         }
@@ -8561,7 +8575,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn cancel_rolls_back_on_request_update_failure_and_reports_discord_failures() {
+    async fn cancel_with_failed_request_update_is_finished_by_the_reconcile() {
         let (db, port, coaching) = test_coaching().await;
         let upsert = coaching
             .upsert_request_created_notification(&notification("cancel-errors", 100))
@@ -8600,36 +8614,6 @@ mod pg_tests {
         let handler = CoachingHandler {
             coaching: coaching.clone(),
         };
-        let failed = handler
-            .handle(BridgeInteraction {
-                custom_id: "coach_cancel_sess-cancel-fail_100".to_string(),
-                user_id: 200,
-                guild_id: 1,
-                channel_id: 500,
-                ..BridgeInteraction::default()
-            })
-            .await;
-        assert_eq!(
-            failed.content.as_deref(),
-            Some(
-                "❌ Der Abbruch konnte gerade nicht gespeichert werden. Bitte versuch es gleich nochmal."
-            )
-        );
-        let session_status: String = sqlx::query_scalar(
-            "SELECT status FROM coaching.sessions WHERE id = 'sess-cancel-fail'",
-        )
-        .fetch_one(db.pool())
-        .await
-        .expect("session status");
-        assert_eq!(
-            session_status, "active",
-            "session cancel must roll back when request update fails"
-        );
-
-        sqlx::query("DROP TRIGGER test_fail_coaching_requests_update ON coaching.requests")
-            .execute(db.pool())
-            .await
-            .expect("drop trigger");
         port.dm_text_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
         port.channel_text_fails
@@ -8657,6 +8641,21 @@ mod pg_tests {
             text.contains("Coaching-Karte konnte nicht aktualisiert werden"),
             "{text}"
         );
+
+        sqlx::query("DROP TRIGGER test_fail_coaching_requests_update ON coaching.requests")
+            .execute(db.pool())
+            .await
+            .expect("drop trigger");
+        port.edit_request_fails
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        coaching.reconcile_terminal_requests().await;
+        let states: (String, String) = sqlx::query_as(
+            "SELECT s.status, r.status FROM coaching.sessions s JOIN coaching.requests r ON r.bot_request_id = s.bot_request_id WHERE s.id = 'sess-cancel-fail'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("states");
+        assert_eq!(states, ("cancelled".to_string(), "cancelled".to_string()));
     }
 
     #[tokio::test]
@@ -9782,7 +9781,7 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    async fn legacy_cancel_unknown_commit_second_click_runs_nothing_and_blocks_stranger() {
+    async fn legacy_cancel_with_lost_reply_is_finished_by_the_reconcile() {
         let db = test_pool().await.expect("test pool");
         let port = Arc::new(MockCoachingPort::default());
         let website = Arc::new(MockWebsiteSync::default());
@@ -9897,10 +9896,20 @@ mod pg_tests {
         assert!(port.dm_texts.lock().expect("dm lock").is_empty());
         assert!(port.channel_texts.lock().expect("channel lock").is_empty());
         assert!(port.request_edits.lock().expect("edits lock").is_empty());
+
+        coaching.reconcile_terminal_requests().await;
+        let request_status: String =
+            sqlx::query_scalar("SELECT status FROM coaching.requests WHERE bot_request_id = $1")
+                .bind(request_id)
+                .fetch_one(db.pool())
+                .await
+                .expect("request status");
+        assert_eq!(request_status, "cancelled");
+        assert_eq!(port.removed_roles.lock().expect("roles lock").len(), 1);
+        assert!(!port.request_edits.lock().expect("edits lock").is_empty());
     }
 
     #[tokio::test]
-    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
     async fn legacy_claim_unclear_dm_is_recorded_and_never_repeated() {
         let (db, port, coaching) = test_coaching().await;
         let upsert = coaching
@@ -9953,7 +9962,6 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
     async fn legacy_claim_unclear_channel_notice_is_recorded_and_never_repeated() {
         let (db, port, coaching) = test_coaching().await;
         let upsert = coaching
@@ -10008,7 +10016,6 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
     async fn legacy_cancel_unclear_dm_is_answered_honestly_and_not_repeated() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
@@ -10070,7 +10077,6 @@ mod pg_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
     async fn legacy_cancel_unclear_channel_notice_is_answered_honestly_and_not_repeated() {
         let (db, port, coaching) = test_coaching().await;
         port.role_ids
