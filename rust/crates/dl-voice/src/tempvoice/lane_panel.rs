@@ -129,7 +129,7 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
             "### Kanal verwalten\n-# Für den Owner. Ausgegraute Buttons passen gerade nicht.",
         ),
         kit::separator(),
-        kit::text("#### Kanal\nName, Plätze und Modus ändern."),
+        kit::text("### Kanal\nName, Plätze und Modus ändern."),
         kit::action_row(vec![
             buttons.button(
                 "Umbenennen",
@@ -140,14 +140,14 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
             buttons.button("Limit", ACTION_LIMIT, router::ROUTER_EMOJI_LIMIT, true),
             buttons.button("Modus", ACTION_MODE, router::ROUTER_EMOJI_MODE, true),
         ]),
-        kit::text("#### Owner\nGeht der Owner, übernimmt automatisch, wer am längsten im Kanal ist."),
+        kit::text("### Owner\nGeht der Owner, übernimmt automatisch, wer am längsten im Kanal ist."),
         kit::action_row(vec![buttons.button(
             "Übernehmen",
             ACTION_CLAIM,
             router::ROUTER_EMOJI_CROWN,
             false,
         )]),
-        kit::text("#### Moderation\nSpieler rauswerfen oder sperren. Eine Sperre gilt für alle Kanäle des Owners, bis sie aufgehoben wird."),
+        kit::text("### Moderation\nSpieler rauswerfen oder sperren. Eine Sperre gilt für alle Kanäle des Owners, bis sie aufgehoben wird."),
         kit::action_row(vec![
             buttons.button(
                 "Kick",
@@ -165,7 +165,7 @@ fn manage_container(buttons: &LaneButtons, lane: &OwnedLane) -> Value {
         ]),
         kit::separator(),
         kit::text(format!(
-            "#### Mitspieler gesucht?\nDein Gesuch landet in {search_target}."
+            "### Mitspieler gesucht?\nDein Gesuch landet in {search_target}."
         )),
         kit::action_row(vec![buttons.button(
             "Gesuch posten",
@@ -196,7 +196,7 @@ fn free_container(buttons: &LaneButtons, heading: &str, claim_ready: bool) -> Va
     let mut parts = vec![
         kit::text(heading),
         kit::text(
-            "#### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
+            "### Dieser Kanal ist frei\nDer Owner ist weg und niemand ist automatisch nachgerückt. Wer übernimmt, kann den Kanal verwalten.",
         ),
         kit::action_row(vec![buttons.button(
             "Übernehmen",

@@ -10,7 +10,7 @@ use crate::tempvoice::lane_panel::{
 
 const RENAME_MODAL: &str = "tv_lane_rename_modal";
 const NOT_IN_THIS_LANE: &str = "Du musst dafür in diesem Sprachkanal sein.";
-const RENAME_FAILED: &str = "#### Das hat nicht geklappt\nVersuch es gleich nochmal.";
+const RENAME_FAILED: &str = "### Das hat nicht geklappt\nVersuch es gleich nochmal.";
 
 tokio::task_local! {
     static CLICKED_LANE: u64;

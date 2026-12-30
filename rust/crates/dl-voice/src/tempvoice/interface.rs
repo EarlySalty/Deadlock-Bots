@@ -3078,7 +3078,7 @@ mod tests {
 
             assert_eq!(
                 reply.content.as_deref(),
-                Some("#### Name wird geändert\nDein Kanal heißt gleich **Abendrunde**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."),
+                Some("### Name wird geändert\nDein Kanal heißt gleich **Abendrunde**. Discord erlaubt nur wenige Umbenennungen, deshalb kann es ein paar Minuten dauern."),
                 "{custom_id}"
             );
         }

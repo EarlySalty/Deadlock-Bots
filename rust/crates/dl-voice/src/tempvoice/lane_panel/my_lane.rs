@@ -10,7 +10,7 @@ use crate::tempvoice::engine::TempVoiceEngine;
 
 const NOT_IN_LANE: &str = "Du musst dafür in einem Sprachkanal sein.";
 const NO_PANEL: &str = "Für diesen Kanal gibt es kein Panel.";
-const POST_FAILED: &str = "#### Das hat nicht geklappt\nVersuch es gleich nochmal.";
+const POST_FAILED: &str = "### Das hat nicht geklappt\nVersuch es gleich nochmal.";
 
 struct MyLaneHandler {
     engine: Arc<TempVoiceEngine>,
