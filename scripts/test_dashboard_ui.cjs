@@ -402,6 +402,41 @@ async function checkDeliveredFacts() {
             page.dom.window.close();
         }
     }
+    const typeServer = async (page, value) => {
+        const {window} = page.dom.window;
+        const field = window.document.getElementById('insights-guildId');
+        field.value = value;
+        field.dispatchEvent(new window.Event('change'));
+        await settled(page);
+    };
+    for (const invalid of ['42', 'not-an-id']) {
+        const page = openDelivered({hash:'#clips'});
+        await settled(page);
+        await typeServer(page, invalid);
+        const before = page.requests.length;
+        clickTab(page, 'overview');
+        await settled(page);
+        const sent = page.requests.slice(before).filter(url => url.includes('guild_id='));
+        assert.ok(sent.length && sent.every(url => url.includes('guild_id=invalid')), 'an id the field rejects gets the invalid input answer: '+sent);
+        page.dom.window.close();
+    }
+    const pending = openDelivered({data:partData(), holding:['/api/leave-timing']});
+    await settled(pending);
+    clickTab(pending, 'clips');
+    await settled(pending);
+    await typeServer(pending, GUILD_B);
+    pending.holding.clear();
+    for (const entry of pending.held.splice(0)) entry.resolve();
+    await settled(pending);
+    const before = pending.requests.length;
+    clickTab(pending, 'overview');
+    assert.equal(visible(pending, 'overview'), false, 'a load that started for the previous server does not open the overview');
+    await settled(pending);
+    const late = pending.requests.slice(before).filter(url => url.startsWith('/api/leave-timing'));
+    assert.ok(late.length && late.every(url => url.includes('guild_id='+GUILD_B)), 'the overview loads for the typed server: '+late);
+    assert.ok(visible(pending, 'overview'), 'the overview opens');
+    assert.deepEqual(pending.errors, []);
+    pending.dom.window.close();
 }
 async function checkOverviewFacts() {
     const page = openDelivered({data:partData(), bodies:{'/api/leave-timing':payload('/api/leave-timing')}});

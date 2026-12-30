@@ -8653,8 +8653,13 @@ function selectedGuild() {
     return document.getElementById('insights-guildId').value.trim();
 }
 
+function isGuildId(value) {
+    return /^[1-9][0-9]{16,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
+}
+
 function guildParam() {
-    return `guild_id=${encodeURIComponent(selectedGuild())}`;
+    const guild = selectedGuild();
+    return `guild_id=${guild && !isGuildId(guild) ? 'invalid' : encodeURIComponent(guild)}`;
 }
 
 function factRequests() {
@@ -10380,7 +10385,7 @@ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').rep
 function insightsGuildId() {
   const field = document.getElementById("insights-guildId");
   const value = field.value.trim();
-  if (!/^[1-9][0-9]{16,18}$/.test(value) || BigInt(value) > 9223372036854775807n) {
+  if (!isGuildId(value)) {
     field.setAttribute('aria-invalid', 'true');
     throw new Error('Bitte trage unter „Discord-Zahlen von Hand nachladen“ eine gültige Server-ID ein.');
   }
@@ -11114,7 +11119,9 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let shown = null;
         let switchToken = 0;
         let firstParts = {};
+        let serverChanges = 0;
         document.getElementById('insights-guildId').addEventListener('change', () => {
+            serverChanges++;
             delete firstParts.serverStats;
             delete firstParts.overview;
             firstViews.delete('overview');
@@ -11224,10 +11231,12 @@ insightsRefreshButton.addEventListener("click", loadAll);
         async function loadFirstView(target) {
             const signal = AbortSignal.timeout(PART_LIMIT_MS);
             const panel = panelFor(target);
+            const server = serverChanges;
             if (panel.querySelector('canvas')) loadChartLibrary().catch(() => {});
             const loads = withSignal(signal, () => startLoads(target, signal));
             const results = await Promise.allSettled(loads);
             await drawCharts(panel);
+            if (target === 'overview' && server !== serverChanges) return;
             const late = signal.aborted || loads.some(run => lateRuns.has(run)) || results.some(result => result.status === 'rejected');
             if (late) firstViews.delete(target);
             else completeViews.add(target);
