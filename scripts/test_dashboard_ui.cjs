@@ -537,6 +537,12 @@ async function checkServerChange() {
         await typeServer(page, GUILD_A);
         assert.match(panelText(page, tab), SERVER_A, tab+': the first server comes back');
         assert.doesNotMatch(panelText(page, tab), SERVER_B, tab+': nothing of the second server stays');
+        for (const other of Object.keys(SERVER_READS).filter(name => name !== tab)) {
+            clickTab(page, other);
+            await settled(page);
+            assert.match(panelText(page, other), SERVER_A, other+': a view opened before the change loads the typed server again');
+            assert.doesNotMatch(panelText(page, other), SERVER_B, other+': a view opened before the change keeps nothing of the previous server');
+        }
         assert.deepEqual(page.errors, []);
         page.dom.window.close();
     }
