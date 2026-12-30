@@ -385,9 +385,9 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded
         .as_deref()
         .and_then(parse_link)
         .ok_or_else(|| "Quelle nicht erlaubt".to_string())?;
-    if !upload::disk_has_room(studio, studio.cfg.max_upload_bytes) {
+    let Some(_reservation) = upload::reserve_import(studio).await else {
         return Err("Speicher voll".to_string());
-    }
+    };
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command

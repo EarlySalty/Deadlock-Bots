@@ -637,6 +637,7 @@ async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Resu
         media_wake: Notify::new(),
         fast_wake: Notify::new(),
         members_reconciled: AtomicBool::new(true),
+        admission: upload::Admission::default(),
     })
 }
 
@@ -881,6 +882,70 @@ mod flow_tests {
             .await
             .expect("part");
         assert_eq!(upload::pending_bytes(&studio).await, 60);
+    }
+
+    #[tokio::test]
+    async fn idle_reservations_expire_and_imports_share_the_disk_admission() {
+        const MIB: u64 = 1024 * 1024;
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let storage = tempfile::tempdir().expect("storage");
+        let mut cfg = config(0, false, storage.path().to_path_buf());
+        cfg.max_upload_bytes = 700 * MIB;
+        cfg.disk_reserve_bytes = fs2::available_space(storage.path())
+            .expect("free space")
+            .checked_sub(1024 * MIB)
+            .expect("test needs 1 GiB of free disk");
+        let studio = studio(db.pool().clone(), cfg, KEY.to_vec())
+            .await
+            .expect("studio");
+        let id = "22222222-2222-4222-8222-222222222222";
+        let incoming = storage.path().join("incoming");
+        let sidecar = incoming.join(format!("{id}.json"));
+        let part = incoming.join(format!("{id}.part"));
+        tokio::fs::write(
+            &sidecar,
+            format!(
+                r#"{{"owner":1,"kind":"clip","size":{},"ext":"mp4","created_at":0}}"#,
+                700 * MIB
+            ),
+        )
+        .await
+        .expect("sidecar");
+        tokio::fs::write(&part, b"").await.expect("part");
+
+        assert_eq!(upload::pending_bytes(&studio).await, 700 * MIB);
+        assert!(upload::reserve_import(&studio).await.is_none());
+
+        let idle = std::time::SystemTime::now()
+            - upload::RESERVATION_IDLE
+            - std::time::Duration::from_secs(60);
+        for path in [&sidecar, &part] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(idle))
+                .expect("age upload");
+        }
+        assert_eq!(upload::pending_bytes(&studio).await, 0);
+
+        let import = upload::reserve_import(&studio).await.expect("import");
+        assert!(!upload::admits(&studio, 700 * MIB).await);
+        assert!(upload::open_for_chunk(&studio, id, 700 * MIB, 1)
+            .await
+            .is_err());
+        assert!(part.exists() && sidecar.exists());
+        drop(import);
+
+        upload::open_for_chunk(&studio, id, 700 * MIB, 1)
+            .await
+            .expect("resume with room");
+        assert_eq!(upload::pending_bytes(&studio).await, 700 * MIB);
     }
 
     async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
