@@ -5963,6 +5963,32 @@ pub struct CoachingReqGlue {
     pub future_only_delivery_required: bool,
 }
 
+const OWN_MESSAGE_PAGE_SIZE: usize = 100;
+
+impl CoachingReqGlue {
+    async fn channel_page(
+        &self,
+        channel_id: u64,
+        before: Option<u64>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut params = vec![("limit", OWN_MESSAGE_PAGE_SIZE.to_string())];
+        if let Some(before) = before {
+            params.push(("before", before.to_string()));
+        }
+        let request = serenity::http::Request::new(
+            serenity::http::Route::ChannelMessages {
+                channel_id: ChannelId::new(channel_id),
+            },
+            serenity::http::LightMethod::Get,
+        )
+        .params(Some(params));
+        self.adapter
+            .rest(|http| http.fire(request))
+            .await
+            .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))
+    }
+}
+
 #[async_trait::async_trait]
 impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
     fn takeaway_reminder_enabled(&self) -> bool {
@@ -6090,7 +6116,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         body.insert("content".into(), json!(content));
         body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.recipients.restrict_legacy(&mut body);
-        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
             Ok(_) => Ok(ChannelTextOutcome::Sent),
             Err(err) => {
                 let err = DmError::send_message(*err);
@@ -6245,11 +6271,84 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         channel_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
         mention_users: Vec<u64>,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
+        use dl_community::coaching_requests::ChannelTextOutcome;
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
-        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
-        Ok((channel_id, message_id))
+        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelTextOutcome::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Coaching: Channel-Nachricht unklar zugestellt");
+                        Ok(ChannelTextOutcome::Uncertain)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<u64>, String> {
+        let bot_id = self.adapter.resolve_bot_user_id().await?;
+        let floor = crate::coaching_seam::snowflake_floor(not_before);
+        let mut before: Option<u64> = None;
+        loop {
+            let messages = self.channel_page(channel_id, before).await?;
+            if let Some(found) =
+                crate::coaching_seam::own_message_with_button(&messages, bot_id, marker, floor)?
+            {
+                return Ok(Some(found));
+            }
+            let Some(last) = messages.last() else {
+                return Ok(None);
+            };
+            if messages.len() < OWN_MESSAGE_PAGE_SIZE {
+                return Ok(None);
+            }
+            let oldest = crate::coaching_seam::snowflake(&last["id"])?;
+            if before.is_some_and(|previous| oldest >= previous) {
+                return Err(format!("Channel {channel_id} nicht vollständig lesbar"));
+            }
+            if oldest < floor {
+                return Ok(None);
+            }
+            before = Some(oldest);
+        }
+    }
+
+    async fn find_created_threads(
+        &self,
+        guild_id: u64,
+        parent_id: u64,
+        name: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<u64>, String> {
+        let bot_id = self.adapter.resolve_bot_user_id().await?;
+        let request = serenity::http::Request::new(
+            serenity::http::Route::GuildThreadsActive {
+                guild_id: GuildId::new(guild_id),
+            },
+            serenity::http::LightMethod::Get,
+        );
+        let active: serde_json::Value = self
+            .adapter
+            .rest(|http| http.fire(request))
+            .await
+            .map_err(|err| format!("Aktive Threads nicht lesbar: {err}"))?;
+        crate::coaching_seam::own_threads_named(
+            &active,
+            bot_id,
+            parent_id,
+            name,
+            crate::coaching_seam::snowflake_floor(not_before),
+        )
     }
 
     async fn edit_message(
@@ -6303,8 +6402,7 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         self.recipients.posts_allowed()?;
         let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
         self.adapter
-            .http
-            .create_thread(ChannelId::new(channel_id), &body, None)
+            .rest(|http| http.create_thread(ChannelId::new(channel_id), &body, None))
             .await
             .map(|thread| thread.id.get())
             .map_err(|err| err.to_string())
@@ -12404,32 +12502,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coaching_thread_creation_survives_past_call_limit() {
+    async fn coaching_writes_end_at_the_call_limit() {
         use axum::{routing::post, Json, Router};
-        use dl_community::coaching_requests::CoachingPort;
+        use dl_community::coaching_requests::{ChannelTextOutcome, CoachingPort};
 
-        let slow_reply = Duration::from_millis(220);
-        let app = Router::new().route(
-            "/api/v10/channels/42/threads",
-            post(move || async move {
-                tokio::time::sleep(slow_reply).await;
-                Json(json!({
-                    "id": "777",
-                    "type": 11,
-                    "guild_id": "1",
-                    "name": "coaching-thread",
-                    "parent_id": "42",
-                    "message_count": 0,
-                    "member_count": 1,
-                    "thread_metadata": {
-                        "archived": false,
-                        "auto_archive_duration": 10080,
-                        "archive_timestamp": "2026-12-27T00:00:00+00:00",
-                        "locked": false
-                    }
-                }))
-            }),
-        );
+        let slow_reply = Duration::from_secs(30);
+        let app = Router::new()
+            .route(
+                "/api/v10/channels/42/threads",
+                post(move || async move {
+                    tokio::time::sleep(slow_reply).await;
+                    Json(json!({
+                        "id": "777",
+                        "type": 11,
+                        "guild_id": "1",
+                        "name": "coaching-thread",
+                        "parent_id": "42",
+                        "message_count": 0,
+                        "member_count": 1,
+                        "thread_metadata": {
+                            "archived": false,
+                            "auto_archive_duration": 10080,
+                            "archive_timestamp": "2026-12-27T00:00:00+00:00",
+                            "locked": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v10/channels/42/messages",
+                post(move || async move { tokio::time::sleep(slow_reply).await }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind coaching thread mock");
@@ -12459,9 +12562,20 @@ mod tests {
         let created = tokio::time::timeout(guard, coaching_glue.create_thread(42, "Coaching"))
             .await
             .expect("create_thread finished within guard");
+        let panel = tokio::time::timeout(
+            guard,
+            coaching_glue.post_message(42, serde_json::Map::new(), Vec::new()),
+        )
+        .await
+        .expect("post_message finished within guard");
+        let notice = tokio::time::timeout(guard, coaching_glue.send_channel_text(42, "Hinweis"))
+            .await
+            .expect("send_channel_text finished within guard");
         server.abort();
 
-        assert_eq!(created, Ok(777));
+        assert!(created.is_err());
+        assert_eq!(panel, Ok(ChannelTextOutcome::Uncertain));
+        assert_eq!(notice, Ok(ChannelTextOutcome::Uncertain));
     }
 
     #[tokio::test]

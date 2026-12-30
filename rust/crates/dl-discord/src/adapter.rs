@@ -43,7 +43,6 @@ pub struct DiscordAdapter {
     /// läse die gesamte Glue aus einem leeren Cache (alle Lookups None).
     cache: OnceLock<Arc<Cache>>,
     /// Identität dieses Discord-Bots aus dem Gateway-READY-Ereignis.
-    /// Die ID ist pro Prozess unveränderlich und braucht keinen REST-Fallback.
     bot_user_id: Arc<OnceLock<u64>>,
     /// Vom Gateway-Handler gesetzt, sobald READY empfangen wurde.
     pub gateway_ready: Arc<AtomicBool>,
@@ -139,6 +138,7 @@ impl DiscordAdapter {
         }
         adapter
     }
+    #[cfg(any(test, feature = "testing"))]
     fn from_http(http: Http) -> Arc<Self> {
         Self::from_clients(http, None, GuildScope::default())
     }
@@ -249,6 +249,19 @@ impl DiscordAdapter {
     /// gebaut werden.
     pub fn bot_user_id_cell(&self) -> Arc<OnceLock<u64>> {
         Arc::clone(&self.bot_user_id)
+    }
+
+    pub async fn resolve_bot_user_id(&self) -> Result<u64, String> {
+        if let Some(user_id) = self.bot_user_id.get() {
+            return Ok(*user_id);
+        }
+        let user = self
+            .rest(|http| http.get_current_user())
+            .await
+            .map_err(|err| format!("Bot-ID nicht lesbar: {err}"))?;
+        let user_id = user.id.get();
+        self.record_bot_user_id(user_id);
+        Ok(user_id)
     }
 
     pub(crate) fn record_bot_user_id(&self, user_id: u64) {
