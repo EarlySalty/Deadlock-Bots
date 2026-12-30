@@ -33,10 +33,11 @@ pub struct LaneRecord {
     pub source_staging_id: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct LaneSeats {
     pub owner_limit: i64,
-    pub highest_limit: i64,
+    pub confirmed_limit: i64,
+    pub pending_limit: Option<i64>,
     pub set_limit: Option<i64>,
     pub seats: i64,
 }
@@ -48,8 +49,11 @@ impl LaneSeats {
 
     pub fn overruled_by(&self, current: i64) -> bool {
         self.set_limit == Some(current)
-            || current < self.owner_limit
-            || current > self.highest_limit
+            || (current != self.confirmed_limit && self.pending_limit != Some(current))
+    }
+
+    pub fn unsettled(&self) -> bool {
+        self.set_limit.is_some() || self.pending_limit.is_some()
     }
 }
 
@@ -389,10 +393,10 @@ impl TempVoiceStore {
     ) -> VoiceDbResult<Option<LaneSeats>> {
         let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
         let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
-        let row: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as(
-            "SELECT s.owner_limit, s.highest_limit, s.set_limit,
+        let seats = sqlx::query_as(
+            "SELECT s.owner_limit, s.confirmed_limit, s.pending_limit, s.set_limit,
                     (SELECT count(*) FROM voice.tempvoice_lurkers l
-                      WHERE l.guild_id = $2 AND l.channel_id = s.channel_id AND l.holds_seat)
+                      WHERE l.guild_id = $2 AND l.channel_id = s.channel_id AND l.holds_seat) AS seats
                FROM voice.tempvoice_lane_seats s
               WHERE s.channel_id = $1 AND s.guild_id = $2",
         )
@@ -400,14 +404,7 @@ impl TempVoiceStore {
         .bind(guild)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(
-            row.map(|(owner_limit, highest_limit, set_limit, seats)| LaneSeats {
-                owner_limit,
-                highest_limit,
-                set_limit,
-                seats,
-            }),
-        )
+        Ok(seats)
     }
 
     pub(crate) async fn seat_lanes(&self, guild_id: u64) -> VoiceDbResult<Vec<u64>> {
@@ -430,18 +427,20 @@ impl TempVoiceStore {
         channel_id: u64,
         user_id: u64,
         owner_limit: i64,
-    ) -> VoiceDbResult<LaneSeats> {
+        current_limit: i64,
+    ) -> VoiceDbResult<i64> {
         let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
         let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
         let user = u64_to_i64("tempvoice_lurkers.user_id", user_id)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO voice.tempvoice_lane_seats (channel_id, guild_id, owner_limit, highest_limit)
-             VALUES ($1, $2, $3, $3) ON CONFLICT (channel_id) DO NOTHING",
+            "INSERT INTO voice.tempvoice_lane_seats (channel_id, guild_id, owner_limit, confirmed_limit)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (channel_id) DO NOTHING",
         )
         .bind(channel)
         .bind(guild)
         .bind(owner_limit)
+        .bind(current_limit)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -453,32 +452,52 @@ impl TempVoiceStore {
         .bind(guild)
         .execute(&mut *tx)
         .await?;
-        let (owner_limit, highest_limit, seats): (i64, i64, i64) = sqlx::query_as(
+        let target: i64 = sqlx::query_scalar(
             "UPDATE voice.tempvoice_lane_seats s
-                SET highest_limit = GREATEST(s.highest_limit, LEAST(s.owner_limit + held.seats, 99))
+                SET confirmed_limit = $3, set_limit = NULL,
+                    pending_limit = LEAST(s.owner_limit + held.seats, 99)
                FROM (SELECT count(*) AS seats FROM voice.tempvoice_lurkers
                       WHERE channel_id = $1 AND guild_id = $2 AND holds_seat) held
               WHERE s.channel_id = $1 AND s.guild_id = $2
-          RETURNING s.owner_limit, s.highest_limit, held.seats",
+          RETURNING s.pending_limit",
         )
         .bind(channel)
         .bind(guild)
+        .bind(current_limit)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(LaneSeats {
-            owner_limit,
-            highest_limit,
-            set_limit: None,
-            seats,
-        })
+        Ok(target)
+    }
+
+    pub(crate) async fn note_seat_limits(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        confirmed_limit: i64,
+        pending_limit: Option<i64>,
+    ) -> VoiceDbResult<()> {
+        let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
+        let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;
+        sqlx::query(
+            "UPDATE voice.tempvoice_lane_seats
+                SET confirmed_limit = $3, pending_limit = $4, set_limit = NULL
+              WHERE channel_id = $1 AND guild_id = $2",
+        )
+        .bind(channel)
+        .bind(guild)
+        .bind(confirmed_limit)
+        .bind(pending_limit)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn note_set_limit(
         &self,
         guild_id: u64,
         channel_id: u64,
-        set_limit: Option<i64>,
+        set_limit: i64,
     ) -> VoiceDbResult<()> {
         let guild = u64_to_i64("tempvoice_lane_seats.guild_id", guild_id)?;
         let channel = u64_to_i64("tempvoice_lane_seats.channel_id", channel_id)?;

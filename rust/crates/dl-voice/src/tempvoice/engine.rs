@@ -1826,7 +1826,7 @@ impl TempVoiceEngine {
             None => requested.clamp(0, 99),
         };
         self.store
-            .note_set_limit(self.config.guild_id_hint, channel_id, Some(effective))
+            .note_set_limit(self.config.guild_id_hint, channel_id, effective)
             .await
             .map_err(|err| err.to_string())?;
         self.put_limit(channel_id, effective, "TempVoice: Limit gesetzt")
@@ -2449,12 +2449,11 @@ impl TempVoiceEngine {
         }
         let target = self
             .store
-            .claim_seat(guild_id, channel_id, user_id, owner)
+            .claim_seat(guild_id, channel_id, user_id, owner, current)
             .await
-            .map_err(|err| err.to_string())?
-            .target();
+            .map_err(|err| err.to_string())?;
         if target != current {
-            self.write_seat_limit(channel_id, target, "TempVoice: Lurker added")
+            self.write_seat_limit(guild_id, channel_id, target, "TempVoice: Lurker added")
                 .await
                 .map_err(|err| format!("{err:?}"))?;
         }
@@ -2660,6 +2659,7 @@ impl TempVoiceEngine {
 
     async fn write_seat_limit(
         &self,
+        guild_id: u64,
         channel_id: u64,
         limit: i64,
         reason: &str,
@@ -2669,6 +2669,13 @@ impl TempVoiceEngine {
             .await
             .unwrap_or_else(|_| Err(CleanupError::Failed("Zeitlimit erreicht".to_string())))?;
         self.committed(channel_id, |_| {}).await;
+        if let Err(err) = self
+            .store
+            .note_seat_limits(guild_id, channel_id, limit, None)
+            .await
+        {
+            tracing::warn!(%err, channel_id, limit, "TempVoice: bestätigtes Lane-Limit nicht vermerkt, nächster Zyklus holt nach");
+        }
         Ok(())
     }
 
@@ -2685,9 +2692,9 @@ impl TempVoiceEngine {
             self.store.drop_lane_seats(guild_id, channel_id).await?;
             return Ok(None);
         }
-        if seats.set_limit.is_some() {
+        if seats.unsettled() {
             self.store
-                .note_set_limit(guild_id, channel_id, None)
+                .note_seat_limits(guild_id, channel_id, current, None)
                 .await?;
         }
         Ok(Some(seats))
@@ -2730,8 +2737,11 @@ impl TempVoiceEngine {
         };
         let target = seats.target();
         if target != current {
+            self.store
+                .note_seat_limits(guild_id, channel_id, current, Some(target))
+                .await?;
             match self
-                .write_seat_limit(channel_id, target, "TempVoice: Lurker removed")
+                .write_seat_limit(guild_id, channel_id, target, "TempVoice: Lurker removed")
                 .await
             {
                 Ok(()) => {}
@@ -5673,6 +5683,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_outside_limit_between_the_bots_own_values_stays() {
+        for (lurkers, outside) in [(1, 5), (2, 7)] {
+            let (_db, engine, port) = lane_with_limit(5).await;
+            for user in 666..666 + lurkers {
+                port.voice
+                    .lock()
+                    .expect("lock")
+                    .insert((engine.config.guild_id_hint, user), 5_001);
+                assert!(lurk(&engine, user).await.0);
+            }
+            if lurkers == 2 {
+                leave(&engine, 667).await;
+            }
+            assert_eq!(limit_of(&port), 6);
+            engine.retry_lurker_cleanups().await;
+            assert!(has_seat_record(&engine).await);
+
+            port.user_limits
+                .lock()
+                .expect("lock")
+                .insert(5_001, outside);
+            engine.retry_lurker_cleanups().await;
+            engine.retry_lurker_cleanups().await;
+            leave(&engine, 666).await;
+
+            assert_eq!(limit_of(&port), outside);
+            assert!(!has_seat_record(&engine).await);
+        }
+    }
+
+    #[tokio::test]
     async fn a_parked_lurker_end_says_it_finishes_alone_and_a_second_click_adds_nothing() {
         let (_db, engine, port) = lane_with_limit(5).await;
         assert!(lurk(&engine, 666).await.0);
@@ -5728,7 +5769,7 @@ mod tests {
     async fn seat_lurker(engine: &Arc<TempVoiceEngine>, port: &MockPort, guild: u64) {
         engine
             .store
-            .claim_seat(guild, 5_001, 666, 5)
+            .claim_seat(guild, 5_001, 666, 5, 5)
             .await
             .expect("seat");
         port.user_limits.lock().expect("lock").insert(5_001, 6);

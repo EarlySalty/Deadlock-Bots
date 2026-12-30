@@ -7,7 +7,8 @@ CREATE TABLE voice.tempvoice_lane_seats (
     channel_id BIGINT PRIMARY KEY,
     guild_id BIGINT NOT NULL,
     owner_limit BIGINT NOT NULL CHECK (owner_limit BETWEEN 1 AND 99),
-    highest_limit BIGINT NOT NULL CHECK (highest_limit BETWEEN owner_limit AND 99),
+    confirmed_limit BIGINT NOT NULL,
+    pending_limit BIGINT,
     set_limit BIGINT
 );
 

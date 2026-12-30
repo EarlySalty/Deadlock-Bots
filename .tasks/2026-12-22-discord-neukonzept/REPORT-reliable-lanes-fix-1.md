@@ -6,7 +6,7 @@ Branch `discord-neukonzept/reliable-lanes`, start b16d7d61. No gate, no merge, n
 
 | Cause | Findings | Fix |
 |---|---|---|
-| A | 4, 5, 7, 8, 12, 13 | New migration `20261230150000_tempvoice_lurker_seats.sql`: `holds_seat` on the lurker row, one record per lane (`owner_limit`, `highest_limit`, `set_limit`). The limit is always written as an absolute target (owner limit plus held seats, at most 99). The tick reconciles every record from Postgres, so a restart at any point finishes the release. `pending_seats` and the "current minus one" path are removed. |
+| A | 4, 5, 7, 8, 12, 13 | New migration `20261230150000_tempvoice_lurker_seats.sql`: `holds_seat` on the lurker row, one record per lane (`owner_limit`, `highest_limit` (replaced after round 2 by `confirmed_limit` and `pending_limit`), `set_limit`). The limit is always written as an absolute target (owner limit plus held seats, at most 99). The tick reconciles every record from Postgres, so a restart at any point finishes the release. `pending_seats` and the "current minus one" path are removed. |
 | B | 1, 2, 10, 11 | Router panel follows the LFG twin: an unreadable stored id, an unsaved id and a non-404 edit error end in an error. Only a 404 leads to a new panel. Legacy ids and payload format reads report a warning instead of "nothing there". |
 | C | 3 | "Mitspieler suchen" outside a lane and after a mode change has its own text without a retry hint; the retry text is only for a failed read. Entry and submit. |
 | D | 9 | A lurker end that is parked says it finishes on its own. A second click adds nothing. |
@@ -58,7 +58,7 @@ New tests: restart between parking and lowering, raise applied without a reply, 
 
 - **For the integrator, before merging:** `origin/main` requires a row in `core.guild_table_registry` for every table (`jede_tabelle_steht_in_der_registry`, an ignored test that needs `CENTRAL_TEST_DSN`). The new table `voice.tempvoice_lane_seats` has none, because the registry does not exist on this branch. After merging `main`, add a plain `INSERT INTO core.guild_table_registry (schema_name, table_name, scope, ...) VALUES (...)` to `20261230150000` itself (it is applied nowhere yet; `guild_tables()` parses this form). Precedent for a table without `guild_id`: `voice.tempvoice_lane_tag_filter` is `guild` / `keep` with a reason.
 - The migration was renumbered from `20261230130000` to `20261230150000`: `origin/main` meanwhile has `20261230130000_guild_lifecycle.sql`, and `fix/n5a-review` uses `20261230140000`. `origin/main` changed nothing in `dl-voice` since the merge base.
-- A change from outside the bot (Discord's own channel settings, the streamer invite in `dl-discord`) that lands between the owner limit and the highest value the bot set cannot be told apart from a bot write.
+- Corrected after gate round 2: a change from outside the bot is now always recognised. The record stores the confirmed and the pending value instead of a range; see "After gate round 2" in `SWEEP-reliable-lanes.md`.
 - Lurkers that exist before the migration hold no seat; a limit already raised for them stays as it is.
 - The migration has not been applied anywhere except the test databases.
 - LOW findings 14, 15, 16 are left as they are.
