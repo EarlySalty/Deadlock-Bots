@@ -663,6 +663,12 @@ mod tests {
     }
 
     #[test]
+    fn rang_name_folgt_der_stufe_statt_dem_gespeicherten_wort() {
+        assert_eq!(rank_label(35, "Alchemist".to_string()), "Acolyte");
+        assert_eq!(rank_label(999, "Unbekannt".to_string()), "Unbekannt");
+    }
+
+    #[test]
     fn visibility_validation_akzeptiert_nur_vertragswerte() {
         assert_eq!(parse_visibility("private"), Some(RankVisibility::Private));
         assert_eq!(parse_visibility("members"), Some(RankVisibility::Members));

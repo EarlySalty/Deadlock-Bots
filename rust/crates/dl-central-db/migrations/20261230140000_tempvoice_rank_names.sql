@@ -37,5 +37,5 @@ UPDATE scrim.participants
 UPDATE coaching.requests
    SET rank = regexp_replace(regexp_replace(regexp_replace(regexp_replace(regexp_replace(rank, 'alchemist', 'Acolyte', 'gi'), 'arcanist', 'Sentinel', 'gi'), 'ritualist', 'Mystic', 'gi'), 'emissary', 'Ritualist', 'gi'), 'archon', 'Emissary', 'gi')
  WHERE status <> 'completed'
-   AND created_at < TIMESTAMPTZ '2026-07-30 00:00:00+00'
+   AND created_at < TIMESTAMPTZ '2026-10-03 00:00:00+00'
    AND rank ~* '(alchemist|arcanist|ritualist|emissary|archon)';

@@ -198,6 +198,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn suffix_schwelle_bleibt_stufe_sechs() {
+        assert_eq!(rank_index(SUFFIX_THRESHOLD_RANK), 6);
+    }
+
+    #[test]
     fn rank_scores_wie_python() {
         // Referenz aus CPython (_rank_score)
         assert_eq!(rank_score("initiate"), 6);

@@ -1933,6 +1933,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gespeicherter_anker_bekommt_den_namen_zur_stufe() {
+        let (_dir, _cmds, manager, _port) =
+            rank_setup_with_owner(monitored_port(), owner_for(500, 42)).await;
+        let anchor = Anchor {
+            user_id: 42,
+            rank_name: "Alchemist".to_string(),
+            rank_value: 3,
+            allowed_min: 2,
+            allowed_max: 4,
+            subrank: 2,
+            score_min: 14,
+            score_max: 28,
+        };
+        manager
+            .store
+            .upsert_anchor(500, 1, anchor)
+            .await
+            .expect("anker speichern");
+
+        let anchors = manager.store.load_anchors().await.expect("anker laden");
+
+        assert_eq!(anchors[&500].rank_name, "Acolyte");
+    }
+
+    #[tokio::test]
     async fn reconcile_channel_loest_erstbesitzer_gildenweit_auf() {
         let mut port = monitored_port();
         port.channel_members = vec![(7, vec![role(1331458016356208680, "Phantom 3")])];
