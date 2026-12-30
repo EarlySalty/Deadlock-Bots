@@ -1971,13 +1971,11 @@ mod tests {
 
     #[test]
     fn every_gateway_use_case_has_a_slot_in_the_shipped_gateway_config() {
-        let config: toml::Value =
-            toml::from_str(include_str!("../../../../config/dl-ai-gateway.toml"))
-                .expect("Gateway-Konfiguration");
-        let slots = config
-            .get("slots")
-            .and_then(toml::Value::as_table)
-            .expect("Slots");
+        let slots = crate::tool_chat::GatewayConfig::parse(include_str!(
+            "../../../../config/dl-ai-gateway.toml"
+        ))
+        .expect("Gateway-Konfiguration")
+        .slots;
         let wanted = LlmUseCase::all()
             .iter()
             .filter(|use_case| default_provider_for(**use_case) == LlmProviderKind::Gateway)
