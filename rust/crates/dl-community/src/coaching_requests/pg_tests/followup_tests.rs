@@ -860,3 +860,78 @@ async fn repeated_complete_keeps_role_while_newer_coaching_is_open() {
 
     assert!(!removed_role_ids(&port).contains(&COACHING_ACTIVE_ROLE_ID));
 }
+
+async fn reopen_completion_rewards(
+    db: &TestDb,
+    port: &MockCoachingPort,
+    session_id: &str,
+    expires_at: DateTime,
+) {
+    sqlx::query(
+        r#"
+        UPDATE coaching.sessions
+           SET reward_role_granted_at = NULL,
+               survey_sent_at = NULL,
+               reward_role_expires_at = $2
+         WHERE id = $1
+        "#,
+    )
+    .bind(session_id)
+    .bind(expires_at)
+    .execute(db.pool())
+    .await
+    .expect("reopen rewards");
+    sqlx::query("DELETE FROM coaching.effect_attempts WHERE subject = $1")
+        .bind(session_id)
+        .execute(db.pool())
+        .await
+        .expect("clear attempts");
+    port.role_ids.lock().expect("role_ids lock").clear();
+    port.added_roles.lock().expect("added_roles lock").clear();
+    port.dm_embeds.lock().expect("dm_embeds lock").clear();
+}
+
+fn completion_rewards_delivered(port: &MockCoachingPort) -> (bool, bool) {
+    let role = port
+        .added_roles
+        .lock()
+        .expect("added_roles lock")
+        .iter()
+        .any(|(_, _, role_id, _)| *role_id == COACHING_REWARD_ROLE_ID);
+    let survey = !port.dm_embeds.lock().expect("dm_embeds lock").is_empty();
+    (role, survey)
+}
+
+#[tokio::test]
+async fn repeated_complete_delivers_rewards_only_while_the_window_is_open() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    let old_request = coaching
+        .upsert_request_created_notification(&notification("repeat-reward-old", PLAYER))
+        .await
+        .expect("upsert")
+        .local_request_id;
+    let custom_id = format!("coaching_complete_{old_request}");
+    seed_closed_coaching_with_newer_request(
+        &db,
+        &coaching,
+        &port,
+        "repeat-reward",
+        coach_click(custom_id.clone()),
+    )
+    .await;
+    let handler = CoachingHandler {
+        coaching: coaching.clone(),
+    };
+    let now = clock.now();
+
+    for (expires_at, delivered) in [
+        (now - Duration::days(1), (false, false)),
+        (now + Duration::days(1), (true, true)),
+    ] {
+        reopen_completion_rewards(&db, &port, "repeat-reward", expires_at).await;
+        let edits = port.request_edits.lock().expect("edits lock").len();
+        handler.handle(coach_click(custom_id.clone())).await;
+        wait_for_edit_after(&port, edits).await;
+        assert_eq!(completion_rewards_delivered(&port), delivered);
+    }
+}

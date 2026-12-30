@@ -3121,6 +3121,37 @@ impl CoachingRequests {
         note
     }
 
+    async fn completion_rewards_open(&self, session_id: &str) -> Result<bool, String> {
+        sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                  FROM coaching.sessions
+                 WHERE id = $1
+                   AND end_reason = 'completed'
+                   AND reward_role_expires_at > $2
+            )
+            "#,
+        )
+        .bind(session_id)
+        .bind(self.now())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| err.to_string())
+    }
+
+    async fn deliver_completion_rewards(&self, session: &SurveySession, coach_name: &str) {
+        if let Err(err) = self.grant_reward_role(&session.id, session.user_id).await {
+            tracing::warn!(%err, user_id = session.user_id, "Feedback-Rolle nicht vergeben, der Tick versucht es erneut");
+        }
+        if let Err(err) = self
+            .send_survey(&session.id, session.user_id, coach_name)
+            .await
+        {
+            tracing::warn!(%err, user_id = session.user_id, "Coaching-Survey-DM nicht zugestellt, der Tick versucht es erneut");
+        }
+    }
+
     async fn finish_session_completion(
         &self,
         session: SurveySession,
@@ -3139,14 +3170,12 @@ impl CoachingRequests {
             .await,
             ActiveRoleRemoval::Removed
         );
-        if let Err(err) = self.grant_reward_role(&session.id, session.user_id).await {
-            tracing::warn!(%err, user_id = session.user_id, "Feedback-Rolle nicht vergeben, der Tick versucht es erneut");
-        }
-        if let Err(err) = self
-            .send_survey(&session.id, session.user_id, &coach_name)
-            .await
-        {
-            tracing::warn!(%err, user_id = session.user_id, "Coaching-Survey-DM nicht zugestellt, der Tick versucht es erneut");
+        match self.completion_rewards_open(&session.id).await {
+            Ok(true) => self.deliver_completion_rewards(&session, &coach_name).await,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%err, session_id = session.id, "Feedback-Zeitraum nicht lesbar, der Tick versucht es erneut");
+            }
         }
 
         let rid = session.request_id;
