@@ -79,6 +79,7 @@ unclear post only after the next history read.
 | open panel guide | names the owner rules of automatic succession only in the switch-on text | ok |
 | "Dein Gesuch landet in 🔎mitspieler-suche" | shown with a greyed button when the forum is not configured | open point, only with the switch on and no forum id |
 | main's global interface text about "Owner Claim" | restored verbatim from main, partly outdated against automatic succession | open point, unchanged by these branches |
+| four-hash headings in lane panel replies and body | Discord renders only up to three hashes, so the hashes showed as text; main had dropped them | fixed (638adde9), no four-hash string left in user-facing code |
 
 ## 6. Unchanged readers of changed writers
 

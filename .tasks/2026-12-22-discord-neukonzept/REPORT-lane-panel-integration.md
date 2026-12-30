@@ -33,6 +33,8 @@ value does not exist yet; 3a passes a literal `false`, so 3a alone cannot turn t
   revision). The branch called the Discord port directly.
 - The lane panel reads the lane chat before every post, so an unclear send is never repeated blindly.
 - Main's off texts and the global interface text are restored word for word.
+- Lane panel texts used four-hash headings, which Discord shows literally and main had dropped. They
+  use three hashes now (8 strings and the rename test), commit 638adde9.
 - The gate findings of the old `voice-panel-split` rounds were rechecked: LFG render hash, stats
   save error text, `!punkte` read error and the lurker seats are covered by main; retired panel
   handling is present; the in-memory marker is harmless (sweep, section 4).
@@ -69,7 +71,8 @@ Expected visible changes on deploy: none. This is proven from code and tests, no
 - The thread started in a Deadlock-Brain worktree; the work ran in an own worktree of Deadlock-Bots
   (`.claude/worktrees/lane-panel-integration`).
 - Cut between 3a and 3b as above. 3a carries the literal `false` instead of the configuration value.
-- 3b is one commit on 3a. Both branches need their own gate, 3a first.
+- 3b is one code commit, one heading fix and the task documents on 3a. Both branches need their own
+  gate, 3a first.
 - Retired static router panel writer: removed as on the source branch.
 
 ## Removed tests
