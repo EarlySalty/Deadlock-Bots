@@ -619,7 +619,7 @@ async function checkServerChange() {
         if (tab === 'activity') {
             assert.match(document.getElementById('voice-search-hint').textContent, /Ausgewählt: GesamtMitglied\. Die Werte zu diesem Mitglied zählen alle Server\./, 'the member stays selected');
             for (const id of ['voice-recent-sessions', 'co-network-list']) assert.match(document.getElementById(id).textContent, EVERY_SERVER, id+' keeps its figures across all servers');
-            assert.match(panelText(page, tab), /Zählt alle Server\./, 'the co-players name their scope');
+            assert.match(panelText(page, tab), /Gilt für alle Server\./, 'the co-players name their scope');
         }
         if (tab === 'insights') {
             assert.match(document.getElementById('retention-recent').textContent + document.getElementById('retention-summary').textContent, EVERY_SERVER, 'retention keeps its figures across all servers');
