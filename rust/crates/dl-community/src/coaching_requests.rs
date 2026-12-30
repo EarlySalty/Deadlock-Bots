@@ -24,6 +24,7 @@ use chrono_tz::Europe::Berlin;
 use dl_ai::TextGenerator;
 use dl_bridges::card_action::{ActionClaim, ActionGuardState};
 use dl_central_db::kv;
+use dl_discord::components_v2;
 use dl_discord::{
     BridgeInteraction, BridgeReply, CommandSpec, InteractionHandler, InteractionRouter,
 };
