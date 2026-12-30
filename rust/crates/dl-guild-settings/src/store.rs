@@ -323,6 +323,18 @@ fn difference(current: &Map<String, Value>, next: &Map<String, Value>) -> Vec<Ch
         .collect()
 }
 
+async fn start_recording(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO guild_config.activity_stats (guild_id, recording_started_at) \
+         VALUES ($1, now()) \
+         ON CONFLICT (guild_id) DO UPDATE SET recording_started_at = EXCLUDED.recording_started_at",
+    )
+    .bind(guild_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn update(
     pool: &PgPool,
     guild_id: i64,
@@ -368,6 +380,9 @@ pub async fn update(
     }
     write_values(&mut tx, guild_id, feature, &next, &changes).await?;
     let enabled = patch.enabled.unwrap_or(was_enabled);
+    if feature == FeatureKey::ActivityStats && enabled && !was_enabled {
+        start_recording(&mut tx, guild_id).await?;
+    }
     if enabled != was_enabled {
         changes.push(Change {
             setting: "enabled".to_owned(),

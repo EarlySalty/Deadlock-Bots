@@ -6,6 +6,7 @@ use dl_core::feature_key::FeatureKey;
 use dl_guild_settings::basics::{self, BasicsPatch};
 use dl_guild_settings::features::FeatureSettings;
 use dl_guild_settings::installs::InstallService;
+use dl_guild_settings::multi_server::{self, Change, OwnerSource, Stoppable};
 use dl_guild_settings::store::{self, Editor, Patch, Source, Stored};
 use dl_guild_settings::StoreError;
 use serde_json::{json, Value};
@@ -457,4 +458,112 @@ async fn ids_above_the_float_range_survive_every_json_path() {
     .await
     .expect("list");
     assert_eq!(values(&roles)["roles"][0]["role_id"], json!(BIG));
+}
+
+async fn recording_start(db: &TestDb) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT recording_started_at::text FROM guild_config.activity_stats WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .fetch_optional(&**db)
+    .await
+    .expect("start")
+    .flatten()
+}
+
+async fn switch_stats(db: &TestDb, enabled: Option<bool>, fields: Value) {
+    let revision = store::load(db, GUILD, FeatureKey::ActivityStats)
+        .await
+        .expect("load")
+        .expect("row")
+        .revision;
+    let patch = Patch {
+        enabled,
+        ..patch(fields)
+    };
+    store::update(
+        db,
+        GUILD,
+        FeatureKey::ActivityStats,
+        revision,
+        patch,
+        EDITOR,
+    )
+    .await
+    .expect("save");
+}
+
+#[tokio::test]
+async fn recording_starts_only_when_activity_stats_is_switched_on() {
+    let db = server().await;
+    switch_stats(&db, None, json!({"min_users": 3})).await;
+    assert_eq!(recording_start(&db).await, None);
+    switch_stats(&db, Some(true), json!({})).await;
+    assert!(recording_start(&db).await.is_some());
+    sqlx::query(
+        "UPDATE guild_config.activity_stats SET recording_started_at = '2026-01-02 03:04:05+00' \
+         WHERE guild_id = $1",
+    )
+    .bind(GUILD)
+    .execute(&*db)
+    .await
+    .expect("set start");
+    let before = recording_start(&db).await;
+    switch_stats(&db, Some(true), json!({"min_users": 4})).await;
+    switch_stats(&db, None, json!({"min_users": 5})).await;
+    switch_stats(&db, Some(false), json!({})).await;
+    assert_eq!(recording_start(&db).await, before);
+    switch_stats(&db, Some(true), json!({})).await;
+    assert_ne!(recording_start(&db).await, before);
+}
+
+#[tokio::test]
+async fn multi_server_changes_are_logged_once_per_changed_value() {
+    let db = test_pool().await.expect("test database");
+    let change = Change {
+        foreign_enabled: Some(true),
+        stop: vec![Stoppable::Feature(FeatureKey::Brain)],
+        ..Change::default()
+    };
+    let saved = multi_server::update(&db, 0, &change, Some(7), OwnerSource::OwnerOverview)
+        .await
+        .expect("update");
+    multi_server::update(
+        &db,
+        saved.revision,
+        &change,
+        Some(7),
+        OwnerSource::AdminTool,
+    )
+    .await
+    .expect("nothing new");
+    assert!(
+        multi_server::update(&db, 0, &change, Some(7), OwnerSource::AdminTool)
+            .await
+            .is_err()
+    );
+    let rows: Vec<(Option<i64>, String, Value, Value, Option<i64>, String)> = sqlx::query_as(
+        "SELECT guild_id, setting, old_value, new_value, actor_id, source \
+         FROM guild_config.owner_change_log ORDER BY id",
+    )
+    .fetch_all(&*db)
+    .await
+    .expect("owner log");
+    let row = |setting: &str, old: Value, new: Value| {
+        (
+            None,
+            setting.to_owned(),
+            old,
+            new,
+            Some(7),
+            "owner_overview".to_owned(),
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row("foreign_enabled", json!(false), json!(true)),
+            row("stopped_features", json!([]), json!(["brain"])),
+        ]
+    );
 }

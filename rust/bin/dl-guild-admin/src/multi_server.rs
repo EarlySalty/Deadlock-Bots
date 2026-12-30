@@ -1,5 +1,5 @@
 use clap::{Subcommand, ValueEnum};
-use dl_guild_settings::multi_server::{self, Change, Row, Stoppable};
+use dl_guild_settings::multi_server::{self, Change, OwnerSource, Row, Stoppable};
 use sqlx::PgPool;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -42,7 +42,9 @@ pub async fn run(pool: &PgPool, action: Action) -> anyhow::Result<String> {
                 resume,
             };
             let revision = row.map_or(0, |row| row.revision);
-            let saved = multi_server::update(pool, revision, &change, actor).await?;
+            let saved =
+                multi_server::update(pool, revision, &change, actor, OwnerSource::AdminTool)
+                    .await?;
             Ok(describe(Some(&saved)))
         }
     }
