@@ -25,7 +25,9 @@
 
 ## Choices made by the worker, not by the user
 
-- Words that are also normal language are not replaced: `Melee` and 20 German words (list in `brain_names.rs`), for example `Nahkampf`, `Sprung`, `Widerstand`. Items with these German names stay German.
+- Words that are also normal language are not replaced (list `GENERIC` in `brain_names.rs`), for example `Nahkampf`, `Sprung`, `Widerstand`, `Combo`, `Laser`, `Patron`, `Melee`. Items with these German names stay German.
+- The word list comes from reading the catalog names; the German names were also counted against FAQ and concierge texts, not against real Brain answers.
+- User message of 2026-12-30 20:31 ("noch was was man da einfügen kann") read as: check what else can get an icon. Heroes, items and abilities are covered. The catalog has no other kinds (no ranks, souls or stat icons), so nothing else was added.
 - Matching is case sensitive and needs word boundaries; a hyphen counts as a boundary. Inflected German forms are not translated.
 - A German name that stands for two English names is not translated.
 - Icons are dropped before an answer would exceed the Discord limit.
@@ -38,3 +40,9 @@
 - `Toughness` and `Endless Magazine` have no source emoji and show without an icon.
 - 46 catalog names have no German mapping (23 items, 23 abilities) and stay as the Brain wrote them.
 - The German localization snapshot is from 2026-10-09; newer game content is not translated until the Brain imports it again.
+
+## Checks (2026-12-31, branch merged with `origin/main`)
+
+- `cargo fmt --check` for `dl-bot` and `dl-discord`: clean.
+- Tests `dl-bot` 690 passed, `dl-discord` 112 and 5 passed. They need `--test-threads=4`; with default parallelism 42 database tests failed with `out of shared memory` on the test database (not compared against `origin/main`).
+- `clippy --workspace --all-targets -D warnings`: fails only on two unused test functions in `crates/dl-community/src/faq.rs` (`panel_port`, `db_with_kv`). The file is identical to `origin/main`. Clippy for `dl-bot` and `dl-discord` was clean before the merge.
