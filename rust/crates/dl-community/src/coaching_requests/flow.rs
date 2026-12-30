@@ -245,17 +245,35 @@ impl CoachingRequests {
         let body = Self::open_card_body(&mut tx, request_key)
             .await?
             .ok_or_else(|| format!("Coaching-Anfrage {request_id} nicht lesbar"))?;
-        let (channel_id, message_id) = self
+        let existing = self
             .port
-            .post_card(
-                COACHING_REQUESTS_CHANNEL_ID,
-                request_id,
-                cycle,
-                body,
-                request_banner_attachments(),
-                Vec::new(),
-            )
+            .find_own_message(COACHING_REQUESTS_CHANNEL_ID, &claim_button_id(request_key))
             .await?;
+        let (channel_id, message_id) = match existing {
+            Some(message_id) => {
+                self.port
+                    .edit_card(
+                        COACHING_REQUESTS_CHANNEL_ID,
+                        message_id,
+                        body,
+                        request_banner_attachments(),
+                    )
+                    .await?;
+                (COACHING_REQUESTS_CHANNEL_ID, message_id)
+            }
+            None => {
+                self.port
+                    .post_card(
+                        COACHING_REQUESTS_CHANNEL_ID,
+                        request_id,
+                        cycle,
+                        body,
+                        request_banner_attachments(),
+                        Vec::new(),
+                    )
+                    .await?
+            }
+        };
         sqlx::query(
             r#"
             UPDATE coaching.requests
@@ -546,9 +564,17 @@ impl CoachingRequests {
                 texts::coach_chat_fallback(&format!("<@{user_id}>"), content),
                 body.get("components").cloned(),
             );
-            self.port
+            let sent = self
+                .port
                 .post_message(COACH_CHAT_CHANNEL_ID, fallback, vec![user_id])
                 .await?;
+            if sent == ChannelTextOutcome::Uncertain {
+                tracing::warn!(
+                    user_id,
+                    "Coaching-Ersatznachricht im Coach-Chat: Zustellung unklar, wird nicht wiederholt"
+                );
+                return Ok(DmOutcome::Uncertain);
+            }
         }
         Ok(outcome)
     }

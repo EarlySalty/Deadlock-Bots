@@ -122,9 +122,17 @@ impl CoachingRequests {
             texts::player_dashboard_thread(&format!("<@{player_id}>")),
             None,
         );
-        self.port
+        let sent = self
+            .port
             .post_message(thread_id, dashboard, vec![player_id])
             .await?;
+        if sent == ChannelTextOutcome::Uncertain {
+            tracing::warn!(
+                session_id = %effects.session_id,
+                "Coaching-Dashboard im Thread: Zustellung unklar, wird nicht wiederholt"
+            );
+            return Ok(Attempt::Permanent);
+        }
         self.mark_session(&effects.session_id, "dashboard_posted_at")
             .await?;
         Ok(Attempt::Done)

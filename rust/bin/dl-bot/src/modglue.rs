@@ -6245,11 +6245,51 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         channel_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
         mention_users: Vec<u64>,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
+        use dl_community::coaching_requests::ChannelTextOutcome;
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
-        let message_id = self.adapter.send_raw_public(channel_id, &body).await?;
-        Ok((channel_id, message_id))
+        match self.adapter.send_raw_public_typed(channel_id, &body).await {
+            Ok(_) => Ok(ChannelTextOutcome::Sent),
+            Err(err) => {
+                let err = DmError::send_message(*err);
+                match err.failure_kind() {
+                    DmFailureKind::NotSent => Err(err.to_string()),
+                    DmFailureKind::Unclear => {
+                        tracing::warn!(%err, channel_id, "Coaching: Channel-Nachricht unklar zugestellt");
+                        Ok(ChannelTextOutcome::Uncertain)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        custom_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let bot_id = self
+            .adapter
+            .bot_user_id_cell()
+            .get()
+            .copied()
+            .ok_or_else(|| "Bot-ID noch unbekannt".to_string())?;
+        let request = serenity::http::Request::new(
+            serenity::http::Route::ChannelMessages {
+                channel_id: ChannelId::new(channel_id),
+            },
+            serenity::http::LightMethod::Get,
+        )
+        .params(Some(vec![("limit", "100".to_string())]));
+        let messages: Vec<serde_json::Value> =
+            self.adapter
+                .rest(|http| http.fire(request))
+                .await
+                .map_err(|err| format!("Channel {channel_id} nicht lesbar: {err}"))?;
+        Ok(crate::coaching_seam::own_message_with_button(
+            &messages, bot_id, custom_id,
+        ))
     }
 
     async fn edit_message(

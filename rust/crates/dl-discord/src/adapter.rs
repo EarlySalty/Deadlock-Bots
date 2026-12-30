@@ -139,6 +139,7 @@ impl DiscordAdapter {
         }
         adapter
     }
+    #[cfg(any(test, feature = "testing"))]
     fn from_http(http: Http) -> Arc<Self> {
         Self::from_clients(http, None, GuildScope::default())
     }

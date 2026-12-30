@@ -104,6 +104,27 @@ impl RecipientPolicy {
     }
 }
 
+fn has_button(node: &Value, custom_id: &str) -> bool {
+    match node {
+        Value::Array(items) => items.iter().any(|item| has_button(item, custom_id)),
+        Value::Object(map) => {
+            map.get("custom_id").and_then(Value::as_str) == Some(custom_id)
+                || map.values().any(|value| has_button(value, custom_id))
+        }
+        _ => false,
+    }
+}
+
+pub fn own_message_with_button(messages: &[Value], bot_id: u64, custom_id: &str) -> Option<u64> {
+    let bot_id = bot_id.to_string();
+    messages
+        .iter()
+        .filter(|message| message["author"]["id"].as_str() == Some(bot_id.as_str()))
+        .find(|message| has_button(&message["components"], custom_id))
+        .and_then(|message| message["id"].as_str())
+        .and_then(|id| id.parse().ok())
+}
+
 pub fn card_nonce(request_id: i32, cycle: i32) -> String {
     format!("cc{request_id}:{cycle}")
 }

@@ -339,27 +339,34 @@ impl CoachingRequests {
             texts::legacy_thread_message(&format!("<@{coach}>"), &format!("<@{player}>")),
             None,
         );
-        if let Err(err) = self
+        match self
             .port
             .post_message(thread_id, body, vec![coach, player])
             .await
         {
-            sqlx::query(
-                r#"
-                UPDATE coaching.requests
-                   SET legacy_migrated_at = NULL,
-                       deadline_start_at = NULL,
-                       is_legacy = false
-                 WHERE bot_request_id = $1
-                   AND legacy_migrated_at = $2
-                "#,
-            )
-            .bind(request_id)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-            return Err(err);
+            Ok(ChannelTextOutcome::Sent) => {}
+            Ok(ChannelTextOutcome::Uncertain) => tracing::warn!(
+                request_id,
+                "Coaching-Umstellung: Nachricht im Thread unklar zugestellt, wird nicht wiederholt"
+            ),
+            Err(err) => {
+                sqlx::query(
+                    r#"
+                    UPDATE coaching.requests
+                       SET legacy_migrated_at = NULL,
+                           deadline_start_at = NULL,
+                           is_legacy = false
+                     WHERE bot_request_id = $1
+                       AND legacy_migrated_at = $2
+                    "#,
+                )
+                .bind(request_id)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+                return Err(err);
+            }
         }
         Ok(true)
     }

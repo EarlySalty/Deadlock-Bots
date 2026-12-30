@@ -11,13 +11,17 @@ fn db_err(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+fn panel_cancel_button_id(session_id: &str, player_id: u64) -> String {
+    format!("coach_cancel_{session_id}_{player_id}")
+}
+
 pub(super) fn thread_panel_components(session_id: &str, request_id: i64, player_id: u64) -> Value {
     json!([{ "type": 1, "components": [
         claimed_release_button(request_id, player_id),
         { "type": 2, "style": 3, "label": "Coaching abgeschlossen",
           "custom_id": format!("coaching_complete_{request_id}") },
         { "type": 2, "style": 2, "label": "Abbrechen (User meldet sich nicht)",
-          "custom_id": format!("coach_cancel_{session_id}_{player_id}") },
+          "custom_id": panel_cancel_button_id(session_id, player_id) },
     ]}])
 }
 
@@ -505,49 +509,65 @@ impl CoachingRequests {
         let Some(coach_id) = session.coach_id else {
             return Ok(Some(thread_id));
         };
-        let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
-        let marked = sqlx::query(
-            r#"
-            UPDATE coaching.sessions
-               SET discord_thread_id = $1
-             WHERE id = $2
-               AND discord_thread_id IS DISTINCT FROM $1
-            "#,
-        )
-        .bind(thread_i64)
-        .bind(&session.id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?
-        .rows_affected();
-        if marked == 0 {
-            return Ok(Some(thread_id));
-        }
-        let body = text_body(
-            texts::thread_panel(
-                &format!("<@{coach_id}>"),
-                &format!("<@{}>", facts.player_id),
-            ),
-            Some(thread_panel_components(
-                &session.id,
-                i64::from(request_id),
+        let button = panel_cancel_button_id(&session.id, facts.player_id);
+        if self
+            .port
+            .find_own_message(thread_id, &button)
+            .await?
+            .is_none()
+        {
+            self.post_thread_panel(
+                request_id,
+                thread_id,
+                coach_id,
                 facts.player_id,
+                &session.id,
+            )
+            .await?;
+        }
+        let thread_i64 = u64_to_i64(thread_id, "thread_id").map_err(db_err)?;
+        sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")
+            .bind(thread_i64)
+            .bind(&session.id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(Some(thread_id))
+    }
+
+    async fn post_thread_panel(
+        &self,
+        request_id: i32,
+        thread_id: u64,
+        coach_id: u64,
+        player_id: u64,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let body = text_body(
+            texts::thread_panel(&format!("<@{coach_id}>"), &format!("<@{player_id}>")),
+            Some(thread_panel_components(
+                session_id,
+                i64::from(request_id),
+                player_id,
             )),
         );
-        if let Err(err) = self
+        let sent = self
             .port
-            .post_message(thread_id, body, vec![coach_id, facts.player_id])
-            .await
-        {
-            sqlx::query("UPDATE coaching.sessions SET discord_thread_id = $1 WHERE id = $2")
-                .bind(session.thread_id.and_then(|id| i64::try_from(id).ok()))
-                .bind(&session.id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
-            return Err(err);
+            .post_message(thread_id, body, vec![coach_id, player_id])
+            .await?;
+        if sent == ChannelTextOutcome::Sent {
+            return Ok(());
         }
-        Ok(Some(thread_id))
+        tracing::warn!(
+            request_id,
+            thread_id,
+            "Coaching-Thread-Panel: Zustellung unklar, Thread wird gelesen"
+        );
+        let button = panel_cancel_button_id(session_id, player_id);
+        match self.port.find_own_message(thread_id, &button).await? {
+            Some(_) => Ok(()),
+            None => Err("Thread-Panel nach unklarem Versand nicht im Thread".to_string()),
+        }
     }
 
     pub(super) async fn release_after_claim(
@@ -610,7 +630,7 @@ impl CoachingRequests {
                     BridgeReply::ephemeral_text(texts::released_after_claim())
                 } else {
                     BridgeReply::ephemeral_text(format!(
-                        "{} Die neue Coaching-Karte konnte gerade nicht gepostet werden, ich versuche es gleich nochmal.",
+                        "{} Die neue Coaching-Karte konnte ich gerade nicht bestätigen, ich prüfe das gleich nochmal.",
                         texts::released_after_claim()
                     ))
                 }
