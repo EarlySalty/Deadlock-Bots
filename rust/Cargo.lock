@@ -1660,6 +1660,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dl-guild-admin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dl-central-db",
+ "dl-guild-settings",
+ "sqlx",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "dl-guild-settings"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "dl-central-db",
+ "dl-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dl-infisical-env"
 version = "0.1.0"
 dependencies = [
@@ -1774,6 +1805,10 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
 ]
+
+[[package]]
+name = "dl-server-portal"
+version = "0.1.0"
 
 [[package]]
 name = "dl-squads"
