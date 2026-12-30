@@ -1944,11 +1944,12 @@ impl BrainHandler {
             deadline,
         )
         .await;
-        if verdict == Verdict::NotForBrain {
+        if verdict != Verdict::Unavailable {
             tracing::info!(
                 channel_id = event.channel_id,
                 message_id = event.message_id,
-                "brain_followup_classifier_declined"
+                ?verdict,
+                "brain_followup_classifier_decided"
             );
         }
         verdict
@@ -9121,6 +9122,12 @@ mod tests {
             handler
                 .handle_message_event_with_replies(&unclear, 42, &replies)
                 .await;
+            let mut next_unclear = test_message_event(Some(1), "Dann zeig ich das morgen");
+            next_unclear.message_id = 13;
+            handler
+                .handle_message_event_with_replies(&next_unclear, 42, &replies)
+                .await;
+            assert_eq!(outage.seen.lock().await.len(), 2 * usize::from(classifier));
             assert_eq!(answerer.calls.lock().await.len(), 1);
             assert_eq!(
                 handler.cached_followup_decision(11, 1001).await,
@@ -9142,7 +9149,7 @@ mod tests {
                 .await;
             assert_eq!(answerer.calls.lock().await.len(), 2);
             assert_eq!(replies.sent.lock().await.len(), 2);
-            assert_eq!(outage.seen.lock().await.len(), usize::from(classifier));
+            assert_eq!(outage.seen.lock().await.len(), 2 * usize::from(classifier));
         }
     }
 

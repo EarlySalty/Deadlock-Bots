@@ -607,6 +607,42 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn recent_lines_reports_the_brain_reply_as_latest_message() {
+        use axum::{routing::get, Json, Router};
+
+        let app = Router::new().fallback(get(|| async {
+            Json(json!([
+                {"id": "1574412135960674345", "author": {"id": "42", "bot": true}},
+                {"id": "1574412000000000000", "author": {"id": "1"}},
+            ]))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Bind test listener");
+        let address = listener.local_addr().expect("Test listener address");
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("Serve mock HTTP") });
+        let adapter = DiscordAdapter::local_simulator(address);
+        let mut event = super::super::tests::test_message_event(Some(1), "Und dann?");
+        event.message_id = 1574412402706092033;
+        event.message_created_at = chrono::DateTime::from_timestamp(
+            MessageId::new(event.message_id)
+                .created_at()
+                .unix_timestamp(),
+            0,
+        )
+        .expect("Valid fixture timestamp");
+        let budget = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+
+        let history = recent_lines(&adapter, &event, &[1574412135960674345], budget)
+            .await
+            .expect("History from mock");
+        assert_eq!(history.latest_message_id, Some(1574412135960674345));
+
+        server.abort();
+    }
+
     #[test]
     fn rules_decide_clear_cases_without_a_classifier() {
         for text in [
