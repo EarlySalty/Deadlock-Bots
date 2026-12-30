@@ -31,6 +31,7 @@ pub struct Ports {
     pub master_broker: u16,
     pub tierlist_public: u16,
     pub changelog_api: u16,
+    pub server_portal: u16,
 }
 
 /// Projektion der zentralen TOML für die bestehenden Startaufrufe.
@@ -167,6 +168,7 @@ impl Config {
                 master_broker: config.services.master_broker_port,
                 tierlist_public: config.services.tierlist_public_port,
                 changelog_api: config.services.changelog_port,
+                server_portal: config.services.server_portal_port,
             },
         })
     }
@@ -277,6 +279,7 @@ mod tests {
                 master_broker: 9003,
                 tierlist_public: 9004,
                 changelog_api: 9005,
+                server_portal: 8774,
             }
         );
         assert_eq!(
