@@ -5645,6 +5645,39 @@ mod runtime_gate_privacy_tests {
         assert_eq!(remaining, 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn clip_studio_dm_markers_are_exported_and_erased_with_the_creator() {
+        let db = test_pool().await.expect("test_pool");
+        sqlx::query(
+            "INSERT INTO bot.kv_store(ns, k, v) VALUES
+             ('clip_studio:creator_dm:5', '42', '2026-12-30T10:00:00Z'),
+             ('clip_studio:creator_dm:5', '99', '2026-12-30T10:00:00Z')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("markers");
+
+        let export = export_user_data(db.pool(), 42, 1_000)
+            .await
+            .expect("privacy export");
+        let markers = export["kv"]["clip_studio_creator_dm"]
+            .as_array()
+            .expect("marker array");
+        assert_eq!(markers.len(), 1);
+
+        let summary = delete_user_data(db.pool(), 42, "test".to_string(), 1_000)
+            .await
+            .expect("privacy delete");
+        assert_eq!(summary.counts.get("kv_clip_studio_creator_dm"), Some(&1));
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT k FROM bot.kv_store WHERE ns LIKE 'clip_studio:creator_dm:%'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("remaining markers");
+        assert_eq!(remaining, ["99"]);
+    }
 }
 
 #[cfg(all(test, feature = "testing"))]
@@ -11283,39 +11316,6 @@ mod tests {
         .await
         .expect("remaining claims");
         assert_eq!(remaining, 1);
-    }
-
-    #[tokio::test]
-    async fn clip_studio_dm_markers_are_exported_and_erased_with_the_creator() {
-        let db = mk_db().await;
-        sqlx::query(
-            "INSERT INTO bot.kv_store(ns, k, v) VALUES
-             ('clip_studio:creator_dm:5', '42', '2026-12-30T10:00:00Z'),
-             ('clip_studio:creator_dm:5', '99', '2026-12-30T10:00:00Z')",
-        )
-        .execute(db.pool())
-        .await
-        .expect("markers");
-
-        let export = export_user_data(db.pool(), 42, 1_000)
-            .await
-            .expect("privacy export");
-        let markers = export["kv"]["clip_studio_creator_dm"]
-            .as_array()
-            .expect("marker array");
-        assert_eq!(markers.len(), 1);
-
-        let summary = delete_user_data(db.pool(), 42, "test".to_string(), 1_000)
-            .await
-            .expect("privacy delete");
-        assert_eq!(summary.counts.get("kv_clip_studio_creator_dm"), Some(&1));
-        let remaining: Vec<String> = sqlx::query_scalar(
-            "SELECT k FROM bot.kv_store WHERE ns LIKE 'clip_studio:creator_dm:%'",
-        )
-        .fetch_all(db.pool())
-        .await
-        .expect("remaining markers");
-        assert_eq!(remaining, ["99"]);
     }
 
     #[tokio::test]
