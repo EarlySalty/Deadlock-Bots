@@ -815,7 +815,7 @@ mod tests {
             attempts,
             vec![("failed".into(), None), ("succeeded".into(), Some(9))]
         );
-        sqlx::query("DROP TABLE public.llm_usage")
+        sqlx::query("DROP TABLE public.llm_usage CASCADE")
             .execute(&pool)
             .await
             .expect("Testfixture muss erfolgreich sein");
