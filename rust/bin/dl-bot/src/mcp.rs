@@ -622,8 +622,11 @@ async fn discord_call(
             if attempt > 8 {
                 bail!("Rate-Limit: zu viele Versuche ({url})");
             }
+            let Some(wait) = rate_limit_wait(retry) else {
+                bail!("Rate-Limit: Discord verlangt {retry:.0}s Wartezeit ({method} {path})");
+            };
             tracing::warn!(path, retry, attempt, "MCP: Discord 429, warte");
-            tokio::time::sleep(Duration::from_millis((retry * 1000.0) as u64 + 100)).await;
+            tokio::time::sleep(wait).await;
             continue;
         }
         if status.is_server_error() && attempt <= 3 {
@@ -643,6 +646,14 @@ async fn discord_call(
         }
         return serde_json::from_str(&text).context("Discord-Antwort kein JSON");
     }
+}
+
+const MAX_RATE_LIMIT_WAIT_SECS: f64 = 60.0;
+
+fn rate_limit_wait(retry_after: f64) -> Option<Duration> {
+    (0.0..=MAX_RATE_LIMIT_WAIT_SECS)
+        .contains(&retry_after)
+        .then(|| Duration::from_millis((retry_after * 1000.0) as u64 + 100))
 }
 
 fn truncate_str(s: &str, max: usize) -> String {
@@ -1715,6 +1726,18 @@ mod tests {
             token.map(str::to_owned),
             &StartOptions::default(),
         )
+    }
+
+    #[test]
+    fn rate_limit_wartezeit_ist_begrenzt() {
+        assert_eq!(
+            super::rate_limit_wait(0.5),
+            Some(Duration::from_millis(600))
+        );
+        assert!(super::rate_limit_wait(60.0).is_some());
+        assert!(super::rate_limit_wait(61.0).is_none());
+        assert!(super::rate_limit_wait(-1.0).is_none());
+        assert!(super::rate_limit_wait(f64::NAN).is_none());
     }
 
     #[test]
