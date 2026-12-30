@@ -264,12 +264,19 @@ async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_er
     );
 
     let stranger = handler(&coaching)
-        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_A))
+        .handle(click(format!("coach_handoff_claim_{request_id}"), 999))
         .await;
     assert_eq!(
         stranger.content.as_deref(),
         Some("Diese Anfrage ist bereits vergeben.")
     );
+    let owner = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_A))
+        .await;
+    assert!(owner
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
     clock.advance(Duration::hours(2));
     let taken = handler(&coaching)
         .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_B))
@@ -281,8 +288,15 @@ async fn erinnerung_tag_14_weitergabe_tag_21_und_stilles_schliessen_tag_30_ab_er
     let again = handler(&coaching)
         .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_B))
         .await;
+    assert!(again
+        .content
+        .unwrap_or_default()
+        .starts_with("Die Anfrage gehört jetzt dir."));
+    let late_stranger = handler(&coaching)
+        .handle(click(format!("coach_handoff_claim_{request_id}"), COACH_A))
+        .await;
     assert_eq!(
-        again.content.as_deref(),
+        late_stranger.content.as_deref(),
         Some("Diese Anfrage ist bereits vergeben.")
     );
     let sessions = sqlx::query_as::<_, (String, String, Option<String>)>(
