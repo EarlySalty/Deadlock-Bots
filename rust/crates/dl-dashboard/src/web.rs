@@ -4257,6 +4257,11 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
         }
 
+        let ranked = "/api/voice-history?range=30&top=5";
+        let (_, own) = api_body(&router, &session_id, &format!("{ranked}&guild_id={main}")).await;
+        let (_, other) = api_body(&router, &session_id, &format!("{ranked}&guild_id=42")).await;
+        assert_ne!(own["buckets"], other["buckets"]);
+
         let member = "/api/voice-history?range=30&user_id=502";
         let (_, foreign) = api_body(&router, &session_id, member).await;
         assert_eq!(foreign["user_summary"]["range_seconds"], 0);

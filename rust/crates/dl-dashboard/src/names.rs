@@ -57,17 +57,17 @@ pub fn stringify_wide_integers(value: Value) -> Value {
 const STORED_NAMES: &str = r#"
     SELECT discord_id AS user_id,
            COALESCE(NULLIF(global_name, ''), NULLIF(username, '')) AS name,
-           last_seen AS seen_at
+           last_seen AS seen_at, NULL::BIGINT AS guild_id
       FROM core.users
     UNION ALL
-    SELECT user_id, NULLIF(display_name, ''), occurred_at FROM activity.member_events
+    SELECT user_id, NULLIF(display_name, ''), occurred_at, guild_id FROM activity.member_events
     UNION ALL
-    SELECT user_id, NULLIF(display_name, ''), ended_at FROM activity.voice_session_log
+    SELECT user_id, NULLIF(display_name, ''), ended_at, guild_id FROM activity.voice_session_log
     UNION ALL
-    SELECT user_id, NULLIF(user_display_name, ''), last_played_together
+    SELECT user_id, NULLIF(user_display_name, ''), last_played_together, NULL::BIGINT
       FROM activity.user_co_players
     UNION ALL
-    SELECT co_player_id, NULLIF(co_player_display_name, ''), last_played_together
+    SELECT co_player_id, NULLIF(co_player_display_name, ''), last_played_together, NULL::BIGINT
       FROM activity.user_co_players
 "#;
 
@@ -75,6 +75,7 @@ const STORED_NAMES: &str = r#"
 pub async fn resolve_with_history(
     pool: &PgPool,
     resolver: &dyn NameResolver,
+    guild: Option<i64>,
     user_ids: &[u64],
 ) -> HashMap<u64, String> {
     let mut names = resolver.resolve(user_ids).await;
@@ -92,10 +93,12 @@ pub async fn resolve_with_history(
     let query = format!(
         "SELECT DISTINCT ON (user_id) user_id, name FROM ({STORED_NAMES}) names \
          WHERE user_id = ANY($1) AND name IS NOT NULL \
+           AND (guild_id IS NULL OR $2::BIGINT IS NULL OR guild_id = $2) \
          ORDER BY user_id, seen_at DESC NULLS LAST, name"
     );
     match sqlx::query_as::<_, (i64, String)>(&query)
         .bind(&missing)
+        .bind(guild)
         .fetch_all(pool)
         .await
     {
@@ -124,7 +127,7 @@ pub async fn search_users(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "WITH names AS ({STORED_NAMES}), matches AS (\
+        "WITH names AS (SELECT * FROM ({STORED_NAMES}) stored WHERE guild_id IS NULL OR guild_id = $2), matches AS (\
            SELECT user_id, MAX(seen_at) AS seen_at FROM names \
            WHERE (user_id IN (SELECT user_id FROM activity.voice_session_log WHERE guild_id = $2) \
               OR user_id IN (SELECT user_id FROM activity.member_events WHERE guild_id = $2) \
@@ -202,12 +205,26 @@ mod identity_tests {
             "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at,display_name) \
              VALUES(1,1411350229747241010,1,'join','2026-08-01T00:00:00Z','Alter Name')",
         ).execute(db.pool()).await.expect("gültige Testdaten");
-        let names =
-            resolve_with_history(db.pool(), &EmptyResolver, &[1_411_350_229_747_241_010]).await;
-        assert_eq!(
-            names.get(&1_411_350_229_747_241_010).map(String::as_str),
-            Some("Philipp")
-        );
+        sqlx::query(
+            "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at,display_name) \
+             VALUES(2,1411350229747241010,2,'join','2026-10-01T00:00:00Z','Fremder Spitzname')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("gültige Testdaten");
+        for (guild, expected) in [(Some(1), "Philipp"), (None, "Fremder Spitzname")] {
+            let names = resolve_with_history(
+                db.pool(),
+                &EmptyResolver,
+                guild,
+                &[1_411_350_229_747_241_010],
+            )
+            .await;
+            assert_eq!(
+                names.get(&1_411_350_229_747_241_010).map(String::as_str),
+                Some(expected)
+            );
+        }
         let found = search_users(db.pool(), &EmptyResolver, 1, "alter name")
             .await
             .expect("gültige Testdaten");
