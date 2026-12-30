@@ -39,6 +39,7 @@ const DEFAULT_BUTTON_LABEL: &str = "Auf Twitch ansehen";
 const SPAM_BUTTON_LABEL_SAFE: &str = "Korrigiert: als harmlos gelernt";
 const SPAM_BUTTON_LABEL_SPAM: &str = "Korrigiert: als Spam gelernt";
 const SPAM_BUTTON_LABEL_UNDO: &str = "Als Spam korrigieren";
+const SPAM_BUTTON_LABEL_UNDO_SAFE: &str = "Als harmlos korrigieren";
 const SPAM_BUTTON_LABEL_LIFTED: &str = "Harmlos zurückgenommen";
 const SPAM_LEARN_REASON: &str = "Manuelle Korrektur (Discord)";
 const SPAM_SAFE_REASON: &str = "Manuelle Harmlos-Korrektur (Discord)";
@@ -52,6 +53,7 @@ const MSG_SPAM_IN_FLIGHT: &str = "Diese Korrektur läuft bereits.";
 const MSG_SPAM_ALREADY_DONE: &str = "Diese Korrektur wurde bereits übernommen.";
 const MSG_SPAM_DONE_SAFE: &str = "Als harmlos gespeichert.";
 const MSG_SPAM_DONE_SPAM: &str = "Als Spam gelernt.";
+const MSG_SPAM_PATTERN_KEPT: &str = "Die Nachricht ist als harmlos gespeichert. Das Muster selbst wurde dabei nicht entfernt und kann aktiv bleiben.";
 const MSG_SPAM_LIFTED: &str = "Die Harmlos-Korrektur ist zurückgenommen. Als Spam gelernt wurde nichts, weil das Muster zu allgemein ist.";
 const MSG_SPAM_ALREADY_REMOVED: &str = "Dieses Muster wurde bereits entfernt.";
 const MSG_SPAM_TOO_GENERIC: &str =
@@ -496,7 +498,9 @@ impl TwitchApiClient {
         .await
         {
             TwitchWriteHttpResult::OkBody(body) => match parse_bool_field(&body, "learned") {
-                Ok(true) => SpamLearningApiOutcome::Done,
+                Ok(true) => SpamLearningApiOutcome::Learned {
+                    pattern_id: parse_pattern_id(&body),
+                },
                 Ok(false) if parse_bool_field(&body, "lifted") == Ok(true) => {
                     SpamLearningApiOutcome::Lifted
                 }
@@ -712,6 +716,8 @@ pub enum SpamLearningRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpamLearningApiOutcome {
     Done,
+    Learned { pattern_id: Option<i64> },
+    PatternKept,
     Lifted,
     AlreadyRemoved,
     Refused { reason: SpamLearningRefusal },
@@ -813,9 +819,20 @@ fn parse_bool_field(body: &str, field: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("missing boolean field {field}"))
 }
 
+fn parse_pattern_id(body: &str) -> Option<i64> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("pattern_id")?
+        .as_i64()
+        .filter(|id| *id > 0)
+}
+
 fn map_correct_response(body: &str) -> SpamLearningApiOutcome {
     if parse_bool_field(body, "recorded") == Ok(true) {
-        return SpamLearningApiOutcome::Done;
+        return match parse_bool_field(body, "deleted") {
+            Ok(false) => SpamLearningApiOutcome::PatternKept,
+            _ => SpamLearningApiOutcome::Done,
+        };
     }
     match parse_bool_field(body, "deleted") {
         Ok(true) => SpamLearningApiOutcome::Done,
@@ -1073,10 +1090,49 @@ impl InteractionHandler for TrackingClickHandler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpamUndo {
+    LearnReview(i64),
+    SafeReview(i64),
+    Correct { pattern_id: i64, review_id: i64 },
+}
+
+impl SpamUndo {
+    fn button(self) -> Value {
+        let (style, label, target) = match self {
+            SpamUndo::LearnReview(review_id) => (
+                4,
+                SPAM_BUTTON_LABEL_UNDO,
+                format!("learn-review:{review_id}"),
+            ),
+            SpamUndo::SafeReview(review_id) => (
+                3,
+                SPAM_BUTTON_LABEL_UNDO_SAFE,
+                format!("safe-review:{review_id}"),
+            ),
+            SpamUndo::Correct {
+                pattern_id,
+                review_id,
+            } => (
+                3,
+                SPAM_BUTTON_LABEL_UNDO_SAFE,
+                format!("correct:spam:{pattern_id}:{review_id}"),
+            ),
+        };
+        json!({
+            "type": 2,
+            "style": style,
+            "label": label,
+            "custom_id": format!("{SPAM_LEARNING_PREFIX}{target}"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CompletedSpamLearning {
+    toward_spam: bool,
     button_label: &'static str,
-    undo_review_id: Option<i64>,
+    undo: Option<SpamUndo>,
 }
 
 pub struct SpamLearningHandler {
@@ -1142,6 +1198,30 @@ enum SpamLearningAction<'a> {
     Legacy,
 }
 
+impl SpamLearningAction<'_> {
+    fn toward_spam(&self) -> bool {
+        matches!(self, Self::Learn { .. } | Self::LearnReview { .. })
+    }
+
+    fn undo_after(&self, outcome: &SpamLearningApiOutcome) -> Option<SpamUndo> {
+        match *self {
+            Self::Correct { review_id, .. } => review_id.map(SpamUndo::LearnReview),
+            Self::SafeReview { review_id } => Some(SpamUndo::LearnReview(review_id)),
+            Self::LearnReview { review_id } => match *outcome {
+                SpamLearningApiOutcome::Learned {
+                    pattern_id: Some(pattern_id),
+                } => Some(SpamUndo::Correct {
+                    pattern_id,
+                    review_id,
+                }),
+                SpamLearningApiOutcome::Lifted => Some(SpamUndo::SafeReview(review_id)),
+                _ => None,
+            },
+            Self::Safe { .. } | Self::Learn { .. } | Self::Legacy => None,
+        }
+    }
+}
+
 fn parse_positive_id(raw: &str) -> Option<i64> {
     raw.parse().ok().filter(|id| *id > 0)
 }
@@ -1189,18 +1269,17 @@ fn card_click_key(interaction: &BridgeInteraction) -> CardClickKey {
     (interaction.message_id, interaction.custom_id.clone())
 }
 
+fn spam_card_key(interaction: &BridgeInteraction) -> CardClickKey {
+    match interaction.message_id {
+        Some(message_id) => (Some(message_id), String::new()),
+        None => card_click_key(interaction),
+    }
+}
+
 fn corrected_components(done: &CompletedSpamLearning) -> Value {
     let mut components = disabled_button_components(2, done.button_label, "spam-learning:done");
-    if let (Some(review_id), Some(buttons)) = (
-        done.undo_review_id,
-        components[0]["components"].as_array_mut(),
-    ) {
-        buttons.push(json!({
-            "type": 2,
-            "style": 4,
-            "label": SPAM_BUTTON_LABEL_UNDO,
-            "custom_id": format!("{SPAM_LEARNING_PREFIX}learn-review:{review_id}"),
-        }));
+    if let (Some(undo), Some(buttons)) = (done.undo, components[0]["components"].as_array_mut()) {
+        buttons.push(undo.button());
     }
     components
 }
@@ -1257,105 +1336,94 @@ impl InteractionHandler for SpamLearningHandler {
             return BridgeReply::ephemeral_text(MSG_NOT_CONFIGURED);
         };
 
-        let action_key = card_click_key(&interaction);
-        let mut claim_guard = match self.state.try_claim(action_key.clone()) {
-            ActionClaim::Acquired(guard) => guard,
-            ActionClaim::AlreadyInFlight => {
-                tracing::info!(
-                    actor_id = interaction.user_id,
-                    custom_id = %interaction.custom_id,
-                    message_id = interaction.message_id,
-                    result = "already_in_flight",
-                    "Spam-Learning-Klick"
-                );
-                return BridgeReply::ephemeral_text(MSG_SPAM_IN_FLIGHT);
-            }
-            ActionClaim::AlreadyCompleted(done) => {
-                if done.needs_card_update(interaction.message_id)
-                    && disable_card_components(
-                        &*self.card_editor,
-                        &interaction,
-                        corrected_components(&done.value),
-                        "spam_learning",
-                    )
-                    .await
-                {
-                    self.state
-                        .mark_card_updated(&action_key, interaction.message_id);
-                }
-                tracing::info!(
-                    actor_id = interaction.user_id,
-                    custom_id = %interaction.custom_id,
-                    message_id = interaction.message_id,
-                    result = "already_completed",
-                    "Spam-Learning-Klick"
-                );
-                return BridgeReply::ephemeral_text(MSG_SPAM_ALREADY_DONE);
-            }
+        let action_key = spam_card_key(&interaction);
+        let Some((mut claim_guard, previous)) =
+            self.state.try_claim_over_completed(action_key.clone())
+        else {
+            tracing::info!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                message_id = interaction.message_id,
+                result = "already_in_flight",
+                "Spam-Learning-Klick"
+            );
+            return BridgeReply::ephemeral_text(MSG_SPAM_IN_FLIGHT);
         };
+        let toward_spam = action.toward_spam();
+        if let Some(done) = previous.filter(|done| done.value.toward_spam == toward_spam) {
+            if done.needs_card_update(interaction.message_id)
+                && disable_card_components(
+                    &*self.card_editor,
+                    &interaction,
+                    corrected_components(&done.value),
+                    "spam_learning",
+                )
+                .await
+            {
+                self.state
+                    .mark_card_updated(&action_key, interaction.message_id);
+            }
+            tracing::info!(
+                actor_id = interaction.user_id,
+                custom_id = %interaction.custom_id,
+                message_id = interaction.message_id,
+                result = "already_completed",
+                "Spam-Learning-Klick"
+            );
+            return BridgeReply::ephemeral_text(MSG_SPAM_ALREADY_DONE);
+        }
 
-        let (outcome, button_label, done_text, undo_review_id) = match action {
+        let outcome = match action {
             SpamLearningAction::Correct {
                 table,
                 id,
                 review_id,
-            } => (
-                client.correct_spam_pattern(table, id, review_id).await,
-                SPAM_BUTTON_LABEL_SAFE,
-                MSG_SPAM_DONE_SAFE,
-                review_id,
-            ),
-            SpamLearningAction::Safe { pattern } => (
+            } => client.correct_spam_pattern(table, id, review_id).await,
+            SpamLearningAction::Safe { pattern } => {
                 client
                     .record_safe_spam_feedback(pattern, SPAM_SAFE_REASON)
-                    .await,
-                SPAM_BUTTON_LABEL_SAFE,
-                MSG_SPAM_DONE_SAFE,
-                None,
-            ),
-            SpamLearningAction::SafeReview { review_id } => (
+                    .await
+            }
+            SpamLearningAction::SafeReview { review_id } => {
                 client
                     .record_safe_spam_review(review_id, SPAM_SAFE_REASON)
-                    .await,
-                SPAM_BUTTON_LABEL_SAFE,
-                MSG_SPAM_DONE_SAFE,
-                Some(review_id),
-            ),
-            SpamLearningAction::Learn { pattern } => (
-                client.learn_spam_pattern(pattern, SPAM_LEARN_REASON).await,
-                SPAM_BUTTON_LABEL_SPAM,
-                MSG_SPAM_DONE_SPAM,
-                None,
-            ),
-            SpamLearningAction::LearnReview { review_id } => (
-                client.learn_spam_review(review_id, SPAM_LEARN_REASON).await,
-                SPAM_BUTTON_LABEL_SPAM,
-                MSG_SPAM_DONE_SPAM,
-                None,
-            ),
+                    .await
+            }
+            SpamLearningAction::Learn { pattern } => {
+                client.learn_spam_pattern(pattern, SPAM_LEARN_REASON).await
+            }
+            SpamLearningAction::LearnReview { review_id } => {
+                client.learn_spam_review(review_id, SPAM_LEARN_REASON).await
+            }
             SpamLearningAction::Legacy => return BridgeReply::ephemeral_text(MSG_SPAM_LEGACY),
         };
 
         let (button_label, done_text) = match outcome {
             SpamLearningApiOutcome::Lifted => (SPAM_BUTTON_LABEL_LIFTED, MSG_SPAM_LIFTED),
-            _ => (button_label, done_text),
+            SpamLearningApiOutcome::PatternKept => (SPAM_BUTTON_LABEL_SAFE, MSG_SPAM_PATTERN_KEPT),
+            _ if toward_spam => (SPAM_BUTTON_LABEL_SPAM, MSG_SPAM_DONE_SPAM),
+            _ => (SPAM_BUTTON_LABEL_SAFE, MSG_SPAM_DONE_SAFE),
         };
+        let undo = action.undo_after(&outcome);
 
         match outcome {
-            SpamLearningApiOutcome::Done | SpamLearningApiOutcome::Lifted => {
+            SpamLearningApiOutcome::Done
+            | SpamLearningApiOutcome::Learned { .. }
+            | SpamLearningApiOutcome::PatternKept
+            | SpamLearningApiOutcome::Lifted => {
                 let done = CompletedSpamLearning {
+                    toward_spam,
                     button_label,
-                    undo_review_id,
+                    undo,
                 };
-                let components = corrected_components(&done);
-                claim_guard.mark_completed(done);
                 let card_updated = disable_card_components(
                     &*self.card_editor,
                     &interaction,
-                    components,
+                    corrected_components(&done),
                     "spam_learning",
                 )
                 .await;
+                claim_guard.mark_completed(done);
                 let mut text = done_text.to_string();
                 if card_updated {
                     self.state
@@ -1431,6 +1499,7 @@ impl InteractionHandler for SpamLearningHandler {
                 BridgeReply::ephemeral_text(MSG_SPAM_REJECTED)
             }
             SpamLearningApiOutcome::Unknown { detail } => {
+                self.state.forget_completed(&action_key);
                 tracing::error!(
                     actor_id = interaction.user_id,
                     custom_id = %interaction.custom_id,
@@ -1669,6 +1738,7 @@ mod tests {
     }
 
     use super::*;
+    use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -2301,7 +2371,7 @@ mod tests {
         for (body, message, edits) in [
             (
                 json!({"ok": true, "deleted": false, "recorded": true}),
-                MSG_SPAM_DONE_SAFE,
+                MSG_SPAM_PATTERN_KEPT,
                 1,
             ),
             (json!({"ok": true, "deleted": true}), MSG_SPAM_DONE_SAFE, 1),
@@ -2461,6 +2531,241 @@ mod tests {
         server.abort();
     }
 
+    fn harmless_undo_row(custom_id: &str) -> Value {
+        json!([{
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": SPAM_BUTTON_LABEL_SPAM,
+                    "custom_id": "spam-learning:done",
+                    "disabled": true,
+                },
+                {
+                    "type": 2,
+                    "style": 3,
+                    "label": SPAM_BUTTON_LABEL_UNDO_SAFE,
+                    "custom_id": custom_id,
+                },
+            ],
+        }])
+    }
+
+    struct ScriptedSpamClient {
+        outcomes: Mutex<VecDeque<SpamLearningApiOutcome>>,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl ScriptedSpamClient {
+        fn new(outcomes: impl IntoIterator<Item = SpamLearningApiOutcome>) -> Arc<Self> {
+            Arc::new(Self {
+                outcomes: Mutex::new(outcomes.into_iter().collect()),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn next(&self, call: &'static str) -> SpamLearningApiOutcome {
+            self.calls.lock().expect("lock").push(call);
+            self.outcomes
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("scripted outcome")
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpamLearningClient for ScriptedSpamClient {
+        async fn learn_spam_pattern(&self, _: &str, _: &str) -> SpamLearningApiOutcome {
+            self.next("learn")
+        }
+
+        async fn record_safe_spam_feedback(&self, _: &str, _: &str) -> SpamLearningApiOutcome {
+            self.next("safe")
+        }
+
+        async fn learn_spam_review(&self, _: i64, _: &str) -> SpamLearningApiOutcome {
+            self.next("learn-review")
+        }
+
+        async fn record_safe_spam_review(&self, _: i64, _: &str) -> SpamLearningApiOutcome {
+            self.next("safe-review")
+        }
+
+        async fn correct_spam_pattern(
+            &self,
+            _: &str,
+            _: i64,
+            _: Option<i64>,
+        ) -> SpamLearningApiOutcome {
+            self.next("correct")
+        }
+    }
+
+    #[tokio::test]
+    async fn richtungswechsel_wird_jedes_mal_gesendet_und_doppelklick_nicht() {
+        let learned = SpamLearningApiOutcome::Learned {
+            pattern_id: Some(123),
+        };
+        let client = ScriptedSpamClient::new([
+            learned.clone(),
+            SpamLearningApiOutcome::Done,
+            learned,
+            SpamLearningApiOutcome::Done,
+        ]);
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client.clone()), editor.clone());
+        let spam = "spam-learning:learn-review:456";
+        let safe = "spam-learning:correct:spam:123:456";
+
+        for custom_id in [spam, safe, spam, safe] {
+            handler.handle(spam_mod_click(custom_id)).await;
+            let repeated = handler.handle(spam_mod_click(custom_id)).await;
+            assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        }
+
+        assert_eq!(
+            client.calls(),
+            ["learn-review", "correct", "learn-review", "correct"]
+        );
+        let cards: Vec<Value> = editor.edits().into_iter().map(|edit| edit.2).collect();
+        assert_eq!(
+            cards,
+            [
+                harmless_undo_row(safe),
+                undo_row(456),
+                harmless_undo_row(safe),
+                undo_row(456),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unklarer_ausgang_sperrt_die_vorige_richtung_nicht() {
+        let client = ScriptedSpamClient::new([
+            SpamLearningApiOutcome::Done,
+            SpamLearningApiOutcome::Unknown {
+                detail: "timeout".to_string(),
+            },
+            SpamLearningApiOutcome::Done,
+        ]);
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client.clone()), editor);
+
+        for custom_id in [
+            "spam-learning:safe-review:456",
+            "spam-learning:learn-review:456",
+            "spam-learning:safe-review:456",
+        ] {
+            handler.handle(spam_mod_click(custom_id)).await;
+        }
+
+        assert_eq!(
+            client.calls(),
+            ["safe-review", "learn-review", "safe-review"]
+        );
+    }
+
+    #[tokio::test]
+    async fn abgelehnte_gegenrichtung_laesst_den_vorigen_stand_gelten() {
+        let client = ScriptedSpamClient::new([
+            SpamLearningApiOutcome::Done,
+            SpamLearningApiOutcome::Refused {
+                reason: SpamLearningRefusal::PatternTooGeneric,
+            },
+        ]);
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client.clone()), editor);
+
+        handler
+            .handle(spam_mod_click("spam-learning:safe-review:456"))
+            .await;
+        handler
+            .handle(spam_mod_click("spam-learning:learn-review:456"))
+            .await;
+        let repeated = handler
+            .handle(spam_mod_click("spam-learning:safe-review:456"))
+            .await;
+
+        assert_eq!(repeated.content.as_deref(), Some(MSG_SPAM_ALREADY_DONE));
+        assert_eq!(client.calls(), ["safe-review", "learn-review"]);
+    }
+
+    #[tokio::test]
+    async fn gegenklick_waehrend_eines_laufenden_klicks_wird_nicht_gesendet() {
+        let blocking = BlockingSpamClient::new();
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = Arc::new(SpamLearningHandler::new(Some(blocking.clone()), editor));
+
+        let entered = blocking.entered.notified();
+        let first_handler = handler.clone();
+        let first_task = tokio::spawn(async move {
+            first_handler
+                .handle(spam_mod_click("spam-learning:learn-review:456"))
+                .await
+        });
+        entered.await;
+
+        let opposite = handler
+            .handle(spam_mod_click("spam-learning:correct:spam:123:456"))
+            .await;
+
+        assert_eq!(opposite.content.as_deref(), Some(MSG_SPAM_IN_FLIGHT));
+        assert_eq!(blocking.calls.load(Ordering::SeqCst), 1);
+        blocking.release.notify_waiters();
+        first_task.await.expect("first task");
+    }
+
+    #[tokio::test]
+    async fn antwortfelder_bestimmen_gegenknopf_und_hinweis() {
+        for (custom_id, path, body, message, card) in [
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+                json!({"ok": true, "learned": true, "lifted": false, "pattern_id": 123}),
+                MSG_SPAM_DONE_SPAM,
+                harmless_undo_row("spam-learning:correct:spam:123:456"),
+            ),
+            (
+                "spam-learning:learn-review:456",
+                "/internal/twitch/v1/spam-learning",
+                json!({"ok": true, "learned": true, "pattern_id": null}),
+                MSG_SPAM_DONE_SPAM,
+                disabled_button_components(2, SPAM_BUTTON_LABEL_SPAM, "spam-learning:done"),
+            ),
+            (
+                "spam-learning:correct:spam:123:456",
+                "/internal/twitch/v1/spam-learning/correct",
+                json!({"ok": true, "deleted": false, "recorded": true}),
+                MSG_SPAM_PATTERN_KEPT,
+                undo_row(456),
+            ),
+        ] {
+            let (url, _received, server) = mock_raw_post_server(
+                path,
+                axum::http::StatusCode::OK,
+                body.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let client: Arc<dyn SpamLearningClient> =
+                TwitchApiClient::new(url, "tok", Duration::from_secs(5));
+            let editor = Arc::new(RecordingEditor::default());
+            let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+            let reply = handler.handle(spam_mod_click(custom_id)).await;
+
+            assert_eq!(reply.content.as_deref(), Some(message), "{body}");
+            assert_eq!(editor.edits()[0].2, card, "{body}");
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn review_klicks_senden_die_review_id_statt_eines_musters() {
         for (custom_id, path, body, verdict, reason, components) in [
@@ -2550,7 +2855,16 @@ mod tests {
             let cards: Vec<Value> = editor.edits().into_iter().map(|edit| edit.2).collect();
             let expected: Vec<Value> = card
                 .into_iter()
-                .map(|label| disabled_button_components(2, label, "spam-learning:done"))
+                .map(|label| {
+                    let mut row = disabled_button_components(2, label, "spam-learning:done");
+                    if label == SPAM_BUTTON_LABEL_LIFTED {
+                        row[0]["components"]
+                            .as_array_mut()
+                            .expect("buttons")
+                            .push(SpamUndo::SafeReview(456).button());
+                    }
+                    row
+                })
                 .collect();
             assert_eq!(cards, expected, "{body}");
             server.abort();

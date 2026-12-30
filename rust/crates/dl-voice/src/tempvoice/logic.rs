@@ -21,6 +21,7 @@ pub const CASUAL_RANK_FALLBACK: &str = "Chill";
 pub const DEFAULT_CASUAL_CAP: i64 = 8;
 pub const DEFAULT_RANKED_CAP: i64 = 6;
 pub const CREATE_RENAME_WINDOW_SEC: i64 = 45;
+pub const OFF_TOPIC_CATEGORY_ID: u64 = 1513468298728308757;
 pub const OWNER_CLAIM_TOP_N: usize = 3;
 pub const OWNER_CLAIM_MIN_SECONDS: i64 = 20 * 60;
 
