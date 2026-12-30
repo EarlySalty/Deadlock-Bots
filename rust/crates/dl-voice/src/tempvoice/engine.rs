@@ -590,14 +590,14 @@ impl TempVoiceEngine {
     }
 
     async fn write_gate(&self, channel_id: u64) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = self
-            .state
-            .lock()
-            .await
-            .write_gates
-            .entry(channel_id)
-            .or_default()
-            .clone();
+        let gate = {
+            let mut state = self.state.lock().await;
+            if state.lanes.contains_key(&channel_id) {
+                state.write_gates.entry(channel_id).or_default().clone()
+            } else {
+                Arc::default()
+            }
+        };
         gate.lock_owned().await
     }
 
@@ -4855,6 +4855,30 @@ mod tests {
             .await;
 
         assert_eq!((lane_config(&engine).await, lane_writes(&port)), chosen);
+    }
+
+    #[tokio::test]
+    async fn waiting_writer_leaves_the_state_free_and_unknown_lanes_get_no_gate() {
+        let (_dir, engine, port, _staging) = setup().await;
+        insert_lane(&engine, 5_001, 100).await;
+        let gate = engine.write_gate(5_001).await;
+        let writer = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.set_limit(5_001, 3).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(port.limits.lock().expect("lock").is_empty());
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), engine.state.lock())
+            .await
+            .expect("state stays free");
+        drop(state);
+        drop(gate);
+        writer.await.expect("join").expect("limit");
+        drop(engine.write_gate(9_999).await);
+
+        assert_eq!(*port.limits.lock().expect("lock"), vec![(5_001, 3)]);
+        assert!(!engine.state.lock().await.write_gates.contains_key(&9_999));
     }
 
     #[tokio::test]

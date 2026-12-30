@@ -125,8 +125,8 @@ Search: every `Repair` variant and every deferred or repeated write (`repairs`, 
 | `transfer_ownership`, `claim_owner` | leave, claim | `put_owner` |
 | `change_limit` | lurker join and leave (extra seat) | `put_limit`, so a replay does not undo the seat |
 
-Do not move it: tag filter, region, owner bans, `apply_rank_gate` (the category repair does not write them); `adaptive.rs` renames through its own port; rehydrate and lane creation write new or unknown lanes, which have no pending repair.
+Do not move it: tag filter, region, owner bans, `apply_rank_gate` (the category repair does not write them); `adaptive.rs` renames through its own port; rehydrate and lane creation write new or unknown lanes, which have no pending repair; `refresh_name` renames outside the gate, derives the name from the current lane state and is only reached through `set_min_rank`.
 
 ### Lock
 
-A per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer above. Lock order is gate, then state. `moderation_operations` was not used: `claim_owner` holds it while calling writers, so covering them with it deadlocks.
+A per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer above. Lock order is gate, then state. Unknown lanes get no registered gate. `moderation_operations` was not used: `claim_owner` holds it while calling writers, so covering them with it deadlocks.

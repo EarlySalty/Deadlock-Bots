@@ -13,14 +13,14 @@ Writer list and per-kind answers: `SWEEP-reliable-reads-stats.md`, section "Gate
 
 ## Lock choice
 
-A new per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer, so check and replay have no gap. Lock order is gate, then state. The existing `moderation_operations` lock cannot cover this: `claim_owner` holds it while calling writers, so the writers would deadlock on it. The panel rename now goes through the engine (`rename_lane`) instead of the port.
+A new per-lane write gate (`write_gates`), held from the revision check to the last write of the repair and by every writer, so check and replay have no gap. Lock order is gate, then state; unknown lanes get no registered gate. The existing `moderation_operations` lock cannot cover this: `claim_owner` holds it while calling writers, so the writers would deadlock on it. The panel rename now goes through the engine (`rename_lane`) instead of the port.
 
 ## Proof
 
-- `cargo-slot test -p dl-voice -p dl-bot` on the final code: dl-voice 524 passed, 0 failed, 2 ignored; dl-bot 643 passed, 0 failed, 11 ignored.
+- `cargo-slot test -p dl-voice -p dl-bot` on the final code: dl-voice 525 passed, 0 failed, 2 ignored; dl-bot 643 passed, 0 failed, 11 ignored.
 - clippy `-p dl-voice -p dl-bot -p dl-central-db --all-targets --no-deps -- -D warnings`: passed.
 - rustfmt check on touched files, `git diff --check`, gitleaks on the staged diff: clean.
-- New tests: a category repair keeps a later mode switch, limit or name; it stays dropped after a second failure; a category event after a saved switch leaves the switch; a removed lane keeps no repair; a returned member keeps the tag deny. The existing repair test now also asserts limit and name.
+- New tests: a category repair keeps a later mode switch, limit or name; it stays dropped after a second failure; a category event after a saved switch leaves the switch; a removed lane keeps no repair; a returned member keeps the tag deny; a writer waits on the gate with the state lock free and an unknown lane gets no gate. The existing repair test now also asserts limit and name.
 
 ## LOW findings
 
@@ -37,13 +37,13 @@ A new per-lane write gate (`write_gates`), held from the revision check to the l
 1. Ignoring a category event whose category is already stored also applies to live events, not only to repairs.
 2. A dropped category repair leaves the stored category behind the real one; the new category's rules are then not applied to this lane.
 3. A live category event that waits behind an owner write is dropped the same way.
-4. Lurker join/leave and minimum rank also move the revision, so they drop a pending category repair.
+4. Lurker join/leave, minimum rank, claim and owner transfer also move the revision, so any of them drops a pending category repair.
 5. Owner transfer is kept while the lane has no members; category repairs run first in a tick so a transfer does not drop them.
 6. The gate is per lane and held across the Discord writes of that lane.
 7. Repairs, revisions and gates live in memory and are lost on restart.
 8. A category repair whose channel category cannot be read is dropped (behaviour from round 2).
-9. 110 net production lines (engine.rs 100, reconcile.rs 11, interface.rs -1); the brief aimed under 100.
-10. The writer gate has no dedicated concurrency test; the tests check the revision rule with sequential calls.
+9. 111 net production lines (engine.rs 101, reconcile.rs 11, interface.rs -1); the brief aimed under 100.
+10. One concurrency test checks that a writer waits on the gate without holding the state lock. No test interleaves a running repair with an owner write; the other tests check the revision rule with sequential calls.
 
 ## Compared with the user's words
 
