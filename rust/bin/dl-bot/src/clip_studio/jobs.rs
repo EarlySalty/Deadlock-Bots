@@ -238,6 +238,7 @@ async fn daily_loop(studio: Shared) {
         replay(&studio).await;
         sweep(&studio).await;
         upload::sweep_stale(&studio, 24 * 60 * 60).await;
+        media::sweep_work(&studio, DAY).await;
         tokio::time::sleep(DAY).await;
     }
 }
@@ -308,7 +309,10 @@ async fn delete_clip(studio: &Studio, clip_id: i64, now: DateTime<Utc>) -> bool 
             }
         },
     };
-    if !(remove(Some(media::poster_path(studio, clip_id))).await && remove(media).await) {
+    if !(remove(Some(media::poster_path(studio, clip_id))).await
+        && remove(media).await
+        && media::discard_work(studio, clip_id).await)
+    {
         return false;
     }
     let projects = deletion.projects.clone();

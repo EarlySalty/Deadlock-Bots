@@ -113,6 +113,30 @@ fn extension(kind: UploadKind, name: &str) -> Option<String> {
     }
 }
 
+static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn pending_bytes(studio: &Studio) -> u64 {
+    let dir = incoming(studio);
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return 0;
+    };
+    let mut pending = 0_u64;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(sidecar) = read_sidecar(studio, id).await else {
+            continue;
+        };
+        pending = pending.saturating_add(sidecar.size.saturating_sub(received(studio, id).await));
+    }
+    pending
+}
+
 pub fn disk_has_room(studio: &Studio, needed: u64) -> bool {
     fs2::available_space(&studio.cfg.storage_root)
         .map(|free| free >= needed.saturating_add(studio.cfg.disk_reserve_bytes))
@@ -156,6 +180,13 @@ fn size_limit(studio: &Studio, kind: UploadKind) -> u64 {
         UploadKind::Thumbnail => THUMBNAIL_MAX.min(studio.cfg.max_upload_bytes),
         UploadKind::Clip | UploadKind::Final => studio.cfg.max_upload_bytes,
     }
+}
+
+fn disk_full() -> Fail {
+    Fail::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "Der Speicher ist gerade voll. Bitte später erneut versuchen.",
+    )
 }
 
 pub async fn start(
@@ -202,11 +233,12 @@ pub async fn start(
             ),
         ));
     }
-    if !disk_has_room(&studio, request.size) {
-        return Err(Fail::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "Der Speicher ist gerade voll. Bitte später erneut versuchen.",
-        ));
+    let _admission = ADMISSION.lock().await;
+    if !disk_has_room(
+        &studio,
+        pending_bytes(&studio).await.saturating_add(request.size),
+    ) {
+        return Err(disk_full());
     }
     let id = uuid::Uuid::new_v4().to_string();
     let sidecar = Sidecar {
@@ -306,6 +338,9 @@ pub async fn chunk(
     let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
     if have.saturating_add(body_len) > sidecar.size {
         return Err(Fail::bad_request("Mehr Daten als angekündigt."));
+    }
+    if !disk_has_room(&studio, body_len) {
+        return Err(disk_full());
     }
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)

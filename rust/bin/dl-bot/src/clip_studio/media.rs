@@ -129,6 +129,49 @@ pub async fn stage_upload(
     tokio::fs::rename(&finished.path, dir.join(format!("media.{}", finished.ext))).await
 }
 
+pub async fn discard_work(studio: &Studio, clip_id: i64) -> bool {
+    match tokio::fs::remove_dir_all(work_dir(studio, clip_id)).await {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::error!(%error, clip_id, "Clip Studio: Arbeitsordner nicht löschbar");
+            false
+        }
+    }
+}
+
+pub async fn sweep_work(studio: &Studio, orphan_age: Duration) {
+    let Ok(mut entries) = tokio::fs::read_dir(studio.cfg.storage_root.join("work")).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(clip_id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let abandoned = match clips::get(&studio.pool, clip_id).await {
+            Ok(clip) => clip.state != ClipState::Processing.as_str(),
+            Err(dl_clip_studio::Error::NotFound) => entry
+                .metadata()
+                .await
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= orphan_age),
+            Err(error) => {
+                tracing::warn!(%error, clip_id, "Clip Studio: Arbeitsordner nicht prüfbar");
+                false
+            }
+        };
+        if abandoned {
+            discard_work(studio, clip_id).await;
+        }
+    }
+}
+
 fn output_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     text.split(['\r', '\n']).filter(|line| !line.is_empty())
 }
@@ -454,10 +497,14 @@ fn verdict_state(kind: SourceKind, reputation: Reputation) -> Option<ClipState> 
 pub async fn give_up(studio: &Studio, clip_id: i64) -> Result<(), String> {
     let clip = match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => clip,
-        Err(dl_clip_studio::Error::NotFound) => return Ok(()),
+        Err(dl_clip_studio::Error::NotFound) => {
+            discard_work(studio, clip_id).await;
+            return Ok(());
+        }
         Err(error) => return Err(error.to_string()),
     };
     if clip.state != ClipState::Processing.as_str() {
+        discard_work(studio, clip_id).await;
         return Ok(());
     }
     reject(studio, &clip, "processing_failed").await.map(|_| ())
@@ -466,10 +513,14 @@ pub async fn give_up(studio: &Studio, clip_id: i64) -> Result<(), String> {
 pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Outcome, String> {
     let clip = match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => clip,
-        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(dl_clip_studio::Error::NotFound) => {
+            discard_work(studio, clip_id).await;
+            return Ok(Outcome::Done);
+        }
         Err(error) => return Err(error.to_string()),
     };
     if clip.state != ClipState::Processing.as_str() {
+        discard_work(studio, clip_id).await;
         return Ok(Outcome::Done);
     }
     let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);

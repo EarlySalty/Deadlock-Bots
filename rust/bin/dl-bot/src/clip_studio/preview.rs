@@ -734,6 +734,7 @@ mod session_tests {
 
 #[cfg(test)]
 mod flow_tests {
+    use super::super::{media, upload};
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Method, Request};
@@ -816,6 +817,70 @@ mod flow_tests {
         }
         let site = Site::new(db.pool()).await;
         (db, site)
+    }
+
+    #[tokio::test]
+    async fn abandoned_work_files_go_and_open_uploads_reserve_their_rest() {
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let license = configure(db.pool()).await.expect("settings");
+        let withdrawn = clip(
+            db.pool(),
+            MEMBER,
+            "zurueck",
+            ClipState::Processing,
+            &license,
+        )
+        .await
+        .expect("processing clip");
+        let running = clip(db.pool(), MEMBER, "laeuft", ClipState::Processing, &license)
+            .await
+            .expect("running clip");
+        let storage = tempfile::tempdir().expect("storage");
+        let cfg = config(0, false, storage.path().to_path_buf());
+        let studio = studio(db.pool().clone(), cfg, KEY.to_vec())
+            .await
+            .expect("studio");
+        let gone = 999_999;
+        for clip_id in [withdrawn, running, gone] {
+            let dir = media::work_dir(&studio, clip_id);
+            tokio::fs::create_dir_all(&dir).await.expect("work dir");
+            tokio::fs::write(dir.join("media.mp4"), b"raw")
+                .await
+                .expect("raw file");
+        }
+        clips::withdraw(db.pool(), withdrawn, id(MEMBER))
+            .await
+            .expect("withdraw");
+
+        media::process(&studio, withdrawn, 1)
+            .await
+            .expect("process withdrawn clip");
+        assert!(!media::work_dir(&studio, withdrawn).exists());
+
+        media::sweep_work(&studio, std::time::Duration::from_secs(3600)).await;
+        assert!(media::work_dir(&studio, gone).exists());
+        media::sweep_work(&studio, std::time::Duration::ZERO).await;
+        assert!(!media::work_dir(&studio, gone).exists());
+        assert!(media::work_dir(&studio, running).exists());
+
+        let upload = "11111111-1111-4111-8111-111111111111";
+        let incoming = storage.path().join("incoming");
+        tokio::fs::write(
+            incoming.join(format!("{upload}.json")),
+            r#"{"owner":1,"kind":"clip","size":100,"ext":"mp4","created_at":0}"#,
+        )
+        .await
+        .expect("sidecar");
+        tokio::fs::write(incoming.join(format!("{upload}.part")), [0_u8; 40])
+            .await
+            .expect("part");
+        assert_eq!(upload::pending_bytes(&studio).await, 60);
     }
 
     async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
