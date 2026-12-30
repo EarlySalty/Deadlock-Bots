@@ -44,6 +44,7 @@ mod flow;
 mod future_only;
 mod launch;
 mod reconcile;
+mod thread_card;
 
 pub use future_only::{activate_future_only, future_only_active, FUTURE_ONLY_STEP};
 pub use launch::{launch_shadow, LaunchStepOutcome, LAUNCH_STEPS};
@@ -565,11 +566,6 @@ pub const REQUEST_BANNER_FILENAME: &str = "coaching-anfrage.png";
 pub const REQUEST_BANNER_BYTES: &[u8] =
     include_bytes!("../../../../assets/welcome-banners/divider-coaching.png");
 
-/// Server-Logo als Thumbnail rechts neben dem Kopf der Karte (`files[1]`).
-pub const REQUEST_LOGO_FILENAME: &str = "logo-badge.png";
-pub const REQUEST_LOGO_BYTES: &[u8] =
-    include_bytes!("../../../../assets/welcome-banners/logo-badge.png");
-
 pub fn rank_emoji(rank: &str) -> Option<(&'static str, &'static str)> {
     let word = rank.split_whitespace().next()?;
     dl_core::ranks::by_name(word).map(|rank| (rank.key, rank.emoji_id))
@@ -579,16 +575,10 @@ pub fn rank_emoji(rank: &str) -> Option<(&'static str, &'static str)> {
 /// Senden UND Editieren mitgeschickt werden, sonst wirft Discord die Referenz
 /// `attachment://…` aus den Komponenten.
 pub fn request_banner_attachments() -> Vec<RequestAttachment> {
-    vec![
-        RequestAttachment {
-            filename: REQUEST_BANNER_FILENAME.to_string(),
-            bytes: REQUEST_BANNER_BYTES.to_vec(),
-        },
-        RequestAttachment {
-            filename: REQUEST_LOGO_FILENAME.to_string(),
-            bytes: REQUEST_LOGO_BYTES.to_vec(),
-        },
-    ]
+    vec![RequestAttachment {
+        filename: REQUEST_BANNER_FILENAME.to_string(),
+        bytes: REQUEST_BANNER_BYTES.to_vec(),
+    }]
 }
 
 /// Lokale Datei, die zusammen mit dem Components-V2-Body hochgeladen wird.
@@ -704,15 +694,6 @@ fn media_gallery(filename: &str) -> Value {
     })
 }
 
-/// Kleines Bild rechts neben einem Textblock (Sektion Typ 9 + Thumbnail Typ 11).
-fn section_with_thumbnail(content: String, filename: &str) -> Value {
-    json!({
-        "type": 9,
-        "components": [text_display(content)],
-        "accessory": { "type": 11, "media": { "url": format!("attachment://{filename}") } }
-    })
-}
-
 fn unavailable_line(coaches: &[u64]) -> Option<String> {
     if coaches.is_empty() {
         return None;
@@ -725,31 +706,51 @@ fn unavailable_line(coaches: &[u64]) -> Option<String> {
     Some(format!("⏸️ **Keine Zeit** {mentions}"))
 }
 
+fn rank_line(request: &RequestData) -> String {
+    let rank = normalize_inline(&request.rank, "N/A", 256);
+    match rank_emoji(&request.rank) {
+        Some((emoji_name, emoji_id)) => format!("<:{emoji_name}:{emoji_id}> **Rang** {rank}"),
+        None => format!("🏅 **Rang** {rank}"),
+    }
+}
+
+fn profile_block(request: &RequestData) -> String {
+    [
+        format!(
+            "🦸 **Hero** {}",
+            normalize_inline(&request.hero, "Nicht angegeben", 256)
+        ),
+        format!(
+            "🎮 **Games / Stunden** {}",
+            normalize_inline(&request.games_played, "N/A", 256)
+        ),
+        slot_block(&request.scheduled_slot),
+    ]
+    .join("\n")
+}
+
+fn problems_block(request: &RequestData) -> String {
+    format!(
+        "📝 **Probleme**\n{}",
+        normalize_inline(&request.current_problems, "Keine Beschreibung", 1024)
+    )
+}
+
+fn request_attachment_refs() -> Value {
+    json!([{ "id": 0, "filename": REQUEST_BANNER_FILENAME }])
+}
+
 /// Baut die komplette Anfrage-Nachricht als Components-V2-Body zum **Senden**.
 ///
 /// Enthält bewusst weder `content` noch `embeds`: Discord lehnt einen
 /// Create-Request mit `IS_COMPONENTS_V2` ab, sobald eins der beiden Felder
 /// überhaupt mitgeschickt wird. Zum Editieren siehe [`request_edit_body_v2`].
 ///
-/// Die Karte referenziert den COACHING-Banner und das Server-Logo per
-/// `attachment://` — der Aufrufer lädt beide über
-/// [`request_banner_attachments`] als Multipart-Dateien mit hoch.
+/// Die Karte referenziert den COACHING-Banner per `attachment://`, der
+/// Aufrufer lädt ihn über [`request_banner_attachments`] als Multipart-Datei
+/// mit hoch.
 pub fn request_body_v2(request: &RequestData, view: &RequestView) -> Map<String, Value> {
-    let rank_line = if let Some((emoji_name, emoji_id)) = rank_emoji(&request.rank) {
-        format!(
-            "<:{emoji_name}:{emoji_id}> **Rang** {}",
-            normalize_inline(&request.rank, "N/A", 256)
-        )
-    } else {
-        format!(
-            "🏅 **Rang** {}",
-            normalize_inline(&request.rank, "N/A", 256)
-        )
-    };
-    let mut detail_lines = vec![format!(
-        "📝 **Probleme**\n{}",
-        normalize_inline(&request.current_problems, "Keine Beschreibung", 1024)
-    )];
+    let mut detail_lines = vec![problems_block(request)];
     if view.include_ai {
         detail_lines.push(format!(
             "🤖 **AI-Analyse**\n{}",
@@ -772,24 +773,11 @@ pub fn request_body_v2(request: &RequestData, view: &RequestView) -> Map<String,
     }
     let mut container = vec![
         media_gallery(REQUEST_BANNER_FILENAME),
-        section_with_thumbnail(header_lines.join("\n"), REQUEST_LOGO_FILENAME),
+        text_display(header_lines.join("\n")),
         separator(),
-        text_display(rank_line),
+        text_display(rank_line(request)),
         separator(),
-        text_display(
-            [
-                format!(
-                    "🦸 **Hero** {}",
-                    normalize_inline(&request.hero, "Nicht angegeben", 256)
-                ),
-                format!(
-                    "🎮 **Games / Stunden** {}",
-                    normalize_inline(&request.games_played, "N/A", 256)
-                ),
-                slot_block(&request.scheduled_slot),
-            ]
-            .join("\n"),
-        ),
+        text_display(profile_block(request)),
         separator(),
         text_display(detail_lines.join("\n\n")),
     ];
@@ -815,15 +803,7 @@ pub fn request_body_v2(request: &RequestData, view: &RequestView) -> Map<String,
             "components": container,
         }]),
     );
-    // Multipart-Upload: Banner (files[0]) + Logo (files[1]); filename muss
-    // exakt zur attachment://-Referenz in den Komponenten passen.
-    body.insert(
-        "attachments".into(),
-        json!([
-            { "id": 0, "filename": REQUEST_BANNER_FILENAME },
-            { "id": 1, "filename": REQUEST_LOGO_FILENAME },
-        ]),
-    );
+    body.insert("attachments".into(), request_attachment_refs());
     body
 }
 
@@ -1058,6 +1038,7 @@ pub trait CoachingPort: Send + Sync {
         &self,
         channel_id: u64,
         body: Map<String, Value>,
+        files: Vec<RequestAttachment>,
         mention_users: Vec<u64>,
     ) -> Result<ChannelTextOutcome, String>;
     async fn find_own_message(
@@ -2567,15 +2548,14 @@ impl CoachingRequests {
             {
                 Ok(Some(Some(id))) => match pg_i64_to_u64(id, "discord_thread_id") {
                     Ok(tid) => {
-                        match self
-                            .port
-                            .send_channel_text(
-                                tid,
-                                "⏰ Die 48h Coaching-Phase ist abgelaufen. Falls ihr noch keine \
-                                 Voice-Session hattet, müsst ihr eine neue Anfrage stellen.",
-                            )
-                            .await
-                        {
+                        let body = thread_card::notice_card(
+                            COACHING_ACCENT_CANCELLED,
+                            "⏰ Die 48h Coaching-Phase ist abgelaufen. Falls ihr noch keine \
+                             Voice-Session hattet, müsst ihr eine neue Anfrage stellen."
+                                .to_string(),
+                            None,
+                        );
+                        match self.post_thread_card(tid, body, Vec::new()).await {
                             Ok(ChannelTextOutcome::Sent) => {}
                             Ok(ChannelTextOutcome::Uncertain) => {
                                 tracing::warn!(request_id = row.bot_request_id, thread_id = tid, "Ablaufhinweis im Thread: Zustellung unklar, wird nicht wiederholt");
@@ -3557,17 +3537,42 @@ impl CoachingRequests {
         .map_err(|err| err.to_string())
     }
 
-    async fn send_legacy_channel_notice(
+    async fn is_session_thread(&self, session_id: &str, channel_id: u64) -> bool {
+        match claim::recorded_thread_id(&self.pool, session_id).await {
+            Ok(thread_id) => thread_id.and_then(|id| u64::try_from(id).ok()) == Some(channel_id),
+            Err(err) => {
+                tracing::warn!(%err, session_id, channel_id, "Coaching-Thread nicht lesbar, Abbruch-Hinweis geht als Text raus");
+                false
+            }
+        }
+    }
+
+    async fn send_cancel_notice(
         &self,
         session_id: &str,
         channel_id: u64,
+        text: String,
+    ) -> Result<ChannelTextOutcome, String> {
+        if !self.is_session_thread(session_id, channel_id).await {
+            return self.port.send_channel_text(channel_id, &text).await;
+        }
+        let body = thread_card::notice_card(COACHING_ACCENT_CANCELLED, text, None);
+        self.post_thread_card(channel_id, body, Vec::new()).await
+    }
+
+    async fn send_legacy_channel_notice<F>(
+        &self,
+        session_id: &str,
         marker: LegacyFollowupMarker,
-        content: &str,
-    ) -> LegacyChannelNotice {
+        send: F,
+    ) -> LegacyChannelNotice
+    where
+        F: std::future::Future<Output = Result<ChannelTextOutcome, String>>,
+    {
         match self.claim_legacy_followup(session_id, marker).await {
             Ok(true) => LegacyChannelNotice {
                 attempted: true,
-                note: match self.port.send_channel_text(channel_id, content).await {
+                note: match send.await {
                     Ok(ChannelTextOutcome::Sent) => {
                         self.confirm_legacy_followup(session_id, marker).await;
                         None
@@ -3860,15 +3865,15 @@ impl CoachingRequests {
                 LEGACY_CLAIM_DM_FAILED
             }
         };
+        let claim_text = format!(
+            "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
+            request.user_id
+        );
         let notice = self
             .send_legacy_channel_notice(
                 session_id,
-                channel_id,
                 LegacyFollowupMarker::ClaimChannelNotice,
-                &format!(
-                    "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
-                    request.user_id
-                ),
+                self.port.send_channel_text(channel_id, &claim_text),
             )
             .await;
         failed_notes.extend(notice.note);
@@ -4123,9 +4128,14 @@ impl CoachingRequests {
         let notice = self
             .send_legacy_channel_notice(
                 session_id,
-                channel_id,
                 LegacyFollowupMarker::CancelChannelNotice,
-                &format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
+                self.send_cancel_notice(
+                    session_id,
+                    channel_id,
+                    format!(
+                        "⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."
+                    ),
+                ),
             )
             .await;
         did_catchup |= notice.attempted;
@@ -5420,17 +5430,30 @@ mod tests {
         );
         assert!(text.contains("Midgame und etwas Farm"), "{text}");
 
-        // Karte trägt Banner + Logo als attachment://-Referenzen; Multipart-
-        // Gegenstück liefert request_banner_attachments() an den Port.
         let serialized = serde_json::to_string(&body).expect("body serialisiert");
         assert!(
             serialized.contains("attachment://coaching-anfrage.png"),
             "{serialized}"
         );
-        assert!(
-            serialized.contains("attachment://logo-badge.png"),
-            "{serialized}"
+        assert!(!serialized.contains("logo-badge"), "{serialized}");
+        assert!(!serialized.contains("\"type\":11"), "{serialized}");
+        let edit = request_edit_body_v2(
+            &demo_request(),
+            &RequestView {
+                headline: "x",
+                status_line: "x".to_string(),
+                accent: COACHING_ACCENT_DONE,
+                include_ai: false,
+                reserved: None,
+                unavailable: &[],
+                components: json!([]),
+            },
         );
+        assert_eq!(
+            edit["attachments"],
+            json!([{ "id": 0, "filename": REQUEST_BANNER_FILENAME }])
+        );
+        assert_eq!(request_banner_attachments().len(), 1);
 
         let rows: Vec<&Value> = body["components"][0]["components"]
             .as_array()
@@ -5760,6 +5783,12 @@ mod pg_tests {
         out.join("\n")
     }
 
+    fn message_text(body: &Map<String, Value>) -> String {
+        body.get("content")
+            .and_then(Value::as_str)
+            .map_or_else(|| container_text(body), str::to_string)
+    }
+
     /// Buttons im Container (leer = Endzustand ohne Aktionen).
     fn container_buttons(body: &Map<String, Value>) -> Vec<Value> {
         body["components"][0]["components"]
@@ -5896,6 +5925,7 @@ mod pg_tests {
     struct PostedCall {
         channel_id: u64,
         body: Map<String, Value>,
+        files: Vec<String>,
         mention_users: Vec<u64>,
     }
 
@@ -6219,6 +6249,7 @@ mod pg_tests {
             &self,
             channel_id: u64,
             body: Map<String, Value>,
+            files: Vec<RequestAttachment>,
             mention_users: Vec<u64>,
         ) -> Result<ChannelTextOutcome, String> {
             if self
@@ -6251,6 +6282,7 @@ mod pg_tests {
             self.posted.lock().expect("posted lock").push(PostedCall {
                 channel_id,
                 body,
+                files: files.into_iter().map(|file| file.filename).collect(),
                 mention_users,
             });
             if self
@@ -6306,6 +6338,7 @@ mod pg_tests {
                 .push(PostedCall {
                     channel_id,
                     body,
+                    files: Vec::new(),
                     mention_users,
                 });
             Ok(())
@@ -6515,7 +6548,7 @@ mod pg_tests {
             assert!(cards[0].body.is_empty());
             assert_eq!(cards[0].mention_users, vec![5]);
         }
-        port.post_message(COACH_CHAT_CHANNEL_ID, Map::new(), vec![9])
+        port.post_message(COACH_CHAT_CHANNEL_ID, Map::new(), Vec::new(), vec![9])
             .await
             .expect("post");
         {

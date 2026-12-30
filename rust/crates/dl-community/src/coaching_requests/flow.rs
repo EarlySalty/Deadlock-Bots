@@ -585,7 +585,7 @@ impl CoachingRequests {
             );
             let sent = self
                 .port
-                .post_message(COACH_CHAT_CHANNEL_ID, fallback, vec![user_id])
+                .post_message(COACH_CHAT_CHANNEL_ID, fallback, Vec::new(), vec![user_id])
                 .await?;
             if sent == ChannelTextOutcome::Uncertain {
                 tracing::warn!(
