@@ -288,6 +288,9 @@ struct StoreState {
     cancel_answer_lost: bool,
     claim_answer_lost: bool,
     revoke_answer_lost: bool,
+    mark_answers_lost: u32,
+    fail_clear: bool,
+    fail_sent: bool,
 }
 
 #[derive(Default)]
@@ -445,8 +448,15 @@ impl DevAccessStore for FakeStore {
     async fn record_step(&self, id: i64, step: &StepRecord) -> Result<(), String> {
         self.with(|state| {
             let steps = state.steps.entry(id).or_default();
+            let kept = steps
+                .iter()
+                .find(|existing| existing.key == step.key)
+                .and_then(|existing| existing.external_id.clone());
             steps.retain(|existing| existing.key != step.key);
-            steps.push(step.clone());
+            steps.push(StepRecord {
+                external_id: step.external_id.clone().or(kept),
+                ..step.clone()
+            });
         })
     }
     async fn hold(&self, id: i64, claim: i64) -> Result<bool, String> {
@@ -507,12 +517,16 @@ impl DevAccessStore for FakeStore {
         external_id: &str,
     ) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_sent {
+                return Err("write failed".to_owned());
+            }
             if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
                 if grant.external_id.as_deref() == Some(external_id) {
                     grant.link_delivery = LinkDelivery::Sent;
                 }
             }
-        })
+            Ok(())
+        })?
     }
     async fn mark_link_uncertain(
         &self,
@@ -529,7 +543,12 @@ impl DevAccessStore for FakeStore {
                     grant.link_delivery = LinkDelivery::Uncertain { request_id };
                 }
             }
-        })
+            if state.mark_answers_lost > 0 {
+                state.mark_answers_lost -= 1;
+                return Err("answer lost".to_owned());
+            }
+            Ok(())
+        })?
     }
     async fn clear_link_uncertain(
         &self,
@@ -539,6 +558,9 @@ impl DevAccessStore for FakeStore {
         request_id: i64,
     ) -> Result<(), String> {
         self.with(|state| {
+            if state.fail_clear {
+                return Err("write failed".to_owned());
+            }
             if let Some(grant) = state.grants.get_mut(&(target, resource.to_owned())) {
                 if grant.external_id.as_deref() == Some(external_id)
                     && grant.link_delivery == (LinkDelivery::Uncertain { request_id })
@@ -546,7 +568,8 @@ impl DevAccessStore for FakeStore {
                     grant.link_delivery = LinkDelivery::Pending;
                 }
             }
-        })
+            Ok(())
+        })?
     }
     async fn active_grants(&self, target: u64) -> Result<Vec<Grant>, String> {
         self.with(|state| {
@@ -2529,4 +2552,73 @@ async fn retry_clears_unclear_warning_once_tailscale_invite_is_accepted() {
             .expect("machine grant");
         assert_eq!(grant.link_delivery, LinkDelivery::Sent);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_reservation_answer_still_delivers_the_links_on_retry() {
+    for clear_fails in [false, true] {
+        let h = harness(grant_intent(), false);
+        let id = open_grant(&h, OWNER).await;
+        let _ = h.store.with(|state| {
+            state.mark_answers_lost = 1;
+            state.fail_clear = clear_fails;
+        });
+        let first = press(&h, &h.service, id).await;
+        assert!(first.contains("bitte erneut versuchen"), "{first}");
+        assert!(dms(&h).is_empty());
+        assert_eq!(h.store.status(id), "partial");
+        if clear_fails {
+            let blocked = press(&h, &h.service, id).await;
+            assert!(blocked.contains("bitte erneut versuchen"), "{blocked}");
+            assert!(!blocked.contains("unklar"), "{blocked}");
+            assert!(dms(&h).is_empty());
+            let _ = h.store.with(|state| state.fail_clear = false);
+        }
+        let retry = press(&h, &h.service, id).await;
+        assert!(retry.contains("Links per DM geschickt"), "{retry}");
+        let sent = dms(&h);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("geheim-dev-v50671-kde"));
+        assert!(sent[0].contains("geheim-dev-ionos-linux-rdp"));
+        assert_eq!(h.store.status(id), "done");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_dm_is_sent_on_retry_even_when_its_marker_could_not_be_cleared() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = Some(DiscordError::Temporary);
+    }
+    let _ = h.store.with(|state| state.fail_clear = true);
+    let first = press(&h, &h.service, id).await;
+    assert!(first.contains("ging nicht raus"), "{first}");
+    if let Ok(mut dm_error) = h.discord.dm_error.lock() {
+        *dm_error = None;
+    }
+    let _ = h.store.with(|state| state.fail_clear = false);
+    let retry = press(&h, &h.service, id).await;
+    assert!(retry.contains("Links per DM geschickt"), "{retry}");
+    assert_eq!(h.store.status(id), "done");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivered_dm_with_an_unsaved_marker_is_neither_repeated_nor_called_unclear() {
+    let h = harness(grant_intent(), false);
+    let id = open_grant(&h, OWNER).await;
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = Some(DiscordError::Temporary);
+    }
+    let _ = h.store.with(|state| state.fail_sent = true);
+    press(&h, &h.service, id).await;
+    assert_eq!(dms(&h).len(), 1);
+    if let Ok(mut role_error) = h.discord.role_error.lock() {
+        *role_error = None;
+    }
+    let _ = h.store.with(|state| state.fail_sent = false);
+    let retry = press(&h, &h.service, id).await;
+    assert!(!retry.contains("unklar"), "{retry}");
+    assert_eq!(dms(&h).len(), 1);
+    assert_eq!(h.store.status(id), "done");
 }

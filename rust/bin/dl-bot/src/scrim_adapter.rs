@@ -1078,7 +1078,7 @@ async fn begin_relay_command(
 fn relay_payload_conflict_receipt() -> ActionReceipt {
     ActionReceipt {
         accepted: false,
-        message: "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+        message: "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             .to_string(),
     }
 }
@@ -1086,7 +1086,7 @@ fn relay_payload_conflict_receipt() -> ActionReceipt {
 fn replacement_payload_conflict_receipt() -> ActionReceipt {
     ActionReceipt {
         accepted: false,
-        message: "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+        message: "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             .to_string(),
     }
 }
@@ -1385,7 +1385,7 @@ async fn validate_match_request_response_participant(
         return Err("Diese Abstimmung ist nicht mehr offen.".to_string());
     }
     if row.get::<Option<i64>, _>("participant_id").is_none() {
-        return Err("Diese Terminabfrage gehoert nicht zu deinem Team.".to_string());
+        return Err("Diese Terminabfrage gehört nicht zu deinem Team.".to_string());
     }
     let slot_options = row.get::<Value, _>("slot_options");
     let slot_count = slot_options
@@ -2911,7 +2911,7 @@ mod tests {
         assert_eq!(
             second_reply.content.as_deref(),
             Some(
-                "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+                "Diese Ersatzantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             )
         );
         assert_eq!(received.lock().await.len(), 1);
@@ -2967,7 +2967,7 @@ mod tests {
         assert_eq!(
             second.content.as_deref(),
             Some(
-                "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die urspruengliche Nachricht erneut verwenden."
+                "Diese Terminantwort passt nicht zur bereits gespeicherten Anfrage. Bitte die ursprüngliche Nachricht erneut verwenden."
             )
         );
         assert_eq!(received.lock().await.len(), 1);
@@ -3338,7 +3338,7 @@ mod tests {
 
         assert_eq!(
             reply.content.as_deref(),
-            Some("Diese Terminabfrage gehoert nicht zu deinem Team.")
+            Some("Diese Terminabfrage gehört nicht zu deinem Team.")
         );
         let state: String = sqlx::query_scalar(
             "SELECT state FROM scrim.command_receipts WHERE command_scope = 'scrim_relay'",

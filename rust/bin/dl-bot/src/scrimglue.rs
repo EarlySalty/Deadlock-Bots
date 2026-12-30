@@ -357,7 +357,7 @@ impl dl_discord::InteractionHandler for RuntimeAwareMatchRequestResponseHandler 
             Err(error) => {
                 tracing::warn!(%error, "Scrim-Runtime-Gate blockiert Interaction fail-closed");
                 dl_discord::BridgeReply::ephemeral_text(
-                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz spaeter erneut versuchen.",
+                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz später erneut versuchen.",
                 )
             }
         }
@@ -478,7 +478,7 @@ impl dl_discord::InteractionHandler for RuntimeAwareReplacementRequestResponseHa
             Err(error) => {
                 tracing::warn!(%error, "Scrim-Runtime-Gate blockiert Ersatz-Interaction fail-closed");
                 dl_discord::BridgeReply::ephemeral_text(
-                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz spaeter erneut versuchen.",
+                    "Scrim-Planung ist gerade nicht eindeutig erreichbar. Bitte kurz später erneut versuchen.",
                 )
             }
         }
@@ -5251,7 +5251,7 @@ fn match_request_response_reply(outcome: MatchRequestResponseOutcome) -> dl_disc
             "Diese Terminabfrage gehört nicht zu deinem Team.".to_string()
         }
         MatchRequestResponseOutcome::RuntimeClosed => {
-            "Scrim-Planung ist gerade nicht eindeutig lokal beschreibbar. Bitte kurz spaeter erneut versuchen."
+            "Scrim-Planung ist gerade nicht eindeutig lokal beschreibbar. Bitte kurz später erneut versuchen."
                 .to_string()
         }
     };
