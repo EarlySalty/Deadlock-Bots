@@ -368,6 +368,7 @@ crates/dl-community/src/coaching_requests/deadline_runner.rs	4d16e7805c7a29fc	P1
 crates/dl-community/src/coaching_requests/deadline_runner.rs	5badb318e8cf57aa	P10
 crates/dl-community/src/coaching_requests/deadline_runner.rs	c257b9e3634e5b20	P10
 crates/dl-community/src/coaching_requests/deadline_runner.rs	ecf92d9dba2e1bf2	P10
+crates/dl-community/src/coaching_requests/effect_attempts.rs	3b163804a5870fcd	P10
 crates/dl-community/src/coaching_requests/effect_attempts.rs	64d85160f5b1b7b4	P10
 crates/dl-community/src/coaching_requests/effect_attempts.rs	92920853f0736881	P10
 crates/dl-community/src/coaching_requests/effect_attempts.rs	939c8ee8fbc9ecc5	P10
@@ -375,6 +376,11 @@ crates/dl-community/src/coaching_requests/effect_attempts.rs	c740e28fc81fc143	P1
 crates/dl-community/src/coaching_requests/effect_attempts.rs	ce3cf123af2f072c	P10
 crates/dl-community/src/coaching_requests/effect_attempts.rs	d887deebd3adc2ab	P10
 crates/dl-community/src/coaching_requests/effect_attempts.rs	e6f41121d2756f38	P10
+crates/dl-community/src/coaching_requests/effect_attempts.rs	ea7df348fba9918b	P10
+crates/dl-community/src/coaching_requests/erasure.rs	3f856a993a829566	P10
+crates/dl-community/src/coaching_requests/erasure.rs	b15db38dff3564a2	P10
+crates/dl-community/src/coaching_requests/erasure.rs	bbb7d20fd75c44a5	P10
+crates/dl-community/src/coaching_requests/erasure.rs	eddae75079d66dad	P10
 crates/dl-community/src/coaching_requests/flow.rs	1aaa8ea5579aaf20	P10
 crates/dl-community/src/coaching_requests/flow.rs	25a1bd8370a8e15f	P10
 crates/dl-community/src/coaching_requests/flow.rs	7746186f9462ad6c	P10
@@ -402,6 +408,7 @@ crates/dl-community/src/coaching_requests/launch.rs	d40e8df3293297a5	P10
 crates/dl-community/src/coaching_requests/launch.rs	ddfe30333efafdf3	P10
 crates/dl-community/src/coaching_requests/reconcile.rs	024db485263d1998	P10
 crates/dl-community/src/coaching_requests/reconcile.rs	2f15eaa3e558fbd7	P10
+crates/dl-community/src/coaching_requests/reconcile.rs	352aea664a311943	P10
 crates/dl-community/src/coaching_requests/reconcile.rs	4d7f6ada9cffc883	P10
 crates/dl-community/src/coaching_requests/reconcile.rs	e77c83c441218ef0	P10
 crates/dl-community/src/coaching_rework/cycle.rs	3ac53cfd4afa93e2	P10
@@ -747,6 +754,7 @@ crates/dl-squads/src/scrim_match.rs	4da85ddc1669251d	P10
 crates/dl-squads/src/scrim_match.rs	648412179399d21d	P10
 crates/dl-squads/src/scrim_match.rs	77578a68f6a73e45	P10
 crates/dl-squads/src/scrim_match.rs	9d2e8b6170f262c5	P10
+crates/dl-squads/src/scrim_match.rs	a3eb769e8d8ba1a0	P10
 crates/dl-squads/src/scrim_match.rs	b0c1b0df32a497cd	P10
 crates/dl-squads/src/scrim_match.rs	b1f619200a0fd1dd	P10
 crates/dl-squads/src/scrim_match.rs	b49622def7cfa96c	P10
