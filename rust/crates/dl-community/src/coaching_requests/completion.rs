@@ -123,8 +123,12 @@ impl CoachingRequests {
             None,
         );
         let sent = self
-            .port
-            .post_message(thread_id, dashboard, vec![player_id])
+            .send_claimed(
+                EFFECT_DASHBOARD_POST,
+                &request_id.to_string(),
+                self.port
+                    .post_message(thread_id, dashboard, vec![player_id]),
+            )
             .await?;
         if sent == ChannelTextOutcome::Uncertain {
             tracing::warn!(
@@ -140,6 +144,7 @@ impl CoachingRequests {
 
     async fn send_completion_takeaway(
         &self,
+        request_id: i32,
         effects: &CompletionEffects,
         coach_id: u64,
         player_id: u64,
@@ -153,7 +158,11 @@ impl CoachingRequests {
             None,
         );
         let outcome = self
-            .send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway)
+            .send_claimed(
+                EFFECT_TAKEAWAY_DM,
+                &request_id.to_string(),
+                self.send_dm_with_fallback(coach_id, CoachingDmIntent::Regular, takeaway),
+            )
             .await?;
         match outcome {
             DmOutcome::Suppressed | DmOutcome::OptedOut => return Ok(Attempt::Permanent),
@@ -185,6 +194,7 @@ impl CoachingRequests {
 
     async fn send_completion_player_dm(
         &self,
+        request_id: i32,
         effects: &CompletionEffects,
         coach_id: u64,
         player_id: u64,
@@ -192,8 +202,12 @@ impl CoachingRequests {
         let coach_name = self.port.member_display_name(self.guild_id, coach_id).await;
         let player_dm = text_body(texts::player_dashboard_dm(&coach_name), None);
         let outcome = self
-            .port
-            .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm)
+            .send_claimed(
+                EFFECT_PLAYER_DM,
+                &request_id.to_string(),
+                self.port
+                    .send_dm_message(player_id, CoachingDmIntent::Regular, player_dm),
+            )
             .await?;
         match outcome {
             DmOutcome::Sent => {}
@@ -237,7 +251,7 @@ impl CoachingRequests {
             self.close_attempt(
                 EFFECT_TAKEAWAY_DM,
                 request_id,
-                self.send_completion_takeaway(&effects, coach_id, player_id),
+                self.send_completion_takeaway(request_id, &effects, coach_id, player_id),
             )
             .await
         };
@@ -247,7 +261,7 @@ impl CoachingRequests {
             self.close_attempt(
                 EFFECT_PLAYER_DM,
                 request_id,
-                self.send_completion_player_dm(&effects, coach_id, player_id),
+                self.send_completion_player_dm(request_id, &effects, coach_id, player_id),
             )
             .await
         };

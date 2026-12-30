@@ -3390,8 +3390,12 @@ impl CoachingRequests {
             return Ok(effect_attempts::Attempt::Permanent);
         }
         let outcome = self
-            .port
-            .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
+            .send_claimed(
+                effect_attempts::EFFECT_SURVEY_DM,
+                session_id,
+                self.port
+                    .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id)),
+            )
             .await?;
         match outcome {
             DmOutcome::Sent => {}

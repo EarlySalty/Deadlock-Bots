@@ -2044,3 +2044,89 @@ async fn unclear_survey_and_player_dm_are_given_up_and_not_marked_delivered() {
     assert!(!completion_markers(&db, &session_id).await.2);
     assert_eq!(dm_contents_for(&port, PLAYER).len(), player_dms);
 }
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn delivered_completion_messages_are_not_repeated_when_their_marker_cannot_be_saved() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "completion-unmarked").await;
+    let session_id = session_id_of(&db, request_id).await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+    port.posted.lock().expect("posted lock").clear();
+    sqlx::query(
+        "ALTER TABLE coaching.sessions ADD CONSTRAINT refuse_markers CHECK (dashboard_posted_at IS NULL AND takeaway_link_sent_at IS NULL AND player_dashboard_dm_at IS NULL AND survey_sent_at IS NULL)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("refuse markers");
+    complete_voice_session(&port, &coaching, &clock).await;
+    assert_eq!(sessions_of(&db, request_id).await[0].1, "completed");
+    sqlx::query("ALTER TABLE coaching.sessions DROP CONSTRAINT refuse_markers")
+        .execute(db.pool())
+        .await
+        .expect("allow markers");
+
+    for _ in 0..3 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+
+    let dashboard_posts = port
+        .posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .filter(|call| call.channel_id == thread_id)
+        .count();
+    assert_eq!(dashboard_posts, 1);
+    assert_eq!(dm_contents_for(&port, MATCH_COACH).len(), 1);
+    assert_eq!(dm_contents_for(&port, PLAYER).len(), 1);
+    assert_eq!(survey_attempts(&port), 1);
+    assert_eq!(
+        completion_markers(&db, &session_id).await,
+        (false, false, false)
+    );
+    for effect in ["dashboard_post", "takeaway_dm", "player_dm", "survey_dm"] {
+        assert!(effect_given_up(&db, effect).await, "{effect}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn interrupted_completion_sends_are_not_repeated_after_a_restart() {
+    let (db, port, coaching, clock) = launched_coaching().await;
+    seed_coaches(&db).await;
+    let (request_id, thread_id) = claimed_thread(&db, &coaching, "completion-interrupted").await;
+    let session_id = session_id_of(&db, request_id).await;
+    port.dm_messages.lock().expect("dm_messages lock").clear();
+    port.posted.lock().expect("posted lock").clear();
+    let request_subject = request_id.to_string();
+    for (effect, subject) in [
+        ("dashboard_post", request_subject.as_str()),
+        ("takeaway_dm", request_subject.as_str()),
+        ("player_dm", request_subject.as_str()),
+        ("survey_dm", session_id.as_str()),
+    ] {
+        coaching
+            .claim_effect(effect, subject, clock.now())
+            .await
+            .expect("claim before the interrupted send");
+    }
+    complete_voice_session(&port, &coaching, &clock).await;
+    for _ in 0..3 {
+        clock.advance(chrono::Duration::hours(1));
+        coaching.run_deadline_tick().await;
+    }
+
+    assert!(port
+        .posted
+        .lock()
+        .expect("posted lock")
+        .iter()
+        .all(|call| call.channel_id != thread_id));
+    assert!(dm_contents_for(&port, MATCH_COACH).is_empty());
+    assert!(dm_contents_for(&port, PLAYER).is_empty());
+    assert_eq!(survey_attempts(&port), 0);
+    assert!(thread_locked(&port, thread_id));
+}
