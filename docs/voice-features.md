@@ -10,7 +10,7 @@ Diese Doku fasst die Voice-Funktionen zusammen, die du direkt im Server merkst: 
 - **Ranked-Lanes:** Ranked ist offen für alle. Das Rang-Gate ist zurzeit abgeschaltet (Schalter `RANK_GATE_ENABLED` in `rust/crates/dl-voice/src/tempvoice/mod.rs`). Ist es eingeschaltet, kann der Owner per `🔓 Rang-Gate` die Lane exklusiv für verifizierte Ränge in einem Fenster machen (Dialog mit Mindestrang + Toleranz, Standard: eigener Rang ±1,5 Ränge). Erst dann erscheint ein 🔒 für alle außerhalb des Fensters; niemand wird entfernt, das Gate wirkt nur auf neue Joins, nochmal drücken schaltet es aus. Unabhängig davon kannst du `💾 Preset speichern` und `🗂 Preset laden`.
 - **Lane-Routing:** Neue oder niedrige Ränge landen bevorzugt in `🆕Neue Spieler Lane`. Dort erweitert der Bot die Zahl der Lanes automatisch, sobald eine Lane voll wird. `🗨️Off Topic Voice` erweitert sich ebenfalls automatisch, wenn genug Leute drin sind.
 - **Street Brawl:** Nutze die Street-Brawl-Staging-Lane, wenn du genau diesen Modus willst. Diese Lanes sind fest auf 4 Plätze gedeckelt.
-- **Voice-Status & Rank Voice Manager:** Verknüpfe deinen Account und sitze in einer Ranked/Comp-Lane. Der Bot ergänzt dann automatisch den Kanalstatus wie Lobby oder Match-Minuten und richtet Rangfenster bzw. Kanalnamen an der relevanten Gruppe aus.
+- **Voice-Status & Rank Voice Manager:** Bist du mit unserem Steam-Bot befreundet (aus einer früheren Verknüpfung) und sitzt in einer Ranked/Comp-Lane, ergänzt der Bot automatisch den Kanalstatus wie Lobby oder Match-Minuten und richtet Rangfenster bzw. Kanalnamen an der relevanten Gruppe aus. Das reine Verknüpfen reicht dafür nicht.
 - **Voice-Aktivität:** Mit `!vstats` siehst du deine Voice-Zeit und Punkte, mit `!vleaderboard`, `!vlb` oder `!voicetop` das Server-Ranking.
 - **Voice-Feedback:** Nach längeren Sessions kann dich der Bot per DM um kurzes Feedback bitten (Formular mit Freitext) — das geht intern an das Team, nicht nach draußen.
 - **Account verknüpfen:** Das ist freiwillig und geht in <#1398021105339334666> oder mit `/account_verknüpfen`. Eine Erinnerung per DM verschickt der Bot zurzeit nicht.
@@ -29,7 +29,7 @@ TempVoice speichert Owner, Presets, Bans, Lurker-Status und Tag-Filter serversei
 - Beim Tag-Filter werden Mindestalter und `Ragebaiter-Free` durchgesetzt; die Ton-Präferenz (`Banter-OK`) ist eine Info und sperrt niemanden aus.
 - Street-Brawl-Lanes ignorieren Rang-Caps und Mindest-Rang, haben aber immer maximal 4 Slots.
 - Neue-Spieler-Routing greift nur für niedrige Ränge bzw. passende unverifizierte Einsteiger-Rollen.
-- Voice-Status, Rangnamen und feinere Ranked-Zuordnung funktionieren am besten mit verknüpftem Steam-Account. Ohne Link oder mit veralteter Presence fällt der Bot auf einfachere Heuristiken zurück.
+- Voice-Status, Rangnamen und feinere Ranked-Zuordnung funktionieren am besten, wenn du mit unserem Steam-Bot befreundet bist. Sonst oder mit veralteter Presence fällt der Bot auf einfachere Heuristiken zurück.
 - Voice-Punkte zählen nur für aktive Sessions. Standardmäßig müssen genug aktive Leute im Call sein; reines Stumm-Rumsitzen zählt nicht dauerhaft mit.
 - Voice-Feedback-DMs können ausbleiben, wenn deine DMs geschlossen sind, du ein Privacy-Opt-out gesetzt hast oder eine ausgenommene Rolle trägst.
 
