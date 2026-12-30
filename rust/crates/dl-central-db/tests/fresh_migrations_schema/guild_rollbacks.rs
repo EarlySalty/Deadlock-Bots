@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
@@ -22,6 +22,20 @@ const ROLLBACKS: [&str; 14] = [
     include_str!("../../rollbacks/20261230130200_patchnotes_sender_rollback.sql"),
     include_str!("../../rollbacks/20261230130100_guild_config_rollback.sql"),
     include_str!("../../rollbacks/20261230130000_guild_lifecycle_rollback.sql"),
+];
+
+const ADDED_INDEXES: [&str; 5] = [
+    "CREATE INDEX guild_concierge_profiles_opted_out_idx ON bot.guild_concierge_profiles \
+     USING btree (user_id) WHERE opted_out",
+    "CREATE INDEX guild_nudge_state_opted_out_idx ON steam.guild_nudge_state \
+     USING btree (user_id) WHERE opt_out",
+    "CREATE INDEX guild_retention_tracking_opted_out_idx ON activity.guild_retention_tracking \
+     USING btree (user_id) WHERE opted_out",
+    "CREATE UNIQUE INDEX concierge_pate_requests_one_open_per_guild_user ON \
+     bot.concierge_pate_requests USING btree (guild_id, user_id) WHERE (status = 'open'::text)",
+    "CREATE UNIQUE INDEX lfg_posts_guild_owner_active_uidx ON voice.lfg_posts \
+     USING btree (guild_id, owner_id) \
+     WHERE (status = ANY (ARRAY['creating'::text, 'open'::text]))",
 ];
 
 async fn applied(pool: &PgPool) -> Vec<(i64, String)> {
@@ -328,14 +342,46 @@ async fn optout_objects(pool: &PgPool) -> (String, i64) {
     .expect("opt-out objects")
 }
 
+async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
+    sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+          WHERE schemaname <> 'pg_catalog'
+            AND (schemaname, tablename) <> ('portal', 'member_sessions')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("index definitions")
+    .into_iter()
+    .collect()
+}
+
+fn without(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
+    left.difference(right).cloned().collect()
+}
+
 #[tokio::test]
 #[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
 async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
     upgrade_from(BEFORE_OPTOUT, |pool| async move {
         let before = optout_objects(&pool).await;
+        let indexes_before = index_definitions(&pool).await;
         migrate_all(&pool).await;
         assert_ne!(optout_objects(&pool).await, before);
-        for rollback in ROLLBACKS {
+        let indexes_migrated = index_definitions(&pool).await;
+        let (since_optout, older) = ROLLBACKS.split_at(3);
+        for rollback in since_optout {
+            execute(&pool, rollback).await;
+        }
+        let indexes_rolled_back = index_definitions(&pool).await;
+        assert_eq!(
+            (
+                without(&indexes_migrated, &indexes_before),
+                without(&indexes_before, &indexes_rolled_back),
+                without(&indexes_rolled_back, &indexes_before),
+            ),
+            (ADDED_INDEXES.map(String::from).to_vec(), vec![], vec![])
+        );
+        for rollback in older {
             execute(&pool, rollback).await;
         }
         assert_eq!(optout_objects(&pool).await, before);

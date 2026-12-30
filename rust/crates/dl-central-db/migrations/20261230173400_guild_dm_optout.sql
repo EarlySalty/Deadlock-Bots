@@ -1,8 +1,8 @@
 SET LOCAL lock_timeout TO '5s';
 
-CREATE INDEX IF NOT EXISTS guild_retention_tracking_opted_out_idx ON activity.guild_retention_tracking (user_id) WHERE opted_out;
-CREATE INDEX IF NOT EXISTS guild_concierge_profiles_opted_out_idx ON bot.guild_concierge_profiles (user_id) WHERE opted_out;
-CREATE INDEX IF NOT EXISTS guild_nudge_state_opt_out_idx ON steam.guild_nudge_state (user_id) WHERE opt_out;
+CREATE INDEX guild_retention_tracking_opted_out_idx ON activity.guild_retention_tracking (user_id) WHERE opted_out;
+CREATE INDEX guild_concierge_profiles_opted_out_idx ON bot.guild_concierge_profiles (user_id) WHERE opted_out;
+CREATE INDEX guild_nudge_state_opted_out_idx ON steam.guild_nudge_state (user_id) WHERE opt_out;
 
 CREATE OR REPLACE FUNCTION core.dm_optout_active_source(target_user_id BIGINT)
 RETURNS TEXT

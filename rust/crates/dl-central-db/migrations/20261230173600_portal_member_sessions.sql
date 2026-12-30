@@ -8,8 +8,8 @@ CREATE TABLE IF NOT EXISTS portal.member_sessions (
     last_seen_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS portal_member_sessions_user_idx ON portal.member_sessions (user_id);
-CREATE INDEX IF NOT EXISTS portal_member_sessions_expires_idx ON portal.member_sessions (expires_at);
+CREATE INDEX portal_member_sessions_user_idx ON portal.member_sessions (user_id);
+CREATE INDEX portal_member_sessions_expires_idx ON portal.member_sessions (expires_at);
 
 INSERT INTO core.privacy_field_registry
     (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)

@@ -6,7 +6,7 @@ DROP INDEX IF EXISTS activity.guild_retention_tracking_opted_out_idx;
 DROP TRIGGER IF EXISTS dm_optout_sync ON bot.guild_concierge_profiles;
 DROP INDEX IF EXISTS bot.guild_concierge_profiles_opted_out_idx;
 DROP TRIGGER IF EXISTS dm_optout_sync ON steam.guild_nudge_state;
-DROP INDEX IF EXISTS steam.guild_nudge_state_opt_out_idx;
+DROP INDEX IF EXISTS steam.guild_nudge_state_opted_out_idx;
 
 CREATE OR REPLACE FUNCTION core.dm_optout_active_source(target_user_id BIGINT)
 RETURNS TEXT
