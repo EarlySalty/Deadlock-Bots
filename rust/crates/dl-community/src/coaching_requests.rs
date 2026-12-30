@@ -74,6 +74,7 @@ pub const COACHING_WEBSITE_BUTTON_LABEL: &str = "Coaching-Anfrage starten";
 pub const COACHING_WEBSITE_OPEN_BUTTON_LABEL: &str = "Auf der Website öffnen";
 const PANEL_KV_NS: &str = "coaching";
 const PANEL_KV_KEY: &str = "panel_message_id";
+const PANEL_PENDING_KV_KEY: &str = "panel_post_pending_since";
 const COACHING_REQUESTS_ID_LOCK: i64 = 0x4451_0008_0004_0002;
 
 // ── Pure Bausteine ─────────────────────────────────────────────────────────
@@ -859,13 +860,17 @@ pub fn request_edit_body_v2(request: &RequestData, view: &RequestView) -> Map<St
     body
 }
 
+fn claim_button_id(request_id: i64) -> String {
+    format!("coach_claim_{request_id}")
+}
+
 fn claim_action_buttons(request_id: i64, author_id: u64) -> Vec<Value> {
     vec![
         json!({
             "type": 2,
             "style": 3,
             "label": "Coaching übernehmen",
-            "custom_id": format!("coach_claim_{request_id}")
+            "custom_id": claim_button_id(request_id)
         }),
         json!({
             "type": 2,
@@ -1077,7 +1082,20 @@ pub trait CoachingPort: Send + Sync {
         channel_id: u64,
         body: Map<String, Value>,
         mention_users: Vec<u64>,
-    ) -> Result<(u64, u64), String>;
+    ) -> Result<ChannelTextOutcome, String>;
+    async fn find_own_message(
+        &self,
+        channel_id: u64,
+        marker: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<u64>, String>;
+    async fn find_created_threads(
+        &self,
+        guild_id: u64,
+        parent_id: u64,
+        name: &str,
+        not_before: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Vec<u64>, String>;
     async fn edit_message(
         &self,
         channel_id: u64,
@@ -1166,6 +1184,15 @@ impl LegacyFollowupMarker {
             Self::ClaimChannelNotice => "claim_channel_notice_at",
             Self::CancelPlayerDm => "cancel_player_dm_at",
             Self::CancelChannelNotice => "cancel_channel_notice_at",
+        }
+    }
+
+    fn unclear_column(self) -> &'static str {
+        match self {
+            Self::ClaimPlayerDm => "claim_player_dm_unclear_at",
+            Self::ClaimChannelNotice => "claim_channel_notice_unclear_at",
+            Self::CancelPlayerDm => "cancel_player_dm_unclear_at",
+            Self::CancelChannelNotice => "cancel_channel_notice_unclear_at",
         }
     }
 }
@@ -1259,6 +1286,7 @@ pub struct CoachingRequests {
     message_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     close_cleanup_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     session_reward_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
+    legacy_followup_locks: [tokio::sync::Mutex<()>; REQUEST_MESSAGE_LOCKS],
     pub website: Option<Arc<dyn crate::coaching::CoachingWebsiteSyncClient>>,
     pub clock: Arc<dyn Clock>,
     handoff_lock: tokio::sync::Mutex<()>,
@@ -1299,6 +1327,7 @@ impl CoachingRequests {
             message_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             close_cleanup_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             session_reward_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            legacy_followup_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             handoff_lock: tokio::sync::Mutex::new(()),
             notime_guard: ActionGuardState::new(),
             unclear_notime: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1319,53 +1348,82 @@ impl CoachingRequests {
     }
 
     pub async fn ensure_panel(&self) {
+        if let Err(err) = self.try_ensure_panel().await {
+            tracing::warn!(%err, "Coaching-Panel nicht sichergestellt, der nächste Start prüft erneut");
+        }
+    }
+
+    async fn try_ensure_panel(&self) -> Result<(), String> {
         let body = panel_body();
-        let existing = match self.panel_message_id().await {
-            Ok(message_id) => message_id,
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    "Coaching-Panel-ID konnte nicht geladen werden, kein neues Panel gepostet"
-                );
-                return;
-            }
-        };
-        if let Some(message_id) = existing {
-            match self
+        if let Some(message_id) = self.panel_message_id().await? {
+            if self
                 .port
                 .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body.clone())
-                .await
+                .await?
             {
-                Ok(true) => return,
-                Ok(false) => {
-                    tracing::info!(message_id, "Coaching-Panel nicht mehr vorhanden, poste neu")
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        %err,
-                        message_id,
-                        "Coaching-Panel konnte nicht editiert werden, kein neues Panel gepostet"
-                    );
-                    return;
-                }
+                return self.clear_panel_pending().await;
             }
+            tracing::info!(message_id, "Coaching-Panel nicht mehr vorhanden");
         }
-
-        match self.port.post_panel(COACHING_PANEL_CHANNEL_ID, body).await {
-            Ok(message_id) => {
-                if let Err(err) = kv::set(
-                    &self.pool,
-                    PANEL_KV_NS,
-                    PANEL_KV_KEY,
-                    &message_id.to_string(),
-                )
-                .await
+        if let Some(since) = self.panel_pending_since().await? {
+            let found = self
+                .port
+                .find_own_message(COACHING_PANEL_CHANNEL_ID, COACHING_WEBSITE_URL, Some(since))
+                .await?;
+            if let Some(message_id) = found {
+                if !self
+                    .port
+                    .edit_panel(COACHING_PANEL_CHANNEL_ID, message_id, body)
+                    .await?
                 {
-                    tracing::warn!(%err, "Coaching-Panel-ID konnte nicht gespeichert werden");
+                    return Err(format!("Gefundenes Coaching-Panel {message_id} fehlt"));
                 }
+                return self.store_panel_id(message_id).await;
             }
-            Err(err) => tracing::warn!(%err, "Coaching-Panel konnte nicht gepostet werden"),
         }
+        kv::set_if_absent(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_PENDING_KV_KEY,
+            &self.now().to_rfc3339(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let message_id = self
+            .port
+            .post_panel(COACHING_PANEL_CHANNEL_ID, body)
+            .await?;
+        self.store_panel_id(message_id).await
+    }
+
+    async fn store_panel_id(&self, message_id: u64) -> Result<(), String> {
+        kv::set(
+            &self.pool,
+            PANEL_KV_NS,
+            PANEL_KV_KEY,
+            &message_id.to_string(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        self.clear_panel_pending().await
+    }
+
+    async fn clear_panel_pending(&self) -> Result<(), String> {
+        kv::delete(&self.pool, PANEL_KV_NS, PANEL_PENDING_KV_KEY)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn panel_pending_since(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        let raw = kv::get(&self.pool, PANEL_KV_NS, PANEL_PENDING_KV_KEY)
+            .await
+            .map_err(|err| err.to_string())?;
+        raw.map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value.trim())
+                .map(|since| since.with_timezone(&chrono::Utc))
+                .map_err(|err| format!("Ungültige Panel-Notiz '{value}': {err}"))
+        })
+        .transpose()
     }
 
     async fn panel_message_id(&self) -> Result<Option<u64>, String> {
@@ -2179,6 +2237,12 @@ impl CoachingRequests {
         request_id: i64,
     ) -> tokio::sync::MutexGuard<'_, ()> {
         self.close_cleanup_locks[request_message_stripe(request_id)]
+            .lock()
+            .await
+    }
+
+    async fn lock_legacy_followup(&self, request_id: i64) -> tokio::sync::MutexGuard<'_, ()> {
+        self.legacy_followup_locks[request_message_stripe(request_id)]
             .lock()
             .await
     }
@@ -3326,8 +3390,12 @@ impl CoachingRequests {
             return Ok(effect_attempts::Attempt::Permanent);
         }
         let outcome = self
-            .port
-            .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id))
+            .send_claimed(
+                effect_attempts::EFFECT_SURVEY_DM,
+                session_id,
+                self.port
+                    .send_dm_embed(user_id, survey_embed(coach_name, self.guild_id)),
+            )
             .await?;
         match outcome {
             DmOutcome::Sent => {}
@@ -3446,8 +3514,9 @@ impl CoachingRequests {
         marker: LegacyFollowupMarker,
     ) -> Result<bool, String> {
         let col = marker.column();
+        let unclear = marker.unclear_column();
         let rows = sqlx::query(&format!(
-            "UPDATE coaching.sessions SET {col} = $1 WHERE id = $2 AND {col} IS NULL"
+            "UPDATE coaching.sessions SET {col} = $1, {unclear} = $1 WHERE id = $2 AND {col} IS NULL"
         ))
         .bind(self.now())
         .bind(session_id)
@@ -3460,8 +3529,9 @@ impl CoachingRequests {
 
     async fn release_legacy_followup(&self, session_id: &str, marker: LegacyFollowupMarker) {
         let col = marker.column();
+        let unclear = marker.unclear_column();
         if let Err(err) = sqlx::query(&format!(
-            "UPDATE coaching.sessions SET {col} = NULL WHERE id = $1"
+            "UPDATE coaching.sessions SET {col} = NULL, {unclear} = NULL WHERE id = $1"
         ))
         .bind(session_id)
         .execute(&self.pool)
@@ -3476,16 +3546,11 @@ impl CoachingRequests {
         }
     }
 
-    async fn record_legacy_send_unclear(&self, session_id: &str, column: &'static str) {
-        tracing::warn!(
-            session_id,
-            marker = column,
-            "Coaching-Nachricht: Zustellung unklar, wird nicht wiederholt"
-        );
+    async fn confirm_legacy_followup(&self, session_id: &str, marker: LegacyFollowupMarker) {
+        let unclear = marker.unclear_column();
         if let Err(err) = sqlx::query(&format!(
-            "UPDATE coaching.sessions SET {column} = $1 WHERE id = $2"
+            "UPDATE coaching.sessions SET {unclear} = NULL WHERE id = $1"
         ))
-        .bind(self.now())
         .bind(session_id)
         .execute(&self.pool)
         .await
@@ -3493,8 +3558,8 @@ impl CoachingRequests {
             tracing::warn!(
                 %err,
                 session_id,
-                marker = column,
-                "Unklare Zustellung nicht speicherbar"
+                marker = marker.column(),
+                "Zustellung nicht als bestätigt speicherbar, gilt weiter als unklar"
             );
         }
     }
@@ -3502,10 +3567,11 @@ impl CoachingRequests {
     async fn legacy_send_unclear(
         &self,
         session_id: &str,
-        column: &'static str,
+        marker: LegacyFollowupMarker,
     ) -> Result<bool, String> {
+        let unclear = marker.unclear_column();
         sqlx::query_scalar::<_, bool>(&format!(
-            "SELECT {column} IS NOT NULL FROM coaching.sessions WHERE id = $1"
+            "SELECT {unclear} IS NOT NULL FROM coaching.sessions WHERE id = $1"
         ))
         .bind(session_id)
         .fetch_one(&self.pool)
@@ -3518,19 +3584,17 @@ impl CoachingRequests {
         session_id: &str,
         channel_id: u64,
         marker: LegacyFollowupMarker,
-        unclear_column: &'static str,
         content: &str,
     ) -> LegacyChannelNotice {
         match self.claim_legacy_followup(session_id, marker).await {
             Ok(true) => LegacyChannelNotice {
                 attempted: true,
                 note: match self.port.send_channel_text(channel_id, content).await {
-                    Ok(ChannelTextOutcome::Sent) => None,
-                    Ok(ChannelTextOutcome::Uncertain) => {
-                        self.record_legacy_send_unclear(session_id, unclear_column)
-                            .await;
-                        Some(LEGACY_CHANNEL_NOTICE_UNCLEAR)
+                    Ok(ChannelTextOutcome::Sent) => {
+                        self.confirm_legacy_followup(session_id, marker).await;
+                        None
                     }
+                    Ok(ChannelTextOutcome::Uncertain) => Some(LEGACY_CHANNEL_NOTICE_UNCLEAR),
                     Err(err) => {
                         self.release_legacy_followup(session_id, marker).await;
                         tracing::warn!(%err, session_id, marker = marker.column(), "Channel-Hinweis fehlgeschlagen");
@@ -3540,7 +3604,7 @@ impl CoachingRequests {
             },
             Ok(false) => LegacyChannelNotice {
                 attempted: false,
-                note: match self.legacy_send_unclear(session_id, unclear_column).await {
+                note: match self.legacy_send_unclear(session_id, marker).await {
                     Ok(true) => Some(LEGACY_CHANNEL_NOTICE_UNCLEAR),
                     Ok(false) => None,
                     Err(err) => {
@@ -3755,6 +3819,7 @@ impl CoachingRequests {
         {
             failed_notes.push("Coaching-Rolle konnte nicht vergeben werden");
         }
+        let _followup_guard = self.lock_legacy_followup(request.id).await;
         let dm_note = match self
             .claim_legacy_followup(session_id, LegacyFollowupMarker::ClaimPlayerDm)
             .await
@@ -3770,14 +3835,17 @@ impl CoachingRequests {
                     )
                     .await
                 {
-                    Ok(DmOutcome::Sent) => "",
-                    Ok(DmOutcome::Uncertain) => {
-                        self.record_legacy_send_unclear(session_id, "claim_player_dm_unclear_at")
-                            .await;
-                        LEGACY_CLAIM_DM_UNCLEAR
+                    Ok(DmOutcome::Sent) => {
+                        self.confirm_legacy_followup(
+                            session_id,
+                            LegacyFollowupMarker::ClaimPlayerDm,
+                        )
+                        .await;
+                        ""
                     }
-                    Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => LEGACY_CLAIM_DM_FAILED,
-                    Ok(DmOutcome::Closed) | Err(_) => {
+                    Ok(DmOutcome::Uncertain) => LEGACY_CLAIM_DM_UNCLEAR,
+                    Ok(DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed)
+                    | Err(_) => {
                         self.release_legacy_followup(
                             session_id,
                             LegacyFollowupMarker::ClaimPlayerDm,
@@ -3787,6 +3855,8 @@ impl CoachingRequests {
                     }
                 },
                 Ok(false) => {
+                    self.release_legacy_followup(session_id, LegacyFollowupMarker::ClaimPlayerDm)
+                        .await;
                     " (Keine automatische DM für diese Anfrage. Bitte im Channel mit dem Spieler abstimmen.)"
                 }
                 Err(err) => {
@@ -3797,7 +3867,7 @@ impl CoachingRequests {
                 }
             },
             Ok(false) => match self
-                .legacy_send_unclear(session_id, "claim_player_dm_unclear_at")
+                .legacy_send_unclear(session_id, LegacyFollowupMarker::ClaimPlayerDm)
                 .await
             {
                 Ok(true) => LEGACY_CLAIM_DM_UNCLEAR,
@@ -3817,7 +3887,6 @@ impl CoachingRequests {
                 session_id,
                 channel_id,
                 LegacyFollowupMarker::ClaimChannelNotice,
-                "claim_channel_notice_unclear_at",
                 &format!(
                     "✅ <@{}> – **{coach_name}** ist jetzt dein Coach! Stimmt euch hier ab.",
                     request.user_id
@@ -4004,6 +4073,7 @@ impl CoachingRequests {
             }
         }
         let coach_name = self.port.member_display_name(guild_id, actor_id).await;
+        let _followup_guard = self.lock_legacy_followup(request_id).await;
         match self
             .claim_legacy_followup(session_id, LegacyFollowupMarker::CancelPlayerDm)
             .await
@@ -4020,16 +4090,16 @@ impl CoachingRequests {
                         )
                         .await
                     {
-                        Ok(DmOutcome::Sent) => {}
-                        Ok(DmOutcome::Uncertain) => {
-                            self.record_legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
-                                .await;
-                            unclear_note = LEGACY_CANCEL_DM_UNCLEAR;
+                        Ok(DmOutcome::Sent) => {
+                            self.confirm_legacy_followup(
+                                session_id,
+                                LegacyFollowupMarker::CancelPlayerDm,
+                            )
+                            .await;
                         }
-                        Ok(DmOutcome::OptedOut | DmOutcome::Suppressed) => {
-                            failed_notes.push("DM an den Spieler kam nicht an");
-                        }
-                        Ok(DmOutcome::Closed) | Err(_) => {
+                        Ok(DmOutcome::Uncertain) => unclear_note = LEGACY_CANCEL_DM_UNCLEAR,
+                        Ok(DmOutcome::Closed | DmOutcome::OptedOut | DmOutcome::Suppressed)
+                        | Err(_) => {
                             self.release_legacy_followup(
                                 session_id,
                                 LegacyFollowupMarker::CancelPlayerDm,
@@ -4038,7 +4108,13 @@ impl CoachingRequests {
                             failed_notes.push("DM an den Spieler kam nicht an");
                         }
                     },
-                    Ok(false) => {}
+                    Ok(false) => {
+                        self.confirm_legacy_followup(
+                            session_id,
+                            LegacyFollowupMarker::CancelPlayerDm,
+                        )
+                        .await;
+                    }
                     Err(err) => {
                         self.release_legacy_followup(
                             session_id,
@@ -4051,7 +4127,7 @@ impl CoachingRequests {
                 }
             }
             Ok(false) => match self
-                .legacy_send_unclear(session_id, "cancel_player_dm_unclear_at")
+                .legacy_send_unclear(session_id, LegacyFollowupMarker::CancelPlayerDm)
                 .await
             {
                 Ok(true) => unclear_note = LEGACY_CANCEL_DM_UNCLEAR,
@@ -4071,7 +4147,6 @@ impl CoachingRequests {
                 session_id,
                 channel_id,
                 LegacyFollowupMarker::CancelChannelNotice,
-                "cancel_channel_notice_unclear_at",
                 &format!("⚠️ Das Coaching für <@{author_id}> wurde von {coach_name} abgebrochen."),
             )
             .await;
@@ -5784,6 +5859,10 @@ mod pg_tests {
         voice_cache_missing: std::sync::atomic::AtomicBool,
         thread_create_fails: std::sync::atomic::AtomicBool,
         thread_post_fails: std::sync::atomic::AtomicBool,
+        post_unclear_delivered: std::sync::atomic::AtomicBool,
+        post_unclear_lost: std::sync::atomic::AtomicBool,
+        read_back_fails: std::sync::atomic::AtomicBool,
+        own_messages: Mutex<Vec<(u64, u64, Map<String, Value>)>>,
         card_post_fails: std::sync::atomic::AtomicBool,
         delete_fails: std::sync::atomic::AtomicBool,
         regular_dm_opted_out: Mutex<BTreeSet<u64>>,
@@ -5798,6 +5877,12 @@ mod pg_tests {
         channel_text_unclear: std::sync::atomic::AtomicBool,
         dm_text_fails: std::sync::atomic::AtomicBool,
         panel_posts: Mutex<Vec<u64>>,
+        panel_answer_lost: std::sync::atomic::AtomicBool,
+        active_threads: Mutex<Vec<(u64, u64, String)>>,
+        thread_answer_lost: std::sync::atomic::AtomicBool,
+        block_next_thread: std::sync::atomic::AtomicBool,
+        thread_arrived: tokio::sync::Notify,
+        thread_release: tokio::sync::Notify,
     }
 
     impl MockCoachingPort {
@@ -5856,12 +5941,23 @@ mod pg_tests {
         async fn post_panel(
             &self,
             channel_id: u64,
-            _body: Map<String, Value>,
+            body: Map<String, Value>,
         ) -> Result<u64, String> {
             self.panel_posts
                 .lock()
                 .expect("panel_posts lock")
                 .push(channel_id);
+            if self
+                .panel_answer_lost
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let message_id = self.fresh_id();
+                self.own_messages
+                    .lock()
+                    .expect("own_messages lock")
+                    .push((channel_id, message_id, body));
+                return Err("panel answer lost".to_string());
+            }
             Ok(42)
         }
 
@@ -6098,6 +6194,11 @@ mod pg_tests {
                 self.card_release.notified().await;
             }
             let message_id = self.fresh_id();
+            self.own_messages.lock().expect("own_messages lock").push((
+                channel_id,
+                message_id,
+                body.clone(),
+            ));
             self.cards.lock().expect("cards lock").push(CardCall {
                 channel_id,
                 request_id,
@@ -6137,7 +6238,7 @@ mod pg_tests {
             channel_id: u64,
             body: Map<String, Value>,
             mention_users: Vec<u64>,
-        ) -> Result<(u64, u64), String> {
+        ) -> Result<ChannelTextOutcome, String> {
             if self
                 .thread_post_fails
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -6149,7 +6250,18 @@ mod pg_tests {
             {
                 return Err("thread post failed".to_string());
             }
+            if self
+                .post_unclear_lost
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(ChannelTextOutcome::Uncertain);
+            }
             let message_id = self.fresh_id();
+            self.own_messages.lock().expect("own_messages lock").push((
+                channel_id,
+                message_id,
+                body.clone(),
+            ));
             self.events
                 .lock()
                 .expect("events lock")
@@ -6159,7 +6271,44 @@ mod pg_tests {
                 body,
                 mention_users,
             });
-            Ok((channel_id, message_id))
+            if self
+                .post_unclear_delivered
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(ChannelTextOutcome::Uncertain);
+            }
+            Ok(ChannelTextOutcome::Sent)
+        }
+
+        async fn find_own_message(
+            &self,
+            channel_id: u64,
+            marker: &str,
+            _not_before: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<Option<u64>, String> {
+            if self
+                .read_back_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("read back failed".to_string());
+            }
+            let deleted = self.deleted.lock().expect("deleted lock").clone();
+            let needles = [
+                format!("\"custom_id\":\"{marker}\""),
+                format!("\"url\":\"{marker}\""),
+            ];
+            Ok(self
+                .own_messages
+                .lock()
+                .expect("own_messages lock")
+                .iter()
+                .find(|(channel, message, body)| {
+                    *channel == channel_id
+                        && !deleted.contains(&(*channel, *message))
+                        && serde_json::to_string(body)
+                            .is_ok_and(|raw| needles.iter().any(|needle| raw.contains(needle)))
+                })
+                .map(|(_, message, _)| *message))
         }
 
         async fn edit_message(
@@ -6198,6 +6347,13 @@ mod pg_tests {
             {
                 return Err("thread create failed".to_string());
             }
+            if self
+                .block_next_thread
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.thread_arrived.notify_one();
+                self.thread_release.notified().await;
+            }
             let thread_id = self.fresh_id();
             self.threads_created
                 .lock()
@@ -6207,7 +6363,41 @@ mod pg_tests {
                 .lock()
                 .expect("existing_threads lock")
                 .insert(thread_id);
+            self.active_threads
+                .lock()
+                .expect("active_threads lock")
+                .push((thread_id, channel_id, name.to_string()));
+            if self
+                .thread_answer_lost
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("thread answer lost".to_string());
+            }
             Ok(thread_id)
+        }
+
+        async fn find_created_threads(
+            &self,
+            _guild_id: u64,
+            parent_id: u64,
+            name: &str,
+            _not_before: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<Vec<u64>, String> {
+            let existing = self
+                .existing_threads
+                .lock()
+                .expect("existing_threads lock")
+                .clone();
+            Ok(self
+                .active_threads
+                .lock()
+                .expect("active_threads lock")
+                .iter()
+                .filter(|(thread, parent, thread_name)| {
+                    existing.contains(thread) && *parent == parent_id && thread_name == name
+                })
+                .map(|(thread, _, _)| *thread)
+                .collect())
         }
 
         async fn thread_exists(&self, thread_id: u64) -> Result<bool, String> {

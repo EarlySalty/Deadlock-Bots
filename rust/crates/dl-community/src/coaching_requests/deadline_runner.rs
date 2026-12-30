@@ -510,25 +510,38 @@ impl CoachingRequests {
         let Some(player_raw) = marked else {
             return Ok(Attempt::Done);
         };
-        if let Err(err) = self.post_reminder_14(request_id, player_raw).await {
-            sqlx::query(
-                r#"
-                UPDATE coaching.requests
-                   SET reminder_14_sent_at = NULL
-                 WHERE bot_request_id = $1 AND reminder_14_sent_at = $2
-                "#,
-            )
-            .bind(request_id)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-            return Err(err);
+        match self.post_reminder_14(request_id, player_raw).await {
+            Ok(ChannelTextOutcome::Sent) => Ok(Attempt::Done),
+            Ok(ChannelTextOutcome::Uncertain) => {
+                tracing::warn!(
+                    request_id,
+                    "Coaching-Erinnerung Tag 14: Zustellung unklar, wird nicht wiederholt"
+                );
+                Ok(Attempt::Done)
+            }
+            Err(err) => {
+                sqlx::query(
+                    r#"
+                    UPDATE coaching.requests
+                       SET reminder_14_sent_at = NULL
+                     WHERE bot_request_id = $1 AND reminder_14_sent_at = $2
+                    "#,
+                )
+                .bind(request_id)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
+                Err(err)
+            }
         }
-        Ok(Attempt::Done)
     }
 
-    async fn post_reminder_14(&self, request_id: i32, player_raw: i64) -> Result<(), String> {
+    async fn post_reminder_14(
+        &self,
+        request_id: i32,
+        player_raw: i64,
+    ) -> Result<ChannelTextOutcome, String> {
         let player_id = pg_i64_to_u64(player_raw, "discord_user_id").map_err(db_err)?;
         let session = self
             .active_session(request_id)
@@ -552,7 +565,6 @@ impl CoachingRequests {
         self.port
             .post_message(thread_id, body, vec![coach_id, player_id])
             .await
-            .map(|_| ())
     }
 
     async fn start_handoff(&self, request_id: i32, cycle: i32) -> Result<Attempt, String> {

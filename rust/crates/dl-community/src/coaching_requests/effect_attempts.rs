@@ -195,6 +195,26 @@ impl CoachingRequests {
         Ok(())
     }
 
+    pub(super) async fn send_claimed<T, F>(
+        &self,
+        effect: &str,
+        subject: &str,
+        send: F,
+    ) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        let claimed_at = self.now();
+        self.claim_effect(effect, subject, claimed_at).await?;
+        match send.await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.release_effect(effect, subject, claimed_at).await?;
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn release_effect(
         &self,
         effect: &str,
