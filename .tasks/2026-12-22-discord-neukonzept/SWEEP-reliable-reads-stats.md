@@ -77,3 +77,19 @@ Search: every added `return`, `?` and `Err` arm in `git diff 450410c8..HEAD -- r
 | failed `upsert_lane` on creation | the new lane | member joins again | exempt: kept on purpose, an unsaved lane would be orphaned |
 | tracker config and opt-out read | session start delayed | 60 s grace loop | exempt |
 | lurker leave | seat and nickname cleanup | 60 s tick | exempt |
+
+## Integrator sweep before gate round 3
+
+Read: the whole code diff `920f1027..d6947660`, plus the functions it calls (`try_owner_bans`, `set_tag_block`, `apply_tag_filter`, `on_leave`, `cleanup_lane`).
+Question per new path: what does the member lose, who repeats it, and can the repeat act on stale state.
+
+| Path | Check | Result |
+|---|---|---|
+| `Repair::OwnerTransfer` | same lock as `on_leave`; skipped when the owner changed or is back in the lane | ok |
+| `Repair::OwnerBans` | `try_owner_bans` compares step and current owner under its own lock, a removed lane returns `Ok` | ok, exit is success, owner change or lane end |
+| `Repair::Category` | reads the current category, not the stored one; unknown lane or foreign category ends it | ok |
+| `lift_left_tag_blocks` | same effect as the lift on leave; owner bans win; a failed ban read keeps the entry for the next tick | ok |
+| `naming_read` | both reads share one deadline; every failure path returns `None` and warns | ok |
+| `lifecycle` | `repairs` is memory only, like `tag_blocked`; lost on restart | accepted limit |
+
+Missed members: none.
