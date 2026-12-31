@@ -21,7 +21,7 @@ Only `guilds_with` calls `check`, and nothing calls `check_current` yet. The eve
 |---|---|---|
 | `Scope` | `HomeOnly`, `BotOwner`: denied on every other server. `AlwaysOn`: ignores setup, outage, stop, pause and the global flag. `Feature`: all rules | `Snapshot::check` |
 | `Denied` | `NotInstalled` no row; `SetupIncomplete` pending setup; `Removed` removed, deleting, deletion requested or unknown status; `Paused` Brain only; `StoreUnavailable` never loaded, load failed or home not accepted; `SchemaNotReady`, `NotEntitled`, `BudgetReached` have no source yet | callers from the next package on |
-| `GuildContext` | home: active, German, revision 0. Other: revision of the switch for a feature, else of the server settings (0 without a row); language English only for `en`; `provisional` true only for another server's clip studio or patch notes answer from the snapshot, false for home and after `check_current` | none yet |
+| `GuildContext` | home: active, German, revision 0. Other: revision of the switch for a feature, else of the server settings (0 without a row); language English only for `en`; `provisional` true only for another server's clip studio or patch notes answer from the snapshot, false for home, for `check_cleanup` (it does not depend on the switch) and after `check_current` | none yet |
 | `GateError` | id above `i64::MAX`, load slower than 10 seconds, store error | `follow`, `refresh_logged` |
 | `Signal::Changed` | with server id: reload that server; without one (global row, unreadable payload): full load; negative id: ignored until the 60 second load | `GuildGate::follow` |
 | `Signal::Resync` | listener connected or reconnected: full load (a lost listener is covered by the 60 second load) | `GuildGate::follow` |

@@ -167,10 +167,7 @@ impl Snapshot {
             .switches
             .get(&feature)
             .map_or(server.revision, |&(_, revision)| revision);
-        Ok(GuildContext {
-            provisional: !feature.has_feature_row(),
-            ..server.context(guild_id, state, revision)
-        })
+        Ok(server.context(guild_id, state, revision))
     }
 }
 

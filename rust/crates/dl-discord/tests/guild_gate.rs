@@ -322,7 +322,7 @@ async fn switches_without_a_notice_are_provisional_until_read_again() {
     assert_eq!(
         gate.check_cleanup(SERVER, FeatureKey::PatchNotes)
             .map(|context| context.provisional),
-        Ok(true)
+        Ok(false)
     );
     assert!(gate
         .guilds_with(FeatureKey::PatchNotes)
