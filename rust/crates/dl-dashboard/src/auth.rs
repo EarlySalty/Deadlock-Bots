@@ -125,14 +125,17 @@ pub fn is_allowed_redirect_after(value: &str) -> bool {
 /// absolute URLs werden durchgereicht, sonst der Fallback. Schützt vor
 /// Open-Redirects und `javascript:`-Schemata.
 pub fn safe_href(value: &str, fallback: &str) -> String {
+    if let Some(local) = dl_webcore::redirect::safe_local_redirect(value) {
+        return local;
+    }
     let candidate = value.trim();
-    if candidate.is_empty() {
-        return fallback.to_string();
-    }
-    if candidate.starts_with('/') && !candidate.starts_with("//") {
-        return candidate.to_string();
-    }
-    if is_allowed_redirect_after(candidate) {
+    if !candidate.is_empty()
+        && !candidate
+            .bytes()
+            .any(|byte| byte == b'\\' || byte < 0x20 || byte == 0x7f)
+        && !candidate.chars().any(char::is_control)
+        && is_allowed_redirect_after(candidate)
+    {
         return candidate.to_string();
     }
     fallback.to_string()
@@ -218,9 +221,18 @@ mod tests {
     #[test]
     fn safe_href_fallback() {
         assert_eq!(safe_href("/admin", "/x"), "/admin");
+        assert_eq!(
+            safe_href("/admin/mod-audit/?range=7d&tab=all", "/x"),
+            "/admin/mod-audit/?range=7d&tab=all"
+        );
         assert_eq!(safe_href("", "/x"), "/x");
         // Protocol-relative (Open-Redirect) → Fallback.
         assert_eq!(safe_href("//evil.example", "/x"), "/x");
+        assert_eq!(safe_href("/\\evil.example", "/x"), "/x");
+        assert_eq!(safe_href("/%5Cevil.example", "/x"), "/x");
+        assert_eq!(safe_href("/\t/evil.example", "/x"), "/x");
+        assert_eq!(safe_href("/%255Cevil.example", "/x"), "/x");
+        assert_eq!(safe_href("/%252Fevil.example", "/x"), "/x");
         assert_eq!(safe_href("javascript:alert(1)", "/x"), "/x");
         assert_eq!(
             safe_href("https://deutsche-deadlock-community.de/y", "/x"),
