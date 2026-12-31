@@ -1469,6 +1469,11 @@ mod tests {
                 axum::Json(json!([{"id":"1","permissions":"65536"},{"id":"3","permissions":"65536"},{"id":"4","permissions":"65536"}])).into_response()
             } else if path == "/channels/13" {
                 axum::Json(json!({"guild_id":"1","type":0,"permission_overwrites":[{"id":"3","type":0,"deny":"0","allow":"3072"}]})).into_response()
+            } else if path == "/channels/16/messages/500" {
+                axum::Json(json!({"id":"500","channel_id":"16","author":{"id":"2","bot":true},"type":0,"mentions":[],"content":"Regel"})).into_response()
+            } else if path == "/channels/17/messages/501" {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                StatusCode::NOT_FOUND.into_response()
             } else if matches!(path, "/channels/16/messages" | "/channels/17/messages") {
                 let query = request.uri().query().unwrap_or_default();
                 if path == "/channels/17/messages" || query.contains("before=") {
@@ -1727,6 +1732,14 @@ mod tests {
             .expect("Teilergebnis");
         assert!(cut);
         assert_eq!(read.len(), 1);
+        let references = [("16", "500"), ("17", "501")]
+            .map(|(channel, message)| (channel.to_owned(), message.to_owned()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (infos, cut) = public::fetch_bot_infos(&shared, references.into(), "2", deadline)
+            .await
+            .expect("Teilergebnis");
+        assert!(cut);
+        assert_eq!(infos.len(), 1);
         let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"channel_id":14,"after":"2026-11-01T00:00:00"}}})).send().await.expect("HTTP-Antwort");
         assert_eq!(response.status(), StatusCode::OK);
         let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"read_messages","arguments":{"channel_id":14,"limit":3,"order":"oldest"}}})).send().await.expect("HTTP-Antwort");

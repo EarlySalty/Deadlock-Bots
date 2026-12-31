@@ -17,7 +17,7 @@ Acceptance: with slow pages the tool returns a partial result in under 4 s (`tru
 ## Fix
 - `TOOL_BUDGET` of 3 s counted from request arrival (so member and permission lookups count). Every page fetch including its 429 waits is cut at that point, hits so far are returned with `truncated: true` and the real `scanned`.
 - Nothing read at all (`scanned: 0`) answers 504 instead of an empty result, so the Brain does not report "nothing found".
-- Same class in the file: `read_messages` answers 504 at the budget; `public_server_facts` keeps the channels and bot infos read in time, never caches a cut result, and fails when not even the first channel was read.
+- Same class in the file: `read_messages` answers 504 at the budget; `public_server_facts` keeps the channels and bot infos read in time, marks such a result with `truncated: true`, never caches it, and fails when not even the first channel was read. The operator route `/mcp` has no caller limit and keeps the complete result.
 - Page size 100 (measured: Discord returns 100, 0.47 to 1.11 s), 5 pages, same 500 message cap, half the calls.
 
 ## Sweep after gate round 1
@@ -25,5 +25,5 @@ Pattern `discord_call(` in `mcp/public.rs`, 7 sites: message page of `read_messa
 
 ## Open points
 - The member lookup in `access` is not cut by the budget.
-- Cut `public_server_facts` results carry no marker in the response, only a log warning.
+- Deadlock-Brain `community/facts.rs` does not read the new `truncated` field of `public_server_facts`, so a member answer cannot yet tell "not read in time" from "does not exist".
 - Deadlock-Brain `community/messages.rs` `shaped`: with no hits it returns `empty` and drops `truncated`, so a partial or capped search without hits reads as "nothing found". Non-success statuses read there as "unavailable".

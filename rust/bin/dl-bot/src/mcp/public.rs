@@ -16,6 +16,7 @@ const ADMIN: u64 = 1 << 3;
 const SEND: u64 = 1 << 11;
 const TTL: Duration = Duration::from_secs(60);
 const BOT_INFO_FETCHES: usize = 8;
+const NO_CALLER_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(super) const TOOL_BUDGET: Duration = Duration::from_secs(3);
 const MAX_TERMS: usize = 16;
 const MAX_TERM_CHARS: usize = 64;
@@ -46,6 +47,8 @@ pub(super) struct Facts {
     bot_infos: Vec<BotInfo>,
     tempvoice: TempVoice,
     messages: Vec<ReadResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -1090,8 +1093,37 @@ pub(super) async fn read_channels(
     Ok(false)
 }
 
+pub(super) async fn fetch_bot_infos(
+    st: &McpState,
+    references: BTreeSet<(String, String)>,
+    bot_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<Value>, bool)> {
+    let mut infos = Vec::new();
+    let mut cut = false;
+    let mut fetched = futures_util::stream::iter(references)
+        .map(|(id, message_id)| async move {
+            let path = format!("/channels/{id}/messages/{message_id}");
+            let call = discord_call(st, "GET", &path, &[], None, None);
+            let message = tokio::time::timeout_at(deadline, call).await;
+            (id, message_id, message)
+        })
+        .buffered(BOT_INFO_FETCHES);
+    while let Some((id, message_id, message)) = fetched.next().await {
+        let Ok(message) = message else {
+            cut = true;
+            continue;
+        };
+        let message = message?;
+        if let Some(text) = registered_info(&message, bot_id, &id, &message_id) {
+            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
+        }
+    }
+    Ok((infos, cut))
+}
+
 pub(super) async fn facts(st: &McpState, args: &Value) -> Result<Facts> {
-    let deadline = tokio::time::Instant::now() + TOOL_BUDGET;
+    let deadline = tokio::time::Instant::now() + NO_CALLER_LIMIT;
     let access = access(st, None).await?;
     facts_for(st, args, &access, deadline).await
 }
@@ -1216,25 +1248,8 @@ pub(super) async fn facts_for(
     if references.len() > 64 {
         bail!("Zu viele zugelassene Bot-Infotexte für den begrenzten Live-Aufruf");
     }
-    let mut infos = Vec::new();
-    let mut fetched = futures_util::stream::iter(references)
-        .map(|(id, message_id)| async move {
-            let path = format!("/channels/{id}/messages/{message_id}");
-            let call = discord_call(st, "GET", &path, &[], None, None);
-            let message = tokio::time::timeout_at(deadline, call).await;
-            (id, message_id, message)
-        })
-        .buffered(BOT_INFO_FETCHES);
-    while let Some((id, message_id, message)) = fetched.next().await {
-        let Ok(message) = message else {
-            cut = true;
-            continue;
-        };
-        let message = message?;
-        if let Some(text) = registered_info(&message, &bot_id, &id, &message_id) {
-            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
-        }
-    }
+    let (infos, infos_cut) = fetch_bot_infos(st, references, &bot_id, deadline).await?;
+    cut |= infos_cut;
     let mut tempvoice = TempVoice::default();
     if let Some(engine) = &st.public_tempvoice {
         tempvoice.join_channel_ids = join_channel_ids(&channels, &engine.config)?;
@@ -1261,7 +1276,7 @@ pub(super) async fn facts_for(
         }
     }
     let result: Facts = serde_json::from_value(
-        json!({"schema": "discord.public-facts.v2", "guild_id": guild_id, "observed_at": chrono::Utc::now().to_rfc3339(), "cache_seconds": 60, "audience": if access.user_id.is_some() { "requester" } else { "verified_members" }, "channels": channels, "voice_counts": voice_counts, "bot_infos": infos, "tempvoice":tempvoice,"messages":messages}),
+        json!({"schema": "discord.public-facts.v2", "guild_id": guild_id, "observed_at": chrono::Utc::now().to_rfc3339(), "cache_seconds": 60, "audience": if access.user_id.is_some() { "requester" } else { "verified_members" }, "channels": channels, "voice_counts": voice_counts, "bot_infos": infos, "tempvoice":tempvoice,"messages":messages,"truncated":cut}),
     )?;
     if cut {
         tracing::warn!("MCP: Serverfakten am Zeitbudget gekürzt");
