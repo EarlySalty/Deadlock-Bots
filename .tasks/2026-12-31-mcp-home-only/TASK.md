@@ -29,7 +29,7 @@ Collected before the change, the transcript row redone after review over every s
 | Bot journal, last 14 days, MCP lines | only `/channels/{id}/messages` and `/channels/{id}/messages/{id}` |
 | Agent transcripts, all stored Claude, Codex and Gemini files: direct `api_call` calls and calls written inside Codex scripts, method and masked path only | table below (no hit in the Gemini files) |
 
-All calls found were `GET`. None carried a query string in the path, percent encoding, a version prefix or an absolute URL. Query keys seen: `limit`, `before`, `around`, `with_counts`. Calls written by hand over HTTP would not show up in this search.
+All calls found were `GET`. None carried a query string in the path, percent encoding, a version prefix or an absolute URL. Query keys seen: `limit`, `before`, `around`, `with_counts`. Paths built in a script from a fixed prefix and an id were resolved by reading the call. Calls written by hand over HTTP would not show up in this search.
 
 | Path in use | How it passes now |
 | --- | --- |

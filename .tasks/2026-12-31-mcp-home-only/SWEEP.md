@@ -12,7 +12,7 @@ Pattern: `word()` allows lowercase letters, `-`, `@me`, `@original` and ids. A f
 | reaction emoji, webhook token, invite code | already had their own rule | unchanged |
 | interaction token, activity instance id | paths without a server, refused either way | unchanged |
 
-The cause of the missed path was the usage search: it did not read calls written inside Codex scripts. It was repeated over all stored transcripts, and every method and masked path found is now a test case.
+The likely cause of the missed path is that the usage search did not read calls written inside Codex scripts. It was repeated over all stored transcripts, and every method and masked path found is now a test case.
 
 Newly accepted:
 
@@ -37,6 +37,7 @@ Pattern: text returned by `tools/list`, `initialize` or a refusal that does not 
 | `initialize` instructions in both | rewritten |
 | `dl-mcp` module header naming full access | clause removed |
 | refusal text for a bad path | now says that only known path forms pass |
-| typed tool descriptions | checked, no promise beyond our server |
+| `guild_id` argument of the typed tools in both binaries | every one now says that only our own server is accepted |
+| repository docs, skills and scripts | searched, no `api_call` promise outside the two sources |
 
 Accepts and refuses nothing new.
