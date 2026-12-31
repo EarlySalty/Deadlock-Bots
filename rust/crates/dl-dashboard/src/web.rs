@@ -22,6 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dl_webcore::agent_access::{self, AgentGuard, AgentIssuer, AgentSession, Service};
+use dl_webcore::card_page::{CardPage, CardText};
 use dl_webcore::dashboard::{
     attempt_cookie_name, hash_browser_token, is_attempt_cookie_name, is_browser_token,
     MAX_BROWSER_TOKENS,
@@ -739,13 +740,7 @@ async fn security_headers(
 
 /// Escaping wie Pythons `html.escape(quote=True)` — für in HTML eingesetzte
 /// Werte (hier das Nutzer-Label, das aus der Session stammt).
-pub(crate) fn html_escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
-}
+pub(crate) use dl_webcore::card_page::escape_html as html_escape_attr;
 
 /// Lädt SPA-Dateien. Das zentrale Admin-Dashboard wird in die Binary eingebettet,
 /// damit Frontend und Backend aus demselben Commit stammen. Andere Dateien bleiben
@@ -2007,29 +2002,22 @@ impl TwitchLinkPage {
     /// Wie [`Self::html`], plus Steam-Zusatzsatz auf den Seiten, auf denen das
     /// Mitglied wirklich verbunden war (verknüpft oder ohne Twitch-Konto).
     pub fn html_with_steam(&self, steam: SteamHint) -> String {
-        let (title, mut body) = self.texts();
-        if matches!(
+        let (heading, body) = self.texts();
+        let connected = matches!(
             self,
             TwitchLinkPage::Linked(_) | TwitchLinkPage::NoTwitchConnection
-        ) {
-            if let Some(note) = steam.note() {
-                body.push_str("</p><p style=\"margin-top:12px\">");
-                body.push_str(note);
-            }
+        );
+        let note = steam.note().filter(|_| connected);
+        let paragraphs: Vec<CardText> = std::iter::once(body.as_str())
+            .chain(note)
+            .map(CardText::TrustedHtml)
+            .collect();
+        CardPage {
+            heading,
+            paragraphs: &paragraphs,
+            actions: &[],
         }
-        format!(
-            "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
-             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-             <meta name=\"referrer\" content=\"no-referrer\">\
-             <title>{title}</title><style>\
-             body{{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;\
-             background:#15131a;color:#ece8f4;display:flex;min-height:100vh;\
-             align-items:center;justify-content:center;padding:16px;box-sizing:border-box}}\
-             main{{max-width:480px;background:#211d29;border:1px solid #3a3346;\
-             border-radius:12px;padding:24px 28px;line-height:1.55}}\
-             h1{{font-size:1.3rem;margin:0 0 12px;color:#c8a86b}}p{{margin:0}}\
-             </style></head><body><main><h1>{title}</h1><p>{body}</p></main></body></html>"
-        )
+        .html()
     }
 }
 

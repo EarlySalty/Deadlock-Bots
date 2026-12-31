@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use dl_webcore::card_page::{CardAction, CardPage, CardText};
 use dl_webcore::dashboard::{
     attempt_cookie_name, generate_browser_token, is_attempt_cookie_name, is_browser_token,
     ConsumeError, MAX_BROWSER_TOKENS,
@@ -194,21 +195,6 @@ fn hex_digit(nibble: u8) -> char {
     }
 }
 
-fn html_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn login_error_page(
     app: &SharedApp,
     status: StatusCode,
@@ -217,41 +203,21 @@ fn login_error_page(
     redirect_path: &str,
 ) -> Response {
     let safe_redirect = sanitize_redirect(Some(redirect_path));
-    let retry_href = html_escape(&login_retry_href(app, &safe_redirect));
-    let back_href = html_escape(&safe_redirect);
-    let heading = html_escape(heading);
-    let message = html_escape(message);
-    let html = format!(
-        "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"robots\" content=\"noindex, nofollow\">\
-         <title>{heading} | Deutsche Deadlock Community</title><style>\
-         *{{box-sizing:border-box}}\
-         html{{background:#0e0d0b}}\
-         body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-         padding:24px 16px;background:#0e0d0b;color:#ece6da;line-height:1.55;\
-         font-family:'Manrope','Segoe UI',system-ui,sans-serif}}\
-         main{{width:100%;max-width:480px;background:#1a1815;border:1px solid rgba(205,168,92,.34);\
-         border-radius:14px;padding:28px 24px;overflow-wrap:anywhere}}\
-         .brand{{margin:0 0 14px;font-size:12px;font-weight:700;letter-spacing:.12em;\
-         text-transform:uppercase;color:#cfa85c}}\
-         h1{{margin:0 0 10px;font-size:24px;line-height:1.25;font-weight:800}}\
-         p{{margin:0;font-size:15px}}\
-         .actions{{display:flex;flex-wrap:wrap;gap:12px;margin-top:22px}}\
-         .btn{{display:inline-flex;align-items:center;justify-content:center;min-height:44px;\
-         padding:10px 20px;border-radius:10px;font-size:14px;font-weight:700;text-decoration:none}}\
-         .btn.primary{{background:#cfa85c;color:#0e0d0b}}\
-         .btn.secondary{{border:1px solid rgba(205,168,92,.4);color:#ece6da;background:transparent}}\
-         .btn:focus-visible{{outline:2px solid #e0bc73;outline-offset:2px}}\
-         @media(max-width:480px){{main{{padding:22px 18px}}.actions{{flex-direction:column}}.btn{{width:100%}}}}\
-         </style></head><body><main>\
-         <p class=\"brand\">Deutsche Deadlock Community</p>\
-         <h1>{heading}</h1><p>{message}</p>\
-         <div class=\"actions\">\
-         <a class=\"btn primary\" href=\"{retry_href}\">Erneut anmelden</a>\
-         <a class=\"btn secondary\" href=\"{back_href}\">Zur Aktivitätsseite</a>\
-         </div></main></body></html>"
-    );
+    let html = CardPage {
+        heading,
+        paragraphs: &[CardText::Plain(message)],
+        actions: &[
+            CardAction {
+                label: "Erneut anmelden",
+                href: &login_retry_href(app, &safe_redirect),
+            },
+            CardAction {
+                label: "Zur Aktivitätsseite",
+                href: &safe_redirect,
+            },
+        ],
+    }
+    .html();
     (
         status,
         [
