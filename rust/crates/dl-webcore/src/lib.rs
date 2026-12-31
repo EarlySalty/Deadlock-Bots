@@ -21,6 +21,8 @@ pub mod envelope;
 pub mod redirect;
 pub mod session;
 
+pub const ADMIN_ORIGIN: &str = "https://admin.deutsche-deadlock-community.de";
+
 pub use config::WebConfig;
 pub use dashboard::DashboardClient;
 pub use session::SessionCodec;
