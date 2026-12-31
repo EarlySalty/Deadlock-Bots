@@ -298,6 +298,14 @@ impl DiscordAdapter {
         Ok(())
     }
 
+    pub fn upload_timeout(&self) -> Duration {
+        self.upload_timeout
+    }
+
+    pub fn application_id(&self) -> Option<u64> {
+        self.http.application_id().map(|id| id.get())
+    }
+
     /// Der Gateway-Cache. Vor dem Koppeln ein leerer Fallback (Lookups → None).
     pub fn cache(&self) -> &Cache {
         self.cache.get().map(Arc::as_ref).unwrap_or_else(|| {

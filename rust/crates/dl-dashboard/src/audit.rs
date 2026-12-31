@@ -8,6 +8,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 
+use crate::analytics::server_guild;
 use crate::db::DashboardDbResult;
 use crate::web::{err_text, invalid_input, ok_json, DashboardApp};
 
@@ -128,6 +129,7 @@ fn utc_midnight(date: NaiveDate) -> DateTime<Utc> {
 
 async fn load_dated_rows(
     pool: &PgPool,
+    guild: i64,
     from: NaiveDate,
     to: NaiveDate,
 ) -> DashboardDbResult<Vec<AuditRow>> {
@@ -135,27 +137,30 @@ async fn load_dated_rows(
         r#"
         SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
           FROM core.discord_audit_log
-         WHERE occurred_at >= $1 AND occurred_at < $2
+         WHERE guild_id = $1 AND occurred_at >= $2 AND occurred_at < $3
          ORDER BY occurred_at DESC, entry_id DESC
         "#,
     )
+    .bind(guild)
     .bind(utc_midnight(from))
     .bind(utc_midnight(to))
     .fetch_all(pool)
     .await?)
 }
 
-async fn load_lexicon_rows(pool: &PgPool) -> DashboardDbResult<Vec<AuditRow>> {
+async fn load_lexicon_rows(pool: &PgPool, guild: i64) -> DashboardDbResult<Vec<AuditRow>> {
     Ok(sqlx::query_as::<_, AuditRow>(
         r#"
         SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
           FROM core.discord_audit_log
-         WHERE (action_type = 25 AND changes IS NOT NULL)
+         WHERE guild_id = $1
+           AND ((action_type = 25 AND changes IS NOT NULL)
             OR (changes @> '[{"key": "name"}]'::JSONB
-                AND (action_type = ANY($1) OR options ? 'channel_id'))
+                AND (action_type = ANY($2) OR options ? 'channel_id')))
          ORDER BY occurred_at DESC, entry_id DESC
         "#,
     )
+    .bind(guild)
     .bind(NAMED_TARGET_TYPES)
     .fetch_all(pool)
     .await?)
@@ -495,6 +500,10 @@ pub async fn audit_log(
     if let Err(resp) = app.guard_full(&headers).await {
         return resp;
     }
+    let guild = match server_guild(&params) {
+        Ok(guild) => guild,
+        Err(resp) => return resp,
+    };
     let query = match parse_params(params, Utc::now().date_naive()) {
         Ok(query) => query,
         Err(resp) => return resp,
@@ -507,7 +516,7 @@ pub async fn audit_log(
         }
     };
 
-    let dated = match load_dated_rows(app.pool(), query.from, query.to).await {
+    let dated = match load_dated_rows(app.pool(), guild, query.from, query.to).await {
         Ok(rows) => rows,
         Err(err) => return load_failure(err),
     };
@@ -570,7 +579,7 @@ pub async fn audit_log(
             )
     });
     let lexicons = if needs_lexicons {
-        match load_lexicon_rows(app.pool()).await {
+        match load_lexicon_rows(app.pool(), guild).await {
             Ok(rows) => build_target_lexicons(&rows),
             Err(err) => return load_failure(err),
         }
@@ -919,6 +928,7 @@ mod tests {
             r#"
         SELECT entry_id, action_type, user_id, target_id, changes, options, reason, occurred_at
           FROM core.discord_audit_log
+         WHERE guild_id = 1
          ORDER BY occurred_at DESC, entry_id DESC
         "#,
         )
@@ -1018,6 +1028,15 @@ mod tests {
             .await
             .expect("Testzeile");
         }
+        sqlx::query(
+            "INSERT INTO core.discord_audit_log \
+             (entry_id, guild_id, action_type, target_id, changes, occurred_at) \
+             VALUES (11, 2, 31, 700, $1, '2026-06-20T00:00:00Z')",
+        )
+        .bind(named("Fremd"))
+        .execute(pool)
+        .await
+        .expect("Zeile eines anderen Servers");
         let all = load_all_rows(pool).await;
         let day = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("gültiges Datum");
         for (from, to) in [
@@ -1034,7 +1053,7 @@ mod tests {
                 })
                 .map(|row| format!("{row:?}"))
                 .collect::<Vec<_>>();
-            let actual = load_dated_rows(pool, from, to)
+            let actual = load_dated_rows(pool, 1, from, to)
                 .await
                 .expect("Zeitraum")
                 .iter()
@@ -1044,7 +1063,7 @@ mod tests {
         }
 
         let expected = build_target_lexicons(&all);
-        let actual = build_target_lexicons(&load_lexicon_rows(pool).await.expect("Lexikon"));
+        let actual = build_target_lexicons(&load_lexicon_rows(pool, 1).await.expect("Lexikon"));
         assert_eq!(actual.roles, expected.roles);
         assert_eq!(actual.channels, expected.channels);
         assert_eq!(actual.roles.get(&700).map(String::as_str), Some("Neu"));
