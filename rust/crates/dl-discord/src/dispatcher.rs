@@ -754,6 +754,32 @@ mod tests {
     const ABROAD: u64 = 10;
     const ACTIVITY: Scope = Scope::Feature(FeatureKey::ActivityStats);
 
+    fn private_message() -> MessageEvent {
+        MessageEvent {
+            guild_id: None,
+            channel_id: 1,
+            message_id: 2,
+            author_id: 3,
+            author_display_name: "x".into(),
+            author_is_admin: false,
+            author_can_manage_messages: false,
+            author_can_manage_guild: false,
+            author_is_staff: false,
+            author_staff_status_known: true,
+            content: "hallo".into(),
+            message_created_at: chrono::DateTime::from_timestamp(0, 0).expect("fixture timestamp"),
+            is_reply: false,
+            reply_message_id: None,
+            reply_channel_id: None,
+            attachment_count: 0,
+            image_attachment_count: 0,
+            image_attachment_urls: Vec::new(),
+            attachments: Vec::new(),
+            author_created_at: 0,
+            author_joined_at: None,
+        }
+    }
+
     #[tokio::test]
     async fn voice_events_erreichen_mehrere_subscriber() {
         let dispatcher = Dispatcher::new(GuildScope::new(1, []));
@@ -777,29 +803,7 @@ mod tests {
     #[tokio::test]
     async fn publish_ohne_subscriber_ist_ok() {
         let dispatcher = Dispatcher::new(GuildScope::new(1, []));
-        dispatcher.publish_message(MessageEvent {
-            guild_id: None,
-            channel_id: 1,
-            message_id: 2,
-            author_id: 3,
-            author_display_name: "x".into(),
-            author_is_admin: false,
-            author_can_manage_messages: false,
-            author_can_manage_guild: false,
-            author_is_staff: false,
-            author_staff_status_known: true,
-            content: "hallo".into(),
-            message_created_at: chrono::DateTime::from_timestamp(0, 0).expect("fixture timestamp"),
-            is_reply: false,
-            reply_message_id: None,
-            reply_channel_id: None,
-            attachment_count: 0,
-            image_attachment_count: 0,
-            image_attachment_urls: Vec::new(),
-            attachments: Vec::new(),
-            author_created_at: 0,
-            author_joined_at: None,
-        });
+        dispatcher.publish_message(private_message());
     }
 
     #[test]
@@ -867,6 +871,10 @@ mod tests {
         let mut declared = dispatcher
             .subscribe_interactions(ACTIVITY)
             .with_direct_messages();
+        let mut undeclared_messages = dispatcher.subscribe_messages(ACTIVITY);
+        let mut declared_messages = dispatcher
+            .subscribe_messages(ACTIVITY)
+            .with_direct_messages();
 
         dispatcher.publish_voice(VoiceEvent::Join {
             guild_id: ABROAD,
@@ -923,12 +931,15 @@ mod tests {
         assert!(gateway.try_recv().is_err());
 
         dispatcher.publish_interaction(interaction(None));
+        dispatcher.publish_message(private_message());
         dispatcher.publish_gateway(GatewayEvent::CacheReady {
             guild_ids: vec![ABROAD, HOME],
         });
         assert!(interactions.try_recv().is_err());
         assert!(undeclared.try_recv().is_err());
         assert!(declared.try_recv().is_ok());
+        assert!(undeclared_messages.try_recv().is_err());
+        assert!(declared_messages.try_recv().is_ok());
         assert!(matches!(
             gateway.try_recv(),
             Ok(GatewayEvent::CacheReady { guild_ids }) if guild_ids == [HOME]
