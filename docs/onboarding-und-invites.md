@@ -4,7 +4,7 @@
 Der Server führt neue Mitglieder gezielt durch Regeln, Rollen und die wichtigsten Bereiche. Der Deadlock-Beta-Invite ist davon unabhängig und bewusst einfach: Du fragst in <#1464736918951432222> nett nach einem Invite, und jemand aus der Community lädt dich ein.
 
 ## Wie nutze ich das?
-**Onboarding:** Starte im <#1315684135175716975> über den Button `Hier starten` — der Bot legt dir einen privaten Onboarding-Thread an. Nach dem Discord-Member-Screening startet das Onboarding auch automatisch (Bots, bereits verifizierte und bereits durchgelaufene User werden übersprungen). Die festen Schritte: Regeln, Voice-Lanes, Mitspieler finden, Coaching, Custom Games, optionale Voice-Präferenzen (Ton/Alter) und die Steam-Verknüpfung. Beim Steam-Schritt prüfst du selbst per Button `Ich hab verknüpft` — der Bot checkt dann live, ob die Verknüpfung da ist.
+**Onboarding:** Starte im <#1315684135175716975> über den Button `Hier starten` — der Bot legt dir einen privaten Onboarding-Thread an. Nach dem Discord-Member-Screening startet das Onboarding auch automatisch (Bots, bereits verifizierte und bereits durchgelaufene User werden übersprungen). Die festen Schritte: Regeln, Voice-Lanes, Mitspieler finden, Coaching, Custom Games, optionale Voice-Präferenzen (Ton/Alter) und das Verknüpfen deines Accounts. Das Verknüpfen ist freiwillig.
 
 Deine Voice-Tags kannst du jederzeit später über `/meine-tags` ändern; die Auswahl wird sofort gespeichert.
 
@@ -16,7 +16,7 @@ Zusätzlich gibt es das AI-Onboarding-Panel mit `Persönliche Tour starten` (3 k
 2. Ein Community-Mitglied fügt dich hinzu und lädt dich persönlich zum Playtest ein.
 3. Der Bot liest mit: Fehlt dein Freundescode, fragt er danach. Kennt der Bot deinen Code, fragt er nach einer halben Stunde nach, ob du schon eine Einladung hast. Hat dich unser Steam-Bot bis dahin schon eingeladen, spart er sich die Frage, und läuft gerade noch eine Einladung, wartet er sie ab. Antwortest du mit „nein", lädt er dich direkt ein, wenn ihr schon Steam-Freunde seid. Sonst schickt er dir erst eine Freundschaftsanfrage, und sobald du sie annimmst, kommt die Einladung. Antwortest du mit „ja", ist die Sache erledigt. Normaler Chat bleibt unbeantwortet.
 
-Zusätzlich lohnt sich die Steam-Verknüpfung in <#1398021105339334666> in jedem Fall: Damit bekommst du deine echte Rang-Rolle, und der Steam-Bot kann Invites auch automatisiert verschicken (läuft als Sicherheitsnetz im Hintergrund).
+Deinen Account in <#1398021105339334666> zu verknüpfen ist davon unabhängig und freiwillig. Für den Invite brauchst du das nicht, und du bekommst dabei weder eine Rang-Rolle noch eine Freundschaftsanfrage.
 
 ## Kosten / Premium
 Alles kostenlos. Ein Invite kostet nie Geld — weder von der Community noch vom Bot. Es gibt einen optionalen Ko-fi-Support (freiwillig, kein Pflichtkauf und keine Beschleunigung).

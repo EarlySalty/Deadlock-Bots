@@ -11,13 +11,14 @@ pub const SUPPORT_CHANNEL_NAME: &str = "server-support";
 pub const SUPPORT_TEXTS_FILE: &str = "assets/support_texts.toml";
 pub const SUPPORT_BANNER_DIR: &str = "assets/welcome-banners";
 pub const SUPPORT_HERO_FILENAME: &str = "support-hero.png";
-pub const SUPPORT_PAYLOAD_FORMAT: &str = "3";
+pub const SUPPORT_PAYLOAD_FORMAT: &str = "4";
 pub const SUPPORT_PAYLOAD_FORMAT_KEY: &str = "support_v2_payload_format";
 pub const SUPPORT_PAYLOAD_HASH_KEY: &str = "support_v2_payload_hash";
 pub const SUPPORT_TEXT_HASH_KEY: &str = "support_v2_text_hash";
 pub const SUPPORT_MESSAGE_ID_PREFIX: &str = "support_v2_message_id_";
 pub const SUPPORT_FUNDING_LIVE_KEY: &str = "support_v3_funding_live";
 pub const SUPPORT_PANEL_OPTIONS_KEY: &str = "support_v3_panel_options";
+pub const SUPPORT_FUNDING_TEMPLATE_KEY: &str = "support_v3_funding_template";
 pub const SUPPORT_COMPONENTS_V2_FLAG: u64 = 1 << 15;
 pub const SUPPORT_ACCENT_GOLD: u64 = 0xC8A86B;
 #[cfg(test)]
@@ -56,12 +57,12 @@ pub const SUPPORT_MARKER_COMPONENT_IDS: &[u64] = &[
     SUPPORT_COMPONENT_ID_PAY_CONTAINER,
 ];
 
-pub const SUPPORT_TEXT_CHAR_BUDGET: usize = 3500;
+pub const SUPPORT_TEXT_CHAR_BUDGET: usize = 4000;
 pub const SUPPORT_COMPONENT_BUDGET: usize = 35;
 pub const SUPPORT_ATTACHMENT_BUDGET: usize = 9;
 pub const SUPPORT_TIER_BUTTON_PREFIX: &str = "support:tier:";
 const MESSAGE_TEXT_DISPLAY_CHAR_LIMIT: usize = 4000;
-const SUPPORT_MESSAGE_COUNT: usize = 3;
+const SUPPORT_MESSAGE_COUNT: usize = 1;
 const FUNDING_BAR_SEGMENTS: i64 = 10;
 const BUTTON_LABEL_MAX_CHARS: usize = 80;
 const CUSTOM_ID_MAX_CHARS: usize = 100;
@@ -212,14 +213,14 @@ pub struct SupportPublishOutput {
     pub stored_payload_hash: Option<String>,
     pub text_hash: String,
     pub stored_text_hash: Option<String>,
-    pub repost_required: bool,
     pub funding: SupportFunding,
+    pub funding_template: String,
     pub warnings: Vec<String>,
     pub messages: Vec<SupportMessageOutput>,
     pub stored_message_ids: Vec<u64>,
     pub posted_message_ids: Vec<u64>,
     pub edited_message_ids: Vec<u64>,
-    pub deleted_message_ids: Vec<u64>,
+    pub surplus_message_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -476,7 +477,7 @@ pub fn build_support_output_from(
             message_index,
             message_key: support_message_key(message_index),
             action: if dry_run {
-                planned_support_action(stored_message_id, false, false)
+                planned_support_action(stored_message_id, false)
             } else {
                 "pending".to_string()
             },
@@ -493,13 +494,10 @@ pub fn build_support_output_from(
 
     let payload_hash = support_payload_hash(&messages)?;
     let text_hash = support_text_hash(&messages)?;
-    let repost_required =
-        !support_storage_matches(stored.payload_format, stored.message_ids, messages.len());
     let hash_matches = stored.payload_hash == Some(payload_hash.as_str());
     if dry_run {
         for message in &mut messages {
-            message.action =
-                planned_support_action(message.stored_message_id, repost_required, hash_matches);
+            message.action = planned_support_action(message.stored_message_id, hash_matches);
         }
     }
 
@@ -514,24 +512,15 @@ pub fn build_support_output_from(
         stored_payload_hash: stored.payload_hash.map(str::to_string),
         text_hash,
         stored_text_hash: stored.text_hash.map(str::to_string),
-        repost_required,
         funding,
+        funding_template: snapshot.config.texts.funding.clone(),
         warnings,
         messages,
         stored_message_ids: stored.message_ids.to_vec(),
         posted_message_ids: Vec::new(),
         edited_message_ids: Vec::new(),
-        deleted_message_ids: Vec::new(),
+        surplus_message_ids: Vec::new(),
     })
-}
-
-pub fn support_storage_matches(
-    stored_payload_format: Option<&str>,
-    stored_message_ids: &[u64],
-    expected_message_count: usize,
-) -> bool {
-    stored_payload_format == Some(SUPPORT_PAYLOAD_FORMAT)
-        && stored_message_ids.len() == expected_message_count
 }
 
 pub fn changed_messages<'a>(
@@ -565,6 +554,26 @@ pub fn new_warnings<'a>(
 
 pub fn support_payload_is_unchanged(output: &SupportPublishOutput) -> bool {
     output.stored_payload_hash.as_deref() == Some(output.payload_hash.as_str())
+}
+
+pub fn funding_text(template: &str, funding: SupportFunding) -> String {
+    funding_block(template, funding)
+        .rendered()
+        .trim()
+        .to_string()
+}
+
+pub fn replace_funding_text(components: &mut [Value], content: &str) -> bool {
+    components.iter_mut().any(|component| {
+        if component.get("id").and_then(Value::as_u64) == Some(SUPPORT_COMPONENT_ID_FUNDING) {
+            component["content"] = Value::String(content.to_string());
+            return true;
+        }
+        component
+            .get_mut("components")
+            .and_then(Value::as_array_mut)
+            .is_some_and(|children| replace_funding_text(children, content))
+    })
 }
 
 pub fn support_text_is_unchanged(output: &SupportPublishOutput) -> bool {
@@ -936,29 +945,18 @@ fn apply_optional(target: &mut String, value: Option<String>) {
 }
 
 fn support_messages(
-    banner: Option<&crate::serversync::LoadedBanner<SupportBannerOutput>>,
+    loaded: Option<&crate::serversync::LoadedBanner<SupportBannerOutput>>,
     config: &ResolvedSupportConfig,
     blocks: &SupportBlocks<'_>,
 ) -> Vec<SupportBuiltMessage> {
-    let messages = vec![
-        main_message(banner, blocks),
-        message_from_container(
-            SUPPORT_COMPONENT_ID_BENEFITS_CONTAINER,
-            None,
-            section_children(&[
-                (SUPPORT_COMPONENT_ID_PLANNED, &blocks.planned.rendered()),
-                (SUPPORT_COMPONENT_ID_FREE, &blocks.free.rendered()),
-            ]),
-            Vec::new(),
-        ),
-        pay_message(config, blocks),
-    ];
+    let messages = vec![support_card(loaded, config, blocks)];
     debug_assert_eq!(messages.len(), SUPPORT_MESSAGE_COUNT);
     messages
 }
 
-fn main_message(
+fn support_card(
     loaded: Option<&crate::serversync::LoadedBanner<SupportBannerOutput>>,
+    config: &ResolvedSupportConfig,
     blocks: &SupportBlocks<'_>,
 ) -> SupportBuiltMessage {
     let mut children = Vec::new();
@@ -979,13 +977,56 @@ fn main_message(
         (SUPPORT_COMPONENT_ID_MAIN_TEXT, &blocks.intro.rendered()),
         (SUPPORT_COMPONENT_ID_PERKS, &blocks.perks.rendered()),
         (SUPPORT_COMPONENT_ID_STEAM, &blocks.steam.rendered()),
+        (SUPPORT_COMPONENT_ID_PLANNED, &blocks.planned.rendered()),
+        (SUPPORT_COMPONENT_ID_FREE, &blocks.free.rendered()),
+        (SUPPORT_COMPONENT_ID_FUNDING, &blocks.funding.rendered()),
+        (SUPPORT_COMPONENT_ID_PAY_BODY, &render_pay_text(blocks)),
+        (SUPPORT_COMPONENT_ID_PAY_THANKS, &blocks.thanks.rendered()),
     ]));
+    children.push(separator(SUPPORT_COMPONENT_ID_PAY_SEP_ACTIONS, 2));
+    children.push(action_row(
+        SUPPORT_COMPONENT_ID_ACTION_ROW,
+        support_buttons(config, blocks),
+    ));
     message_from_container(
         SUPPORT_COMPONENT_ID_MAIN_CONTAINER,
         banner,
         children,
         attachments,
     )
+}
+
+fn support_buttons(config: &ResolvedSupportConfig, blocks: &SupportBlocks<'_>) -> Vec<Value> {
+    let twitch_id = if blocks.twitch.shown {
+        SUPPORT_BUTTON_TWITCH
+    } else {
+        super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
+    };
+    [
+        (
+            SUPPORT_COMPONENT_ID_BECOME_BUTTON,
+            &config.buttons.join,
+            SUPPORT_BUTTON_BECOME,
+        ),
+        (
+            SUPPORT_COMPONENT_ID_TIP_BUTTON,
+            &config.buttons.tip,
+            SUPPORT_BUTTON_TIP,
+        ),
+        (
+            SUPPORT_COMPONENT_ID_MANAGE_BUTTON,
+            &config.buttons.manage,
+            SUPPORT_BUTTON_MANAGE,
+        ),
+        (
+            SUPPORT_COMPONENT_ID_TWITCH_BUTTON,
+            &config.buttons.twitch,
+            twitch_id,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, label, custom_id)| interactive_button(id, 2, label, custom_id))
+    .collect()
 }
 
 fn render_pay_text(blocks: &SupportBlocks<'_>) -> String {
@@ -997,56 +1038,6 @@ fn render_pay_text(blocks: &SupportBlocks<'_>) -> String {
     format!(
         "{}\n{twitch}\n\n{SUPPORT_COMMUNITY_HELP}",
         blocks.pay.rendered()
-    )
-}
-
-fn pay_message(config: &ResolvedSupportConfig, blocks: &SupportBlocks<'_>) -> SupportBuiltMessage {
-    let mut children = section_children(&[
-        (SUPPORT_COMPONENT_ID_FUNDING, &blocks.funding.rendered()),
-        (SUPPORT_COMPONENT_ID_PAY_BODY, &render_pay_text(blocks)),
-        (SUPPORT_COMPONENT_ID_PAY_THANKS, &blocks.thanks.rendered()),
-    ]);
-    if !children.is_empty() {
-        children.push(separator(SUPPORT_COMPONENT_ID_PAY_SEP_ACTIONS, 2));
-    }
-    let mut row = vec![
-        interactive_button(
-            SUPPORT_COMPONENT_ID_BECOME_BUTTON,
-            1,
-            &config.buttons.join,
-            SUPPORT_BUTTON_BECOME,
-        ),
-        interactive_button(
-            SUPPORT_COMPONENT_ID_TIP_BUTTON,
-            2,
-            &config.buttons.tip,
-            SUPPORT_BUTTON_TIP,
-        ),
-        interactive_button(
-            SUPPORT_COMPONENT_ID_MANAGE_BUTTON,
-            2,
-            &config.buttons.manage,
-            SUPPORT_BUTTON_MANAGE,
-        ),
-    ];
-    {
-        row.push(interactive_button(
-            SUPPORT_COMPONENT_ID_TWITCH_BUTTON,
-            2,
-            &config.buttons.twitch,
-            if blocks.twitch.shown {
-                SUPPORT_BUTTON_TWITCH
-            } else {
-                super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
-            },
-        ));
-    }
-    children.push(action_row(SUPPORT_COMPONENT_ID_ACTION_ROW, row));
-    message_from_container(
-        SUPPORT_COMPONENT_ID_PAY_CONTAINER,
-        None,
-        children,
-        Vec::new(),
     )
 }
 
@@ -1116,27 +1107,18 @@ fn optional_support_banner(
     }))
 }
 
-fn planned_support_action(
-    stored_message_id: Option<u64>,
-    repost_required: bool,
-    hash_matches: bool,
-) -> String {
-    if repost_required && stored_message_id.is_some() {
-        "planned_repost".to_string()
-    } else if stored_message_id.is_some() && hash_matches {
-        "planned_no_op".to_string()
-    } else if stored_message_id.is_some() {
-        "planned_edit".to_string()
-    } else {
-        "planned_post".to_string()
+fn planned_support_action(stored_message_id: Option<u64>, hash_matches: bool) -> String {
+    match stored_message_id {
+        Some(_) if hash_matches => "planned_no_op",
+        Some(_) => "planned_edit",
+        None => "planned_post",
     }
+    .to_string()
 }
 
 fn support_message_key(message_index: usize) -> String {
     match message_index {
         0 => "support".to_string(),
-        1 => "support:vorteile".to_string(),
-        2 => "support:zahlung".to_string(),
         other => format!("support:{other}"),
     }
 }
@@ -1426,7 +1408,7 @@ mod tests {
         }
     }
 
-    const STORED_IDS: [u64; SUPPORT_MESSAGE_COUNT] = [7001, 7002, 7003];
+    const STORED_IDS: [u64; SUPPORT_MESSAGE_COUNT] = [7001];
 
     fn stored<'a>(ids: &'a [u64], hash: Option<&'a str>) -> SupportStoredState<'a> {
         SupportStoredState {
@@ -1559,7 +1541,7 @@ enabled = false
     }
 
     #[test]
-    fn support_payload_ist_drei_goldene_karten_mit_banner_balken_und_knoepfen() {
+    fn support_payload_ist_eine_goldene_karte_mit_banner_balken_und_knoepfen() {
         let temp = tempfile::tempdir().expect("tempdir");
         write_banner_bytes(temp.path(), b"banner");
         let output = build_support_publish_output(
@@ -1572,16 +1554,7 @@ enabled = false
         .expect("output");
         assert_eq!(output.messages.len(), SUPPORT_MESSAGE_COUNT);
         assert_eq!(output.messages[0].message_key, "support");
-        assert_eq!(output.messages[1].message_key, "support:vorteile");
-        assert_eq!(output.messages[2].message_key, "support:zahlung");
-        assert!(output.repost_required);
 
-        for message in &output.messages {
-            assert_eq!(
-                message.payload.components[0]["accent_color"],
-                json!(SUPPORT_ACCENT_GOLD)
-            );
-        }
         let main = &output.messages[0].payload;
         assert_eq!(main.flags, SUPPORT_COMPONENTS_V2_FLAG);
         assert!(main.allowed_mentions.parse.is_empty());
@@ -1596,34 +1569,27 @@ enabled = false
             format!("attachment://{SUPPORT_HERO_FILENAME}")
         );
         let main_text = text_contents(main);
+        assert_eq!(main_text.len(), 8);
         assert_eq!(
-            main_text,
-            vec![
+            main_text[..5],
+            [
                 SUPPORT_INTRO.to_string(),
                 SUPPORT_PERKS.to_string(),
-                SUPPORT_STEAM.to_string()
+                SUPPORT_STEAM.to_string(),
+                SUPPORT_PLANNED.to_string(),
+                SUPPORT_FREE.to_string()
             ]
         );
-
-        let benefits = text_contents(&output.messages[1].payload);
+        assert!(!main_text[4].to_lowercase().contains("steam"));
         assert_eq!(
-            benefits,
-            vec![SUPPORT_PLANNED.to_string(), SUPPORT_FREE.to_string()]
-        );
-        assert!(!benefits[1].to_lowercase().contains("steam"));
-
-        let pay = &output.messages[2].payload;
-        let pay_text = text_contents(pay);
-        assert_eq!(pay_text.len(), 3);
-        assert_eq!(
-            pay_text[0],
+            main_text[5],
             SUPPORT_FUNDING
                 .replace("{stand}", "15 €")
                 .replace("{ziel}", "50 €")
                 .replace("{balken}", "▰▰▰▱▱▱▱▱▱▱")
         );
         assert_eq!(
-            pay_text[1],
+            main_text[6],
             format!(
                 "{}\n{}\n\n{}",
                 SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €"),
@@ -1631,11 +1597,11 @@ enabled = false
                 SUPPORT_COMMUNITY_HELP
             )
         );
-        assert!(!pay_text[1].contains("Steam Plus"));
-        assert!(!pay_text[1].contains("Tage"));
-        assert!(pay_text[1].contains("Twitch-Abo"));
-        assert_eq!(pay_text[2], SUPPORT_THANKS);
-        let pay_buttons = buttons(pay);
+        assert!(!main_text[6].contains("Steam Plus"));
+        assert!(!main_text[6].contains("Tage"));
+        assert!(main_text[6].contains("Twitch-Abo"));
+        assert_eq!(main_text[7], SUPPORT_THANKS);
+        let pay_buttons = buttons(main);
         let custom_ids: Vec<&str> = pay_buttons
             .iter()
             .filter_map(|button| button["custom_id"].as_str())
@@ -1649,7 +1615,9 @@ enabled = false
                 super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
             ]
         );
-        assert!(pay_buttons.iter().all(|button| button.get("url").is_none()));
+        assert!(pay_buttons
+            .iter()
+            .all(|button| button.get("url").is_none() && button["style"] == 2));
 
         assert_no_banned_copy(&output, "Standard");
 
@@ -1710,10 +1678,10 @@ enabled = false
             "{:?}",
             output.warnings
         );
-        let pay = &output.messages[2].payload;
+        let pay = &output.messages[0].payload;
         let pay_text = text_contents(pay);
         assert_eq!(
-            pay_text[1],
+            pay_text[6],
             format!(
                 "{}\n{}\n\n{}",
                 SUPPORT_PAY.replace("{stufen}", "5 €, 10 €, 20 € oder 50 €"),
@@ -1738,15 +1706,15 @@ enabled = false
         )
         .expect("default output");
         assert_ne!(default.payload_hash, output.payload_hash);
-        let manual = &default.messages[2].payload;
+        let manual = &default.messages[0].payload;
         assert_eq!(
             buttons(manual).last().expect("global button")["custom_id"],
             super::super::rang_guide_publish::TWITCH_LINK_OPEN_CUSTOM_ID
         );
-        let manual_text = text_contents(manual)[1].clone();
+        let manual_text = text_contents(manual)[6].clone();
         assert!(manual_text.contains(SUPPORT_TWITCH_MANUAL));
         assert!(!manual_text.contains(SUPPORT_TWITCH));
-        for text in [pay_text[1].as_str(), manual_text.as_str()] {
+        for text in [pay_text[6].as_str(), manual_text.as_str()] {
             assert!(
                 text.find("**Twitch-Abo.").expect("Twitch line")
                     < text
@@ -1844,9 +1812,7 @@ enabled = false
         )
         .expect("same output");
         assert_eq!(same.messages[0].action, "planned_no_op");
-        assert_eq!(same.messages[2].action, "planned_no_op");
         assert!(support_payload_is_unchanged(&same));
-        assert!(!same.repost_required);
 
         let more_money = build_support_publish_output(
             temp.path(),
@@ -1869,47 +1835,6 @@ enabled = false
         .expect("changed output");
         assert_eq!(changed.messages[0].action, "planned_edit");
         assert_ne!(changed.payload_hash, first.payload_hash);
-    }
-
-    #[test]
-    fn altes_format_wird_als_repost_geplant() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let state = SupportStoredState {
-            message_ids: &STORED_IDS,
-            payload_format: Some("2"),
-            payload_hash: None,
-            text_hash: None,
-        };
-        let output =
-            build_support_publish_output(temp.path(), &state, funding(0), &options(), true)
-                .expect("output");
-        assert!(output.repost_required);
-        assert!(output
-            .messages
-            .iter()
-            .all(|message| message.action == "planned_repost"));
-    }
-
-    #[test]
-    fn eine_gespeicherte_nachricht_wird_als_repost_geplant() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let output = build_support_publish_output(
-            temp.path(),
-            &stored(&[7001], None),
-            funding(0),
-            &options(),
-            true,
-        )
-        .expect("output");
-        assert!(output.repost_required);
-        assert_eq!(output.stored_message_ids, vec![7001]);
-        assert!(
-            output
-                .messages
-                .iter()
-                .all(|message| message.action == "planned_post"
-                    && message.stored_message_id.is_none())
-        );
     }
 
     #[test]
@@ -2023,25 +1948,6 @@ enabled = false
         );
     }
 
-    #[test]
-    fn luecken_in_den_gespeicherten_ids_ordnen_keiner_karte_eine_fremde_id_zu() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let output = build_support_publish_output(
-            temp.path(),
-            &stored(&STORED_IDS[1..], None),
-            funding(0),
-            &options(),
-            true,
-        )
-        .expect("output");
-        assert!(output.repost_required);
-        assert_eq!(output.stored_message_ids, STORED_IDS[1..].to_vec());
-        for message in &output.messages {
-            assert_eq!(message.stored_message_id, None, "{}", message.message_key);
-            assert_eq!(message.action, "planned_post", "{}", message.message_key);
-        }
-    }
-
     fn dry_run_card(message: &SupportMessageOutput) -> String {
         let mut blocks = Vec::new();
         for container in &message.payload.components {
@@ -2102,7 +2008,7 @@ enabled = false
         assert_eq!(off.messages[1..], on.messages[1..]);
         let switch = |on: bool| if on { "on" } else { "off" };
         let header = format!(
-            "# Support panel dry-run\n\nGenerated by the test `dry_run_doku_entspricht_dem_render` in `rust/bin/dl-bot/src/serversync/support_publish.rs`; `SUPPORT_DRY_RUN_WRITE=1` rewrites this file, otherwise the test fails when the file differs from the render. Rendered by `build_support_output_from` with `dry_run = true`, no stored message ids or payload hash, stored payload format {} and the repo files under `assets/`, with the dl-core defaults: tiers {}, funding {} of {}, Twitch {}, `supporter_role_grant_apply` {}. Warnings: none. Nothing was posted to Discord. Buttons are shown as label and custom_id. The last section is card 1 with `supporter_role_grant_apply = {}`; the other cards are the same in both renders.",
+            "# Support panel dry-run\n\nGenerated by the test `dry_run_doku_entspricht_dem_render` in `rust/bin/dl-bot/src/serversync/support_publish.rs`; `SUPPORT_DRY_RUN_WRITE=1` rewrites this file, otherwise the test fails when the file differs from the render. Rendered by `build_support_output_from` with `dry_run = true`, no stored message ids or payload hash, stored payload format {} and the repo files under `assets/`, with the dl-core defaults: tiers {}, funding {} of {}, Twitch {}, `supporter_role_grant_apply` {}. Warnings: none. Nothing was posted to Discord. Buttons are shown as label and custom_id. The last section is the card with `supporter_role_grant_apply = {}`.",
             SUPPORT_PAYLOAD_FORMAT,
             format_tier_list(&options.tiers_eur),
             format_euro(funding.raised_cents),
@@ -2202,7 +2108,7 @@ enabled = false
             true,
         )
         .expect("output");
-        text_contents(&output.messages[2].payload)[1].clone()
+        text_contents(&output.messages[0].payload)[6].clone()
     }
 
     #[test]

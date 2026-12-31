@@ -634,10 +634,6 @@ pub(super) mod tests {
     fn ausgelieferte_textassets_ohne_gedankenstrich() {
         for (name, content) in [
             (
-                "faq_texts.toml",
-                include_str!("../../../../../assets/faq_texts.toml"),
-            ),
-            (
                 "paten_leitfaden.toml",
                 include_str!("../../../../../assets/paten_leitfaden.toml"),
             ),

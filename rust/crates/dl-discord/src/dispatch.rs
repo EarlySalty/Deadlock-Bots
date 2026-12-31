@@ -2131,7 +2131,6 @@ mod tests {
             "tv_mode_switch_btn",
             "coaching_panel_start",
             "coaching_request_modal",
-            "faq:show",
             "voice_feedback:start",
         ] {
             assert_eq!(

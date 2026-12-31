@@ -1,4 +1,4 @@
-use super::{discord_call, McpState};
+use super::{discord_call, is_discord_not_found, McpState};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -951,7 +951,7 @@ impl StaticSource {
 }
 
 fn static_sources(guild: u64) -> Vec<StaticSource> {
-    use crate::serversync::{faq_publish, rang_guide_publish, regelwerk_publish, voice_ux_publish};
+    use crate::serversync::{rang_guide_publish, regelwerk_publish, voice_ux_publish};
     if guild != crate::serversync::GUILD_ID {
         return Vec::new();
     }
@@ -961,12 +961,6 @@ fn static_sources(guild: u64) -> Vec<StaticSource> {
             prefix: regelwerk_publish::REGELWERK_MESSAGE_ID_PREFIX.into(),
             format_key: regelwerk_publish::REGELWERK_PAYLOAD_FORMAT_KEY.into(),
             format: regelwerk_publish::REGELWERK_PAYLOAD_FORMAT,
-        },
-        StaticSource {
-            channel_id: faq_publish::FAQ_CHANNEL_ID,
-            prefix: faq_publish::FAQ_MESSAGE_ID_PREFIX.into(),
-            format_key: faq_publish::FAQ_PAYLOAD_FORMAT_KEY.into(),
-            format: faq_publish::FAQ_PAYLOAD_FORMAT,
         },
         StaticSource {
             channel_id: rang_guide_publish::RANG_GUIDE_CHANNEL_ID,
@@ -1038,6 +1032,45 @@ fn registered_info(message: &Value, bot_id: &str, channel: &str, id: &str) -> Op
         return None;
     }
     own_info(message, bot_id)
+}
+
+async fn fetch_bot_infos(
+    st: &McpState,
+    references: BTreeSet<(String, String)>,
+    bot_id: &str,
+) -> Result<Vec<Value>> {
+    let mut infos = Vec::new();
+    let mut fetched = futures_util::stream::iter(references)
+        .map(|(id, message_id)| async move {
+            let message = discord_call(
+                st,
+                "GET",
+                &format!("/channels/{id}/messages/{message_id}"),
+                &[],
+                None,
+                None,
+            )
+            .await;
+            (id, message_id, message)
+        })
+        .buffered(BOT_INFO_FETCHES);
+    while let Some((id, message_id, message)) = fetched.next().await {
+        let message = match message {
+            Err(error) if is_discord_not_found(&error) => {
+                tracing::warn!(
+                    channel_id = %id,
+                    message_id = %message_id,
+                    "Registrierte Bot-Nachricht existiert nicht mehr, wird übersprungen"
+                );
+                continue;
+            }
+            other => other?,
+        };
+        if let Some(text) = registered_info(&message, bot_id, &id, &message_id) {
+            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
+        }
+    }
+    Ok(infos)
 }
 
 pub(super) async fn facts(st: &McpState, args: &Value) -> Result<Facts> {
@@ -1177,27 +1210,7 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
     if references.len() > 64 {
         bail!("Zu viele zugelassene Bot-Infotexte für den begrenzten Live-Aufruf");
     }
-    let mut infos = Vec::new();
-    let mut fetched = futures_util::stream::iter(references)
-        .map(|(id, message_id)| async move {
-            let message = discord_call(
-                st,
-                "GET",
-                &format!("/channels/{id}/messages/{message_id}"),
-                &[],
-                None,
-                None,
-            )
-            .await;
-            (id, message_id, message)
-        })
-        .buffered(BOT_INFO_FETCHES);
-    while let Some((id, message_id, message)) = fetched.next().await {
-        let message = message?;
-        if let Some(text) = registered_info(&message, &bot_id, &id, &message_id) {
-            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
-        }
-    }
+    let infos = fetch_bot_infos(st, references, &bot_id).await?;
     let mut tempvoice = TempVoice::default();
     if let Some(engine) = &st.public_tempvoice {
         tempvoice.join_channel_ids = join_channel_ids(&channels, &engine.config)?;
@@ -1240,6 +1253,55 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn geloeschte_registrierte_nachricht_faellt_weg_jeder_andere_fehler_bleibt() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let mock = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+            match request.uri().path() {
+                "/channels/10/messages/100" => axum::Json(json!({
+                    "id": "100",
+                    "channel_id": "10",
+                    "type": 0,
+                    "content": "Hallo",
+                    "author": {"id": "7", "bot": true},
+                    "mentions": [],
+                }))
+                .into_response(),
+                "/channels/10/messages/404" => StatusCode::NOT_FOUND.into_response(),
+                _ => StatusCode::FORBIDDEN.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Testlistener");
+        let address = listener.local_addr().expect("Testadresse");
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("Testserver");
+        });
+        let mut state = McpState::from_config(
+            "fixture-bot".into(),
+            Some("fixture-internal".into()),
+            &dl_core::runtime_config::StartOptions::default(),
+        )
+        .expect("Teststate");
+        state.discord_api = format!("http://{address}");
+        let reference = |id: &str| ("10".to_string(), id.to_string());
+
+        let infos = fetch_bot_infos(
+            &state,
+            BTreeSet::from([reference("100"), reference("404")]),
+            "7",
+        )
+        .await
+        .expect("404 wird übersprungen");
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0]["message_id"], "100");
+
+        fetch_bot_infos(&state, BTreeSet::from([reference("403")]), "7")
+            .await
+            .expect_err("403 bleibt ein Fehler");
+    }
 
     #[test]
     fn suchgrenzen_und_anzeigenamen_folgen_dem_vertrag() {
@@ -1496,7 +1558,7 @@ mod tests {
     #[test]
     fn statische_kv_ids_sind_an_publisher_guild_und_kanal_gebunden() {
         let sources = static_sources(crate::serversync::GUILD_ID);
-        assert_eq!(sources.len(), 5);
+        assert_eq!(sources.len(), 4);
         assert!(static_sources(1).is_empty());
         let source = sources
             .iter()

@@ -22,17 +22,17 @@ Das heißt meistens, dass die Autorisierung **unvollständig** ist – nicht, da
 
 Bleibt der Status nach einem vollständigen Reconnect (alle Scopes vergeben, OAuth und Discord verbunden) weiter inaktiv, schildere es hier im Ticket.
 
-## Steam lässt sich nicht verbinden / Rang wird nicht erkannt
+## Account lässt sich nicht verknüpfen / Rang-Rolle stimmt nicht
 
-Die Steam-Verknüpfung hat **drei** Schritte – ein reiner Login reicht nicht:
+Die Verknüpfung ist freiwillig und hat nur einen Schritt:
 
-1. Verknüpfe Steam über `/account_verknüpfen` oder das Steam-Panel in <#1398021105339334666> (Button `Steam verknüpfen`). Der Login läuft über Steam selbst, ohne Passwort-Eingabe beim Bot.
-2. Gib deinen **Steam-Freundescode** ein (Panel-Button `Freundescode eingeben`), damit der Bot dir die Freundschaftsanfrage schicken kann.
-3. **Nimm die Steam-Freundschaftsanfrage des Bots an.** Erst damit gilt der Link als vollständig verifiziert – und erst dann funktionieren Verified-Rolle, Rang-Erkennung und Invite sauber.
+1. Drück in <#1398021105339334666> auf `Account verknüpfen` oder nutze `/account_verknüpfen`.
+2. Melde dich auf der offiziellen Steam-Seite an. Danach bist du fertig, eine Freundschaftsanfrage bekommst du dabei nicht.
+3. Klappt der Link nicht, hol dir einen neuen: Er gilt 15 Minuten und nur einmal.
 
-Mehrere Accounts hinterlegt? Mit `/steam links` siehst du, was gespeichert ist; mit `/steam setprimary` setzt du deinen Hauptaccount (für viele Features zählt der Primäraccount). `/steam whoami` zeigt deine gespeicherte ID, `/steam unlink` entfernt eine Verknüpfung.
+Mehrere Accounts hinterlegt? Mit `/steam links` siehst du, was gespeichert ist; mit `/steam setprimary` setzt du deinen Hauptaccount. `/steam whoami` löst eine Steam-ID auf, `/steam unlink` oder der Button `Verknüpfung entfernen` löscht eine Verknüpfung.
 
-Rang prüfen: `/steam_rank` oder der Button `📊 Rang prüfen` im Panel zeigen den Rang nur an. Wenn deine **Rang-Rollen** nicht stimmen, nutze `/checkrank` – das gleicht die Rollen tatsächlich ab.
+Deine **Rang-Rolle** hängt nicht an der Verknüpfung. Du gibst sie selbst an, beim Onboarding oder jederzeit unter „Kanäle & Rollen". Nur wenn du schon früher verknüpft hast und mit unserem Steam-Bot befreundet bist, hält der Bot die Rolle aktuell; dann hilft `/checkrank`.
 
 ## Kein Beta-Invite / Invite kommt nicht an
 
@@ -42,7 +42,7 @@ Geh die Punkte der Reihe nach durch:
 2. **Freundschaftsanfrage angenommen?** Wer dich einlädt, muss erst mit dir auf Steam befreundet sein. Schau in deine Steam-Anfragen.
 3. **„Limited User"?** Steam blockiert Playtest-Invites, wenn auf deinem Account noch keine ~5 $ ausgegeben wurden. Das ist eine Valve-Regel, die niemand umgehen kann — sobald dein Account die Schwelle erreicht, klappt es.
 4. Ein Invite taucht nicht immer sofort in der Bibliothek auf – es kann **1–2 Tage** dauern. Prüfe deine Steam-Playtest-Einladungen später noch einmal.
-5. Die Steam-Verknüpfung in <#1398021105339334666> lohnt sich zusätzlich — damit kann auch der Steam-Bot automatisiert einladen.
+5. Hat dir unser Steam-Bot eine Freundschaftsanfrage geschickt? Nimm sie an, dann kann er dich einladen.
 
 ## Coaching: Zugang, Ablauf, Status
 
@@ -54,7 +54,7 @@ Geh die Punkte der Reihe nach durch:
 
 ## Rang-Anzeige bei den Voice-Lanes
 
-- Dein Server-Rang wird **automatisch** vergeben, sobald dein Steam-Account verifiziert verknüpft ist (siehe Abschnitt Steam oben).
+- Deinen Server-Rang gibst du selbst an, beim Onboarding oder unter „Kanäle & Rollen".
 - Bei Ranked Lanes erscheint der Rang automatisch im Kanalnamen; Basis ist der Rang-Anker der Lane (ursprünglicher Ersteller bzw. erstes Mitglied mit Rang).
 
 ## Was dieser Bereich nicht klärt

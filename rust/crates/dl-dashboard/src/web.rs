@@ -1594,13 +1594,13 @@ impl SteamHint {
     fn note(self) -> Option<&'static str> {
         match self {
             SteamHint::Linked => Some(
-                "Dein Steam-Konto ist bei uns auch schon verknüpft, dein Rang wird weiter \
-                 automatisch erkannt.",
+                "Dein Steam-Konto ist bei uns auch schon verknüpft, da musst du nichts weiter tun.",
             ),
             SteamHint::InDiscordOnly => Some(
                 "In deinem Discord-Profil ist auch ein Steam-Konto hinterlegt, bei uns ist es \
-                 aber noch nicht verknüpft. Drück im Server auf „Steam verknüpfen“, dann \
-                 erkennt der Server deinen Rang automatisch.",
+                 aber noch nicht verknüpft. Wenn du magst, drück im Server auf \
+                 „Account verknüpfen“. Das ist freiwillig und hilft uns, deine Spielstärke \
+                 einzuschätzen.",
             ),
             SteamHint::None => None,
         }
@@ -3117,7 +3117,7 @@ mod tests {
         // Discord kennt ein Steam-Konto, bei uns ist keins bestaetigt: Hinweis,
         // aber keine Steam-Verknuepfung durch diesen Flow.
         assert!(html.contains("bei uns ist es aber noch nicht verknüpft"));
-        assert!(html.contains("„Steam verknüpfen“"));
+        assert!(html.contains("„Account verknüpfen“"));
 
         // Der State ist eingeloest: ein zweiter Aufruf zeigt "abgelaufen".
         let again = app
@@ -3164,7 +3164,7 @@ mod tests {
         let html = body_string(page).await;
         assert!(html.contains("Dein Twitch-Konto <strong>twuser</strong> ist verknüpft"));
         assert!(html.contains("Dein Steam-Konto ist bei uns auch schon verknüpft"));
-        assert!(!html.contains("„Steam verknüpfen“"));
+        assert!(!html.contains("„Account verknüpfen“"));
 
         let after: String = sqlx::query_scalar(
             "SELECT row_to_json(s)::text FROM core.steam_links s WHERE discord_id = 4242",
@@ -3204,7 +3204,7 @@ mod tests {
         }
         let no_twitch =
             TwitchLinkPage::NoTwitchConnection.html_with_steam(SteamHint::InDiscordOnly);
-        assert!(no_twitch.contains("„Steam verknüpfen“"));
+        assert!(no_twitch.contains("„Account verknüpfen“"));
         for hint in [SteamHint::Linked, SteamHint::InDiscordOnly] {
             let note = hint.note().expect("note");
             assert!(!note.contains('\u{2014}') && !note.contains('\u{2013}'));

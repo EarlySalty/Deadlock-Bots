@@ -8,8 +8,8 @@ Lies zuerst <#1315684135175716975> und starte dort mit `Hier starten` dein Onboa
 
 Für Mitspieler und Voice ist die Grundstruktur relativ klar:
 <#1376335502919335936> ist für die Textsuche nach Mitspielern.
-<#1439564934592729161> ist das Panel, über das du eigene Lanes öffnest und verwaltest.
-<#1398021105339334666> ist der Ort für die Steam-Verknüpfung und deine echte Rang-Rolle (Panel mit `Steam verknüpfen`, `Freundescode eingeben`, `📊 Rang prüfen`).
+<#1513468476365209670> ist das Panel, über das du eigene Lanes öffnest und verwaltest.
+<#1398021105339334666> ist der Ort, an dem du freiwillig deinen Account verknüpfst (Buttons `Account verknüpfen` und `Verknüpfung entfernen`).
 
 Für Support und Orientierung sind diese Kanäle die wichtigsten:
 <#1459628609705738539> für Support-Fälle und Moderationsanliegen.
@@ -23,9 +23,9 @@ Dazu kommen die Content- und Community-Bereiche:
 <#1304169815505637458> für Live-Hinweise aus dem Streamer-Bereich.
 <#1412411665713987635> und der Voice-<#1512624055814062090> für Custom Games.
 
-Rollen bekommst du an mehreren Stellen automatisch: über das Onboarding (Voice-Tags, später änderbar per `/meine-tags`), über Reaction-Role-Panels (Reaktion = Rolle, Reaktion entfernen kann sie wieder wegnehmen) und über die Steam-Verknüpfung (echte Rang-Rolle, hält sich selbst aktuell).
+Rollen bekommst du an mehreren Stellen automatisch: über das Onboarding (Voice-Tags, später änderbar per `/meine-tags`), über Reaction-Role-Panels (Reaktion = Rolle, Reaktion entfernen kann sie wieder wegnehmen) und über „Kanäle & Rollen", wo du auch deinen Rang selbst angibst.
 
-Auch bei den Voice-Kategorien gibt es sichtbare Unterschiede: öffentliche Öffnen-Channels für Ranked/Competitive, Spaß, Street Brawl und Neue-Spieler-Lanes, dazu eine eigene Coaching-Voice-Kategorie, in der Coaching-Sessions erkannt und abgeschlossen werden. Bei Ranked-Lanes steht der Rang im Kanalnamen (Basis: Rang-Anker der Lane); der Zutritt ist auf ein Rang-Fenster um diesen Anker begrenzt.
+Auch bei den Voice-Kategorien gibt es sichtbare Unterschiede: öffentliche Öffnen-Channels für Ranked/Competitive, Spaß, Street Brawl und Neue-Spieler-Lanes, dazu eine eigene Coaching-Voice-Kategorie, in der Coaching-Sessions erkannt und abgeschlossen werden. Bei Ranked-Lanes steht der Rang im Kanalnamen (Basis: Rang-Anker der Lane); der Rang ist eine Ansage, kein Schloss, rein darf jeder.
 
 Deine Daten gehören dir: `/datenschutz` bietet Daten-Export und endgültiges Löschen als Self-Service, `/datenschutz-optin` reaktiviert nach einem Opt-out. Erinnerungs-DMs lassen sich per `/retention-optout` abbestellen.
 
@@ -51,9 +51,9 @@ In allen Dokus werden Kanäle als `<#ID>` referenziert — Discord löst das imm
 |---|---|---|
 | <#1315684135175716975> | ⚖️hier-starten-regelwerk | Regeln + Onboarding-Start |
 | <#1464736918951432222> | 🗝️beta-zugang | offene Invite-Lounge |
-| <#1398021105339334666> | 🏆rang-auswahl | Steam-Verknüpfung + Rang-Rolle |
+| <#1398021105339334666> | 🏆rang-auswahl | Account verknüpfen (freiwillig) |
 | <#1376335502919335936> | spieler-suche | LFG-Textsuche |
-| <#1439564934592729161> | sprach-kanal-verwalten | TempVoice-Panel |
+| <#1513468476365209670> | sprachkanal-verwalten | TempVoice-Panel |
 | <#1459628609705738539> | ticket-eröffnen | Support-Tickets |
 | <#1483136301271355532> | ❤️lag-kompensator | Server unterstützen: Boosts, Spenden und Extras |
 | <#1465404160005378129> | feedback-kanal | anonymes Feedback |

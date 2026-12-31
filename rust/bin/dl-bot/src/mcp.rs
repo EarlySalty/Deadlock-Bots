@@ -591,6 +591,12 @@ impl std::error::Error for DiscordError {}
 
 const DISCORD_WRONG_CHANNEL_TYPE: u64 = 50024;
 
+fn is_discord_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DiscordError>()
+        .is_some_and(|failure| failure.status == reqwest::StatusCode::NOT_FOUND)
+}
+
 fn archived_listing_unavailable(error: &anyhow::Error, kind: &str) -> bool {
     error.downcast_ref::<DiscordError>().is_some_and(|error| {
         error.code == Some(DISCORD_WRONG_CHANNEL_TYPE)

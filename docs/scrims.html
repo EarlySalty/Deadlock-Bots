@@ -64,17 +64,18 @@ den Sieger ein.</p>
 <div class="card">
 <ol class="steps">
   <li>Tippe <code>/scrim-signup</code> in den Chat. Es öffnet sich ein kurzes Formular.</li>
-  <li>Trag ein: <b>Rang</b> (leer lassen, wenn dein Steam verifiziert ist — dann übernimmt der
-      Bot ihn automatisch), <b>bevorzugte Rolle/Lane</b> und <b>wann du kannst</b>
+  <li>Trag ein: <b>Rang</b> (leer lassen, wenn dein Account verknüpft ist und wir deinen Rang schon
+      kennen, dann übernimmt der Bot ihn automatisch), <b>bevorzugte Rolle/Lane</b> und <b>wann du kannst</b>
       (z.&nbsp;B. „Mo-Fr ab 19 Uhr" oder „Wochenende ganzer Tag").</li>
   <li>Absenden — fertig. Du bist im Pool, die Coaches sehen dich und planen dich ein.</li>
   <li>Wenn dein Match ansteht, postet der Bot den <b>Join-Code</b> in euren Team-Channel.
       Reinklicken, spielen.</li>
 </ol>
 </div>
-<div class="note">Verknüpf deinen Steam-Account unter <b>🔗deadlock-rang</b>. Dann wird dein Rang
-verifiziert übernommen <em>und</em> der Bot kann dich direkt in die Lobby einladen — ohne
-Steam-Link musst du per Join-Code manuell beitreten.</div>
+<div class="note">Wenn du magst, verknüpf deinen Account: Drück in <b>🔗deadlock-rang</b> auf
+<b>Account verknüpfen</b> und melde dich bei Steam an. Das ist freiwillig, und du bekommst dabei keine
+Freundschaftsanfrage. Danach übernimmt der Bot deinen Rang für die Anmeldung, sobald er ihn kennt, und
+kann dich direkt in die Lobby einladen. Ohne Verknüpfung trittst du einfach selbst per Join-Code bei.</div>
 
 <h2>🏆 Für Coaches — Matches ohne Handarbeit</h2>
 <p>Im <b>Coaching-Dashboard</b> gibt es einen neuen <b>Scrims-Tab</b>. Alles läuft dort,
@@ -95,7 +96,7 @@ kein SQL, kein Gefrickel.</p>
 private <b>Coach-Notiz</b> hinterlegen (nur im Cockpit sichtbar).</p>
 <div class="note">Der Bot fasst laufende Matches nicht an: solange ein Match läuft, sind
 „Start"/„Ergebnis" gesperrt — so kommt nichts durcheinander. Spieler ohne verknüpften
-Steam-Account kann der Bot nicht automatisch einladen; die kommen über den Join-Code rein.</div>
+Account kann der Bot nicht automatisch einladen; die kommen über den Join-Code rein.</div>
 
 <h2>⚙️ Wie es unter der Haube funktioniert</h2>
 <p>Das Dashboard schreibt beim „Start" nur ein Signal in die Datenbank. Ein Hintergrund-Dienst

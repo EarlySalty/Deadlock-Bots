@@ -1,6 +1,5 @@
 #![allow(clippy::result_large_err)]
 
-pub(crate) mod faq_publish;
 mod onboarding_build;
 pub(crate) mod publish_check;
 pub(crate) mod rang_guide_publish;
@@ -42,7 +41,6 @@ use sqlx::{PgPool, Row};
 
 use crate::master;
 pub use dl_voice::lfg_panel::LfgPanelApplyOutput;
-pub use faq_publish::FaqPublishOutput;
 pub use rang_guide_publish::RangGuidePublishOutput;
 pub use support_publish::SupportPublishOutput;
 pub use voice_ux_publish::VoiceUxPublishOutput as RouterApplyOutput;
@@ -352,13 +350,6 @@ struct RegelwerkBotMessage {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct RangGuideDeleteOutcome {
-    deleted: Vec<u64>,
-    already_gone: Vec<u64>,
-    warnings: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct StaticV2DeleteOutcome {
     deleted: Vec<u64>,
     already_gone: Vec<u64>,
@@ -488,6 +479,69 @@ fn matched_count_extras(
         }
         support_publish::SupportHistoryPlan::Adopt(_) => Ok(Vec::new()),
     }
+}
+
+struct PanelMessagePlan {
+    target: Option<u64>,
+    surplus: Vec<u64>,
+}
+
+fn plan_panel_message(
+    label: &str,
+    stored: &[u64],
+    discovered: &[u64],
+) -> ServerSyncResult<PanelMessagePlan> {
+    if !stored.is_empty()
+        && !discovered.is_empty()
+        && stored.iter().all(|id| !discovered.contains(id))
+    {
+        return Err(ServerSyncError::bad_request(format!(
+            "{label}: gespeicherte IDs und History-Scan sind disjunkt ({} eigene Nachrichten im Kanal); Apply blockiert gegen Duplikate.",
+            discovered.len()
+        )));
+    }
+    let target = stored
+        .iter()
+        .find(|id| discovered.contains(id))
+        .or_else(|| stored.first())
+        .or_else(|| discovered.first())
+        .copied();
+    let surplus = discovered
+        .iter()
+        .copied()
+        .filter(|id| Some(*id) != target)
+        .collect();
+    Ok(PanelMessagePlan { target, surplus })
+}
+
+fn panel_message_warnings(
+    label: &str,
+    stored: &[u64],
+    discovered: &[u64],
+    plan: &PanelMessagePlan,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !plan.surplus.is_empty() {
+        let ids = plan
+            .surplus
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!(
+            "{label}: {} weitere eigene Panel-Nachrichten bleiben im Kanal ({ids}). Der Bot löscht nichts, bitte von Hand entfernen.",
+            plan.surplus.len()
+        ));
+    }
+    if plan
+        .target
+        .is_some_and(|id| stored.contains(&id) && !discovered.contains(&id))
+    {
+        warnings.push(format!(
+            "{label}: die gespeicherte Panel-Nachricht fehlt im History-Scan. Beim Bestätigen wird sie bearbeitet oder neu gepostet."
+        ));
+    }
+    warnings
 }
 
 fn require_settled_extras(
@@ -818,7 +872,6 @@ pub trait ServerSyncOps: Send + Sync {
         confirm: bool,
     ) -> ServerSyncResult<regelwerk_publish::RegelwerkPublishOutput>;
     async fn support_apply(&self, confirm: bool) -> ServerSyncResult<SupportPublishOutput>;
-    async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput>;
     async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput>;
     async fn welcome_apply(&self, confirm: bool) -> ServerSyncResult<WelcomePublishOutput>;
     async fn rang_guide_apply(&self, confirm: bool) -> ServerSyncResult<RangGuidePublishOutput>;
@@ -934,6 +987,7 @@ pub struct ServerSyncService {
     support_panel_lock: tokio::sync::Mutex<()>,
 }
 
+const SUPPORT_REFRESH_TEXT_PENDING: &str = "Panel-Text weicht vom veröffentlichten Stand ab";
 pub const SUPPORT_REFRESH_NEW_WARNINGS: &str =
     "Neue Panel-Optionen zeigen Text mit Warnungen; erst Vorschau prüfen und neu veröffentlichen";
 
@@ -942,6 +996,40 @@ pub enum FundingRefresh {
     Updated,
     Unchanged,
     Skipped(&'static str),
+}
+
+fn take_attached_media(component: &mut Value, found: &mut Vec<(String, String)>) {
+    match component {
+        Value::Array(entries) => {
+            for entry in entries {
+                take_attached_media(entry, found);
+            }
+        }
+        Value::Object(fields) => {
+            if let Some(media) = fields.get_mut("media") {
+                let attached = media
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .filter(|url| url.contains("/attachments/"))
+                    .map(str::to_string);
+                if let Some(url) = attached {
+                    let path = url.split('?').next().unwrap_or(&url);
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    let filename = if found.iter().any(|(taken, _)| taken == name) {
+                        format!("{}-{name}", found.len())
+                    } else {
+                        name.to_string()
+                    };
+                    *media = json!({"url": format!("attachment://{filename}")});
+                    found.push((filename, url));
+                }
+            }
+            for value in fields.values_mut() {
+                take_attached_media(value, found);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn support_fallback_funding(
@@ -1891,127 +1979,6 @@ impl ServerSyncService {
             .await
     }
 
-    async fn store_rang_guide_metadata(
-        &self,
-        output: &rang_guide_publish::RangGuidePublishOutput,
-    ) -> ServerSyncResult<()> {
-        self.store_static_v2_metadata(
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
-            &output.payload_hash,
-        )
-        .await
-    }
-
-    async fn delete_rang_guide_messages(
-        &self,
-        stored_message_ids: &[u64],
-        bot_user_id: u64,
-    ) -> ServerSyncResult<RangGuideDeleteOutcome> {
-        let mut message_ids = stored_message_ids.to_vec();
-        message_ids.sort_unstable();
-        message_ids.dedup();
-
-        let mut deleted = Vec::new();
-        let mut already_gone = Vec::new();
-        let mut warnings = Vec::new();
-        for message_id in message_ids {
-            let fetch_url = self.discord_api_url(&format!(
-                "/channels/{}/messages/{message_id}",
-                rang_guide_publish::RANG_GUIDE_CHANNEL_ID
-            ));
-            let response = match self.discord_get_response(fetch_url).await {
-                Ok(response) => response,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Rang-Guide: gespeicherte Message-ID {message_id} konnte vor Delete nicht gelesen werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "Rang-Guide: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-                continue;
-            }
-            let message: DiscordMessage = match discord_regelwerk_json_response(response, "GET") {
-                Ok(message) => message,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Rang-Guide: gespeicherte Message-ID {message_id} konnte vor Delete nicht validiert werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let author_id = match parse_discord_id("Message-Author-ID", &message.author.id) {
-                Ok(author_id) => author_id,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Rang-Guide: gespeicherte Message-ID {message_id} hat ungueltigen Autor und wird nicht geloescht: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let candidate = rang_guide_publish::RangGuideV2Message {
-                message_id,
-                author_id,
-                flags: message.flags,
-                components: message.components,
-            };
-            if !rang_guide_publish::is_rang_guide_v2_message(&candidate, bot_user_id) {
-                warnings.push(format!(
-                    "Rang-Guide: gespeicherte Message-ID {message_id} passt nicht zur eigenen V2-Signatur und wird nicht geloescht"
-                ));
-                continue;
-            }
-
-            if self
-                .discord_delete(self.discord_api_url(&format!(
-                    "/channels/{}/messages/{message_id}",
-                    rang_guide_publish::RANG_GUIDE_CHANNEL_ID
-                )))
-                .await?
-            {
-                deleted.push(message_id);
-            } else {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "Rang-Guide: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-            }
-        }
-        Ok(RangGuideDeleteOutcome {
-            deleted,
-            already_gone,
-            warnings,
-        })
-    }
-
-    fn adopt_rang_guide_message_ids(
-        output: &mut rang_guide_publish::RangGuidePublishOutput,
-        discovered_message_ids: &[u64],
-        confirm: bool,
-    ) {
-        output.stored_message_ids = discovered_message_ids.to_vec();
-        output.repost_required = false;
-        output.warnings.push(format!(
-            "Rang-Guide: KV-Message-IDs fehlen oder sind unvollstaendig; vorhandene eigene V2-Messages werden adoptiert: {:?}",
-            discovered_message_ids
-        ));
-        for (message_index, message_id) in discovered_message_ids.iter().copied().enumerate() {
-            if let Some(message) = output.messages.get_mut(message_index) {
-                message.stored_message_id = Some(message_id);
-                message.message_id = Some(message_id);
-                if !confirm {
-                    message.action = "planned_adopted_edit".to_string();
-                }
-            }
-        }
-    }
-
     async fn send_components_v2_message_payload(
         &self,
         method: &'static str,
@@ -2113,6 +2080,38 @@ impl ServerSyncService {
         parse_discord_id("Message-ID", &written.id)
     }
 
+    async fn check_panel_publishable(&self, payloads: &[&[Value]]) -> ServerSyncResult<()> {
+        let components: Vec<Value> = payloads.concat();
+        if publish_check::linked_channels(self.guild_id, &components).is_empty() {
+            publish_check::publish_result(publish_check::content_problems(&components))
+        } else {
+            let model = self.fetch_live_guild_model_bounded().await?;
+            publish_check::check_publishable(&model, &components)
+        }
+        .map_err(ServerSyncError::bad_request)
+    }
+
+    async fn write_panel_message<M: StaticV2Message>(
+        &self,
+        target: StaticV2Target<'_>,
+        stored_ids: &[u64],
+        unchanged: bool,
+        messages: &mut [M],
+    ) -> ServerSyncResult<StaticV2Written> {
+        let kept: Vec<u64> = messages
+            .iter()
+            .filter_map(|message| message.stored_message_id())
+            .collect();
+        if unchanged && kept == stored_ids {
+            for (message, message_id) in messages.iter_mut().zip(kept) {
+                message.settle("no_op", message_id);
+            }
+            self.store_serversync_kv_pairs(target.state).await?;
+            return Ok(StaticV2Written::default());
+        }
+        self.write_static_v2_messages(target, messages).await
+    }
+
     async fn write_static_v2_messages<M: StaticV2Message>(
         &self,
         target: StaticV2Target<'_>,
@@ -2208,12 +2207,6 @@ impl ServerSyncService {
             return Ok(FundingRefresh::Skipped(SUPPORT_PANEL_BUSY));
         };
         let options = source.panel_options();
-        let stored_payload_format = self
-            .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_FORMAT_KEY)
-            .await?;
-        if stored_payload_format.as_deref() != Some(support_publish::SUPPORT_PAYLOAD_FORMAT) {
-            return Ok(FundingRefresh::Skipped("Panel noch im alten Format"));
-        }
         let stored_message_ids = self
             .load_static_v2_message_ids(support_publish::SUPPORT_MESSAGE_ID_PREFIX)
             .await?;
@@ -2243,6 +2236,9 @@ impl ServerSyncService {
                     "veröffentlichte Panel-Optionen unlesbar: {error}"
                 ))
             })?;
+        let stored_payload_format = self
+            .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_FORMAT_KEY)
+            .await?;
         let stored_payload_hash = self
             .load_serversync_kv(support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await?;
@@ -2255,24 +2251,7 @@ impl ServerSyncService {
             payload_hash: stored_payload_hash.as_deref(),
             text_hash: stored_text_hash.as_deref(),
         };
-        let snapshot = support_publish::load_support_snapshot(&self.rang_guide_repo_root)
-            .map_err(ServerSyncError::internal)?;
-        let current = support_publish::build_support_output_from(
-            &snapshot,
-            &stored,
-            live,
-            &published_options,
-            true,
-        )
-        .map_err(ServerSyncError::internal)?;
-        if current.messages.len() != stored_message_ids.len() {
-            return Ok(FundingRefresh::Skipped("Panel-Nachrichten fehlen"));
-        }
-        if !support_publish::support_text_is_unchanged(&current) {
-            return Ok(FundingRefresh::Skipped(
-                "Panel-Text weicht vom veröffentlichten Stand ab",
-            ));
-        }
+        let local = self.local_support_panel_matching(&stored, live, &published_options);
         let funding = match source.funding().await {
             Ok(funding) => funding,
             Err(error) => {
@@ -2292,13 +2271,108 @@ impl ServerSyncService {
         if live == funding && published_options == options {
             return Ok(FundingRefresh::Unchanged);
         }
-        let next =
-            support_publish::build_support_output_from(&snapshot, &stored, funding, &options, true)
-                .map_err(ServerSyncError::internal)?;
-        if !support_publish::new_warnings(&current, &next).is_empty() {
-            return Ok(FundingRefresh::Skipped(SUPPORT_REFRESH_NEW_WARNINGS));
+        let mut blocked = SUPPORT_REFRESH_TEXT_PENDING;
+        let mut hashes_for_amount = Vec::new();
+        if let Some((snapshot, current)) = &local {
+            let next = support_publish::build_support_output_from(
+                snapshot, &stored, funding, &options, true,
+            )
+            .map_err(ServerSyncError::internal)?;
+            if support_publish::new_warnings(current, &next).is_empty() {
+                return self
+                    .rewrite_support_panel(current, &next, &stored_message_ids, funding, &options)
+                    .await;
+            }
+            blocked = SUPPORT_REFRESH_NEW_WARNINGS;
+            let amount_only = support_publish::build_support_output_from(
+                snapshot,
+                &stored,
+                funding,
+                &published_options,
+                true,
+            )
+            .map_err(ServerSyncError::internal)?;
+            hashes_for_amount.push((
+                support_publish::SUPPORT_TEXT_HASH_KEY,
+                amount_only.text_hash,
+            ));
+            if support_publish::support_payload_is_unchanged(current) {
+                hashes_for_amount.push((
+                    support_publish::SUPPORT_PAYLOAD_HASH_KEY,
+                    amount_only.payload_hash,
+                ));
+            }
         }
-        let edits = support_publish::changed_messages(&current, &next, &stored_message_ids);
+        if live == funding {
+            return Ok(FundingRefresh::Skipped(blocked));
+        }
+        tracing::warn!(
+            reason = blocked,
+            "Support: nur der Betrag wird aktualisiert, alles andere wartet auf support-apply"
+        );
+        let outcome = self
+            .update_published_support_amount(&stored_message_ids, funding)
+            .await?;
+        if outcome == FundingRefresh::Updated {
+            let funding_kv = funding.to_kv();
+            let mut state = vec![(
+                support_publish::SUPPORT_FUNDING_LIVE_KEY,
+                funding_kv.as_str(),
+            )];
+            state.extend(
+                hashes_for_amount
+                    .iter()
+                    .map(|(key, hash)| (*key, hash.as_str())),
+            );
+            self.store_serversync_kv_pairs(&state).await?;
+        }
+        Ok(outcome)
+    }
+
+    fn local_support_panel_matching(
+        &self,
+        stored: &support_publish::SupportStoredState<'_>,
+        live: support_publish::SupportFunding,
+        published_options: &support_publish::SupportPanelOptions,
+    ) -> Option<(
+        support_publish::SupportSnapshot,
+        support_publish::SupportPublishOutput,
+    )> {
+        if stored.payload_format != Some(support_publish::SUPPORT_PAYLOAD_FORMAT) {
+            return None;
+        }
+        let built = support_publish::load_support_snapshot(&self.rang_guide_repo_root).and_then(
+            |snapshot| {
+                support_publish::build_support_output_from(
+                    &snapshot,
+                    stored,
+                    live,
+                    published_options,
+                    true,
+                )
+                .map(|current| (snapshot, current))
+            },
+        );
+        match built {
+            Ok((snapshot, current)) => (current.messages.len() == stored.message_ids.len()
+                && support_publish::support_text_is_unchanged(&current))
+            .then_some((snapshot, current)),
+            Err(error) => {
+                tracing::warn!(%error, "Support: lokaler Panel-Stand lässt sich nicht bauen");
+                None
+            }
+        }
+    }
+
+    async fn rewrite_support_panel(
+        &self,
+        current: &support_publish::SupportPublishOutput,
+        next: &support_publish::SupportPublishOutput,
+        message_ids: &[u64],
+        funding: support_publish::SupportFunding,
+        options: &support_publish::SupportPanelOptions,
+    ) -> ServerSyncResult<FundingRefresh> {
+        let edits = support_publish::changed_messages(current, next, message_ids);
         let options_kv = options.to_kv().map_err(ServerSyncError::internal)?;
         for (message_id, message) in edits {
             if self
@@ -2324,6 +2398,80 @@ impl ServerSyncService {
             (support_publish::SUPPORT_PANEL_OPTIONS_KEY, &options_kv),
         ])
         .await?;
+        Ok(FundingRefresh::Updated)
+    }
+
+    async fn update_published_support_amount(
+        &self,
+        message_ids: &[u64],
+        funding: support_publish::SupportFunding,
+    ) -> ServerSyncResult<FundingRefresh> {
+        let template = self
+            .load_serversync_kv(support_publish::SUPPORT_FUNDING_TEMPLATE_KEY)
+            .await?
+            .unwrap_or_else(|| support_publish::SUPPORT_FUNDING.to_string());
+        let content = support_publish::funding_text(&template, funding);
+        for message_id in message_ids {
+            let url = self.discord_api_url(&format!(
+                "/channels/{}/messages/{message_id}",
+                support_publish::SUPPORT_CHANNEL_ID
+            ));
+            let response = self.discord_get_response(url.clone()).await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            let published: DiscordMessage = discord_regelwerk_json_response(response, "GET")?;
+            let mut components = published.components;
+            if !support_publish::replace_funding_text(&mut components, &content) {
+                continue;
+            }
+            return self.patch_keeping_media(url, components).await;
+        }
+        Ok(FundingRefresh::Skipped("Panel-Nachricht nicht gefunden"))
+    }
+
+    async fn patch_keeping_media(
+        &self,
+        url: String,
+        mut components: Vec<Value>,
+    ) -> ServerSyncResult<FundingRefresh> {
+        let mut media = Vec::new();
+        for component in &mut components {
+            take_attached_media(component, &mut media);
+        }
+        let mut files = Vec::with_capacity(media.len());
+        for (filename, media_url) in media {
+            let response = self.http_client.get(&media_url).send().await?;
+            let bytes = response.error_for_status()?.bytes().await?;
+            files.push((filename, bytes));
+        }
+        let attachments: Vec<Value> = files
+            .iter()
+            .enumerate()
+            .map(|(id, (filename, _))| json!({"id": id, "filename": filename}))
+            .collect();
+        let uploads = files
+            .iter()
+            .zip(0_u8..)
+            .map(|((filename, bytes), id)| UploadFile {
+                id,
+                filename,
+                bytes,
+            })
+            .collect();
+        let payload = json!({
+            "flags": support_publish::SUPPORT_COMPONENTS_V2_FLAG,
+            "allowed_mentions": {"parse": []},
+            "components": components,
+            "attachments": attachments,
+        });
+        let response = self
+            .send_components_v2_message_payload("PATCH", url, payload, uploads)
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(FundingRefresh::Skipped("Panel-Nachricht nicht gefunden"));
+        }
+        let _: DiscordMessageWriteResponse = discord_regelwerk_json_response(response, "PATCH")?;
         Ok(FundingRefresh::Updated)
     }
 
@@ -2494,22 +2642,6 @@ impl ServerSyncService {
         .await
     }
 
-    async fn fetch_faq_v2_message_ids(&self, bot_user_id: u64) -> ServerSyncResult<OwnMessageScan> {
-        self.scan_own_v2_messages(
-            faq_publish::FAQ_CHANNEL_ID,
-            |message_id, author_id, message| {
-                let candidate = faq_publish::FaqV2Message {
-                    message_id,
-                    author_id,
-                    flags: message.flags,
-                    components: message.components.clone(),
-                };
-                faq_publish::is_faq_v2_message(&candidate, bot_user_id)
-            },
-        )
-        .await
-    }
-
     async fn fetch_regelwerk_legacy_cleanup_candidate(
         &self,
         bot_user_id: u64,
@@ -2641,177 +2773,6 @@ impl ServerSyncService {
         })
     }
 
-    async fn delete_faq_v2_messages(
-        &self,
-        stored_message_ids: &[u64],
-        bot_user_id: u64,
-    ) -> ServerSyncResult<StaticV2DeleteOutcome> {
-        let mut message_ids = stored_message_ids.to_vec();
-        message_ids.sort_unstable();
-        message_ids.dedup();
-
-        let mut deleted = Vec::new();
-        let mut already_gone = Vec::new();
-        let mut warnings = Vec::new();
-        for message_id in message_ids {
-            let fetch_url = self.discord_api_url(&format!(
-                "/channels/{}/messages/{message_id}",
-                faq_publish::FAQ_CHANNEL_ID
-            ));
-            let response = match self.discord_get_response(fetch_url).await {
-                Ok(response) => response,
-                Err(err) => {
-                    warnings.push(format!(
-                        "FAQ: gespeicherte Message-ID {message_id} konnte vor Delete nicht gelesen werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "FAQ: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-                continue;
-            }
-            let message: DiscordMessage = match discord_regelwerk_json_response(response, "GET") {
-                Ok(message) => message,
-                Err(err) => {
-                    warnings.push(format!(
-                        "FAQ: gespeicherte Message-ID {message_id} konnte vor Delete nicht validiert werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let author_id = match parse_discord_id("Message-Author-ID", &message.author.id) {
-                Ok(author_id) => author_id,
-                Err(err) => {
-                    warnings.push(format!(
-                        "FAQ: gespeicherte Message-ID {message_id} hat ungueltigen Autor und wird nicht geloescht: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let candidate = faq_publish::FaqV2Message {
-                message_id,
-                author_id,
-                flags: message.flags,
-                components: message.components,
-            };
-            if !faq_publish::is_faq_v2_message(&candidate, bot_user_id) {
-                warnings.push(format!(
-                    "FAQ: gespeicherte Message-ID {message_id} passt nicht zur eigenen V2-Signatur und wird nicht geloescht"
-                ));
-                continue;
-            }
-            if self
-                .discord_delete(self.discord_api_url(&format!(
-                    "/channels/{}/messages/{message_id}",
-                    faq_publish::FAQ_CHANNEL_ID
-                )))
-                .await?
-            {
-                deleted.push(message_id);
-            } else {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "FAQ: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-            }
-        }
-        Ok(StaticV2DeleteOutcome {
-            deleted,
-            already_gone,
-            warnings,
-        })
-    }
-
-    async fn delete_support_messages(
-        &self,
-        stored_message_ids: &[u64],
-        bot_user_id: u64,
-    ) -> ServerSyncResult<StaticV2DeleteOutcome> {
-        let mut message_ids = stored_message_ids.to_vec();
-        message_ids.sort_unstable();
-        message_ids.dedup();
-
-        let mut deleted = Vec::new();
-        let mut already_gone = Vec::new();
-        let mut warnings = Vec::new();
-        for message_id in message_ids {
-            let fetch_url = self.discord_api_url(&format!(
-                "/channels/{}/messages/{message_id}",
-                support_publish::SUPPORT_CHANNEL_ID
-            ));
-            let response = match self.discord_get_response(fetch_url).await {
-                Ok(response) => response,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Support: gespeicherte Message-ID {message_id} konnte vor Delete nicht gelesen werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "Support: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-                continue;
-            }
-            let message: DiscordMessage = match discord_regelwerk_json_response(response, "GET") {
-                Ok(message) => message,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Support: gespeicherte Message-ID {message_id} konnte vor Delete nicht validiert werden: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let author_id = match parse_discord_id("Message-Author-ID", &message.author.id) {
-                Ok(author_id) => author_id,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Support: gespeicherte Message-ID {message_id} hat ungueltigen Autor und wird nicht geloescht: {err}"
-                    ));
-                    continue;
-                }
-            };
-            let candidate = support_publish::SupportV2Message {
-                message_id,
-                author_id,
-                flags: message.flags,
-                components: message.components,
-            };
-            if !support_publish::is_support_v2_message(&candidate, bot_user_id) {
-                warnings.push(format!(
-                    "Support: gespeicherte Message-ID {message_id} passt nicht zur eigenen V2-Signatur und wird nicht geloescht"
-                ));
-                continue;
-            }
-
-            if self
-                .discord_delete(self.discord_api_url(&format!(
-                    "/channels/{}/messages/{message_id}",
-                    support_publish::SUPPORT_CHANNEL_ID
-                )))
-                .await?
-            {
-                deleted.push(message_id);
-            } else {
-                already_gone.push(message_id);
-                warnings.push(format!(
-                    "Support: gespeicherte Message-ID {message_id} war beim Delete bereits weg"
-                ));
-            }
-        }
-        Ok(StaticV2DeleteOutcome {
-            deleted,
-            already_gone,
-            warnings,
-        })
-    }
-
     async fn cleanup_new_static_v2_posts_best_effort(
         &self,
         label: &'static str,
@@ -2885,44 +2846,6 @@ impl ServerSyncService {
             output.warnings.push(format!(
                 "Regelwerk: Legacy-Message {message_id} war beim Cleanup bereits weg"
             ));
-        }
-        Ok(())
-    }
-
-    async fn cleanup_rang_guide_legacy_messages(
-        &self,
-        output: &mut rang_guide_publish::RangGuidePublishOutput,
-    ) -> ServerSyncResult<()> {
-        let candidates = output.legacy_cleanup_candidates.clone();
-        let protected: BTreeSet<u64> = output
-            .messages
-            .iter()
-            .filter_map(|message| message.message_id)
-            .chain(output.posted_message_ids.iter().copied())
-            .chain(output.edited_message_ids.iter().copied())
-            .collect();
-        for candidate in candidates {
-            if protected.contains(&candidate.message_id) {
-                continue;
-            }
-            match self
-                .discord_delete(self.discord_api_url(&format!(
-                    "/channels/{}/messages/{}",
-                    rang_guide_publish::RANG_GUIDE_CHANNEL_ID,
-                    candidate.message_id
-                )))
-                .await
-            {
-                Ok(true) => output.deleted_legacy_message_ids.push(candidate.message_id),
-                Ok(false) => output.warnings.push(format!(
-                    "Rang-Guide: Legacy-Message {} war beim Cleanup bereits weg",
-                    candidate.message_id
-                )),
-                Err(err) => output.warnings.push(format!(
-                    "Rang-Guide: Legacy-Message {} konnte nicht geloescht werden: {err}",
-                    candidate.message_id
-                )),
-            }
         }
         Ok(())
     }
@@ -3157,50 +3080,6 @@ fn adopt_regelwerk_message_ids(
     output.repost_required = false;
     output.warnings.push(format!(
         "Regelwerk: KV-Message-IDs fehlen oder sind unvollstaendig; vorhandene eigene V2-Messages werden adoptiert: {:?}",
-        discovered_message_ids
-    ));
-    for (message_index, message_id) in discovered_message_ids.iter().copied().enumerate() {
-        if let Some(message) = output.messages.get_mut(message_index) {
-            message.stored_message_id = Some(message_id);
-            message.message_id = Some(message_id);
-            if !confirm {
-                message.action = "planned_adopted_edit".to_string();
-            }
-        }
-    }
-}
-
-fn adopt_support_message_ids(
-    output: &mut support_publish::SupportPublishOutput,
-    discovered_message_ids: &[u64],
-    confirm: bool,
-) {
-    output.stored_message_ids = discovered_message_ids.to_vec();
-    output.repost_required = false;
-    output.warnings.push(format!(
-        "Support: KV-Message-IDs fehlen oder sind unvollstaendig; vorhandene eigene V2-Messages werden adoptiert: {:?}",
-        discovered_message_ids
-    ));
-    for (message_index, message_id) in discovered_message_ids.iter().copied().enumerate() {
-        if let Some(message) = output.messages.get_mut(message_index) {
-            message.stored_message_id = Some(message_id);
-            message.message_id = Some(message_id);
-            if !confirm {
-                message.action = "planned_adopted_edit".to_string();
-            }
-        }
-    }
-}
-
-fn adopt_faq_message_ids(
-    output: &mut faq_publish::FaqPublishOutput,
-    discovered_message_ids: &[u64],
-    confirm: bool,
-) {
-    output.stored_message_ids = discovered_message_ids.to_vec();
-    output.repost_required = false;
-    output.warnings.push(format!(
-        "FAQ: KV-Message-IDs fehlen oder sind unvollstaendig; vorhandene eigene V2-Messages werden adoptiert: {:?}",
         discovered_message_ids
     ));
     for (message_index, message_id) in discovered_message_ids.iter().copied().enumerate() {
@@ -4100,10 +3979,21 @@ impl ServerSyncOps for ServerSyncService {
         let stored_text_hash = self
             .load_serversync_kv(support_publish::SUPPORT_TEXT_HASH_KEY)
             .await?;
+        let bot_user_id = self.fetch_current_bot_user_id().await?;
+        let scan = self.fetch_support_v2_message_ids(bot_user_id).await?;
+        let mut scan_warnings = Vec::new();
+        settle_scan_truncation(
+            "Support",
+            scan.truncated,
+            stored_message_ids.is_empty(),
+            &mut scan_warnings,
+        )?;
+        let plan = plan_panel_message("Support", &stored_message_ids, &scan.message_ids)?;
+        let target_ids: Vec<u64> = plan.target.into_iter().collect();
         let mut output = support_publish::build_support_publish_output(
             &self.rang_guide_repo_root,
             &support_publish::SupportStoredState {
-                message_ids: &stored_message_ids,
+                message_ids: &target_ids,
                 payload_format: stored_payload_format.as_deref(),
                 payload_hash: stored_payload_hash.as_deref(),
                 text_hash: stored_text_hash.as_deref(),
@@ -4113,68 +4003,31 @@ impl ServerSyncOps for ServerSyncService {
             !confirm,
         )
         .map_err(ServerSyncError::bad_request)?;
+        let payloads: Vec<&[Value]> = output
+            .messages
+            .iter()
+            .map(|message| message.payload.components.as_slice())
+            .collect();
+        self.check_panel_publishable(&payloads).await?;
         output.warnings.extend(funding_warning);
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
-
-        let scan = self.fetch_support_v2_message_ids(bot_user_id).await?;
-        let expected_message_count = output.messages.len();
-        settle_scan_truncation(
-            "Support",
-            scan.truncated,
-            stored_message_ids.len() != expected_message_count,
-            &mut output.warnings,
-        )?;
-        let discovered_v2_message_ids = scan.message_ids;
-        let mut adopted_from_history = false;
-        let extra_delete_ids = match support_publish::plan_support_history(
-            &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-        ) {
-            support_publish::SupportHistoryPlan::Adopt(ids) => {
-                adopt_support_message_ids(&mut output, &ids, confirm);
-                adopted_from_history = true;
-                Vec::new()
-            }
-            support_publish::SupportHistoryPlan::Proceed { extra_delete_ids } => {
-                if !stored_message_ids.is_empty()
-                    && stored_message_ids.len() != expected_message_count
-                {
-                    output.warnings.push(format!(
-                        "Support: gespeichert sind {} Nachrichten, das Panel hat jetzt {expected_message_count}. Beim Bestätigen werden die alten Nachrichten ersetzt.",
-                        stored_message_ids.len()
-                    ));
-                }
-                if stored_message_ids.is_empty() && !extra_delete_ids.is_empty() {
-                    output.warnings.push(format!(
-                        "Support: im Kanal liegen {} ältere Panel-Nachrichten ohne KV-Eintrag. Beim Bestätigen werden sie ersetzt.",
-                        extra_delete_ids.len()
-                    ));
-                }
-                extra_delete_ids
-            }
-            support_publish::SupportHistoryPlan::Blocked { found, expected } => {
-                return Err(ServerSyncError::bad_request(format!(
-                    "Support: History-Scan fand {found} eigene V2-Messages fuer {expected} erwartete Messages und die gespeicherten IDs passen nicht dazu; Apply blockiert gegen Duplikate."
-                )));
-            }
-        };
-
-        let ids_for_scan = if adopted_from_history {
-            discovered_v2_message_ids.clone()
-        } else {
-            stored_message_ids.clone()
-        };
-        let stored_visible =
-            scan_contains_every_stored_id(&ids_for_scan, &discovered_v2_message_ids);
-        note_matched_scan_gaps(
-            &mut output.warnings,
+        output.warnings.extend(scan_warnings);
+        output.warnings.extend(panel_message_warnings(
             "Support",
             &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-            &extra_delete_ids,
-        );
+            &scan.message_ids,
+            &plan,
+        ));
+        output.stored_message_ids = stored_message_ids.clone();
+        output.surplus_message_ids = plan.surplus.clone();
+        let adopted_from_history = plan
+            .target
+            .is_some_and(|id| !stored_message_ids.contains(&id));
+        let stored_visible = plan.target.is_some_and(|id| scan.message_ids.contains(&id));
+        if adopted_from_history && !confirm {
+            for message in &mut output.messages {
+                message.action = "planned_adopted_edit".to_string();
+            }
+        }
         if !stored_visible {
             for message in &mut output.messages {
                 downgrade_planned_noop(&mut message.action);
@@ -4190,6 +4043,7 @@ impl ServerSyncOps for ServerSyncService {
         let payload_hash = output.payload_hash.clone();
         let text_hash = output.text_hash.clone();
         let funding_kv = output.funding.to_kv();
+        let funding_template = output.funding_template.clone();
         let published_state = [
             (
                 support_publish::SUPPORT_PAYLOAD_FORMAT_KEY,
@@ -4205,288 +4059,37 @@ impl ServerSyncOps for ServerSyncService {
                 funding_kv.as_str(),
             ),
             (
+                support_publish::SUPPORT_FUNDING_TEMPLATE_KEY,
+                funding_template.as_str(),
+            ),
+            (
                 support_publish::SUPPORT_PANEL_OPTIONS_KEY,
                 options_kv.as_str(),
             ),
         ];
-
-        if output.repost_required {
-            let state = published_state;
-            let written = self
-                .write_static_v2_messages(
-                    StaticV2Target {
-                        label: "Support",
-                        channel_id: support_publish::SUPPORT_CHANNEL_ID,
-                        edit_action: None,
-                        stale_in_channel: false,
-                        id_prefix: support_publish::SUPPORT_MESSAGE_ID_PREFIX,
-                        state: &state,
-                    },
-                    &mut output.messages,
-                )
-                .await?;
-            output.edited_message_ids.extend(written.edited);
-            output.posted_message_ids.extend(written.posted);
-            output.warnings.extend(written.warnings);
-            let mut delete_ids = stored_message_ids.clone();
-            for message_id in &extra_delete_ids {
-                if !delete_ids.contains(message_id) {
-                    delete_ids.push(*message_id);
-                }
-            }
-            let delete_outcome = self
-                .delete_support_messages(&delete_ids, bot_user_id)
-                .await?;
-            require_settled_extras(
-                "Support",
-                &extra_delete_ids,
-                &delete_outcome.deleted,
-                &delete_outcome.already_gone,
-                &delete_outcome.warnings,
-            )?;
-            output.deleted_message_ids = delete_outcome.deleted;
-            output.warnings.extend(delete_outcome.warnings);
-        } else {
-            if !extra_delete_ids.is_empty() {
-                let delete_outcome = self
-                    .delete_support_messages(&extra_delete_ids, bot_user_id)
-                    .await?;
-                require_settled_extras(
-                    "Support",
-                    &extra_delete_ids,
-                    &delete_outcome.deleted,
-                    &delete_outcome.already_gone,
-                    &delete_outcome.warnings,
-                )?;
-                output.deleted_message_ids = delete_outcome.deleted;
-                output.warnings.extend(delete_outcome.warnings);
-            }
-            if !adopted_from_history
-                && stored_visible
-                && support_publish::support_payload_is_unchanged(&output)
-            {
-                for message in &mut output.messages {
-                    if let Some(message_id) = message.stored_message_id {
-                        message.action = "no_op".to_string();
-                        message.message_id = Some(message_id);
-                    }
-                }
-                self.store_serversync_kv_pairs(&published_state).await?;
-            } else {
-                let state = published_state;
-                let written = self
-                    .write_static_v2_messages(
-                        StaticV2Target {
-                            label: "Support",
-                            channel_id: support_publish::SUPPORT_CHANNEL_ID,
-                            edit_action: Some(static_v2_edit_action(adopted_from_history)),
-                            stale_in_channel: false,
-                            id_prefix: support_publish::SUPPORT_MESSAGE_ID_PREFIX,
-                            state: &state,
-                        },
-                        &mut output.messages,
-                    )
-                    .await?;
-                output.edited_message_ids.extend(written.edited);
-                output.posted_message_ids.extend(written.posted);
-                output.warnings.extend(written.warnings);
-            }
-        }
+        let unchanged = !adopted_from_history
+            && stored_visible
+            && support_publish::support_payload_is_unchanged(&output);
+        let written = self
+            .write_panel_message(
+                StaticV2Target {
+                    label: "Support",
+                    channel_id: support_publish::SUPPORT_CHANNEL_ID,
+                    edit_action: Some(static_v2_edit_action(adopted_from_history)),
+                    stale_in_channel: false,
+                    id_prefix: support_publish::SUPPORT_MESSAGE_ID_PREFIX,
+                    state: &published_state,
+                },
+                &stored_message_ids,
+                unchanged,
+                &mut output.messages,
+            )
+            .await?;
+        output.edited_message_ids.extend(written.edited);
+        output.posted_message_ids.extend(written.posted);
+        output.warnings.extend(written.warnings);
 
         output.dry_run = false;
-        output.repost_required = false;
-        Ok(output)
-    }
-
-    async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput> {
-        let _apply_guard = self.panel_apply_lock.lock().await;
-        let stored_message_ids = self
-            .load_static_v2_message_ids(faq_publish::FAQ_MESSAGE_ID_PREFIX)
-            .await?;
-        let stored_payload_format = self
-            .load_serversync_kv(faq_publish::FAQ_PAYLOAD_FORMAT_KEY)
-            .await?;
-        let stored_payload_hash = self
-            .load_serversync_kv(faq_publish::FAQ_PAYLOAD_HASH_KEY)
-            .await?;
-        let mut output = faq_publish::build_faq_publish_output(
-            &self.rang_guide_repo_root,
-            &stored_message_ids,
-            stored_payload_format.as_deref(),
-            stored_payload_hash.as_deref(),
-            !confirm,
-        )
-        .map_err(ServerSyncError::bad_request)?;
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
-
-        let scan = self.fetch_faq_v2_message_ids(bot_user_id).await?;
-        let expected_message_count = output.messages.len();
-        settle_scan_truncation(
-            "FAQ",
-            scan.truncated,
-            stored_message_ids.len() != expected_message_count,
-            &mut output.warnings,
-        )?;
-        let discovered_v2_message_ids = scan.message_ids;
-        let mut adopted_from_history = false;
-        let extra_delete_ids = matched_count_extras(
-            &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-            "FAQ",
-        )?;
-        if stored_message_ids.len() != expected_message_count {
-            match discovered_v2_message_ids.len() {
-                0 => {}
-                count if count == expected_message_count => {
-                    adopt_faq_message_ids(&mut output, &discovered_v2_message_ids, confirm);
-                    adopted_from_history = true;
-                }
-                count => {
-                    return Err(ServerSyncError::bad_request(format!(
-                        "FAQ: KV-Message-IDs fehlen/unvollstaendig, aber History-Scan fand {count} eigene V2-Messages fuer {expected_message_count} erwartete Messages; Apply blockiert gegen Duplikate."
-                    )));
-                }
-            }
-        }
-
-        let ids_for_scan = if adopted_from_history {
-            discovered_v2_message_ids.clone()
-        } else {
-            stored_message_ids.clone()
-        };
-        let stored_visible =
-            scan_contains_every_stored_id(&ids_for_scan, &discovered_v2_message_ids);
-        note_matched_scan_gaps(
-            &mut output.warnings,
-            "FAQ",
-            &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-            &extra_delete_ids,
-        );
-        if !stored_visible {
-            for message in &mut output.messages {
-                downgrade_planned_noop(&mut message.action);
-            }
-        }
-
-        if !confirm {
-            return Ok(output);
-        }
-        for warning in &output.warnings {
-            tracing::warn!(%warning, "FAQ-Publish-Warnung");
-        }
-
-        if output.repost_required {
-            let state = [
-                (
-                    faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-                    faq_publish::FAQ_PAYLOAD_FORMAT,
-                ),
-                (
-                    faq_publish::FAQ_PAYLOAD_HASH_KEY,
-                    output.payload_hash.as_str(),
-                ),
-            ];
-            let written = self
-                .write_static_v2_messages(
-                    StaticV2Target {
-                        label: "FAQ",
-                        channel_id: faq_publish::FAQ_CHANNEL_ID,
-                        edit_action: None,
-                        stale_in_channel: false,
-                        id_prefix: faq_publish::FAQ_MESSAGE_ID_PREFIX,
-                        state: &state,
-                    },
-                    &mut output.messages,
-                )
-                .await?;
-            output.edited_message_ids.extend(written.edited);
-            output.posted_message_ids.extend(written.posted);
-            output.warnings.extend(written.warnings);
-            let mut delete_ids = stored_message_ids.clone();
-            for message_id in &extra_delete_ids {
-                if !delete_ids.contains(message_id) {
-                    delete_ids.push(*message_id);
-                }
-            }
-            let delete_outcome = self
-                .delete_faq_v2_messages(&delete_ids, bot_user_id)
-                .await?;
-            require_settled_extras(
-                "FAQ",
-                &extra_delete_ids,
-                &delete_outcome.deleted,
-                &delete_outcome.already_gone,
-                &delete_outcome.warnings,
-            )?;
-            output.deleted_message_ids = delete_outcome.deleted;
-            output.warnings.extend(delete_outcome.warnings);
-        } else {
-            if !extra_delete_ids.is_empty() {
-                let delete_outcome = self
-                    .delete_faq_v2_messages(&extra_delete_ids, bot_user_id)
-                    .await?;
-                require_settled_extras(
-                    "FAQ",
-                    &extra_delete_ids,
-                    &delete_outcome.deleted,
-                    &delete_outcome.already_gone,
-                    &delete_outcome.warnings,
-                )?;
-                output.deleted_message_ids = delete_outcome.deleted;
-                output.warnings.extend(delete_outcome.warnings);
-            }
-            if !adopted_from_history
-                && stored_visible
-                && faq_publish::faq_payload_is_unchanged(&output)
-            {
-                for message in &mut output.messages {
-                    if let Some(message_id) = message.stored_message_id {
-                        message.action = "no_op".to_string();
-                        message.message_id = Some(message_id);
-                    }
-                }
-                self.store_static_v2_metadata(
-                    faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-                    faq_publish::FAQ_PAYLOAD_FORMAT,
-                    faq_publish::FAQ_PAYLOAD_HASH_KEY,
-                    &output.payload_hash,
-                )
-                .await?;
-            } else {
-                let state = [
-                    (
-                        faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-                        faq_publish::FAQ_PAYLOAD_FORMAT,
-                    ),
-                    (
-                        faq_publish::FAQ_PAYLOAD_HASH_KEY,
-                        output.payload_hash.as_str(),
-                    ),
-                ];
-                let written = self
-                    .write_static_v2_messages(
-                        StaticV2Target {
-                            label: "FAQ",
-                            channel_id: faq_publish::FAQ_CHANNEL_ID,
-                            edit_action: Some(static_v2_edit_action(adopted_from_history)),
-                            stale_in_channel: false,
-                            id_prefix: faq_publish::FAQ_MESSAGE_ID_PREFIX,
-                            state: &state,
-                        },
-                        &mut output.messages,
-                    )
-                    .await?;
-                output.edited_message_ids.extend(written.edited);
-                output.posted_message_ids.extend(written.posted);
-                output.warnings.extend(written.warnings);
-            }
-        }
-
-        output.dry_run = false;
-        output.repost_required = false;
         Ok(output)
     }
 
@@ -4531,74 +4134,67 @@ impl ServerSyncOps for ServerSyncService {
             .await?;
         let stored_payload_format = self.load_rang_guide_payload_format().await?;
         let stored_payload_hash = self.load_rang_guide_payload_hash().await?;
+        let bot_user_id = self.fetch_current_bot_user_id().await?;
+        let legacy_scan = self
+            .fetch_rang_guide_legacy_cleanup_candidates(bot_user_id)
+            .await?;
+        let scan = self.fetch_rang_guide_v2_message_ids(bot_user_id).await?;
+        let mut scan_warnings = Vec::new();
+        settle_scan_truncation(
+            "Rang-Guide",
+            scan.truncated,
+            stored_message_ids.is_empty(),
+            &mut scan_warnings,
+        )?;
+        let plan = plan_panel_message("Rang-Guide", &stored_message_ids, &scan.message_ids)?;
+        let target_ids: Vec<u64> = plan.target.into_iter().collect();
         let mut output = rang_guide_publish::build_rang_guide_publish_output(
             &self.rang_guide_repo_root,
-            &stored_message_ids,
+            &target_ids,
             stored_payload_format.as_deref(),
             stored_payload_hash.as_deref(),
             !confirm,
         )
         .map_err(ServerSyncError::bad_request)?;
-        let bot_user_id = self.fetch_current_bot_user_id().await?;
-        let legacy_scan = self
-            .fetch_rang_guide_legacy_cleanup_candidates(bot_user_id)
-            .await?;
         output.legacy_cleanup_candidates = legacy_scan.candidates;
+        output
+            .legacy_cleanup_candidates
+            .retain(|candidate| Some(candidate.message_id) != plan.target);
         if legacy_scan.truncated {
             output.warnings.push(format!(
-                "Rang-Guide: Der Legacy-Scan endete nach {HISTORY_SCAN_MAX_PAGES} Seiten, ältere Legacy-Nachrichten sind nicht geprüft und bleiben stehen."
+                "Rang-Guide: Der Legacy-Scan endete nach {HISTORY_SCAN_MAX_PAGES} Seiten, ältere Legacy-Nachrichten sind nicht geprüft."
             ));
         }
-        let scan = self.fetch_rang_guide_v2_message_ids(bot_user_id).await?;
-        let expected_message_count = output.messages.len();
-        settle_scan_truncation(
+        if !output.legacy_cleanup_candidates.is_empty() {
+            output.warnings.push(format!(
+                "Rang-Guide: {} ältere Nachrichten im Kanal sehen nach Altbestand aus. Der Bot löscht nichts, bitte von Hand prüfen.",
+                output.legacy_cleanup_candidates.len()
+            ));
+        }
+        let payloads: Vec<&[Value]> = output
+            .messages
+            .iter()
+            .map(|message| message.payload.components.as_slice())
+            .collect();
+        self.check_panel_publishable(&payloads).await?;
+        output.warnings.extend(scan_warnings);
+        output.warnings.extend(panel_message_warnings(
             "Rang-Guide",
-            scan.truncated,
-            stored_message_ids.len() != expected_message_count,
-            &mut output.warnings,
-        )?;
-        let discovered_v2_message_ids = scan.message_ids;
-        let mut adopted_from_history = false;
-        let extra_delete_ids = matched_count_extras(
             &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-            "Rang-Guide",
-        )?;
-        if stored_message_ids.len() != expected_message_count {
-            match discovered_v2_message_ids.len() {
-                0 => {}
-                count if count == expected_message_count => {
-                    Self::adopt_rang_guide_message_ids(
-                        &mut output,
-                        &discovered_v2_message_ids,
-                        confirm,
-                    );
-                    adopted_from_history = true;
-                }
-                count => {
-                    return Err(ServerSyncError::bad_request(format!(
-                        "Rang-Guide: KV-Message-IDs fehlen/unvollstaendig, aber History-Scan fand {count} eigene V2-Guide-Messages fuer {expected_message_count} erwartete Messages; Apply blockiert gegen Duplikate."
-                    )));
-                }
+            &scan.message_ids,
+            &plan,
+        ));
+        output.stored_message_ids = stored_message_ids.clone();
+        output.surplus_message_ids = plan.surplus.clone();
+        let adopted_from_history = plan
+            .target
+            .is_some_and(|id| !stored_message_ids.contains(&id));
+        let stored_visible = plan.target.is_some_and(|id| scan.message_ids.contains(&id));
+        if adopted_from_history && !confirm {
+            for message in &mut output.messages {
+                message.action = "planned_adopted_edit".to_string();
             }
         }
-
-        let ids_for_scan = if adopted_from_history {
-            discovered_v2_message_ids.clone()
-        } else {
-            stored_message_ids.clone()
-        };
-        let stored_visible =
-            scan_contains_every_stored_id(&ids_for_scan, &discovered_v2_message_ids);
-        note_matched_scan_gaps(
-            &mut output.warnings,
-            "Rang-Guide",
-            &stored_message_ids,
-            &discovered_v2_message_ids,
-            expected_message_count,
-            &extra_delete_ids,
-        );
         if !stored_visible {
             for message in &mut output.messages {
                 downgrade_planned_noop(&mut message.action);
@@ -4612,110 +4208,40 @@ impl ServerSyncOps for ServerSyncService {
             tracing::warn!(%warning, "Rang-Guide-Publish-Warnung");
         }
 
-        if output.repost_required {
-            let state = [
-                (
-                    rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
-                    rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
-                ),
-                (
-                    rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
-                    output.payload_hash.as_str(),
-                ),
-            ];
-            let written = self
-                .write_static_v2_messages(
-                    StaticV2Target {
-                        label: "Rang-Guide",
-                        channel_id: rang_guide_publish::RANG_GUIDE_CHANNEL_ID,
-                        edit_action: None,
-                        stale_in_channel: false,
-                        id_prefix: rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX,
-                        state: &state,
-                    },
-                    &mut output.messages,
-                )
-                .await?;
-            output.edited_message_ids.extend(written.edited);
-            output.posted_message_ids.extend(written.posted);
-            output.warnings.extend(written.warnings);
-            let mut delete_ids = stored_message_ids.clone();
-            for message_id in &extra_delete_ids {
-                if !delete_ids.contains(message_id) {
-                    delete_ids.push(*message_id);
-                }
-            }
-            let delete_outcome = self
-                .delete_rang_guide_messages(&delete_ids, bot_user_id)
-                .await?;
-            require_settled_extras(
-                "Rang-Guide",
-                &extra_delete_ids,
-                &delete_outcome.deleted,
-                &delete_outcome.already_gone,
-                &delete_outcome.warnings,
-            )?;
-            output.deleted_message_ids = delete_outcome.deleted;
-            output.warnings.extend(delete_outcome.warnings);
-        } else {
-            if !extra_delete_ids.is_empty() {
-                let delete_outcome = self
-                    .delete_rang_guide_messages(&extra_delete_ids, bot_user_id)
-                    .await?;
-                require_settled_extras(
-                    "Rang-Guide",
-                    &extra_delete_ids,
-                    &delete_outcome.deleted,
-                    &delete_outcome.already_gone,
-                    &delete_outcome.warnings,
-                )?;
-                output.deleted_message_ids = delete_outcome.deleted;
-                output.warnings.extend(delete_outcome.warnings);
-            }
-            if !adopted_from_history
-                && stored_visible
-                && rang_guide_publish::rang_guide_payload_is_unchanged(&output)
-            {
-                for message in &mut output.messages {
-                    if let Some(message_id) = message.stored_message_id {
-                        message.action = "no_op".to_string();
-                        message.message_id = Some(message_id);
-                    }
-                }
-                self.store_rang_guide_metadata(&output).await?;
-            } else {
-                let state = [
-                    (
-                        rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
-                        rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
-                    ),
-                    (
-                        rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
-                        output.payload_hash.as_str(),
-                    ),
-                ];
-                let written = self
-                    .write_static_v2_messages(
-                        StaticV2Target {
-                            label: "Rang-Guide",
-                            channel_id: rang_guide_publish::RANG_GUIDE_CHANNEL_ID,
-                            edit_action: Some(static_v2_edit_action(adopted_from_history)),
-                            stale_in_channel: false,
-                            id_prefix: rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX,
-                            state: &state,
-                        },
-                        &mut output.messages,
-                    )
-                    .await?;
-                output.edited_message_ids.extend(written.edited);
-                output.posted_message_ids.extend(written.posted);
-                output.warnings.extend(written.warnings);
-            }
-        }
+        let payload_hash = output.payload_hash.clone();
+        let state = [
+            (
+                rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
+                rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
+            ),
+            (
+                rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
+                payload_hash.as_str(),
+            ),
+        ];
+        let unchanged = !adopted_from_history
+            && stored_visible
+            && rang_guide_publish::rang_guide_payload_is_unchanged(&output);
+        let written = self
+            .write_panel_message(
+                StaticV2Target {
+                    label: "Rang-Guide",
+                    channel_id: rang_guide_publish::RANG_GUIDE_CHANNEL_ID,
+                    edit_action: Some(static_v2_edit_action(adopted_from_history)),
+                    stale_in_channel: false,
+                    id_prefix: rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX,
+                    state: &state,
+                },
+                &stored_message_ids,
+                unchanged,
+                &mut output.messages,
+            )
+            .await?;
+        output.edited_message_ids.extend(written.edited);
+        output.posted_message_ids.extend(written.posted);
+        output.warnings.extend(written.warnings);
 
-        self.cleanup_rang_guide_legacy_messages(&mut output).await?;
         output.dry_run = false;
-        output.repost_required = false;
         Ok(output)
     }
 
@@ -5528,7 +5054,6 @@ macro_rules! upload_attachment {
 }
 
 upload_attachment!(
-    faq_publish::FaqPayloadAttachment,
     rang_guide_publish::RangGuidePayloadAttachment,
     regelwerk_publish::RegelwerkPayloadAttachment,
     support_publish::SupportPayloadAttachment,
@@ -5572,7 +5097,6 @@ macro_rules! static_v2_message {
 }
 
 static_v2_message!(
-    faq_publish::FaqMessageOutput,
     rang_guide_publish::RangGuideMessageOutput,
     regelwerk_publish::RegelwerkMessageOutput,
     support_publish::SupportMessageOutput,
@@ -5948,7 +5472,7 @@ fn apply_output(report: ApplyReport) -> ServerSyncResult<ApplyOutput> {
 fn build_regelwerk_text(model: &GuildModel) -> ServerSyncResult<String> {
     let deadlock_rang = require_channel_mention(model, DEADLOCK_RANG_CHANNEL_ID, "deadlock-rang")?;
     let support_ticket = format!("<#{SUPPORT_TICKET_CHANNEL_ID}>");
-    let server_bot_fragen = format!("<#{}>", faq_publish::FAQ_CHANNEL_ID);
+    let server_bot_fragen = format!("<#{}>", dl_community::faq::PANEL_CHANNEL_ID);
     let frag_die_community =
         require_channel_mention(model, FRAG_DIE_COMMUNITY_CHANNEL_ID, "frag-die-community")?;
 
@@ -5963,7 +5487,7 @@ fn build_regelwerk_text(model: &GuildModel) -> ServerSyncResult<String> {
 Situatives Trash-Talking, Sarkasmus, Wortspiele — solange es nicht persönlich wird. Ohne nonverbale Signale kann Ton schnell schiefgehen, also vorher abchecken, ob alle damit fein sind.\n\n\
 **Universalregel:** Sei kein Arschloch 😄\n\n\
 **Schnell zurechtfinden**\n\
-- {deadlock_rang} — Steam verknüpfen, Rang eintragen\n\
+- {deadlock_rang} — Account verknüpfen (freiwillig)\n\
 - {support_ticket} — wenn irgendwas nicht funktioniert (Ticket aufmachen)\n\
 - {server_bot_fragen} — Fragen über Server, Bots und Concierge\n\
 - {frag_die_community} — Community-Fragen und Deadlock-Invite\n\n\
@@ -7116,10 +6640,6 @@ pub fn register_regelwerk_components(router: &mut dl_discord::InteractionRouter)
     regelwerk_publish::register_components(router);
 }
 
-pub fn register_faq_components(router: &mut dl_discord::InteractionRouter) {
-    faq_publish::register_components(router);
-}
-
 pub fn register_welcome_components(
     router: &mut dl_discord::InteractionRouter,
     service: Arc<ServerSyncService>,
@@ -7650,7 +7170,6 @@ pub fn router(service: SharedServerSync, token: Option<String>) -> Router {
         )
         .route("/serversync/regelwerk-apply", post(http_regelwerk_apply))
         .route("/serversync/support-apply", post(http_support_apply))
-        .route("/serversync/faq-apply", post(http_faq_apply))
         .route("/serversync/welcome-preview", post(http_welcome_preview))
         .route("/serversync/welcome-apply", post(http_welcome_apply))
         .route("/serversync/rang-guide-apply", post(http_rang_guide_apply))
@@ -7935,29 +7454,6 @@ async fn http_support_apply(
         }
     };
     match state.service.support_apply(body.confirm).await {
-        Ok(output) => json_ok(json!(output)),
-        Err(error) => json_error(error),
-    }
-}
-
-async fn http_faq_apply(
-    State(state): State<HttpState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(error) = authorize(&state, &peer, &headers) {
-        return json_error(error);
-    }
-    let body = if body.is_empty() {
-        ConfirmRequest::default()
-    } else {
-        match parse_json_body(body) {
-            Ok(body) => body,
-            Err(error) => return json_error(error),
-        }
-    };
-    match state.service.faq_apply(body.confirm).await {
         Ok(output) => json_ok(json!(output)),
         Err(error) => json_error(error),
     }
@@ -8327,6 +7823,7 @@ mod tests {
         post_bodies: Mutex<Vec<(u64, Value)>>,
         patch_calls: Mutex<Vec<u64>>,
         patch_bodies: Mutex<Vec<(u64, Value)>>,
+        patch_raw: Mutex<Vec<String>>,
         get_overrides: Mutex<BTreeMap<u64, StatusCode>>,
         missing_on_delete: Mutex<HashSet<u64>>,
         patch_overrides: Mutex<BTreeMap<u64, StatusCode>>,
@@ -8350,7 +7847,6 @@ mod tests {
         regelwerk_calls: Mutex<Vec<ConfirmCall>>,
         regelwerk_apply_calls: Mutex<Vec<ConfirmCall>>,
         support_apply_calls: Mutex<Vec<ConfirmCall>>,
-        faq_apply_calls: Mutex<Vec<ConfirmCall>>,
         welcome_apply_calls: Mutex<Vec<WelcomeApplyCall>>,
         rang_guide_apply_calls: Mutex<Vec<ConfirmCall>>,
         router_apply_calls: Mutex<Vec<RouterApplyCall>>,
@@ -8595,14 +8091,6 @@ mod tests {
             Ok(mock_support_output(!confirm))
         }
 
-        async fn faq_apply(&self, confirm: bool) -> ServerSyncResult<FaqPublishOutput> {
-            self.faq_apply_calls
-                .lock()
-                .expect("faq apply calls")
-                .push(confirm);
-            Ok(mock_faq_output(!confirm))
-        }
-
         async fn welcome_preview(&self) -> ServerSyncResult<WelcomePublishOutput> {
             Ok(mock_welcome_output(true))
         }
@@ -8707,6 +8195,7 @@ mod tests {
             post_bodies: Mutex::new(Vec::new()),
             patch_calls: Mutex::new(Vec::new()),
             patch_bodies: Mutex::new(Vec::new()),
+            patch_raw: Mutex::new(Vec::new()),
             get_overrides: Mutex::new(BTreeMap::new()),
             missing_on_delete: Mutex::new(HashSet::new()),
             patch_overrides: Mutex::new(BTreeMap::new()),
@@ -8715,6 +8204,10 @@ mod tests {
             delete_calls: Mutex::new(Vec::new()),
         });
         let app = Router::new()
+            .route(
+                "/api/v10/attachments/{name}",
+                get(|| async { "veroeffentlichtes-banner" }),
+            )
             .route("/api/v10/users/@me", get(fake_discord_current_user))
             .route(
                 "/api/v10/channels/{channel_id}/messages",
@@ -8929,6 +8422,11 @@ mod tests {
             .lock()
             .expect("patch calls")
             .push(message_id);
+        state
+            .patch_raw
+            .lock()
+            .expect("raw patches")
+            .push(String::from_utf8_lossy(&body).into_owned());
         let parsed_body = fake_request_payload(&body);
         state
             .patch_bodies
@@ -9048,16 +8546,13 @@ mod tests {
         })
     }
 
-    fn write_test_rang_repo(repo_root: &std::path::Path, step2_body: Option<&str>) {
+    fn write_test_rang_repo(repo_root: &std::path::Path, card: Option<&str>) {
         let texts_path = repo_root.join(rang_guide_publish::RANG_GUIDE_TEXTS_FILE);
         std::fs::create_dir_all(texts_path.parent().expect("texts parent"))
             .expect("mkdir texts parent");
-        if let Some(step2_body) = step2_body {
-            std::fs::write(
-                texts_path,
-                format!("[texts]\nstep2_body = \"{step2_body}\"\n"),
-            )
-            .expect("write texts");
+        if let Some(card) = card {
+            std::fs::write(texts_path, format!("[texts]\ncard = \"{card}\"\n"))
+                .expect("write texts");
         }
         let banner_path = repo_root.join(format!(
             "{}/{}",
@@ -9134,28 +8629,6 @@ thanks = "Danke fürs Mittragen"
         std::fs::write(banner_path, b"support-banner").expect("write banner");
     }
 
-    fn write_test_faq_repo(repo_root: &std::path::Path) {
-        let texts_path = repo_root.join(faq_publish::FAQ_TEXTS_FILE);
-        std::fs::create_dir_all(texts_path.parent().expect("texts parent"))
-            .expect("mkdir texts parent");
-        std::fs::write(
-            texts_path,
-            r#"
-[texts]
-title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
-"#,
-        )
-        .expect("write texts");
-        let banner_path = repo_root.join(format!(
-            "{}/{}",
-            faq_publish::FAQ_BANNER_DIR,
-            faq_publish::FAQ_HERO_FILENAME
-        ));
-        std::fs::create_dir_all(banner_path.parent().expect("banner parent"))
-            .expect("mkdir banner parent");
-        std::fs::write(banner_path, b"faq-banner").expect("write banner");
-    }
-
     fn write_test_voice_ux_repo(repo_root: &std::path::Path, bytes: &[u8]) {
         for filename in [
             voice_ux_publish::VOICE_UX_GUIDE_BANNER_FILENAME,
@@ -9197,38 +8670,29 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let payload = rang_guide_publish::RangGuideMessagePayload {
             flags: rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG,
             allowed_mentions: rang_guide_publish::RangGuideAllowedMentions { parse: Vec::new() },
-            components: vec![
-                json!({
-                    "type": 17,
-                    "accent_color": rang_guide_publish::RANG_GUIDE_ACCENT_GOLD,
-                    "components": [
-                        {
-                            "type": 12,
-                            "items": [{"media": {"url": "attachment://rang-guide-hero.png"}}],
-                        },
-                        {
-                            "type": 10,
-                            "content": rang_guide_publish::RANG_GUIDE_HERO_INTRO,
-                        },
-                    ],
-                }),
-                json!({
-                    "type": 17,
-                    "accent_color": rang_guide_publish::RANG_GUIDE_ACCENT_GOLD,
-                    "components": [
-                        {"type": 10, "content": rang_guide_publish::RANG_GUIDE_STEP1_BODY},
-                        {
-                            "type": 1,
-                            "components": [{
-                                "type": 2,
-                                "style": 1,
-                                "label": rang_guide_publish::RANG_GUIDE_STEAM_OPEN_BUTTON_LABEL,
-                                "custom_id": rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID,
-                            }],
-                        },
-                    ],
-                }),
-            ],
+            components: vec![json!({
+                "type": 17,
+                "accent_color": rang_guide_publish::RANG_GUIDE_ACCENT_GOLD,
+                "components": [
+                    {
+                        "type": 12,
+                        "items": [{"media": {"url": "attachment://rang-guide-hero.png"}}],
+                    },
+                    {
+                        "type": 10,
+                        "content": rang_guide_publish::RANG_GUIDE_CARD_TEXT,
+                    },
+                    {
+                        "type": 1,
+                        "components": [{
+                            "type": 2,
+                            "style": 2,
+                            "label": rang_guide_publish::RANG_GUIDE_ACCOUNT_BUTTON_LABEL,
+                            "custom_id": rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID,
+                        }],
+                    },
+                ],
+            })],
             attachments: vec![rang_guide_publish::RangGuidePayloadAttachment {
                 id: 0,
                 filename: rang_guide_publish::RANG_GUIDE_HERO_FILENAME.to_string(),
@@ -9244,7 +8708,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             stored_payload_format: Some(rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT.to_string()),
             payload_hash: "rang-guide-hash".to_string(),
             stored_payload_hash: Some("rang-guide-hash".to_string()),
-            repost_required: false,
             warnings: Vec::new(),
             messages: vec![rang_guide_publish::RangGuideMessageOutput {
                 message_index: 0,
@@ -9266,12 +8729,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             stored_message_ids: vec![8201],
             posted_message_ids: Vec::new(),
             edited_message_ids: Vec::new(),
-            deleted_message_ids: Vec::new(),
+            surplus_message_ids: Vec::new(),
             legacy_cleanup_candidates: vec![rang_guide_publish::RangGuideLegacyCleanupCandidate {
                 message_id: 8100,
                 custom_ids: vec![rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID.to_string()],
             }],
-            deleted_legacy_message_ids: if dry_run { Vec::new() } else { vec![8100] },
         }
     }
 
@@ -9362,7 +8824,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
 
     fn mock_support_output(dry_run: bool) -> SupportPublishOutput {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let stored = [8401, 8402, 8403];
+        let stored = [8401];
         let planned = build_support_for_test(
             &repo,
             &stored,
@@ -9386,90 +8848,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             }
         }
         output
-    }
-
-    fn mock_faq_output(dry_run: bool) -> FaqPublishOutput {
-        let payload = faq_publish::FaqMessagePayload {
-            flags: faq_publish::FAQ_COMPONENTS_V2_FLAG,
-            allowed_mentions: faq_publish::FaqAllowedMentions { parse: Vec::new() },
-            components: vec![
-                json!({
-                    "type": 12,
-                    "id": faq_publish::FAQ_COMPONENT_ID_HERO_MEDIA,
-                    "items": [{"media": {"url": "attachment://faq-hero.png"}}],
-                }),
-                json!({
-                    "type": 17,
-                    "id": faq_publish::FAQ_COMPONENT_ID_MAIN_CONTAINER,
-                    "accent_color": faq_publish::FAQ_ACCENT_GOLD,
-                    "components": [
-                        {
-                            "type": 10,
-                            "content": format!(
-                                "{}\n{}",
-                                faq_publish::FAQ_MAIN_TITLE,
-                                faq_publish::FAQ_MAIN_BODY
-                            ),
-                        },
-                        {
-                            "type": 1,
-                            "id": faq_publish::FAQ_COMPONENT_ID_ACTION_ROW,
-                            "components": [{
-                                "type": 3,
-                                "id": faq_publish::FAQ_COMPONENT_ID_SELECT,
-                                "custom_id": faq_publish::FAQ_SELECT_CUSTOM_ID,
-                                "placeholder": faq_publish::FAQ_SELECT_PLACEHOLDER,
-                                "min_values": 1,
-                                "max_values": 1,
-                                "options": faq_publish::FAQ_DEFAULT_ENTRIES.iter().map(|entry| json!({
-                                    "label": entry.label,
-                                    "value": entry.value,
-                                    "emoji": {"name": entry.emoji},
-                                })).collect::<Vec<_>>(),
-                            }],
-                        },
-                    ],
-                }),
-            ],
-            attachments: vec![faq_publish::FaqPayloadAttachment {
-                id: 0,
-                filename: faq_publish::FAQ_HERO_FILENAME.to_string(),
-                bytes: Vec::new(),
-            }],
-        };
-        FaqPublishOutput {
-            guild_id: GUILD_ID,
-            channel_id: faq_publish::FAQ_CHANNEL_ID,
-            channel_name: faq_publish::FAQ_CHANNEL_NAME.to_string(),
-            dry_run,
-            payload_format: faq_publish::FAQ_PAYLOAD_FORMAT.to_string(),
-            stored_payload_format: Some(faq_publish::FAQ_PAYLOAD_FORMAT.to_string()),
-            payload_hash: "faq-hash".to_string(),
-            stored_payload_hash: Some("faq-hash".to_string()),
-            repost_required: false,
-            warnings: Vec::new(),
-            messages: vec![faq_publish::FaqMessageOutput {
-                message_index: 0,
-                message_key: "faq".to_string(),
-                action: if dry_run { "planned_edit" } else { "no_op" }.to_string(),
-                stored_message_id: Some(8501),
-                message_id: Some(8501),
-                banner: Some(faq_publish::FaqBannerOutput {
-                    filename: faq_publish::FAQ_HERO_FILENAME.to_string(),
-                    relative_path: format!(
-                        "{}/{}",
-                        faq_publish::FAQ_BANNER_DIR,
-                        faq_publish::FAQ_HERO_FILENAME
-                    ),
-                    present: true,
-                }),
-                payload,
-            }],
-            stored_message_ids: vec![8501],
-            posted_message_ids: Vec::new(),
-            edited_message_ids: Vec::new(),
-            deleted_message_ids: Vec::new(),
-        }
     }
 
     fn mock_router_output(dry_run: bool) -> RouterApplyOutput {
@@ -9850,7 +9228,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let text = build_regelwerk_text(&onboarding_model()).expect("regelwerk text");
 
         assert!(text.contains(&format!(
-            "- <#{DEADLOCK_RANG_CHANNEL_ID}> — Steam verknüpfen, Rang eintragen"
+            "- <#{DEADLOCK_RANG_CHANNEL_ID}> — Account verknüpfen (freiwillig)"
         )));
         assert!(text.contains(
             "- <#1459628609705738539> — wenn irgendwas nicht funktioniert (Ticket aufmachen)"
@@ -9903,7 +9281,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         );
         for (channel_id, name) in [
             (welcome_publish::WELCOME_CHANNEL_ID, "willkommen"),
-            (faq_publish::FAQ_CHANNEL_ID, "server-faq"),
+            (dl_community::faq::PANEL_CHANNEL_ID, "server-faq"),
             (dl_voice::router::ROUTER_VC_ID, "Sprachkanal erstellen"),
         ] {
             model
@@ -11175,7 +10553,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[tokio::test]
-    async fn rang_guide_legacy_cleanup_preserves_repaired_messages() {
+    async fn rang_guide_legacy_scan_meldet_altbestand_ohne_reparierte_karte() {
         let flag = rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG;
         let components = vec![json!({
             "type": 1,
@@ -11198,29 +10576,17 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         ];
         let fake = spawn_fake_discord(42, history, Vec::new()).await;
         let service = service_without_database(fake.base_url.clone());
-        let mut output = mock_rang_guide_output(false);
-        output.deleted_legacy_message_ids.clear();
-        output.legacy_cleanup_candidates = service
+        let candidates = service
             .fetch_rang_guide_legacy_cleanup_candidates(42)
             .await
             .expect("legacy scan")
             .candidates;
         assert_eq!(
-            output
-                .legacy_cleanup_candidates
+            candidates
                 .iter()
                 .map(|candidate| candidate.message_id)
                 .collect::<Vec<_>>(),
             vec![8100, 8201]
-        );
-        service
-            .cleanup_rang_guide_legacy_messages(&mut output)
-            .await
-            .expect("cleanup");
-        assert_eq!(output.deleted_legacy_message_ids, vec![8100]);
-        assert_eq!(
-            *fake.state.delete_calls.lock().expect("delete calls"),
-            vec![8100]
         );
     }
 
@@ -11270,11 +10636,10 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         let _held = service.panel_apply_lock.lock().await;
         let wait = std::time::Duration::from_secs(1);
 
-        let (regelwerk_publish, regelwerk, support, faq, welcome, rang_guide, router) = tokio::join!(
+        let (regelwerk_publish, regelwerk, support, welcome, rang_guide, router) = tokio::join!(
             tokio::time::timeout(wait, service.regelwerk_publish(false)),
             tokio::time::timeout(wait, service.regelwerk_apply(false)),
             tokio::time::timeout(wait, service.support_apply(false)),
-            tokio::time::timeout(wait, service.faq_apply(false)),
             tokio::time::timeout(wait, service.welcome_apply(false)),
             tokio::time::timeout(wait, service.rang_guide_apply(false)),
             tokio::time::timeout(wait, service.router_apply(false)),
@@ -11283,7 +10648,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert!(regelwerk_publish.is_err(), "regelwerk_publish");
         assert!(regelwerk.is_err(), "regelwerk_apply");
         assert!(support.is_err(), "support_apply");
-        assert!(faq.is_err(), "faq_apply");
         assert!(welcome.is_err(), "welcome_apply");
         assert!(rang_guide.is_err(), "rang_guide_apply");
         assert!(router.is_err(), "router_apply");
@@ -11342,7 +10706,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .as_array()
                 .expect("messages")
                 .len(),
-            3
+            1
         );
         assert_eq!(body["result"]["messages"][0]["action"], "planned_no_op");
         assert_eq!(
@@ -11364,7 +10728,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .len(),
             0
         );
-        let pay_children = body["result"]["messages"][2]["payload"]["components"][0]["components"]
+        let pay_children = body["result"]["messages"][0]["payload"]["components"][0]["components"]
             .as_array()
             .expect("pay children");
         let pay_row = pay_children.last().expect("pay buttons");
@@ -11391,65 +10755,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 .support_apply_calls
                 .lock()
                 .expect("support apply calls")
-                .as_slice(),
-            &[false, true]
-        );
-    }
-
-    #[tokio::test]
-    async fn faq_apply_http_ist_dry_run_default_und_liefert_v2_select_payload() {
-        let service = Arc::new(MockServerSync::default());
-        let app = router(service.clone(), Some("secret".to_string()));
-
-        let dry_run = app
-            .clone()
-            .oneshot(request_raw("/serversync/faq-apply", Some("secret"), ""))
-            .await
-            .expect("faq dry-run response");
-        let (status, body) = response_json(dry_run).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["dry_run"], true);
-        assert_eq!(body["result"]["messages"][0]["action"], "planned_edit");
-        assert_eq!(
-            body["result"]["payload_format"],
-            faq_publish::FAQ_PAYLOAD_FORMAT
-        );
-        assert_eq!(
-            body["result"]["messages"][0]["payload"]["flags"],
-            faq_publish::FAQ_COMPONENTS_V2_FLAG
-        );
-        assert_eq!(
-            body["result"]["messages"][0]["payload"]["allowed_mentions"]["parse"]
-                .as_array()
-                .expect("parse")
-                .len(),
-            0
-        );
-        let select = &body["result"]["messages"][0]["payload"]["components"][1]["components"][1]
-            ["components"][0];
-        assert_eq!(select["custom_id"], faq_publish::FAQ_SELECT_CUSTOM_ID);
-        assert_eq!(select["placeholder"], faq_publish::FAQ_SELECT_PLACEHOLDER);
-        assert_eq!(select["options"].as_array().expect("options").len(), 15);
-        assert_eq!(select["options"][0]["value"], "f1");
-        assert_eq!(select["options"][14]["value"], "f15");
-
-        let confirmed = app
-            .oneshot(request(
-                "/serversync/faq-apply",
-                Some("secret"),
-                json!({"confirm": true}),
-            ))
-            .await
-            .expect("faq confirm response");
-        let (status, body) = response_json(confirmed).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["dry_run"], false);
-        assert_eq!(body["result"]["messages"][0]["action"], "no_op");
-        assert_eq!(
-            service
-                .faq_apply_calls
-                .lock()
-                .expect("faq apply calls")
                 .as_slice(),
             &[false, true]
         );
@@ -11648,7 +10953,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             "attachment://rang-guide-hero.png"
         );
         assert_eq!(
-            body["result"]["messages"][0]["payload"]["components"][1]["components"][1]
+            body["result"]["messages"][0]["payload"]["components"][0]["components"][2]
                 ["components"][0]["custom_id"],
             rang_guide_publish::STEAM_LINK_OPEN_CUSTOM_ID
         );
@@ -11656,10 +10961,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             body["result"]["legacy_cleanup_candidates"][0]["message_id"],
             8100
         );
-        assert!(body["result"]["deleted_legacy_message_ids"]
-            .as_array()
-            .expect("deleted legacy")
-            .is_empty());
 
         let confirmed = app
             .oneshot(request(
@@ -11673,7 +10974,6 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["result"]["dry_run"], false);
         assert_eq!(body["result"]["messages"][0]["action"], "no_op");
-        assert_eq!(body["result"]["deleted_legacy_message_ids"][0], 8100);
         assert_eq!(
             service
                 .rang_guide_apply_calls
@@ -11724,181 +11024,92 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         );
     }
 
-    #[tokio::test]
-    async fn service_v2_repost_teilfehler_laesst_altes_kv_und_alte_messages_stehen() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let repo = tempfile::tempdir().expect("repo");
-        let long_step2 = "x".repeat(2700);
-        write_test_rang_repo(repo.path(), Some(&long_step2));
+    async fn seed_three_old_rang_messages(pool: &PgPool, repo: &std::path::Path) -> Vec<Value> {
         let planned = rang_guide_publish::build_rang_guide_publish_output(
-            repo.path(),
-            &[9101, 9102, 9103],
+            repo,
+            &[9101],
             Some("1"),
             Some("old-hash"),
             true,
         )
         .expect("planned");
-        assert!(
-            planned.messages.len() >= 2,
-            "test setup needs at least two posts"
-        );
-        for (index, message_id) in [9101_u64, 9102, 9103]
-            .into_iter()
-            .take(planned.messages.len())
-            .enumerate()
-        {
-            set_serversync_kv(
-                db.pool(),
-                &rang_guide_publish::rang_guide_message_id_key(index),
-                &message_id.to_string(),
-            )
-            .await;
-        }
-        set_serversync_kv(
-            db.pool(),
+        seed_static_panel_kv(
+            pool,
+            rang_guide_publish::rang_guide_message_id_key,
+            &[9101, 9102, 9103],
             rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
             "1",
-        )
-        .await;
-        set_serversync_kv(
-            db.pool(),
             rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
             "old-hash",
         )
         .await;
-        let old_messages = [9101_u64, 9102, 9103]
+        [9101_u64, 9102, 9103]
             .into_iter()
-            .zip(planned.messages.iter())
-            .map(|(message_id, message)| {
+            .map(|message_id| {
                 fake_discord_message(
                     message_id,
                     42,
                     rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG,
-                    message.payload.components.clone(),
+                    planned.messages[0].payload.components.clone(),
                     Vec::new(),
                 )
             })
-            .collect::<Vec<_>>();
-        let fake = spawn_fake_discord(
-            42,
-            old_messages,
-            vec![
-                FakePostResponse::Ok(9201),
-                FakePostResponse::Status(StatusCode::INTERNAL_SERVER_ERROR),
-            ],
-        )
-        .await;
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn service_rang_drei_alte_nachrichten_werden_eine_karte_ohne_loeschen() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_rang_repo(repo.path(), None);
+        let old_messages = seed_three_old_rang_messages(db.pool(), repo.path()).await;
+        let fake = spawn_fake_discord(42, old_messages, Vec::new()).await;
         let service = ServerSyncService::new_for_test(
             db.pool().clone(),
             fake.base_url.clone(),
             repo.path().to_path_buf(),
         );
 
-        let err = service
-            .rang_guide_apply(true)
-            .await
-            .expect_err("partial repost must fail");
+        let output = service.rang_guide_apply(true).await.expect("apply");
 
-        assert!(err.to_string().contains("Discord POST fehlgeschlagen"));
+        assert_eq!(output.edited_message_ids, vec![9101]);
+        assert_eq!(output.surplus_message_ids, vec![9102, 9103]);
+        assert!(output
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("bleiben im Kanal")));
+        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
+        assert!(fake
+            .state
+            .delete_calls
+            .lock()
+            .expect("delete calls")
+            .is_empty());
         assert_eq!(
-            fake.state
-                .delete_calls
-                .lock()
-                .expect("delete calls")
-                .as_slice(),
-            &[9201]
-        );
-        assert_eq!(
-            get_serversync_kv(db.pool(), &rang_guide_publish::rang_guide_message_id_key(0))
+            service
+                .load_static_v2_message_ids(rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX)
                 .await
-                .as_deref(),
-            Some("9101")
-        );
-        assert_eq!(
-            get_serversync_kv(db.pool(), &rang_guide_publish::rang_guide_message_id_key(1))
-                .await
-                .as_deref(),
-            Some("9102")
-        );
-        assert_eq!(
-            get_serversync_kv(db.pool(), &rang_guide_publish::rang_guide_message_id_key(2))
-                .await
-                .as_deref(),
-            Some("9103")
-        );
-        assert_eq!(
-            get_serversync_kv(db.pool(), rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY)
-                .await
-                .as_deref(),
-            Some("old-hash")
+                .expect("ids"),
+            vec![9101]
         );
     }
 
     #[tokio::test]
-    async fn service_v2_edit_teilfehler_loescht_neu_gepostete_und_laesst_altes_kv_stehen() {
+    async fn service_rang_verbotene_bearbeitung_aendert_nichts() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
         let repo = tempfile::tempdir().expect("repo");
-        let long_step2 = "x".repeat(2700);
-        write_test_rang_repo(repo.path(), Some(&long_step2));
-        let planned = rang_guide_publish::build_rang_guide_publish_output(
-            repo.path(),
-            &[9101, 9102, 9103],
-            Some(rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT),
-            Some("old-hash"),
-            true,
-        )
-        .expect("planned");
-        let stored: Vec<u64> = [9101_u64, 9102, 9103]
-            .into_iter()
-            .take(planned.messages.len())
-            .collect();
-        assert!(stored.len() >= 2, "test setup needs at least two posts");
-        for (index, message_id) in stored.iter().enumerate() {
-            set_serversync_kv(
-                db.pool(),
-                &rang_guide_publish::rang_guide_message_id_key(index),
-                &message_id.to_string(),
-            )
-            .await;
-        }
-        set_serversync_kv(
-            db.pool(),
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
-        )
-        .await;
-        set_serversync_kv(
-            db.pool(),
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
-            "old-hash",
-        )
-        .await;
-        let old_messages = stored
-            .iter()
-            .zip(planned.messages.iter())
-            .map(|(message_id, message)| {
-                fake_discord_message(
-                    *message_id,
-                    42,
-                    rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG,
-                    message.payload.components.clone(),
-                    Vec::new(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let fake = spawn_fake_discord(42, old_messages, vec![FakePostResponse::Ok(9201)]).await;
+        write_test_rang_repo(repo.path(), None);
+        let old_messages = seed_three_old_rang_messages(db.pool(), repo.path()).await;
+        let fake = spawn_fake_discord(42, old_messages, Vec::new()).await;
         fake.state
             .patch_overrides
             .lock()
             .expect("patch overrides")
-            .extend([
-                (stored[0], StatusCode::NOT_FOUND),
-                (stored[1], StatusCode::FORBIDDEN),
-            ]);
+            .insert(9101, StatusCode::FORBIDDEN);
         let service = ServerSyncService::new_for_test(
             db.pool().clone(),
             fake.base_url.clone(),
@@ -11911,25 +11122,20 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .expect_err("failed edit must fail");
 
         assert!(err.to_string().contains("PATCH"), "{err}");
-        assert_eq!(fake.state.post_calls.lock().expect("post calls").len(), 1);
+        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
+        assert!(fake
+            .state
+            .delete_calls
+            .lock()
+            .expect("delete calls")
+            .is_empty());
         assert_eq!(
-            fake.state
-                .delete_calls
-                .lock()
-                .expect("delete calls")
-                .as_slice(),
-            &[9201]
+            service
+                .load_static_v2_message_ids(rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX)
+                .await
+                .expect("ids"),
+            vec![9101, 9102, 9103]
         );
-        for (index, message_id) in stored.iter().enumerate() {
-            assert_eq!(
-                get_serversync_kv(
-                    db.pool(),
-                    &rang_guide_publish::rang_guide_message_id_key(index)
-                )
-                .await,
-                Some(message_id.to_string())
-            );
-        }
         assert_eq!(
             get_serversync_kv(db.pool(), rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY)
                 .await
@@ -11939,34 +11145,16 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
     }
 
     #[tokio::test]
-    async fn service_v2_stored_delete_loescht_fremd_autor_message_nicht() {
+    async fn service_rang_fehlgeschlagener_post_speichert_nichts() {
         let db = dl_central_db::testing::test_pool()
             .await
             .expect("test_pool");
         let repo = tempfile::tempdir().expect("repo");
         write_test_rang_repo(repo.path(), None);
-        set_serversync_kv(
-            db.pool(),
-            &rang_guide_publish::rang_guide_message_id_key(0),
-            "9101",
-        )
-        .await;
-        set_serversync_kv(
-            db.pool(),
-            rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
-            "1",
-        )
-        .await;
         let fake = spawn_fake_discord(
             42,
-            vec![fake_discord_message(
-                9101,
-                99,
-                rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG,
-                Vec::new(),
-                Vec::new(),
-            )],
-            vec![FakePostResponse::Ok(9201)],
+            Vec::new(),
+            vec![FakePostResponse::Status(StatusCode::FORBIDDEN)],
         )
         .await;
         let service = ServerSyncService::new_for_test(
@@ -11975,24 +11163,20 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             repo.path().to_path_buf(),
         );
 
-        let output = service.rang_guide_apply(true).await.expect("apply");
+        service
+            .rang_guide_apply(true)
+            .await
+            .expect_err("failed post must fail");
 
-        assert!(output.deleted_message_ids.is_empty());
-        assert!(output
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("passt nicht zur eigenen V2-Signatur")));
-        assert!(fake
-            .state
-            .delete_calls
-            .lock()
-            .expect("delete calls")
+        assert_eq!(fake.state.post_calls.lock().expect("post calls").len(), 1);
+        assert!(service
+            .load_static_v2_message_ids(rang_guide_publish::RANG_GUIDE_MESSAGE_ID_PREFIX)
+            .await
+            .expect("ids")
             .is_empty());
         assert_eq!(
-            get_serversync_kv(db.pool(), &rang_guide_publish::rang_guide_message_id_key(0))
-                .await
-                .as_deref(),
-            Some("9201")
+            get_serversync_kv(db.pool(), rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY).await,
+            None
         );
     }
 
@@ -12120,29 +11304,38 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 Vec::new(),
                 Vec::new(),
             )],
-            vec![FakePostResponse::Ok(9201)],
+            Vec::new(),
         )
         .await;
+        fake.state
+            .patch_overrides
+            .lock()
+            .expect("patch overrides")
+            .insert(
+                support_publish::SUPPORT_OWNER_MESSAGE_ID,
+                StatusCode::FORBIDDEN,
+            );
         let service = ServerSyncService::new_for_test(
             db.pool().clone(),
             fake.base_url.clone(),
             repo.path().to_path_buf(),
         );
 
-        let output = service.support_apply(true).await.expect("apply");
+        service
+            .support_apply(true)
+            .await
+            .expect_err("fremde Nachricht lässt sich nicht bearbeiten");
 
-        assert!(output.deleted_message_ids.is_empty());
-        assert!(!fake
+        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
+        assert!(fake
             .state
             .delete_calls
             .lock()
             .expect("delete calls")
-            .contains(&support_publish::SUPPORT_OWNER_MESSAGE_ID));
+            .is_empty());
         assert_eq!(
-            get_serversync_kv(db.pool(), &support_publish::support_message_id_key(0))
-                .await
-                .as_deref(),
-            Some("9201")
+            get_serversync_kv(db.pool(), &support_publish::support_message_id_key(0)).await,
+            Some(support_publish::SUPPORT_OWNER_MESSAGE_ID.to_string())
         );
     }
 
@@ -12153,7 +11346,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .expect("test_pool");
         let repo = tempfile::tempdir().expect("repo");
         write_test_support_repo(repo.path());
-        let stored = [9701_u64, 9702, 9703];
+        let stored = [9701_u64];
         let planned = build_support_for_test(
             repo.path(),
             &stored,
@@ -12193,7 +11386,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert!(dry_run
             .warnings
             .iter()
-            .any(|warning| warning.contains("fehlen im History-Scan")));
+            .any(|warning| warning.contains("im History-Scan")));
         assert!(dry_run
             .messages
             .iter()
@@ -12330,16 +11523,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .expect("test_pool");
         let repo = tempfile::tempdir().expect("repo");
         write_test_support_repo(repo.path());
-        let fake = spawn_fake_discord(
-            42,
-            Vec::new(),
-            vec![
-                FakePostResponse::Ok(9801),
-                FakePostResponse::Ok(9802),
-                FakePostResponse::Ok(9803),
-            ],
-        )
-        .await;
+        let fake = spawn_fake_discord(42, Vec::new(), vec![FakePostResponse::Ok(9801)]).await;
         let source = Arc::new(FixedFundingSource::standard());
         let service = ServerSyncService::new_for_test_with_funding(
             db.pool().clone(),
@@ -12366,7 +11550,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             FixedFundingSource::standard_options(),
         );
         let published = service.support_apply(true).await.expect("apply");
-        assert_eq!(published.posted_message_ids, vec![9801, 9802, 9803]);
+        assert_eq!(published.posted_message_ids, vec![9801]);
         let stored_hash = get_serversync_kv(db.pool(), support_publish::SUPPORT_PAYLOAD_HASH_KEY)
             .await
             .expect("hash");
@@ -12419,7 +11603,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         assert_eq!(refreshed, FundingRefresh::Updated);
         assert_eq!(
             fake.state.patch_calls.lock().expect("patch calls")[calls_before..],
-            [9803]
+            [9801]
         );
         assert_eq!(patches_since(&fake, before).len(), 1);
         assert_eq!(
@@ -12539,39 +11723,223 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
 
         std::fs::write(
             repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
-            "[texts]\nthanks = \"Danke, dass du mitträgst\"\n",
-        )
-        .expect("rewrite texts");
-        let changed_tiers_for_twitch = changed_tiers.clone();
-        source.set(
-            Ok(support_publish::SupportFunding {
-                raised_cents: 6_000,
-                goal_cents: new_goal,
-            }),
-            changed_tiers,
-        );
-        let before = patch_count(&fake);
-        let text_refresh = service.support_funding_refresh().await.expect("refresh");
-        assert_eq!(
-            text_refresh,
-            FundingRefresh::Skipped("Panel-Text weicht vom veröffentlichten Stand ab")
-        );
-        assert_eq!(patch_count(&fake), before);
-
-        std::fs::write(
-            repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
             "[texts]\nthanks = \"Danke fürs Mittragen\"\ntwitch = \"**Twitch-Sub.** {unbekannt}\"\n",
         )
         .expect("hidden twitch text with unknown placeholder");
-        let mut with_twitch = changed_tiers_for_twitch;
+        let mut with_twitch = changed_tiers.clone();
         with_twitch.twitch = true;
-        source.set(Ok(with_new_goal), with_twitch);
+        source.set(Ok(with_new_goal), with_twitch.clone());
         let before = patch_count(&fake);
         assert_eq!(
             service.support_funding_refresh().await.expect("refresh"),
             FundingRefresh::Skipped(SUPPORT_REFRESH_NEW_WARNINGS)
         );
         assert_eq!(patch_count(&fake), before);
+
+        std::fs::write(
+            repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
+            "[texts]\nthanks = \"Danke, dass du mitträgst\"\n",
+        )
+        .expect("rewrite texts");
+        let higher = support_publish::SupportFunding {
+            raised_cents: 6_000,
+            goal_cents: new_goal,
+        };
+        source.set(Ok(higher), changed_tiers.clone());
+        let before = patch_count(&fake);
+        let text_refresh = service.support_funding_refresh().await.expect("refresh");
+        assert_eq!(text_refresh, FundingRefresh::Updated);
+        let bodies = patches_since(&fake, before);
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains(&support_publish::format_euro(higher.raised_cents)));
+        assert!(bodies[0].contains("Danke fürs Mittragen"));
+        assert!(!bodies[0].contains("mitträgst"));
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Unchanged
+        );
+        source.set(Ok(higher), with_twitch);
+        let before = patch_count(&fake);
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Skipped(SUPPORT_REFRESH_TEXT_PENDING)
+        );
+        assert_eq!(patch_count(&fake), before);
+    }
+
+    #[tokio::test]
+    async fn service_support_balken_laeuft_auf_den_alten_drei_nachrichten_weiter() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_support_repo(repo.path());
+        let standard = FixedFundingSource::standard_funding();
+        for (index, message_id) in ["9301", "9302", "9303"].into_iter().enumerate() {
+            set_serversync_kv(
+                db.pool(),
+                &support_publish::support_message_id_key(index),
+                message_id,
+            )
+            .await;
+        }
+        for (key, value) in [
+            (support_publish::SUPPORT_PAYLOAD_FORMAT_KEY, "3".to_string()),
+            (
+                support_publish::SUPPORT_PAYLOAD_HASH_KEY,
+                "old-hash".to_string(),
+            ),
+            (support_publish::SUPPORT_FUNDING_LIVE_KEY, standard.to_kv()),
+            (
+                support_publish::SUPPORT_PANEL_OPTIONS_KEY,
+                FixedFundingSource::standard_options()
+                    .to_kv()
+                    .expect("options"),
+            ),
+        ] {
+            set_serversync_kv(db.pool(), key, &value).await;
+        }
+        let card = |component: Value| {
+            vec![
+                json!({"type": 17, "id": support_publish::SUPPORT_COMPONENT_ID_PAY_CONTAINER, "components": [component]}),
+            ]
+        };
+        let published = [
+            (9301, json!({"type": 10, "content": "Intro"})),
+            (9302, json!({"type": 10, "content": "Vorteile"})),
+            (
+                9303,
+                json!({"type": 10, "id": support_publish::SUPPORT_COMPONENT_ID_FUNDING, "content": "**Monatsziel:** alt"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(message_id, component)| {
+            fake_discord_message(
+                message_id,
+                42,
+                support_publish::SUPPORT_COMPONENTS_V2_FLAG,
+                card(component),
+                Vec::new(),
+            )
+        })
+        .collect();
+        let fake = spawn_fake_discord(42, published, Vec::new()).await;
+        let source = Arc::new(FixedFundingSource::standard());
+        let service = ServerSyncService::new_for_test_with_funding(
+            db.pool().clone(),
+            fake.base_url.clone(),
+            repo.path().to_path_buf(),
+            source.clone(),
+        );
+        let higher = support_publish::SupportFunding {
+            raised_cents: 7_000,
+            goal_cents: standard.goal_cents,
+        };
+        source.set(Ok(higher), FixedFundingSource::standard_options());
+
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Updated
+        );
+
+        let patches = fake
+            .state
+            .patch_bodies
+            .lock()
+            .expect("patch bodies")
+            .clone();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].0, 9303);
+        assert!(patches[0]
+            .1
+            .to_string()
+            .contains(&support_publish::format_euro(higher.raised_cents)));
+        assert!(fake.state.post_calls.lock().expect("post calls").is_empty());
+        assert_eq!(
+            get_serversync_kv(db.pool(), support_publish::SUPPORT_PAYLOAD_HASH_KEY)
+                .await
+                .as_deref(),
+            Some("old-hash")
+        );
+    }
+
+    #[tokio::test]
+    async fn service_support_unveroeffentlichter_text_haelt_das_veroeffentlichte_banner() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test_pool");
+        let repo = tempfile::tempdir().expect("repo");
+        write_test_support_repo(repo.path());
+        let fake = spawn_fake_discord(42, Vec::new(), vec![FakePostResponse::Ok(9821)]).await;
+        let source = Arc::new(FixedFundingSource::standard());
+        let service = ServerSyncService::new_for_test_with_funding(
+            db.pool().clone(),
+            fake.base_url.clone(),
+            repo.path().to_path_buf(),
+            source.clone(),
+        );
+        service.support_apply(true).await.expect("apply");
+        let published_url = format!(
+            "{}/attachments/{}",
+            fake.base_url,
+            support_publish::SUPPORT_HERO_FILENAME
+        );
+        fake.state
+            .messages
+            .lock()
+            .expect("messages")
+            .get_mut(&9821)
+            .expect("panel")["components"][0]["components"][0]["items"][0]["media"]["url"] =
+            json!(published_url);
+        std::fs::write(
+            repo.path().join(format!(
+                "{}/{}",
+                support_publish::SUPPORT_BANNER_DIR,
+                support_publish::SUPPORT_HERO_FILENAME
+            )),
+            b"neues-banner",
+        )
+        .expect("new banner");
+        std::fs::write(
+            repo.path().join(support_publish::SUPPORT_TEXTS_FILE),
+            "[texts]\nthanks = \"Danke, dass du mitträgst\"\n",
+        )
+        .expect("new text");
+        let higher = support_publish::SupportFunding {
+            raised_cents: 7_000,
+            goal_cents: FixedFundingSource::standard_funding().goal_cents,
+        };
+        source.set(Ok(higher), FixedFundingSource::standard_options());
+
+        assert_eq!(
+            service.support_funding_refresh().await.expect("refresh"),
+            FundingRefresh::Updated
+        );
+
+        let (_, body) = fake
+            .state
+            .patch_bodies
+            .lock()
+            .expect("patch bodies")
+            .last()
+            .cloned()
+            .expect("patch");
+        assert!(body
+            .to_string()
+            .contains(&support_publish::format_euro(higher.raised_cents)));
+        assert_eq!(
+            body["components"][0]["components"][0]["items"][0]["media"]["url"],
+            format!("attachment://{}", support_publish::SUPPORT_HERO_FILENAME)
+        );
+        assert_eq!(
+            body["attachments"][0]["filename"],
+            support_publish::SUPPORT_HERO_FILENAME
+        );
+        let uploads = fake.state.patch_raw.lock().expect("raw patches");
+        let raw = uploads.last().expect("raw patch");
+        assert!(raw.contains("veroeffentlichtes-banner"));
+        assert!(!raw.contains("neues-banner"));
+        assert!(!raw.contains("Danke, dass du mitträgst"));
     }
 
     #[tokio::test]
@@ -12582,16 +11950,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             .expect("test_pool");
         let repo = tempfile::tempdir().expect("repo");
         write_test_support_repo(repo.path());
-        let fake = spawn_fake_discord(
-            42,
-            Vec::new(),
-            vec![
-                FakePostResponse::Ok(9811),
-                FakePostResponse::Ok(9812),
-                FakePostResponse::Ok(9813),
-            ],
-        )
-        .await;
+        let fake = spawn_fake_discord(42, Vec::new(), vec![FakePostResponse::Ok(9811)]).await;
         let source = Arc::new(FixedFundingSource::standard());
         let service = ServerSyncService::new_for_test_with_funding(
             db.pool().clone(),
@@ -12600,7 +11959,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             source.clone(),
         );
         service.support_apply(true).await.expect("apply");
-        fake.state.messages.lock().expect("messages").remove(&9813);
+        fake.state.messages.lock().expect("messages").remove(&9811);
         source.set(
             Ok(support_publish::SupportFunding {
                 raised_cents: 7_000,
@@ -12612,13 +11971,11 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             service.support_funding_refresh().await.expect("refresh"),
             FundingRefresh::Skipped("Panel-Nachricht nicht gefunden")
         );
-        assert_eq!(
-            service
-                .load_static_v2_message_ids(support_publish::SUPPORT_MESSAGE_ID_PREFIX)
-                .await
-                .expect("ids"),
-            vec![9811, 9812]
-        );
+        assert!(service
+            .load_static_v2_message_ids(support_publish::SUPPORT_MESSAGE_ID_PREFIX)
+            .await
+            .expect("ids")
+            .is_empty());
         let before = patch_count(&fake);
         assert_eq!(
             service.support_funding_refresh().await.expect("refresh"),
@@ -12626,7 +11983,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
         );
         assert_eq!(patch_count(&fake), before);
         let repaired = service.support_apply(true).await.expect("repost");
-        assert_eq!(repaired.posted_message_ids.len(), 3);
+        assert_eq!(repaired.posted_message_ids.len(), 1);
     }
 
     #[tokio::test]
@@ -12716,7 +12073,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             $format_key:expr,
             $format:expr,
             $hash_key:expr,
-            $flag:expr
+            $flag:expr,
+            $deletes_extras:literal
         ) => {{
             let db = dl_central_db::testing::test_pool()
                 .await
@@ -12753,7 +12111,7 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 dry_run
                     .warnings
                     .iter()
-                    .any(|warning| warning.contains("fehlen im History-Scan")),
+                    .any(|warning| warning.contains("im History-Scan")),
                 "{:?}",
                 dry_run.warnings
             );
@@ -12851,15 +12209,26 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 extra_dry
                     .warnings
                     .iter()
-                    .any(|warning| warning.contains("gelöscht")),
+                    .any(|warning| warning.contains(if $deletes_extras {
+                        "gelöscht"
+                    } else {
+                        "bleiben im Kanal"
+                    })),
                 "{:?}",
                 extra_dry.warnings
             );
             let extra_confirm = extra.$apply(true).await.expect("extra confirm");
+            let report = serde_json::to_value(&extra_confirm).expect("report");
+            let reported = if $deletes_extras {
+                "deleted_message_ids"
+            } else {
+                "surplus_message_ids"
+            };
             assert!(
-                extra_confirm.deleted_message_ids.contains(&extra_id),
-                "{:?}",
-                extra_confirm.deleted_message_ids
+                report[reported]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&json!(extra_id))),
+                "{report}"
             );
             assert!(extra_confirm
                 .messages
@@ -12888,11 +12257,16 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 )]);
                 messages
             };
-            for (get_status, gone_during_delete, settles) in [
-                (Some(StatusCode::FORBIDDEN), false, false),
-                (Some(StatusCode::NOT_FOUND), false, true),
-                (None, true, true),
-            ] {
+            let delete_cases: &[(Option<StatusCode>, bool, bool)] = if $deletes_extras {
+                &[
+                    (Some(StatusCode::FORBIDDEN), false, false),
+                    (Some(StatusCode::NOT_FOUND), false, true),
+                    (None, true, true),
+                ]
+            } else {
+                &[]
+            };
+            for &(get_status, gone_during_delete, settles) in delete_cases {
                 seed_static_panel_kv(
                     db.pool(),
                     $id_key,
@@ -12935,7 +12309,10 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
                 );
                 if settles {
                     let output = result.expect("already gone settles");
-                    assert!(!output.deleted_message_ids.contains(&extra_id));
+                    let report = serde_json::to_value(&output).expect("report");
+                    assert!(!report["deleted_message_ids"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&json!(extra_id))));
                     assert!(
                         output
                             .warnings
@@ -13038,17 +12415,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             regelwerk_publish::REGELWERK_PAYLOAD_FORMAT_KEY,
             regelwerk_publish::REGELWERK_PAYLOAD_FORMAT,
             regelwerk_publish::REGELWERK_PAYLOAD_HASH_KEY,
-            regelwerk_publish::REGELWERK_COMPONENTS_V2_FLAG
-        );
-        static_panel_scan_edges!(
-            write_test_faq_repo,
-            faq_publish::build_faq_publish_output,
-            faq_apply,
-            faq_publish::faq_message_id_key,
-            faq_publish::FAQ_PAYLOAD_FORMAT_KEY,
-            faq_publish::FAQ_PAYLOAD_FORMAT,
-            faq_publish::FAQ_PAYLOAD_HASH_KEY,
-            faq_publish::FAQ_COMPONENTS_V2_FLAG
+            regelwerk_publish::REGELWERK_COMPONENTS_V2_FLAG,
+            true
         );
         static_panel_scan_edges!(
             write_test_rang_repo_default,
@@ -13058,7 +12426,8 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT_KEY,
             rang_guide_publish::RANG_GUIDE_PAYLOAD_FORMAT,
             rang_guide_publish::RANG_GUIDE_PAYLOAD_HASH_KEY,
-            rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG
+            rang_guide_publish::RANG_GUIDE_COMPONENTS_V2_FLAG,
+            false
         );
         static_panel_scan_edges!(
             write_test_support_repo,
@@ -13068,57 +12437,13 @@ title = "**❓ Server-FAQ · Deutsche Deadlock Community**"
             support_publish::SUPPORT_PAYLOAD_FORMAT_KEY,
             support_publish::SUPPORT_PAYLOAD_FORMAT,
             support_publish::SUPPORT_PAYLOAD_HASH_KEY,
-            support_publish::SUPPORT_COMPONENTS_V2_FLAG
+            support_publish::SUPPORT_COMPONENTS_V2_FLAG,
+            false
         );
     }
 
     fn write_test_rang_repo_default(repo_root: &std::path::Path) {
         write_test_rang_repo(repo_root, None);
-    }
-
-    #[tokio::test]
-    async fn service_faq_v2_repost_loescht_fremde_message_nicht() {
-        let db = dl_central_db::testing::test_pool()
-            .await
-            .expect("test_pool");
-        let repo = tempfile::tempdir().expect("repo");
-        write_test_faq_repo(repo.path());
-        set_serversync_kv(db.pool(), &faq_publish::faq_message_id_key(0), "9501").await;
-        set_serversync_kv(db.pool(), faq_publish::FAQ_PAYLOAD_FORMAT_KEY, "1").await;
-        let fake = spawn_fake_discord(
-            42,
-            vec![fake_discord_message(
-                9501,
-                99,
-                faq_publish::FAQ_COMPONENTS_V2_FLAG,
-                Vec::new(),
-                Vec::new(),
-            )],
-            vec![FakePostResponse::Ok(9601)],
-        )
-        .await;
-        let service = ServerSyncService::new_for_test(
-            db.pool().clone(),
-            fake.base_url.clone(),
-            repo.path().to_path_buf(),
-        );
-
-        let output = service.faq_apply(true).await.expect("apply");
-
-        assert_eq!(output.posted_message_ids, vec![9601]);
-        assert!(output.deleted_message_ids.is_empty());
-        assert!(fake
-            .state
-            .delete_calls
-            .lock()
-            .expect("delete calls")
-            .is_empty());
-        assert_eq!(
-            get_serversync_kv(db.pool(), &faq_publish::faq_message_id_key(0))
-                .await
-                .as_deref(),
-            Some("9601")
-        );
     }
 
     #[tokio::test]

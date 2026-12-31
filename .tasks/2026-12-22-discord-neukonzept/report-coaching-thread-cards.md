@@ -48,3 +48,12 @@ Checked on `8f4f7d06` (merged with origin/main d10fb389): dl-bot and dl-discord 
 - Already posted request cards lose the logo only at their next edit.
 - Not checked visually in Discord before the deploy. That PATCH drops the old logo is not live-verified.
 - Opening card and public request card read the same fields. If the website sends only `time_keys` and no `availability`, both show "Nicht angegeben" for the slot.
+
+## Merge and deploy (2026-12-31)
+
+MERGEPROTOKOLL[MS-1]: 2 Git-Schritte einzeln | Anläufe: 1 | Gate: ALLOW (Runde 1, keine hohen oder mittleren Funde, PR #500)
+
+LIVEBEWEIS[DV-1]: PID 3502874->721704 | exe ohne (deleted) | journal -p err leer | Anker "Abbruch-Hinweis geht als Text raus" in Binary | Funktion: Release 49c05d59 aktiv, activity.voice_open_sessions nach dem Neustart aktualisiert (00:41:00); Thread-Karte noch nicht live gesehen, seit dem Deploy kein neuer Session-Thread geprüft | Ort: Discord, Coaching-Session-Threads
+
+- Built on d10fb389 (multi-server release, migrations 20261230173000 to 20261230173300 already applied by that session). Only `dl-bot` rebuilt; rollback: installer mode `rollback` with 49c05d59 and d10fb389.
+- Gate LOW finding, not fixed: the panel post inside the open transaction and advisory lock (`claim.rs`) now runs with the 300 s upload limit instead of 45 s. Only matters if a Discord upload hangs; ends as Uncertain.

@@ -25,15 +25,12 @@ BANNERS = {
     "regelwerk-hero": ("code", "COMMUNITY", "REGELWERK"),
     "support-hero": ("code", "SERVER", "UNTERSTÜTZEN"),
     "rang-guide-hero": ("code", "ACCOUNT", "VERKNÜPFEN"),
-    "rang-guide-schritt-1": ("code", "SCHRITT 1", "STEAM ANMELDEN"),
-    "rang-guide-hilfe": ("code", "HILFE", "WENN'S MAL HAKT"),
     "router-hero": ("geist", "DEADLOCK", "ROUTER"),
     "divider-anleitung": ("geist", "SO GEHT'S", "ANLEITUNG"),
     "divider-lane-erstellen": ("geist", "SPRACHKANAL", "ERSTELLEN"),
     "divider-lane-verwalten": ("geist", "SPRACHKANAL", "VERWALTEN"),
     "divider-mitspieler-finden": ("bar", "MITSPIELER", "FINDEN"),
     "divider-coaching": ("laden", "DEADLOCK", "COACHING"),
-    "faq-hero": ("ubahn", "SERVER", "FAQ"),
 }
 
 
