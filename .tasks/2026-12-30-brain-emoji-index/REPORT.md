@@ -45,8 +45,8 @@
 - 46 catalog names have no German mapping (23 items, 23 abilities) and stay as the Brain wrote them.
 - The German localization snapshot is from 2026-10-09; newer game content is not translated until the Brain imports it again.
 
-## Checks (2026-12-31, branch merged with `origin/main`)
+## Checks (2026-12-31, after the gate round 1 fix, merged with `origin/main`)
 
 - `cargo fmt --check` for `dl-bot` and `dl-discord`: clean.
-- Tests `dl-bot` 690 passed, `dl-discord` 112 and 5 passed. They need `--test-threads=4`; with default parallelism 42 database tests failed with `out of shared memory` on the test database (not compared against `origin/main`).
-- `clippy --workspace --all-targets -D warnings`: fails only on two unused test functions in `crates/dl-community/src/faq.rs` (`panel_port`, `db_with_kv`). The file is identical to `origin/main`. Clippy for `dl-bot` and `dl-discord` was clean before the merge.
+- `cargo-slot clippy -p dl-bot -p dl-discord --all-targets -- -D warnings`: exit 0.
+- `test-db-run deadlock_test`, `--test-threads=4`: `dl-bot` 696 passed, 0 failed, 11 ignored; `dl-discord` 112 and 5 passed.
