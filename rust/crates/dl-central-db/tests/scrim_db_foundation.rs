@@ -52,6 +52,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "correlation_id",
             "decision_data",
             "created_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -77,6 +78,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "received_at",
             "updated_at",
             "completed_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -102,6 +104,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "received_at",
             "updated_at",
             "processed_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -128,11 +131,18 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "created_at",
             "updated_at",
             "delivered_at",
+            "guild_id"
         ],
     );
     assert_eq!(
         table_columns(pool, "scrim", "audit_actor_pseudonyms").await,
-        vec!["actor_type", "actor_ref", "actor_pseudonym", "created_at"],
+        vec![
+            "actor_type",
+            "actor_ref",
+            "actor_pseudonym",
+            "created_at",
+            "guild_id"
+        ],
     );
     assert_eq!(
         table_columns(pool, "scrim", "audit_events").await,
@@ -151,6 +161,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "decision_data",
             "metadata",
             "created_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -181,6 +192,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "updated_at",
             "started_at",
             "finished_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -194,6 +206,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "decision_data",
             "confidence",
             "created_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -322,6 +335,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "selected_by_display_name",
             "selection_reason",
             "created_at",
+            "guild_id"
         ],
     );
     assert_eq!(
@@ -339,6 +353,7 @@ async fn scrim_db_foundation_contract_tables_constraints_and_legacy_id_safety() 
             "before_data",
             "after_data",
             "created_at",
+            "guild_id"
         ],
     );
 
@@ -4361,7 +4376,8 @@ async fn assert_scrim_request_workflow_constraints_and_links(pool: &PgPool) {
             "reminder_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -4370,7 +4386,8 @@ async fn assert_scrim_request_workflow_constraints_and_links(pool: &PgPool) {
             "status_publication_approval_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -4379,7 +4396,8 @@ async fn assert_scrim_request_workflow_constraints_and_links(pool: &PgPool) {
             "replacement_request_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     let unreconciled_indexes: Vec<(String, String, Vec<String>, Option<String>)> = sqlx::query_as(

@@ -8,7 +8,16 @@ const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 const AFTER_OPTOUT: i64 = 20261230173600;
 
-const ROLLBACKS: [&str; 14] = [
+pub(crate) const ROLLBACKS: [&str; 23] = [
+    include_str!("../../rollbacks/20261231090800_guild_module_registry_rollback.sql"),
+    include_str!("../../rollbacks/20261231090700_turnier_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090600_scrim_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090500_coaching_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090400_guild_parent_function_rollback.sql"),
+    include_str!("../../rollbacks/20261231090300_guild_module_unique_indexes_rollback.sql"),
+    include_str!("../../rollbacks/20261231090200_turnier_guild_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261231090100_scrim_guild_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261231090000_coaching_guild_columns_rollback.sql"),
     include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
     include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
     include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
@@ -363,6 +372,7 @@ async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
           WHERE schemaname <> 'pg_catalog'
+            AND schemaname NOT IN ('coaching', 'scrim', 'turnier')
             AND (schemaname, tablename) <> ('portal', 'member_sessions')",
     )
     .fetch_all(pool)
@@ -385,7 +395,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
         migrate_up_to(&pool, AFTER_OPTOUT).await;
         assert_ne!(optout_objects(&pool).await, before);
         let indexes_migrated = index_definitions(&pool).await;
-        let (since_optout, older) = ROLLBACKS.split_at(3);
+        let (since_optout, older) = ROLLBACKS.split_at(12);
         for rollback in since_optout {
             execute(&pool, rollback).await;
         }
