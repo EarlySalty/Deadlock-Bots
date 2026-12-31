@@ -219,3 +219,230 @@ These are not subscriptions or routes, so the script does not read this table. A
 | invite_create, invite_delete | served | invite snapshots |
 | voice_state_update | served | voice cache health, voice events |
 | member removal, bans, presence, message delete, channel updates | none in the handler | they only publish, and the dispatcher drops servers that are not served |
+
+## Resolved ids
+
+Every id, prefix and command name the router registers, with constants and loop lists resolved. `check_scopes.py` compares this list with the code and prints the rows with `--ids`. A registration whose id it cannot resolve fails the check.
+
+| Kind | Id, prefix or command | Scope |
+|---|---|---|
+| `command` | `account_verknüpfen` | `Feature(SteamLink)` |
+| `command` | `brain` | `Feature(Brain)` |
+| `command` | `changelog post` | `HomeOnly` |
+| `command` | `checkrank` | `Feature(RankRoles)` |
+| `command` | `coaching-anfrage` | `Feature(Coaching)` |
+| `command` | `coaching-status` | `Feature(Coaching)` |
+| `command` | `datenschutz` | `AlwaysOn` |
+| `command` | `datenschutz-optin` | `AlwaysOn` |
+| `command` | `faq` | `Feature(Faq)` |
+| `command` | `faqpanel` | `Feature(Faq)` |
+| `command` | `invite` | `Feature(PlaytestInvites)` |
+| `command` | `meine-tags` | `Feature(Tags)` |
+| `command` | `mod-tag list` | `Feature(Tags)` |
+| `command` | `mod-tag remove` | `Feature(Tags)` |
+| `command` | `mod-tag set` | `Feature(Tags)` |
+| `command` | `publish_steam_panel` | `Feature(SteamLink)` |
+| `command` | `pug anfragen` | `Feature(Pugs)` |
+| `command` | `record start` | `HomeOnly` |
+| `command` | `record stop` | `HomeOnly` |
+| `command` | `retention-optin` | `Feature(MissYou)` |
+| `command` | `retention-optout` | `Feature(MissYou)` |
+| `command` | `scrim-signup` | `Feature(Scrims)` |
+| `command` | `serversync apply` | `HomeOnly` |
+| `command` | `serversync archive-disable` | `HomeOnly` |
+| `command` | `serversync archive-enable` | `HomeOnly` |
+| `command` | `serversync diff` | `HomeOnly` |
+| `command` | `serversync onboarding-apply` | `HomeOnly` |
+| `command` | `serversync onboarding-preview` | `HomeOnly` |
+| `command` | `serversync regelwerk-publish` | `HomeOnly` |
+| `command` | `serversync restore` | `HomeOnly` |
+| `command` | `serversync rollback-export` | `HomeOnly` |
+| `command` | `serversync serverguide-apply` | `HomeOnly` |
+| `command` | `serversync serverguide-preview` | `HomeOnly` |
+| `command` | `serversync snapshot` | `HomeOnly` |
+| `command` | `steam links` | `Feature(SteamLink)` |
+| `command` | `steam setprimary` | `Feature(SteamLink)` |
+| `command` | `steam unlink` | `Feature(SteamLink)` |
+| `command` | `steam whoami` | `Feature(SteamLink)` |
+| `command` | `steam_rank` | `Feature(RankRoles)` |
+| `command` | `steam_rank_sync` | `HomeOnly` |
+| `command` | `streamer` | `HomeOnly` |
+| `command` | `subrank_sync` | `HomeOnly` |
+| `command` | `sync_steam_friends` | `HomeOnly` |
+| `custom_id` | `ccs:v1:submit` | `HomeOnly` |
+| `custom_id` | `clip_perm_yes_v1` | `HomeOnly` |
+| `custom_id` | `clip_submit_btn_v1` | `HomeOnly` |
+| `custom_id` | `clip_submit_modal_v1` | `HomeOnly` |
+| `custom_id` | `concierge:later` | `Feature(Mentors)` |
+| `custom_id` | `concierge:pate:no` | `Feature(Mentors)` |
+| `custom_id` | `concierge:pate:panel` | `Feature(Mentors)` |
+| `custom_id` | `concierge:pate:withdraw` | `Feature(Mentors)` |
+| `custom_id` | `concierge:pate:yes` | `Feature(Mentors)` |
+| `custom_id` | `concierge:play` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:draft` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:edit` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:modal` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:no` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:post` | `Feature(Mentors)` |
+| `custom_id` | `concierge:steckbrief:skip` | `Feature(Mentors)` |
+| `custom_id` | `concierge:tour` | `Feature(Mentors)` |
+| `custom_id` | `concierge:twitch:link` | `Feature(Mentors)` |
+| `custom_id` | `dm_optout:global` | `AlwaysOn` |
+| `custom_id` | `dm_optout:undo` | `AlwaysOn` |
+| `custom_id` | `faq:show` | `HomeOnly` |
+| `custom_id` | `faq_chat:start` | `Feature(Faq)` |
+| `custom_id` | `feedback_hub:open_modal` | `Feature(Feedback)` |
+| `custom_id` | `feedback_hub:submit` | `Feature(Feedback)` |
+| `custom_id` | `lfg:publish_lane` | `Feature(Lfg)` |
+| `custom_id` | `lfg:rank_bis` | `Feature(Lfg)` |
+| `custom_id` | `lfg:rank_von` | `Feature(Lfg)` |
+| `custom_id` | `lfg:slots` | `Feature(Lfg)` |
+| `custom_id` | `lfg:watch:activate` | `Feature(Lfg)` |
+| `custom_id` | `lfg:watch:rank_bis` | `Feature(Lfg)` |
+| `custom_id` | `lfg:watch:rank_von` | `Feature(Lfg)` |
+| `custom_id` | `lfg:watch:start` | `Feature(Lfg)` |
+| `custom_id` | `lfg:watch:window` | `Feature(Lfg)` |
+| `custom_id` | `lfg:when` | `Feature(Lfg)` |
+| `custom_id` | `linkpanel_friend_code` | `Feature(SteamLink)` |
+| `custom_id` | `linkpanel_rank_check` | `Feature(SteamLink)` |
+| `custom_id` | `nudge_close` | `Feature(DmSteamNudge)` |
+| `custom_id` | `privacy:confirm` | `AlwaysOn` |
+| `custom_id` | `privacy:export` | `AlwaysOn` |
+| `custom_id` | `router_autojoin_toggle` | `Feature(VoiceLanes)` |
+| `custom_id` | `router_automove_feedback:dm_optout:global` | `Feature(DmRouterFeedback)` |
+| `custom_id` | `router_automove_feedback:modal` | `Feature(DmRouterFeedback)` |
+| `custom_id` | `router_automove_feedback:start` | `Feature(DmRouterFeedback)` |
+| `custom_id` | `router_dm_done` | `Feature(DmRouterIntro)` |
+| `custom_id` | `rp:panel:start` | `HomeOnly` |
+| `custom_id` | `scrim_signup:open` | `Feature(Scrims)` |
+| `custom_id` | `scrim_signup:submit` | `Feature(Scrims)` |
+| `custom_id` | `steam:next` | `Feature(SteamLink)` |
+| `custom_id` | `steam:openid` | `Feature(SteamLink)` |
+| `custom_id` | `steam_bridge:friend_code_modal` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:friend_code` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:open` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:rankcheck` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:refriend` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:unlink` | `Feature(SteamLink)` |
+| `custom_id` | `steam_link_panel:unlink:confirm` | `Feature(SteamLink)` |
+| `custom_id` | `streamer_suggest_btn_v1` | `HomeOnly` |
+| `custom_id` | `streamer_suggest_modal_v1` | `HomeOnly` |
+| `custom_id` | `support:become` | `HomeOnly` |
+| `custom_id` | `support:manage` | `HomeOnly` |
+| `custom_id` | `support:tip` | `HomeOnly` |
+| `custom_id` | `support:twitch` | `HomeOnly` |
+| `custom_id` | `tags:age` | `Feature(Tags)` |
+| `custom_id` | `tags:reset` | `Feature(Tags)` |
+| `custom_id` | `tags:tone` | `Feature(Tags)` |
+| `custom_id` | `tv_ban` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_ban_sel` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_guide` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_kick` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_kick_sel` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_limit_btn` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_limit_modal` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_lurker` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_minrank` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_minrank_sel` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_mode_switch_btn` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_mode_switch_select` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_owner_claim` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_panel_post` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_apply_lane` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_delete` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_mode_casual` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_mode_ranked` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_mode_street_brawl` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_name_limit` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_name_limit_modal` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_open` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_rank` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_rank_main` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_prefs_rank_sub` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_preset_load` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_preset_pick` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_preset_save` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_preset_save_modal` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_presets` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_gate` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_gate_confirm` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_gate_rank` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_gate_tolerance` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_pref` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rank_pref_sel` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_region_de` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_region_e` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rename_btn` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_rename_modal` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_subrank` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_subrank_perm` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tag_filter` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tagf_age` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tagf_rb` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tagf_tone` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tpl_duo` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tpl_reset` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_tpl_trio` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_unban` | `Feature(VoiceLanes)` |
+| `custom_id` | `tv_unban_sel` | `Feature(VoiceLanes)` |
+| `custom_id` | `twitch_link_panel:open` | `HomeOnly` |
+| `custom_id` | `voice:guide:detail` | `Feature(VoiceLanes)` |
+| `custom_id` | `voice_feedback:start` | `Feature(DmVoiceFeedback)` |
+| `custom_id` | `voice_mate:never` | `HomeOnly` |
+| `custom_id` | `voice_mate_comment` | `HomeOnly` |
+| `custom_id` | `voice_pair:never` | `HomeOnly` |
+| `custom_id` | `welcome:team` | `HomeOnly` |
+| `prefix` | `aimod:` | `Feature(Moderation)` |
+| `prefix` | `aiob:` | `HomeOnly` |
+| `prefix` | `clip_vote_mine_v1:` | `HomeOnly` |
+| `prefix` | `clip_vote_select_v1:` | `HomeOnly` |
+| `prefix` | `coach_` | `Feature(Coaching)` |
+| `prefix` | `coaching_` | `Feature(Coaching)` |
+| `prefix` | `concierge:pate:claim:` | `Feature(Mentors)` |
+| `prefix` | `crew_ban:` | `HomeOnly` |
+| `prefix` | `devzugang:` | `HomeOnly` |
+| `prefix` | `dm_optout:undo:` | `AlwaysOn` |
+| `prefix` | `dma:` | `HomeOnly` |
+| `prefix` | `faq_chat:close` | `Feature(Faq)` |
+| `prefix` | `leave_survey:modal:` | `Feature(LeaveSurvey)` |
+| `prefix` | `leave_survey:reason:` | `Feature(LeaveSurvey)` |
+| `prefix` | `lfg:create:` | `Feature(Lfg)` |
+| `prefix` | `lfg:join:` | `Feature(Lfg)` |
+| `prefix` | `lfg:open_lane:` | `Feature(Lfg)` |
+| `prefix` | `lfg:post:` | `Feature(Lfg)` |
+| `prefix` | `lfg:watch:mode:` | `Feature(Lfg)` |
+| `prefix` | `ob:` | `HomeOnly` |
+| `prefix` | `pug:` | `Feature(Pugs)` |
+| `prefix` | `regelwerk:show:` | `HomeOnly` |
+| `prefix` | `retention_feedback:` | `Feature(MissYou)` |
+| `prefix` | `retention_feedback_modal:` | `Feature(MissYou)` |
+| `prefix` | `router_mode_` | `Feature(VoiceLanes)` |
+| `prefix` | `router_spawn_` | `Feature(VoiceLanes)` |
+| `prefix` | `scam-revoke:` | `HomeOnly` |
+| `prefix` | `scrimlobby:v1:create:` | `Feature(Scrims)` |
+| `prefix` | `scrimrepl:v1:` | `Feature(Scrims)` |
+| `prefix` | `scrimreq:v1:` | `Feature(Scrims)` |
+| `prefix` | `slm:` | `HomeOnly` |
+| `prefix` | `solo_lfg:` | `HomeOnly` |
+| `prefix` | `solo_lfg:never:` | `HomeOnly` |
+| `prefix` | `spam-learning:` | `HomeOnly` |
+| `prefix` | `steam_plus:` | `HomeOnly` |
+| `prefix` | `support:tier:` | `HomeOnly` |
+| `prefix` | `survey_pulse:` | `Feature(SurveyPulse)` |
+| `prefix` | `team_apply:` | `Feature(TeamApplications)` |
+| `prefix` | `turnier-lobby:create:` | `Feature(Tournaments)` |
+| `prefix` | `turnier-proposal:` | `Feature(Tournaments)` |
+| `prefix` | `tv_lane:` | `Feature(VoiceLanes)` |
+| `prefix` | `tv_moderation:` | `Feature(VoiceLanes)` |
+| `prefix` | `twitch-live:` | `HomeOnly` |
+| `prefix` | `voice_feedback:modal:` | `Feature(DmVoiceFeedback)` |
+| `prefix` | `voice_mate:` | `HomeOnly` |
+| `prefix` | `voice_pair:` | `HomeOnly` |
+| `prefix` | `wdm:` | `HomeOnly` |
+
+## Allowed overlaps
+
+A prefix of one scope that also matches an id or prefix of another scope fails the check unless it has a row here. There is none today.
+
+| Prefix | Its scope | Also matches | Its scope |
+|---|---|---|---|
