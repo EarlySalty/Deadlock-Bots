@@ -51,75 +51,46 @@ claude_bin = "/home/nathanael/.local/bin/claude"
 work_dir = "/home/nathanael/.local/state/dl-ai-gateway/work"
 max_output_bytes = 4194304
 
-[slots.brain_answer]
+[software.brain]
+labels = ["brain_answer", "brain_bot_task", "brain_core_v2", "brain_core_v2_discord", "brain_followup_addressee"]
+max_tokens = 16384
+attempts = 2
+retry_backoff_ms = 1000
+deadline_ms = 120000
+
+[[software.brain.providers]]
 provider = "claude_plan"
 model = "claude-haiku-5-5"
 timeout_ms = 30000
 queue_timeout_ms = 5000
-max_tokens = 16384
-attempts = 2
-retry_backoff_ms = 1000
-deadline_ms = 120000
-fallback = [
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
-  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-]
+background_provider = "claude_plan_forum"
+label_models = { brain_core_v2_discord = "claude-sonnet-5-6", brain_forum_extract = "claude-sonnet-5-6", brain_forum_synthesis = "claude-opus-5-6" }
 
-[slots.brain_core_v2]
-provider = "claude_plan"
+[[software.brain.providers]]
+provider = "anthropic_api"
 model = "claude-haiku-5-5"
-timeout_ms = 30000
+timeout_ms = 25000
 queue_timeout_ms = 5000
-max_tokens = 16384
-attempts = 2
-retry_backoff_ms = 1000
-deadline_ms = 120000
-fallback = [
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
-  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-]
 
-[slots.brain_core_v2_discord]
-provider = "claude_plan"
-model = "claude-sonnet-5-6"
-timeout_ms = 30000
-queue_timeout_ms = 5000
-max_tokens = 16384
-attempts = 2
-retry_backoff_ms = 1000
-deadline_ms = 120000
-fallback = [
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
-  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-]
+[[software.brain.providers]]
+provider = "antigravity_plan"
+model = "gemini-helium-high"
+effort = "high"
+timeout_ms = 55000
 
-[slots.brain_core_v2_shadow]
-provider = "claude_plan"
-model = "claude-haiku-5-5"
-timeout_ms = 30000
-queue_timeout_ms = 5000
-max_tokens = 16384
+[software.brain.background.brain_forum_extract]
+timeout_ms = 600000
+deadline_ms = 1805000
+max_tokens = 20000
 attempts = 2
-retry_backoff_ms = 1000
-deadline_ms = 120000
-fallback = [
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
-  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-]
+retry_backoff_ms = 5000
 
-[slots.brain_bot_task]
-provider = "claude_plan"
-model = "claude-haiku-5-5"
-timeout_ms = 30000
-queue_timeout_ms = 5000
-max_tokens = 16384
+[software.brain.background.brain_forum_synthesis]
+timeout_ms = 600000
+deadline_ms = 1805000
+max_tokens = 20000
 attempts = 2
-retry_backoff_ms = 1000
-deadline_ms = 120000
-fallback = [
-  { provider = "anthropic_api", model = "claude-haiku-5-5", timeout_ms = 25000, queue_timeout_ms = 5000 },
-  { provider = "antigravity_plan", model = "gemini-helium-high", effort = "high", timeout_ms = 55000 },
-]
+retry_backoff_ms = 5000
 
 [slots.moderation_text]
 provider = "anthropic_moderation"
@@ -150,23 +121,3 @@ attempts = 2
 retry_backoff_ms = 1000
 deadline_ms = 40000
 fallback = [{ provider = "claude_plan", model = "claude-haiku-5-5", timeout_ms = 20000 }]
-
-[slots.brain_forum_extract]
-provider = "claude_plan_forum"
-model = "claude-sonnet-5-6"
-timeout_ms = 600000
-max_tokens = 20000
-attempts = 2
-retry_backoff_ms = 5000
-deadline_ms = 1805000
-cancel_on_shutdown = true
-
-[slots.brain_forum_synthesis]
-provider = "claude_plan_forum"
-model = "claude-opus-5-6"
-timeout_ms = 600000
-max_tokens = 20000
-attempts = 2
-retry_backoff_ms = 5000
-deadline_ms = 1805000
-cancel_on_shutdown = true

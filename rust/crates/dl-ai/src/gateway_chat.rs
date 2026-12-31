@@ -18,6 +18,8 @@ pub const GATEWAY_URL_KEY: &str = "DL_AI_GATEWAY_URL";
 pub const MODERATION_IMAGE_SLOT: &str = "moderation_image";
 pub const GATEWAY_PROVIDER_LABEL: &str = "dl_ai_gateway";
 const SLOT_HEADER: &str = "x-dl-ai-slot";
+const TIMEOUT_HEADER: &str = "x-dl-ai-timeout-ms";
+const PROVIDER_TIMEOUT_HEADER: &str = "x-dl-ai-provider-timeout-ms";
 const GATEWAY_IMAGES_PER_REQUEST: usize = 2;
 const MAX_GATEWAY_IMAGE_BASE64_BYTES: u64 = 10_000_000;
 const MAX_GATEWAY_IMAGE_BYTES: u64 = MAX_GATEWAY_IMAGE_BASE64_BYTES / 4 * 3;
@@ -46,6 +48,13 @@ pub struct GatewayChatProvider {
     http: reqwest::Client,
     base_url: String,
     slot: String,
+    limits: Option<CallLimits>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CallLimits {
+    pub total: Duration,
+    pub per_provider: Duration,
 }
 
 impl GatewayChatProvider {
@@ -58,6 +67,20 @@ impl GatewayChatProvider {
             http: http_client(timeout),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             slot: slot.into(),
+            limits: None,
+        })
+    }
+
+    pub fn within(
+        base_url: impl Into<String>,
+        slot: impl Into<String>,
+        limits: CallLimits,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            http: http_client(limits.total),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            slot: slot.into(),
+            limits: Some(limits),
         })
     }
 
@@ -123,7 +146,7 @@ impl ChatProvider for GatewayChatProvider {
             ));
         }
         let body = self.wire_body(messages, &params);
-        let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
+        let reply = post(&self.http, &self.base_url, &self.slot, self.limits, &body).await?;
         let response = reply_to_response(&reply)?;
         if params.json_mode {
             let Some(object) = json_object_text(&response.content) else {
@@ -148,21 +171,24 @@ async fn post(
     http: &reqwest::Client,
     base_url: &str,
     slot: &str,
+    limits: Option<CallLimits>,
     body: &Value,
 ) -> Result<Value, ChatProviderError> {
-    let response = http
+    let mut request = http
         .post(format!("{base_url}/messages"))
-        .header(SLOT_HEADER, slot)
-        .json(body)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                ChatProviderError::Timeout
-            } else {
-                ChatProviderError::Provider(format!("Gateway nicht erreichbar (Slot {slot})"))
-            }
-        })?;
+        .header(SLOT_HEADER, slot);
+    if let Some(limits) = limits {
+        request = request
+            .header(TIMEOUT_HEADER, millis(limits.total))
+            .header(PROVIDER_TIMEOUT_HEADER, millis(limits.per_provider));
+    }
+    let response = request.json(body).send().await.map_err(|error| {
+        if error.is_timeout() {
+            ChatProviderError::Timeout
+        } else {
+            ChatProviderError::Provider(format!("Gateway nicht erreichbar (Slot {slot})"))
+        }
+    })?;
     let status = response.status();
     let bytes = crate::bounded_response(response, MAX_GATEWAY_RESPONSE_BYTES)
         .await
@@ -175,6 +201,10 @@ async fn post(
     serde_json::from_slice(&bytes).map_err(|_| {
         ChatProviderError::Provider(format!("Gateway-Antwort ist kein JSON (Slot {slot})"))
     })
+}
+
+fn millis(duration: Duration) -> String {
+    duration.as_millis().max(1).to_string()
 }
 
 fn status_error(status: StatusCode, text: &str) -> ChatProviderError {
@@ -308,7 +338,7 @@ impl GatewayVisionClient {
             vec![json!({"role": "user", "content": content})],
         );
         let result = async {
-            let reply = post(&self.http, &self.base_url, &self.slot, &body).await?;
+            let reply = post(&self.http, &self.base_url, &self.slot, None, &body).await?;
             let response = reply_to_response(&reply)?;
             json_object_text(&response.content)
                 .map(str::to_string)

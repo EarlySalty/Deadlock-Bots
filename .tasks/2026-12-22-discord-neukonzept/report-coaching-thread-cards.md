@@ -21,7 +21,7 @@ The last two were plain `send_channel_text` posts not named in the brief.
 
 ## Proof
 
-See the pull request for the check results on the ported commit.
+Checked on `8f4f7d06` (merged with origin/main d10fb389): dl-bot and dl-discord 798 passed, dl-community with `testing` including ignored 866 passed, dl-central-db including ignored green with `abfragen_auf_servertabellen_nennen_den_server` ok. Clippy on dl-bot, dl-community, dl-discord green after the `faq.rs` fix below.
 
 ## Technical notes
 
@@ -31,6 +31,9 @@ See the pull request for the check results on the ported commit.
 - The request data for the opening card is read before the panel lock is taken, so a DB error fails the post instead of rendering empty fields.
 - Edits send `attachments` with the banner only, so Discord drops the old logo attachment on PATCH.
 - Button handlers on thread messages only send ephemeral replies. Nothing edits or reads the old plain thread messages.
+
+- The cancel notice needs the session thread id. `coaching.sessions` counts as a server table but has no `guild_id` column, so the query cannot be restricted. It reuses the query already on main in `claim.rs` through `recorded_thread_id`; no new query, no baseline entry.
+- `faq.rs`: two test helpers got `cfg(feature = "testing")`. Clippy without the feature was already red on main.
 
 ## Own choices
 
