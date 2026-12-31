@@ -32,20 +32,18 @@ Follow `/home/nathanael/Documents/claude-config/machines/v50671/RUST-BUILDS.md` 
 
 ## Deploy
 
-Releases live in `/opt/deadlock/bots/releases/<sha>`. `/opt/deadlock/bots/current` is a symlink to the active release, and `/opt/deadlock/bots/rollback` keeps the previous one. Build the two binaries the installer switches as a deploy build:
+`scripts/deploy.sh` is the only way to deploy. Run it from a clean checkout at `origin/main`:
 
 ```bash
-cd rust
-CARGO_SLOT_DEPLOY=1 CARGO_SLOT_DEPLOY_NAME=bots:dl-ai-gateway,dl-bot cargo-slot build --release --locked --bin dl-bot --bin dl-ai-gateway
+scripts/deploy.sh                      # dl-bot, dl-web, dl-ai-gateway
+scripts/deploy.sh dl-web               # only the named binaries
 ```
 
-`CARGO_SLOT_DEPLOY_NAME` lists exactly the binaries this run installs. A newer deploy build that covers them replaces this one while it waits or builds, from any checkout, if its commit contains this one. Exit code 81 means replaced: stop there, install and restart nothing; the newer run carries the change and takes over the install.
+It builds through `deploy-release`, so a newer deploy that covers the same binaries replaces a waiting or building one, also from another checkout. It copies the live release to a new folder under `/opt/deadlock/bots/releases`, puts in the rebuilt binaries (plus `assets` with `dl-bot`, `service/static` with `dl-web`, the gateway config with `dl-ai-gateway`), switches `/opt/deadlock/bots/current`, restarts the affected units and checks their health. An unhealthy release is switched back. `BUILD-PROVENANCE.toml` records the commit of every release.
 
-The release installer is `rust/bin/dl-bot/examples/install_discord_release.rs`; it flips the `current` symlink and rebuilds `dl-bot` and `dl-ai-gateway`. After a switch, restart the affected units:
+Exit code 81 means replaced: a newer deploy contains this commit, nothing was installed or restarted here.
 
-```bash
-systemctl --user restart deadlock-bot-rust.service deadlock-web-rust.service dl-ai-gateway.service
-```
+The script never runs migrations. If `rust/crates/dl-central-db/migrations` changed since the live release, it stops; apply them with `dl-central-migrate` first and rerun with `--migrations-applied`.
 
 ## Check that it is live
 
@@ -56,7 +54,7 @@ ss -ltn | grep -E ':(8766|8768|8770|8771|8899)\b'
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8768/
 ```
 
-The live release path must equal the deployed `origin/main` SHA.
+The live release folder is named after the deployed `origin/main` SHA, with a number appended when that SHA was released before.
 
 ## Features and operations (October 2026)
 
