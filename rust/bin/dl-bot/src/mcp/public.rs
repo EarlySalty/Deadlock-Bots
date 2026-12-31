@@ -16,6 +16,7 @@ const ADMIN: u64 = 1 << 3;
 const SEND: u64 = 1 << 11;
 const TTL: Duration = Duration::from_secs(60);
 const BOT_INFO_FETCHES: usize = 8;
+const SEARCH_BUDGET: Duration = Duration::from_secs(3);
 const MAX_TERMS: usize = 16;
 const MAX_TERM_CHARS: usize = 64;
 const MIN_MATCH_CHARS: usize = 4;
@@ -404,6 +405,7 @@ pub(super) async fn request_tool(
     tool: &str,
     args: &Value,
     access: &Access,
+    received: tokio::time::Instant,
 ) -> Result<Value> {
     match tool {
         "read_messages" => {
@@ -444,7 +446,7 @@ pub(super) async fn request_tool(
             let filter = SearchFilter::new(&args)?;
             channel_permission(st, access, args.channel_id, VIEW | HISTORY).await?;
             Ok(serde_json::to_value(
-                search_messages(st, args.channel_id, &filter).await?,
+                search_messages(st, args.channel_id, &filter, received + SEARCH_BUDGET).await?,
             )?)
         }
         "send_message" => {
@@ -476,8 +478,8 @@ pub(super) async fn request_tool(
 
 const MAX_LIMIT: u64 = 50;
 const DEFAULT_LIMIT: u64 = 20;
-const SEARCH_PAGE: usize = 50;
-const SEARCH_MAX_PAGES: usize = 10;
+const SEARCH_PAGE: usize = 100;
+const SEARCH_MAX_PAGES: usize = 5;
 const SEARCH_MAX_TEXT: usize = 200;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
@@ -706,6 +708,7 @@ async fn search_messages(
     st: &McpState,
     channel_id: u64,
     filter: &SearchFilter,
+    deadline: tokio::time::Instant,
 ) -> Result<SearchOutput> {
     let mut cursor = match filter.order {
         Order::Newest => filter.before,
@@ -715,20 +718,18 @@ async fn search_messages(
     let mut scanned = 0;
     let mut truncated = true;
     'pages: for round in 0..SEARCH_MAX_PAGES {
-        let raw = match discord_call(
-            st,
-            "GET",
-            &format!("/channels/{channel_id}/messages"),
-            &filter.page_query(cursor, SEARCH_PAGE),
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(raw) => raw,
-            Err(error) if round == 0 => return Err(error),
-            Err(error) => {
+        let path = format!("/channels/{channel_id}/messages");
+        let query = filter.page_query(cursor, SEARCH_PAGE);
+        let call = discord_call(st, "GET", &path, &query, None, None);
+        let raw = match tokio::time::timeout_at(deadline, call).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(error)) if round == 0 => return Err(error),
+            Ok(Err(error)) => {
                 tracing::warn!(channel_id, %error, "MCP: Suche unvollständig");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(channel_id, scanned, "MCP: Suche am Zeitbudget beendet");
                 break;
             }
         };
@@ -1057,6 +1058,7 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
                 "read_messages",
                 &json!({"channel_id":channel_id}),
                 access,
+                tokio::time::Instant::now(),
             )
             .await?,
         )?);
@@ -1099,6 +1101,7 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
                 "read_messages",
                 &json!({"channel_id":channel_id}),
                 access,
+                tokio::time::Instant::now(),
             )
             .await?,
         )?);

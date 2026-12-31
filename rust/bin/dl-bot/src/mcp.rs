@@ -167,6 +167,7 @@ async fn public_post(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    let received = tokio::time::Instant::now();
     if !public_auth(&st, &headers) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error":"unauthorized"}));
     }
@@ -253,6 +254,7 @@ async fn public_post(
                 req["params"]["name"].as_str().unwrap_or_default(),
                 &req["params"]["arguments"],
                 &access,
+                received,
             )
             .await
             {
@@ -1417,6 +1419,8 @@ mod tests {
             (12, json!([{"id":"42","type":1,"deny":"0","allow":"1024"}])),
             (14, json!([{"id":"3","type":0,"deny":"0","allow":"1024"}])),
             (15, json!([{"id":"3","type":0,"deny":"0","allow":"1024"}])),
+            (16, json!([{"id":"3","type":0,"deny":"0","allow":"1024"}])),
+            (17, json!([{"id":"3","type":0,"deny":"0","allow":"1024"}])),
         ] {
             let channel: serenity::all::GuildChannel = serde_json::from_value(json!({"id":id.to_string(),"guild_id":"1","name":"Kanal","type":0,"position":0,"permission_overwrites":overwrites})).expect("Testkanal");
             guild.channels.insert(channel.id, channel);
@@ -1452,10 +1456,16 @@ mod tests {
                 axum::Json(json!([{"id":"1","permissions":"65536"},{"id":"3","permissions":"65536"},{"id":"4","permissions":"65536"}])).into_response()
             } else if path == "/channels/13" {
                 axum::Json(json!({"guild_id":"1","type":0,"permission_overwrites":[{"id":"3","type":0,"deny":"0","allow":"3072"}]})).into_response()
+            } else if matches!(path, "/channels/16/messages" | "/channels/17/messages") {
+                let query = request.uri().query().unwrap_or_default();
+                if path == "/channels/17/messages" || query.contains("before=") {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                paged_messages(false, query)
             } else if matches!(path, "/channels/14/messages" | "/channels/15/messages") {
                 paged_messages(path == "/channels/15/messages", request.uri().query().unwrap_or_default())
-            } else if matches!(path, "/channels/10" | "/channels/11" | "/channels/12" | "/channels/14" | "/channels/15") {
-                let (id, kind) = match path { "/channels/10" | "/channels/14" | "/channels/15" => ("3",0), "/channels/11" => ("4",0), _ => ("42",1) };
+            } else if matches!(path, "/channels/10" | "/channels/11" | "/channels/12" | "/channels/14" | "/channels/15" | "/channels/16" | "/channels/17") {
+                let (id, kind) = match path { "/channels/10" | "/channels/14" | "/channels/15" | "/channels/16" | "/channels/17" => ("3",0), "/channels/11" => ("4",0), _ => ("42",1) };
                 axum::Json(json!({"guild_id":"1","type":0,"permission_overwrites":[{"id":id,"type":kind,"deny":"0","allow":"1024"}]})).into_response()
             } else if request.method() == axum::http::Method::POST && path == "/channels/13/messages" {
                 sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1629,10 +1639,10 @@ mod tests {
             ),
             (
                 json!({"channel_id":15,"query":"Turnier","limit":50}),
-                17,
+                33,
                 1119,
-                1071,
-                50,
+                1023,
+                100,
                 true,
             ),
         ] {
@@ -1664,6 +1674,25 @@ mod tests {
             );
             assert_eq!(result["scanned"], scanned, "{arguments}");
             assert_eq!(result["truncated"], truncated, "{arguments}");
+        }
+        for (channel, hits, scanned) in [(16, 33, 100), (17, 0, 0)] {
+            let started = std::time::Instant::now();
+            let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"channel_id":channel,"query":"Turnier","limit":50}}})).send().await.expect("HTTP-Antwort");
+            let body: Value = response.json().await.expect("JSON-Antwort");
+            assert!(started.elapsed() < Duration::from_secs(4), "{channel}");
+            let result: Value = serde_json::from_str(
+                body["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("Ergebnistext"),
+            )
+            .expect("Suchergebnis");
+            assert_eq!(
+                result["messages"].as_array().expect("Treffer").len(),
+                hits,
+                "{channel}"
+            );
+            assert_eq!(result["scanned"], scanned, "{channel}");
+            assert_eq!(result["truncated"], true, "{channel}");
         }
         let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"channel_id":14,"after":"2026-11-01T00:00:00"}}})).send().await.expect("HTTP-Antwort");
         assert_eq!(response.status(), StatusCode::OK);
