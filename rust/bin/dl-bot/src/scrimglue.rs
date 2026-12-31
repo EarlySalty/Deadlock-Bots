@@ -2632,9 +2632,8 @@ async fn claim_next_pending_match_result_ref(
                )
               ORDER BY CASE
                            WHEN fetch_status = $2 THEN 0
-                           WHEN fetch_status = $5 THEN 1
-                           WHEN fetch_status = $3 THEN 2
-                           ELSE 3
+                           WHEN updated_at <= now() - interval '15 minutes' THEN 1
+                           ELSE 2
                        END,
                        CASE WHEN fetch_status = $2 THEN entered_at ELSE updated_at END ASC,
                        id ASC
@@ -7006,6 +7005,52 @@ mod tests {
             .await?
             .expect("stale fetching ref");
         assert_eq!(result_ref.ref_id, 70);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ueberfaellige_id_kommt_vor_frisch_gescheiterter_und_danach_ist_ruhe() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 30, STATE_RESULT_FAILED).await?;
+        insert_match_result_ref(pool, 70, 30, 987_654_321).await?;
+        insert_match_result_ref(pool, 71, 30, 987_654_322).await?;
+
+        for overdue_status in [
+            MATCH_RESULT_REF_STATUS_FETCHING,
+            MATCH_RESULT_REF_STATUS_WAITING,
+            MATCH_RESULT_REF_STATUS_FAILED,
+        ] {
+            save_match_result_ref_failure(pool, 70, "gc failed").await?;
+            sqlx::query(
+                "UPDATE scrim.match_result_refs
+                    SET fetch_status = $1, last_error = NULL,
+                        updated_at = now() - interval '16 minutes'
+                  WHERE id = 71",
+            )
+            .bind(overdue_status)
+            .execute(pool)
+            .await?;
+
+            let claim = claim_next_pending_match_or_result_retry(pool)
+                .await?
+                .expect("overdue ref opens the match");
+            assert_eq!(claim.match_id, 30, "{overdue_status}");
+            let claimed = claim_next_pending_match_result_ref(pool, 30)
+                .await?
+                .expect("overdue ref");
+            assert_eq!(claimed.ref_id, 71, "{overdue_status}");
+
+            save_match_result_ref_failure(pool, 71, "gc failed").await?;
+            set_result_state_after_attempt(pool, 30, ResultAttempt::Failed).await?;
+            assert_eq!(
+                claim_next_pending_match_or_result_retry(pool).await?,
+                None,
+                "{overdue_status}"
+            );
+        }
         Ok(())
     }
 
