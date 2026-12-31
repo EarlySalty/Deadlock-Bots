@@ -961,9 +961,6 @@ async fn fetch_scrim_match_result_with_lookup(
 
     let result = run_steam_task(pool, GC_GET_MATCH_RESULT, payload, timeouts.result()).await?;
     if result.get("final").and_then(Value::as_bool) != Some(true) {
-        if lookup_steam_match_id.is_none() {
-            remember_steam_match_id(pool, match_id, first_match_id(&result)?).await?;
-        }
         return Err(ScrimMatchErr::ResultNotFinal {
             match_id,
             status: result
@@ -1248,24 +1245,6 @@ async fn advance_lobby_state(
     .rows_affected()
         == 1;
     Ok(updated)
-}
-
-async fn remember_steam_match_id(
-    pool: &PgPool,
-    match_id: i64,
-    steam_match_id: Option<i64>,
-) -> Result<(), ScrimMatchErr> {
-    let Some(steam_match_id) = steam_match_id else {
-        return Ok(());
-    };
-    sqlx::query(
-        "UPDATE scrim.matches SET steam_match_id = COALESCE(steam_match_id, $2) WHERE id = $1",
-    )
-    .bind(to_i32_id("match_id", match_id)?)
-    .bind(steam_match_id)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 async fn update_match_finished(

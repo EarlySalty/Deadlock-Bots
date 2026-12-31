@@ -9,6 +9,8 @@ const PRE_FOUNDATION_VERSION: i64 = 2026072407;
 const FOUNDATION_END_VERSION: i64 = 2026072418;
 const PRE_STATUS_CONSISTENCY_VERSION: i64 = 2026072421;
 const STATUS_CONSISTENCY_VERSION: i64 = 2026072701;
+const PRE_WAITING_STATUS_VERSION: i64 = 20261230180000;
+const WAITING_STATUS_VERSION: i64 = 20261231060000;
 
 type ExistingResultRefRow = (i64, String, bool, String, bool, i32, bool, bool);
 
@@ -391,7 +393,8 @@ async fn match_result_ref_fetch_and_validation_statuses_stay_consistent() {
                ($1, 910014, '424242', 'Tester', 'fetched', 'ambiguous', NULL, NULL),
                ($1, 910015, '424242', 'Tester', 'fetched', 'rejected', NULL, NULL),
                ($1, 910016, '424242', 'Tester', 'fetched', 'void', now(), NULL),
-               ($1, 910017, '424242', 'Tester', 'fetched', 'superseded', NULL, $2)"#,
+               ($1, 910017, '424242', 'Tester', 'fetched', 'superseded', NULL, $2),
+               ($1, 910020, '424242', 'Tester', 'waiting', 'unvalidated', NULL, NULL)"#,
     )
     .bind(910_003_i32)
     .bind(superseded_by_ref_id)
@@ -417,14 +420,159 @@ async fn match_result_ref_fetch_and_validation_statuses_stay_consistent() {
     .bind(910_003_i32)
     .execute(pool)
     .await;
+    let waiting_valid = sqlx::query(
+        "INSERT INTO scrim.match_result_refs(
+             match_id, steam_match_id, source_user_id, source_display_name,
+             fetch_status, validation_status
+         ) VALUES ($1, 910021, '424242', 'Tester', 'waiting', 'valid')",
+    )
+    .bind(910_003_i32)
+    .execute(pool)
+    .await;
 
     assert_eq!(
         (
             database_error_code(&fetched_unvalidated),
             database_error_code(&pending_valid),
+            database_error_code(&waiting_valid),
         ),
-        (Some("23514".to_string()), Some("23514".to_string()))
+        (
+            Some("23514".to_string()),
+            Some("23514".to_string()),
+            Some("23514".to_string()),
+        )
     );
+}
+
+#[tokio::test]
+#[ignore = "requires CENTRAL_TEST_DSN; run via test-db-run"]
+async fn waiting_status_migration_keeps_existing_rows_and_allows_waiting() {
+    let admin_dsn = test_dsn();
+    let admin = connect_pool(&admin_dsn)
+        .await
+        .expect("connect admin database");
+    let dbname = fresh_db_name("scrim_waiting_status_upgrade");
+    create_fresh_db(&admin, &dbname).await;
+    let db_dsn = swap_db(&admin_dsn, &dbname);
+    let pool = connect_pool(&db_dsn)
+        .await
+        .expect("connect upgrade fixture database");
+
+    run_migrations_between(&pool, i64::MIN, PRE_WAITING_STATUS_VERSION).await;
+    seed_match(&pool, 925_001, 925_002, 925_003).await;
+    let selected_ref_id = insert_result_ref(&pool, 925_003, 925_001, 925_010, false)
+        .await
+        .expect("insert existing valid fetched result ref");
+    sqlx::query(
+        r#"INSERT INTO scrim.match_result_refs(
+               match_id, steam_match_id, source_user_id, source_display_name,
+               fetch_status, validation_status, last_error
+           )
+           VALUES
+               ($1, 925011, '424242', 'Tester', 'pending', 'unvalidated', NULL),
+               ($1, 925012, '424242', 'Tester', 'fetching', 'unvalidated', NULL),
+               ($1, 925013, '424242', 'Tester', 'failed', 'unvalidated', 'gc timeout')"#,
+    )
+    .bind(925_003_i32)
+    .execute(&pool)
+    .await
+    .expect("insert pre-migration rows");
+
+    let migration_result =
+        run_migrations_between_result(&pool, i64::MIN, WAITING_STATUS_VERSION).await;
+    assert!(
+        migration_result.is_ok(),
+        "waiting status migration failed: {migration_result:?}"
+    );
+
+    let rows: Vec<(i64, String, String, Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT steam_match_id,
+                fetch_status,
+                validation_status,
+                last_error,
+                waiting_since IS NULL,
+                wait_timed_out_at IS NULL
+           FROM scrim.match_result_refs
+          WHERE match_id = $1
+          ORDER BY steam_match_id",
+    )
+    .bind(925_003_i32)
+    .fetch_all(&pool)
+    .await
+    .expect("read existing rows after migration");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                925_010,
+                "fetched".to_string(),
+                "valid".to_string(),
+                None,
+                true,
+                true
+            ),
+            (
+                925_011,
+                "pending".to_string(),
+                "unvalidated".to_string(),
+                None,
+                true,
+                true
+            ),
+            (
+                925_012,
+                "fetching".to_string(),
+                "unvalidated".to_string(),
+                None,
+                true,
+                true
+            ),
+            (
+                925_013,
+                "failed".to_string(),
+                "unvalidated".to_string(),
+                Some("gc timeout".to_string()),
+                true,
+                true,
+            ),
+        ]
+    );
+
+    sqlx::query(
+        "UPDATE scrim.match_result_refs
+            SET fetch_status = 'waiting',
+                waiting_since = now(),
+                last_error = NULL
+          WHERE steam_match_id = 925012",
+    )
+    .execute(&pool)
+    .await
+    .expect("transition existing fetching row to waiting");
+
+    sqlx::query(
+        "INSERT INTO scrim.match_result_selections(
+             match_id, result_ref_id, selected_by_user_id, selected_by_display_name, selection_reason
+         ) VALUES ($1, $2, '424242', 'Tester', 'contract_test')",
+    )
+    .bind(925_003_i32)
+    .bind(selected_ref_id)
+    .execute(&pool)
+    .await
+    .expect("select fetched ref");
+
+    let reject_selected_waiting =
+        sqlx::query("UPDATE scrim.match_result_refs SET fetch_status = 'waiting' WHERE id = $1")
+            .bind(selected_ref_id)
+            .execute(&pool)
+            .await;
+    assert_eq!(
+        database_error_code(&reject_selected_waiting).as_deref(),
+        Some("55000")
+    );
+
+    pool.close().await;
+    drop_db(&admin, &dbname).await;
+    admin.close().await;
 }
 
 #[tokio::test]

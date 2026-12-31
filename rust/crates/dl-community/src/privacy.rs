@@ -7013,7 +7013,7 @@ mod tests {
         ),
         (
             "scrim.match_result_refs",
-            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id",
+            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id waiting_since wait_timed_out_at",
         ),
         (
             "scrim.match_result_selections",
@@ -7021,7 +7021,7 @@ mod tests {
         ),
         (
             "scrim.matches",
-            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids",
+            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids result_waiting_since result_wait_timed_out_at",
         ),
         (
             "scrim.participants",

@@ -40,8 +40,12 @@ const STATE_RESULT_FAILED: &str = "result_failed";
 const STATE_FINISHED: &str = "finished";
 const MATCH_RESULT_REF_STATUS_PENDING: &str = "pending";
 const MATCH_RESULT_REF_STATUS_FETCHING: &str = "fetching";
+const MATCH_RESULT_REF_STATUS_WAITING: &str = "waiting";
 const MATCH_RESULT_REF_STATUS_FETCHED: &str = "fetched";
 const MATCH_RESULT_REF_STATUS_FAILED: &str = "failed";
+const RESULT_WAIT_LIMIT_HOURS: i32 = 6;
+const RESULT_WAIT_TIMEOUT_ERROR: &str =
+    "Match-Ergebnis war nach 6 Stunden noch nicht final. Bitte Match-ID prüfen: Stimmt sie, startet „Ergebnis holen“ den Abruf neu. Sonst die richtige ID eintragen.";
 const MATCH_REQUEST_STATUS_DRAFT: &str = "draft";
 const MATCH_REQUEST_STATUS_POSTING: &str = "posting";
 const MATCH_REQUEST_STATUS_OPEN: &str = "open";
@@ -889,12 +893,41 @@ async fn claim_next_match(
                     (
                         m.lobby_state IN ($5, $7)
                         AND m.updated_at <= now() - interval '15 minutes'
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM scrim.match_result_refs result_ref
+                             WHERE result_ref.match_id = m.id
+                               AND result_ref.fetch_status = $14
+                               AND result_ref.updated_at > now() - interval '15 minutes'
+                        )
+                        AND (
+                            m.lobby_state = $5
+                            OR (
+                                m.result_wait_timed_out_at IS NULL
+                                AND (
+                                    NOT EXISTS (
+                                        SELECT 1
+                                          FROM scrim.match_result_refs result_ref
+                                         WHERE result_ref.match_id = m.id
+                                           AND result_ref.wait_timed_out_at IS NOT NULL
+                                    )
+                                    OR EXISTS (
+                                        SELECT 1
+                                          FROM scrim.match_result_refs result_ref
+                                         WHERE result_ref.match_id = m.id
+                                           AND result_ref.wait_timed_out_at IS NULL
+                                           AND result_ref.fetch_status IN ($9, $10, $11, $14)
+                                    )
+                                )
+                            )
+                        )
                     )
                     OR EXISTS (
                         SELECT 1
                           FROM scrim.match_result_refs result_ref
                          WHERE result_ref.match_id = m.id
-                           AND result_ref.fetch_status IN ($9, $10, $11)
+                           AND result_ref.fetch_status IN ($9, $10, $11, $14)
+                           AND result_ref.wait_timed_out_at IS NULL
                            AND result_ref.updated_at <= now() - interval '15 minutes'
                            AND NOT EXISTS (
                                SELECT 1
@@ -944,6 +977,7 @@ async fn claim_next_match(
     .bind(MATCH_RESULT_REF_STATUS_PENDING)
     .bind(STATE_CARD_REQUESTED)
     .bind(STATE_CARD_POSTING)
+    .bind(MATCH_RESULT_REF_STATUS_WAITING)
     .fetch_optional(pool)
     .await
     .context("Scrim-Match-Claim fehlgeschlagen")?;
@@ -2548,7 +2582,7 @@ async fn log_superseded_result_refs(pool: &PgPool, match_id: i64) -> anyhow::Res
           JOIN scrim.match_result_refs selected_ref
             ON selected_ref.id = selection.result_ref_id
          WHERE r.match_id = $1
-           AND r.fetch_status IN ($2, $3, $4)
+           AND r.fetch_status IN ($2, $3, $4, $5)
            AND (selected_ref.entered_at, selected_ref.id) > (r.entered_at, r.id)
         "#,
     )
@@ -2556,6 +2590,7 @@ async fn log_superseded_result_refs(pool: &PgPool, match_id: i64) -> anyhow::Res
     .bind(MATCH_RESULT_REF_STATUS_PENDING)
     .bind(MATCH_RESULT_REF_STATUS_FAILED)
     .bind(MATCH_RESULT_REF_STATUS_FETCHING)
+    .bind(MATCH_RESULT_REF_STATUS_WAITING)
     .fetch_all(pool)
     .await
     .with_context(|| format!("Überholte Scrim-Match-IDs nicht lesbar: {match_id}"))?;
@@ -2581,9 +2616,10 @@ async fn claim_next_pending_match_result_ref(
             SELECT id, steam_match_id
               FROM scrim.match_result_refs
              WHERE match_id = $1
+               AND wait_timed_out_at IS NULL
                AND (
                     fetch_status IN ($2, $3)
-                    OR (fetch_status = $4 AND updated_at <= now() - interval '15 minutes')
+                    OR (fetch_status IN ($4, $5) AND updated_at <= now() - interval '15 minutes')
                )
                AND NOT EXISTS (
                    SELECT 1
@@ -2596,8 +2632,9 @@ async fn claim_next_pending_match_result_ref(
                )
               ORDER BY CASE
                            WHEN fetch_status = $2 THEN 0
-                           WHEN fetch_status = $3 THEN 1
-                           ELSE 2
+                           WHEN fetch_status = $5 THEN 1
+                           WHEN fetch_status = $3 THEN 2
+                           ELSE 3
                        END,
                        CASE WHEN fetch_status = $2 THEN entered_at ELSE updated_at END ASC,
                        id ASC
@@ -2618,6 +2655,7 @@ async fn claim_next_pending_match_result_ref(
     .bind(MATCH_RESULT_REF_STATUS_PENDING)
     .bind(MATCH_RESULT_REF_STATUS_FAILED)
     .bind(MATCH_RESULT_REF_STATUS_FETCHING)
+    .bind(MATCH_RESULT_REF_STATUS_WAITING)
     .fetch_optional(pool)
     .await
     .with_context(|| format!("Scrim-Match-ID-Claim fehlgeschlagen: {match_id}"))?;
@@ -2640,6 +2678,8 @@ async fn save_match_result_ref_success(
            SET fetch_status = $2,
                fetched_at = now(),
                last_error = NULL,
+               waiting_since = NULL,
+               wait_timed_out_at = NULL,
                winner_team_id = $3,
                validation_status = CASE WHEN $3 IS NULL THEN 'ambiguous' ELSE 'valid' END,
                raw_result_json = $4,
@@ -2848,6 +2888,128 @@ async fn record_bot_result_ref(
     Ok(ref_id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitingOutcome {
+    Waiting,
+    TimedOut,
+    AlreadyTimedOut,
+}
+
+async fn save_match_result_ref_waiting(
+    pool: &PgPool,
+    ref_id: i64,
+) -> anyhow::Result<WaitingOutcome> {
+    let row = sqlx::query(
+        r#"
+        WITH previous AS (
+            SELECT id,
+                   waiting_since,
+                   wait_timed_out_at
+              FROM scrim.match_result_refs
+             WHERE id = $1
+             FOR UPDATE
+        ),
+        updated AS (
+            UPDATE scrim.match_result_refs r
+               SET waiting_since = COALESCE(previous.waiting_since, now()),
+                   fetch_status = CASE
+                       WHEN previous.wait_timed_out_at IS NOT NULL
+                         OR (
+                             previous.waiting_since IS NOT NULL
+                             AND previous.waiting_since <= now() - make_interval(hours => $4)
+                         )
+                           THEN $3
+                       ELSE $2
+                   END,
+                   last_error = CASE
+                       WHEN previous.wait_timed_out_at IS NOT NULL
+                         OR (
+                             previous.waiting_since IS NOT NULL
+                             AND previous.waiting_since <= now() - make_interval(hours => $4)
+                         )
+                           THEN $5
+                       ELSE NULL
+                   END,
+                   wait_timed_out_at = CASE
+                       WHEN previous.wait_timed_out_at IS NOT NULL THEN previous.wait_timed_out_at
+                       WHEN previous.waiting_since IS NOT NULL
+                        AND previous.waiting_since <= now() - make_interval(hours => $4)
+                           THEN now()
+                       ELSE NULL
+                   END,
+                   updated_at = now()
+              FROM previous
+             WHERE r.id = previous.id
+            RETURNING r.wait_timed_out_at IS NOT NULL AS now_timed_out,
+                      previous.wait_timed_out_at IS NOT NULL AS was_timed_out
+        )
+        SELECT now_timed_out, was_timed_out
+          FROM updated
+        "#,
+    )
+    .bind(ref_id)
+    .bind(MATCH_RESULT_REF_STATUS_WAITING)
+    .bind(MATCH_RESULT_REF_STATUS_FAILED)
+    .bind(RESULT_WAIT_LIMIT_HOURS)
+    .bind(RESULT_WAIT_TIMEOUT_ERROR)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("Scrim-Match-ID-Wartestatus fehlgeschlagen: {ref_id}"))?;
+    let now_timed_out: bool = row.get("now_timed_out");
+    let was_timed_out: bool = row.get("was_timed_out");
+    Ok(match (was_timed_out, now_timed_out) {
+        (true, _) => WaitingOutcome::AlreadyTimedOut,
+        (false, true) => WaitingOutcome::TimedOut,
+        (false, false) => WaitingOutcome::Waiting,
+    })
+}
+
+async fn save_match_result_waiting(pool: &PgPool, match_id: i64) -> anyhow::Result<WaitingOutcome> {
+    let row = sqlx::query(
+        r#"
+        WITH previous AS (
+            SELECT id,
+                   result_waiting_since,
+                   result_wait_timed_out_at
+              FROM scrim.matches
+             WHERE id = $1
+             FOR UPDATE
+        ),
+        updated AS (
+            UPDATE scrim.matches m
+               SET result_waiting_since = COALESCE(previous.result_waiting_since, now()),
+                   result_wait_timed_out_at = CASE
+                       WHEN previous.result_wait_timed_out_at IS NOT NULL
+                           THEN previous.result_wait_timed_out_at
+                       WHEN previous.result_waiting_since IS NOT NULL
+                        AND previous.result_waiting_since <= now() - make_interval(hours => $2)
+                           THEN now()
+                       ELSE NULL
+                   END,
+                   updated_at = now()
+              FROM previous
+             WHERE m.id = previous.id
+            RETURNING m.result_wait_timed_out_at IS NOT NULL AS now_timed_out,
+                      previous.result_wait_timed_out_at IS NOT NULL AS was_timed_out
+        )
+        SELECT now_timed_out, was_timed_out
+          FROM updated
+        "#,
+    )
+    .bind(i32::try_from(match_id)?)
+    .bind(RESULT_WAIT_LIMIT_HOURS)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("Scrim-Match-Wartestatus fehlgeschlagen: {match_id}"))?;
+    let now_timed_out: bool = row.get("now_timed_out");
+    let was_timed_out: bool = row.get("was_timed_out");
+    Ok(match (was_timed_out, now_timed_out) {
+        (true, _) => WaitingOutcome::AlreadyTimedOut,
+        (false, true) => WaitingOutcome::TimedOut,
+        (false, false) => WaitingOutcome::Waiting,
+    })
+}
+
 async fn save_match_result_ref_failure(
     pool: &PgPool,
     ref_id: i64,
@@ -3014,33 +3176,22 @@ async fn handle_result(
             }
         }
         Err(err) => {
-            let not_final = matches!(err, ScrimMatchErr::ResultNotFinal { .. });
-            if not_final {
+            let settlement =
+                settle_unfetched_result(pool, claim.match_id, claimed_ref.as_ref(), &err).await?;
+            if matches!(err, ScrimMatchErr::ResultNotFinal { .. })
+                && settlement.log_message.is_none()
+            {
                 tracing::info!(%err, match_id = claim.match_id, "Scrim-Ergebnis noch nicht final, neuer Versuch folgt");
             } else {
                 tracing::warn!(%err, match_id = claim.match_id, "Scrim-Match-Ergebnis fehlgeschlagen");
             }
-            let queue_state = settle_unfetched_result(
-                pool,
-                claim.match_id,
-                claimed_ref.as_ref().map(|result_ref| result_ref.ref_id),
-                &err,
-            )
-            .await?;
-            if queue_state == ResultQueueState::Finished
+            if settlement.queue_state == ResultQueueState::Finished
                 && matches!(lagebild, LagebildMode::On(_))
                 && !has_match_lagebild_snapshot(pool, claim.match_id).await?
             {
                 generate_lagebilder_after_result(pool, adapter, lagebild, claim.match_id).await;
             }
-            if !not_final {
-                post_log(
-                    adapter,
-                    result_failure_message(claim.match_id, &err.to_string(), line!()),
-                    claim.match_id,
-                )
-                .await;
-            }
+            notify_unfetched_result_log(adapter, claim.match_id, &settlement).await;
         }
     }
     Ok(())
@@ -3053,21 +3204,67 @@ enum ResultAttempt {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnfetchedResultSettlement {
+    queue_state: ResultQueueState,
+    log_message: Option<String>,
+}
+
+async fn notify_unfetched_result_log(
+    sender: &dyn ScrimDiscordEffectSender,
+    match_id: i64,
+    settlement: &UnfetchedResultSettlement,
+) {
+    let Some(content) = settlement.log_message.as_deref() else {
+        return;
+    };
+    if let Err(err) = sender.post_log(content).await {
+        tracing::warn!(
+            %err,
+            match_id,
+            channel_id = LOG_CHANNEL_ID,
+            "Scrim-Match-Log-Post fehlgeschlagen"
+        );
+    }
+}
+
 async fn settle_unfetched_result(
     pool: &PgPool,
     match_id: i64,
-    claimed_ref_id: Option<i64>,
+    claimed_ref: Option<&ClaimedMatchResultRef>,
     err: &ScrimMatchErr,
-) -> anyhow::Result<ResultQueueState> {
-    if let Some(ref_id) = claimed_ref_id {
-        save_match_result_ref_failure(pool, ref_id, &err.to_string()).await?;
-    }
-    let attempt = if matches!(err, ScrimMatchErr::ResultNotFinal { .. }) {
-        ResultAttempt::NotFinal
+) -> anyhow::Result<UnfetchedResultSettlement> {
+    let (attempt, log_message) = if matches!(err, ScrimMatchErr::ResultNotFinal { .. }) {
+        let outcome = if let Some(result_ref) = claimed_ref {
+            save_match_result_ref_waiting(pool, result_ref.ref_id).await?
+        } else {
+            save_match_result_waiting(pool, match_id).await?
+        };
+        match outcome {
+            WaitingOutcome::Waiting => (ResultAttempt::NotFinal, None),
+            WaitingOutcome::TimedOut => (
+                ResultAttempt::Failed,
+                Some(result_wait_timeout_message(
+                    match_id,
+                    claimed_ref.map(|result_ref| result_ref.steam_match_id),
+                )),
+            ),
+            WaitingOutcome::AlreadyTimedOut => (ResultAttempt::Failed, None),
+        }
     } else {
-        ResultAttempt::Failed
+        if let Some(result_ref) = claimed_ref {
+            save_match_result_ref_failure(pool, result_ref.ref_id, &err.to_string()).await?;
+        }
+        (
+            ResultAttempt::Failed,
+            Some(result_failure_message(match_id, &err.to_string(), line!())),
+        )
     };
-    set_result_state_after_attempt(pool, match_id, attempt).await
+    let queue_state = set_result_state_after_attempt(pool, match_id, attempt).await?;
+    Ok(UnfetchedResultSettlement {
+        queue_state,
+        log_message,
+    })
 }
 
 async fn generate_lagebilder_after_result(
@@ -3122,6 +3319,8 @@ async fn set_result_state_after_attempt(
         has_open_result_ref(&mut tx, match_id_i32, MATCH_RESULT_REF_STATUS_PENDING).await?;
     let has_fetching =
         has_open_result_ref(&mut tx, match_id_i32, MATCH_RESULT_REF_STATUS_FETCHING).await?;
+    let has_waiting =
+        has_open_result_ref(&mut tx, match_id_i32, MATCH_RESULT_REF_STATUS_WAITING).await?;
     let has_success = sqlx::query_scalar::<_, bool>(
         r#"
         SELECT result_json IS NOT NULL OR EXISTS(
@@ -3140,7 +3339,7 @@ async fn set_result_state_after_attempt(
     .await?;
     let queue_state = if has_pending {
         ResultQueueState::Pending
-    } else if has_fetching {
+    } else if has_fetching || has_waiting {
         ResultQueueState::Fetching
     } else if has_success || attempt == ResultAttempt::Fetched {
         ResultQueueState::Finished
@@ -3155,11 +3354,21 @@ async fn set_result_state_after_attempt(
         ResultQueueState::Finished => STATE_FINISHED,
         ResultQueueState::Failed => STATE_RESULT_FAILED,
     };
-    sqlx::query("UPDATE scrim.matches SET lobby_state = $2, updated_at = now() WHERE id = $1")
-        .bind(match_id_i32)
-        .bind(next_state)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        r#"
+        UPDATE scrim.matches
+           SET lobby_state = $2,
+               result_waiting_since = CASE WHEN $2 = $3 THEN NULL ELSE result_waiting_since END,
+               result_wait_timed_out_at = CASE WHEN $2 = $3 THEN NULL ELSE result_wait_timed_out_at END,
+               updated_at = now()
+         WHERE id = $1
+        "#,
+    )
+    .bind(match_id_i32)
+    .bind(next_state)
+    .bind(STATE_FINISHED)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(queue_state)
 }
@@ -5556,6 +5765,17 @@ fn result_failure_message(match_id: i64, error: &str, _source_line: u32) -> Stri
     )
 }
 
+fn result_wait_timeout_message(match_id: i64, steam_match_id: Option<i64>) -> String {
+    match steam_match_id {
+        Some(steam_match_id) => format!(
+            "Scrim-Ergebnis für Match {match_id} (Steam-Match-ID #{steam_match_id}) war nach {RESULT_WAIT_LIMIT_HOURS} Stunden noch nicht final. Der automatische Abruf wurde beendet. Bitte die Match-ID prüfen: Stimmt sie, startet „Ergebnis holen“ im Dashboard den Abruf neu. Sonst die richtige ID eintragen."
+        ),
+        None => format!(
+            "Scrim-Ergebnis für Match {match_id} war nach {RESULT_WAIT_LIMIT_HOURS} Stunden noch nicht final. Der automatische Abruf wurde beendet. Bitte die Match-ID im Dashboard eintragen oder das Ergebnis manuell anstoßen."
+        ),
+    }
+}
+
 fn result_credit_failure_message(match_id: i64, error: &str) -> String {
     format!(
         "Scrim-Ergebnis wurde abgerufen, konnte aber nicht für die Teams gewertet werden (Match {match_id}). Fehler: {}. Bitte die Wertung von Hand prüfen.",
@@ -6391,17 +6611,19 @@ mod tests {
             status: "started".to_string(),
         };
 
-        assert_eq!(
-            settle_unfetched_result(pool, 30, Some(claimed.ref_id), &not_final).await?,
-            ResultQueueState::Fetching
-        );
+        let settlement = settle_unfetched_result(pool, 30, Some(&claimed), &not_final).await?;
+        assert_eq!(settlement.queue_state, ResultQueueState::Fetching);
+        assert_eq!(settlement.log_message, None);
         assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FETCHING);
-        let status = sqlx::query_scalar::<_, String>(
-            "SELECT fetch_status FROM scrim.match_result_refs WHERE id = 70",
-        )
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(status, MATCH_RESULT_REF_STATUS_FAILED);
+        assert_eq!(
+            match_result_ref_status(pool, 70).await?,
+            (MATCH_RESULT_REF_STATUS_WAITING.to_string(), None)
+        );
+        let waiting_since: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT waiting_since FROM scrim.match_result_refs WHERE id = 70")
+                .fetch_one(pool)
+                .await?;
+        assert!(waiting_since.is_some());
 
         insert_match_result_ref(pool, 71, 30, 987_654_322).await?;
         sqlx::query(
@@ -6431,6 +6653,7 @@ mod tests {
         for status in [
             MATCH_RESULT_REF_STATUS_PENDING,
             MATCH_RESULT_REF_STATUS_FETCHING,
+            MATCH_RESULT_REF_STATUS_WAITING,
             MATCH_RESULT_REF_STATUS_FAILED,
         ] {
             sqlx::query(
@@ -6463,15 +6686,24 @@ mod tests {
         insert_team(pool, 2, Some(200)).await?;
         insert_match(pool, 30, STATE_RESULT_FETCHING).await?;
         insert_match_result_ref(pool, 70, 30, 987_654_321).await?;
-        claim_next_pending_match_result_ref(pool, 30)
+        let first_claim = claim_next_pending_match_result_ref(pool, 30)
             .await?
             .expect("first attempt");
         let not_final = ScrimMatchErr::ResultNotFinal {
             match_id: 30,
             status: "started".to_string(),
         };
-        settle_unfetched_result(pool, 30, Some(70), &not_final).await?;
+        let settlement = settle_unfetched_result(pool, 30, Some(&first_claim), &not_final).await?;
+        assert_eq!(settlement.queue_state, ResultQueueState::Fetching);
+        assert_eq!(settlement.log_message, None);
+        assert_eq!(
+            match_result_ref_status(pool, 70).await?,
+            (MATCH_RESULT_REF_STATUS_WAITING.to_string(), None)
+        );
         assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+        assert!(claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .is_none());
 
         sqlx::query(
             "UPDATE scrim.match_result_refs SET updated_at = now() - interval '16 minutes' WHERE id = 70",
@@ -6498,6 +6730,11 @@ mod tests {
             result_json: json!({ "match_id": 987_654_321, "winning_team": 0 }),
         };
         save_match_result_ref_success(pool, 70, &outcome).await?;
+        let waiting_since: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT waiting_since FROM scrim.match_result_refs WHERE id = 70")
+                .fetch_one(pool)
+                .await?;
+        assert!(waiting_since.is_none());
         assert_eq!(
             credit_scrim_result(pool, 30, Some(70), &outcome).await?,
             ResultCredit::Selected
@@ -6506,6 +6743,188 @@ mod tests {
             set_result_state_after_attempt(pool, 30, ResultAttempt::Fetched).await?,
             ResultQueueState::Finished
         );
+        sqlx::query(
+            "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nicht_finale_id_wird_vor_sechs_stunden_nie_failed_und_endet_am_limit_mit_einem_post(
+    ) -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let sender = RecordingDiscordSender::new(false);
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 30, STATE_RESULT_FETCHING).await?;
+        insert_match_result_ref(pool, 70, 30, 987_654_321).await?;
+
+        let claimed = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("initial ref claim");
+        let not_final = ScrimMatchErr::ResultNotFinal {
+            match_id: 30,
+            status: "in_progress".to_string(),
+        };
+
+        let first = settle_unfetched_result(pool, 30, Some(&claimed), &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &first).await;
+        assert_eq!(first.queue_state, ResultQueueState::Fetching);
+        assert_eq!(
+            match_result_ref_status(pool, 70).await?,
+            (MATCH_RESULT_REF_STATUS_WAITING.to_string(), None)
+        );
+        assert!(sender.logs.lock().await.is_empty());
+
+        sqlx::query(
+            "UPDATE scrim.match_result_refs
+                SET waiting_since = now() - interval '5 hours 59 minutes',
+                    updated_at = now() - interval '16 minutes'
+              WHERE id = 70",
+        )
+        .execute(pool)
+        .await?;
+        let before_limit_claim = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("claim before 6h limit");
+        let before_limit =
+            settle_unfetched_result(pool, 30, Some(&before_limit_claim), &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &before_limit).await;
+        assert_eq!(before_limit.queue_state, ResultQueueState::Fetching);
+        assert_eq!(
+            match_result_ref_status(pool, 70).await?,
+            (MATCH_RESULT_REF_STATUS_WAITING.to_string(), None)
+        );
+        assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FETCHING);
+        assert!(sender.logs.lock().await.is_empty());
+
+        sqlx::query(
+            "UPDATE scrim.match_result_refs
+                SET waiting_since = now() - interval '6 hours 1 minute',
+                    updated_at = now() - interval '16 minutes'
+              WHERE id = 70",
+        )
+        .execute(pool)
+        .await?;
+        let at_limit_claim = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("claim at 6h limit");
+        let at_limit = settle_unfetched_result(pool, 30, Some(&at_limit_claim), &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &at_limit).await;
+        assert_eq!(at_limit.queue_state, ResultQueueState::Failed);
+        assert_eq!(
+            match_result_ref_status(pool, 70).await?,
+            (
+                MATCH_RESULT_REF_STATUS_FAILED.to_string(),
+                Some(RESULT_WAIT_TIMEOUT_ERROR.to_string()),
+            )
+        );
+        assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FAILED);
+        {
+            let logs = sender.logs.lock().await;
+            assert_eq!(logs.len(), 1);
+            assert!(logs[0].contains("6 Stunden"));
+            assert!(logs[0].contains("#987654321"));
+        }
+
+        sqlx::query(
+            "UPDATE scrim.match_result_refs SET updated_at = now() - interval '16 minutes' WHERE id = 70",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(claim_next_pending_match_or_result_retry(pool).await?, None);
+        assert!(claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .is_none());
+
+        sqlx::query(
+            "UPDATE scrim.matches
+                SET lobby_state = $1, updated_at = now() - interval '16 minutes'
+              WHERE id = 30",
+        )
+        .bind(STATE_RESULT_FETCHING)
+        .execute(pool)
+        .await?;
+        let interrupted = claim_next_pending_match_or_result_retry(pool)
+            .await?
+            .expect("interrupted fetch is picked up after the limit");
+        assert_eq!(interrupted.match_id, 30);
+
+        let repeat = settle_unfetched_result(pool, 30, Some(&at_limit_claim), &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &repeat).await;
+        assert_eq!(sender.logs.lock().await.len(), 1);
+
+        insert_match_result_ref(pool, 71, 30, 987_654_322).await?;
+        sqlx::query("UPDATE scrim.matches SET lobby_state = $1, updated_at = now() WHERE id = 30")
+            .bind(STATE_RESULT_REQUESTED)
+            .execute(pool)
+            .await?;
+        let new_match_claim = claim_next_pending_match(pool)
+            .await?
+            .expect("new staff id claims match immediately");
+        assert_eq!(new_match_claim.match_id, 30);
+        let new_ref = claim_next_pending_match_result_ref(pool, 30)
+            .await?
+            .expect("new staff id claimed");
+        assert_eq!(new_ref.ref_id, 71);
+        let fresh_wait = settle_unfetched_result(pool, 30, Some(&new_ref), &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &fresh_wait).await;
+        assert_eq!(fresh_wait.queue_state, ResultQueueState::Fetching);
+        assert_eq!(
+            match_result_ref_status(pool, 71).await?,
+            (MATCH_RESULT_REF_STATUS_WAITING.to_string(), None)
+        );
+        assert_eq!(sender.logs.lock().await.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nicht_finaler_party_lookup_endet_nach_sechs_stunden_mit_einem_post() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let sender = RecordingDiscordSender::new(false);
+        insert_team(pool, 1, Some(100)).await?;
+        insert_team(pool, 2, Some(200)).await?;
+        insert_match(pool, 30, STATE_RESULT_FETCHING).await?;
+        let not_final = ScrimMatchErr::ResultNotFinal {
+            match_id: 30,
+            status: "in_progress".to_string(),
+        };
+
+        let first = settle_unfetched_result(pool, 30, None, &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &first).await;
+        assert_eq!(first.queue_state, ResultQueueState::Fetching);
+        assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FETCHING);
+        assert!(sender.logs.lock().await.is_empty());
+
+        sqlx::query(
+            "UPDATE scrim.matches
+                SET result_waiting_since = now() - interval '6 hours 1 minute',
+                    updated_at = now() - interval '16 minutes'
+              WHERE id = 30",
+        )
+        .execute(pool)
+        .await?;
+        let claim = claim_next_pending_match_or_result_retry(pool)
+            .await?
+            .expect("party lookup retry before timeout");
+        assert_eq!(claim.match_id, 30);
+
+        let at_limit = settle_unfetched_result(pool, 30, None, &not_final).await?;
+        notify_unfetched_result_log(&sender, 30, &at_limit).await;
+        assert_eq!(at_limit.queue_state, ResultQueueState::Failed);
+        assert_eq!(lobby_state(pool, 30).await?, STATE_RESULT_FAILED);
+        assert_eq!(sender.logs.lock().await.len(), 1);
+
         sqlx::query(
             "UPDATE scrim.matches SET updated_at = now() - interval '16 minutes' WHERE id = 30",
         )

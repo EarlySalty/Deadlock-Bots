@@ -225,14 +225,76 @@ async fn nicht_finales_ergebnis_beendet_das_match_nicht() -> Result<(), Box<dyn 
     .fetch_one(pool)
     .await?;
     assert_eq!(row.get::<String, _>("lobby_state"), "result_fetching");
-    assert_eq!(row.get::<Option<i64>, _>("steam_match_id"), Some(700));
+    assert_eq!(row.get::<Option<i64>, _>("steam_match_id"), None);
     assert!(row.get::<Option<Value>, _>("result_json").is_none());
     let leaves: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM steam.steam_tasks WHERE type = $1")
         .bind(GC_LOBBY_LEAVE)
         .fetch_one(pool)
         .await?;
     assert_eq!(leaves, 0);
+
+    let pool_for_second_fetch = pool.clone();
+    let second_fetch = tokio::spawn(async move {
+        fetch_scrim_match_result(&pool_for_second_fetch, 12, &ScrimLobbyTimeouts::default()).await
+    });
+    let second_task = wait_for_steam_task_after(pool, GC_GET_MATCH_RESULT, result_task).await?;
+    let second_payload: Value =
+        sqlx::query_scalar("SELECT payload::jsonb FROM steam.steam_tasks WHERE id = $1")
+            .bind(second_task)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(second_payload, json!({ "party_id": "4242" }));
+
+    sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = $2::jsonb WHERE id = $1")
+        .bind(second_task)
+        .bind(json!({ "final": true, "match_id": 701, "winning_team": 1 }))
+        .execute(pool)
+        .await?;
+    let leave_task = wait_for_steam_task(pool, GC_LOBBY_LEAVE).await?;
+    sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = '{}'::jsonb WHERE id = $1")
+        .bind(leave_task)
+        .execute(pool)
+        .await?;
+
+    let final_outcome = tokio::time::timeout(test_wait(), second_fetch).await???;
+    assert_eq!(final_outcome.steam_match_id, Some(701));
+    assert_eq!(final_outcome.winner_team_id, Some(2));
+    let finished_row = sqlx::query(
+        "SELECT lobby_state, steam_match_id, winner_team_id FROM scrim.matches WHERE id = 12",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(finished_row.get::<String, _>("lobby_state"), "finished");
+    assert_eq!(
+        finished_row.get::<Option<i64>, _>("steam_match_id"),
+        Some(701)
+    );
+    assert_eq!(
+        finished_row.get::<Option<i32>, _>("winner_team_id"),
+        Some(2)
+    );
     Ok(())
+}
+
+async fn wait_for_steam_task_after(
+    pool: &sqlx::PgPool,
+    task_type: &str,
+    after_id: i64,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    for _ in 0..100 {
+        if let Some(id) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM steam.steam_tasks WHERE type = $1 AND id > $2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(task_type)
+        .bind(after_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Err(format!("Steam task {task_type} after {after_id} was not created").into())
 }
 
 async fn wait_for_steam_task(
