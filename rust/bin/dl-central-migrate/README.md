@@ -65,3 +65,37 @@ Die bekannte transiente Variante lag nicht vor. Der unabhängige DB-Prüfer
 bestätigte diesen Befund sowie Schema- und Rollenrechte. Die beiden additiven
 Steam-Versionen benötigen keine weiteren Migrationen oder Datenübernahme.
 Der Apply und die anschließende Live-Abnahme bleiben getrennte Schritte.
+
+# Übernahme der Personentabellen in die Servertabellen
+
+`guild_backfill --dry-run|--apply|--check|--undo --config <Bot-TOML>` kopiert
+20 alte Personentabellen in ihre Tabellen je Server. Start, Bot-TOML und
+Datenbankzugang laufen wie bei `dl-central-migrate` über denselben FD3-Launcher.
+Genau ein Modus muss genannt sein. Ausgegeben werden nur Zahlen und
+Spaltennamen.
+
+| Modus | Wirkung |
+|---|---|
+| `--dry-run` | führt alles aus, vergleicht und rollt zurück |
+| `--apply` | wie der Probelauf, speichert aber bei völliger Gleichheit |
+| `--check` | vergleicht nur, in einer lesenden Transaktion |
+| `--undo` | entfernt die übernommenen Zeilen und Füllwerte |
+
+Der Exit-Code ist nur dann 0, wenn jedes Paar in beide Richtungen gleich ist.
+Zeilen, die sich nicht unverändert übertragen lassen, werden vor dem ersten
+Schreiben mit Tabelle, Spalte und Anzahl genannt, der Lauf endet dann ohne
+Änderung.
+
+Werte werden kopiert und nie neu berechnet. Die Heimatzeilen der neuen Tabellen
+gehören bis zur Umstellung der Schreibwege allein diesem Werkzeug: Jeder Lauf
+gleicht sie an die alten Tabellen an, auch durch Löschen. Sobald die alten
+Tabellen nicht mehr geschrieben werden, darf weder `--apply` noch `--undo`
+laufen, weil dann die neuen Tabellen den gültigen Stand halten.
+
+`--undo` lässt Zeilen anderer Server stehen, außer sie sind wertgleich mit einer
+alten Zeile. Ein Füllwert bleibt stehen, wenn seine Elternzeile inzwischen
+fehlt; er wird in der Ausgabe weiter unter `gefüllt` gezählt.
+
+Während `--dry-run`, `--apply` und `--undo` wartet eine Personenlöschung auf das
+Ende des Laufs und entfernt danach auch die Kopien. Alle anderen Schreibzugriffe
+auf die alten Tabellen laufen weiter.

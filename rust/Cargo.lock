@@ -1493,6 +1493,7 @@ dependencies = [
  "anyhow",
  "dl-central-db",
  "dl-core",
+ "dl-moderation",
  "sqlx",
  "tempfile",
  "tokio",
