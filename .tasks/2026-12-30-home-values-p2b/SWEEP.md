@@ -50,7 +50,7 @@ Pattern: every setting row with a `config:`, `table:` or `kv:` source, plus the 
 
 | Setting | Reader | Condition, filter or fallback | Result |
 |---|---|---|---|
-| `mentors.request_channel_id` | `dl-community/src/concierge.rs:6889` | honoured only when equal to `PATE_REQUEST_CHANNEL_ID` | fixed, `code` |
+| `mentors.request_channel_id` | `dl-community/src/concierge.rs:6891` | honoured only when equal to `PATE_REQUEST_CHANNEL_ID` | fixed, `code` |
 | `scrims.category_id` | `main.rs:1895`, `scrimglue.rs:101` | new channels only while `scrim_visible_vcs` is on | fixed, `code` |
 | `dm_mentors.enabled` | `dl-community/src/concierge.rs:251`, `:4375`, `:5806` | needs `concierge_enabled` and `concierge_proactive` | fixed, `code` |
 | `lfg.freetext_channel_id` | `dl-activity/src/lfg_freetext.rs:312` | needs the `lfg_freetext` flag | already `code` |
@@ -79,6 +79,6 @@ Pattern: every setting row with a `config:`, `table:` or `kv:` source, plus the 
 | `mentors.team_role_id` | `dl-community/src/concierge.rs:6777` | mentors switch only | exempt, `code` tail |
 | `mentors.enabled` | `dl-community/src/concierge.rs:229`, `:267` | a test user allowlist narrows who is served, the switch stays on | exempt |
 | `moderation_ai.enabled` | `main.rs:2173` | the moderator exists only with its AI provider keys (`:1659`); a deployment secret, not a config value | exempt, config value kept |
-| `brain.enabled` | `main.rs:1414` | on without endpoint or token fails the start (`:429`), so it is never silently ignored | exempt |
+| `brain.enabled` | `main.rs:1414` | on without endpoint or token fails the start (`?` at `:1423`), so it is never silently ignored | exempt |
 | `survey_pulse.enabled` | `dl-activity/src/survey_pulse.rs:30`, `main.rs:1298` | none | exempt |
 | `dm_steam_nudge.enabled` | `main.rs:1053`, `:2060` | none | exempt |

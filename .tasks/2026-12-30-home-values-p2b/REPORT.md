@@ -18,9 +18,9 @@ Branch `feat/multi-server-home-values`. Nothing in the running bot calls seed or
 - Where `legacy_source` in `home_catalog.tsv` reads `code:<file>#<item>`, that is the constant; private items need wider visibility. Where it reads only `code`, no location is recorded and the author has to find the live value.
 - A `|code` tail is asked only when every earlier source is unset; the answer is what the live reader uses then.
 - `lfg.freetext_channel_id`: the configured channel (`runtime.community.lfg_freetext_channel_id`) counts only while the `lfg_freetext` flag is on (`crates/dl-activity/src/lfg_freetext.rs`); the file applies the flag and answers `Some(Null)` while it is off.
-- `scrims.category_id`: `runtime.community.scrim_category_id` counts only while `runtime.community.scrim_visible_vcs` is on (`bin/dl-bot/src/scrimglue.rs`); the file applies the flag.
+- `scrims.category_id`: `runtime.community.scrim_category_id` counts only while `runtime.community.scrim_visible_vcs` is on (`bin/dl-bot/src/scrimglue.rs`); the file applies the flag and answers `Some(Null)` while it is off.
 - `dm_mentors.enabled`: live needs `runtime.community.concierge_enabled` and `runtime.community.concierge_proactive`, both off when unset; the file answers the combination of the two.
-- `mentors.request_channel_id`: the file answers the constant `concierge.rs#PATE_REQUEST_CHANNEL_ID`. `runtime.community.concierge_pate_channel_id` is not a source: the live request path (`concierge.rs:6889`) accepts the configured channel only when it equals that constant and refuses every other value, unset included.
+- `mentors.request_channel_id`: the file answers the constant `concierge.rs#PATE_REQUEST_CHANNEL_ID`. `runtime.community.concierge_pate_channel_id` is not a source: the live request path (`concierge.rs:6891`) accepts the configured channel only when it equals that constant and refuses every other value, unset included.
 - `brain.readable_channel_ids`: `runtime.ai.brain_channels` has no live reader (`main.rs` passes `channel_allowlist: None`), so the value comes from the file alone.
 
 Supplied by the file alone (`code`):
