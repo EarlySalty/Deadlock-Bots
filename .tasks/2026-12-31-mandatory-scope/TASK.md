@@ -12,6 +12,14 @@ Branch `feat/multi-server-scope`. Nothing here is deployed. `foreign_enabled` st
 - `SCOPES.md` lists all 197 registrations and the 213 ids they resolve to; `check_scopes.py` fails when a call or id is missing, its scope differs, an id cannot be resolved or prefixes of two scopes overlap.
 - Review findings and their sweep by class: `SWEEP.md`.
 
+## Features open for other servers one by one
+
+`SERVER_READY_FEATURES` in `guild_gate.rs` lists the features whose code works per server. It is empty. For a feature that is not in it the gate answers `SchemaNotReady` on every other server, even when the switch there is on, so its subscriptions, commands and buttons stay closed.
+
+Reason (merge review, 2027-01-01): a scope only guards the way in. Handlers behind it still share tables, caches and daily jobs. With `ActivityStats` on for another server the retention tracker and the voice tracker would have stored rows that the daily miss-you job reads without a server filter, so members there would have got private messages with links to our server. The `!dlvs` reply would have listed our channels.
+
+A feature package adds its key only after it has checked every table its handlers write, every job that reads them, every cache it answers from, and every message it sends (`check_current` before each send). For `ActivityStats` that includes `sync_activity_data`, `find_inactive_users` and the member count check in `retention.rs`, and the retention key by user only.
+
 ## Decisions made while building
 
 All of these are choices of this package, not instructions.
@@ -62,6 +70,7 @@ Live, the allowed set holds home only (`main.rs` passes no extra server). None o
 | `Surface` | `Command`, `Component` (forms count as component) | `denial_text` |
 | `Denials::counts`, `changed` | saturating count; `changed` emptied on each report | `report_denials`, 60 second tick |
 | `GuildGate::is_active` | home true; else active, not stopped and foreign enabled | `Dispatcher::serves` |
+| `SERVER_READY_FEATURES`, `Snapshot::ready` | empty: every feature scope is refused on other servers with `SchemaNotReady`; home is never checked against it; `AlwaysOn` is not affected | `Snapshot::check` (`check`, `check_current`, `guilds_with`) |
 | `GuildGate::language` | German without a row or snapshot | refusal |
 | `Shared::gate` | the single instance | router, gateway wiring, privacy home id |
 | `PrivacyHandler::home` | the opt-out count is written only when the interaction comes from this id; 0 (private message) never matches | `Action::Confirm` |

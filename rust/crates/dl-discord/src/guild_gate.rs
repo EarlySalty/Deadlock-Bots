@@ -84,6 +84,8 @@ pub fn log_scope_registrations(dispatcher: &Dispatcher, router: &InteractionRout
     }
 }
 
+pub const SERVER_READY_FEATURES: &[FeatureKey] = &[];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Denied {
     NotInstalled,
@@ -160,8 +162,8 @@ struct Foreign {
     servers: HashMap<u64, Server>,
 }
 
-#[derive(Default)]
 struct Snapshot {
+    ready: &'static [FeatureKey],
     foreign: Option<Foreign>,
 }
 
@@ -198,6 +200,9 @@ impl Snapshot {
         }
         if !foreign.multi_server.foreign_enabled {
             return Err(Denied::ForeignDisabled);
+        }
+        if !self.ready.contains(&feature) {
+            return Err(Denied::SchemaNotReady);
         }
         if !foreign.multi_server.allows(Stoppable::Feature(feature)) {
             return Err(Denied::SwitchedOff);
@@ -342,6 +347,7 @@ impl Denials {
 struct Inner {
     home: u64,
     application_id: Option<u64>,
+    ready: &'static [FeatureKey],
     pool: PgPool,
     snapshot: RwLock<Arc<Snapshot>>,
     writer: Mutex<Reported>,
@@ -355,12 +361,25 @@ pub struct GuildGate {
 
 impl GuildGate {
     pub fn new(pool: PgPool, home: u64, application_id: Option<u64>) -> Self {
+        Self::with_ready_features(pool, home, application_id, SERVER_READY_FEATURES)
+    }
+
+    pub fn with_ready_features(
+        pool: PgPool,
+        home: u64,
+        application_id: Option<u64>,
+        ready: &'static [FeatureKey],
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 home,
                 application_id,
+                ready,
                 pool,
-                snapshot: RwLock::default(),
+                snapshot: RwLock::new(Arc::new(Snapshot {
+                    ready,
+                    foreign: None,
+                })),
                 writer: Mutex::default(),
                 denials: std::sync::Mutex::default(),
             }),
@@ -431,7 +450,7 @@ impl GuildGate {
                     .host("127.0.0.1")
                     .port(1),
             );
-        let gate = Self::new(pool, home, None);
+        let gate = Self::with_ready_features(pool, home, None, FeatureKey::ALL);
         gate.testing_publish(active);
         gate
     }
@@ -480,9 +499,7 @@ impl GuildGate {
 
     #[cfg(any(test, feature = "testing"))]
     pub fn testing_apply(&self, state: &GateState) {
-        self.publish(Snapshot {
-            foreign: Some(foreign_from(state, HashMap::new())),
-        });
+        self.publish(Some(foreign_from(state, HashMap::new())));
     }
 
     pub fn check(&self, guild_id: u64, scope: Scope) -> Result<GuildContext, Denied> {
@@ -503,6 +520,7 @@ impl GuildGate {
             return Err(Denied::StoreUnavailable);
         }
         let current = Snapshot {
+            ready: self.inner.ready,
             foreign: Some(foreign_from(&state, HashMap::new())),
         };
         current
@@ -640,7 +658,7 @@ impl GuildGate {
                 );
             }
             reported.closed = Some(Closed::HomeMismatch);
-            self.publish(Snapshot::default());
+            self.publish(None);
             return;
         }
         if reported.closed.take().is_some() {
@@ -659,9 +677,7 @@ impl GuildGate {
                 .unknown_features
                 .extend(state.unknown_features.iter().cloned());
         }
-        self.publish(Snapshot {
-            foreign: Some(foreign_from(state, servers)),
-        });
+        self.publish(Some(foreign_from(state, servers)));
     }
 
     fn close(&self, reported: &mut Reported, error: &GateError) {
@@ -669,7 +685,7 @@ impl GuildGate {
             tracing::warn!(%error, "guild gate cannot read the store, foreign servers are closed");
         }
         reported.closed = Some(Closed::Unreadable);
-        self.publish(Snapshot::default());
+        self.publish(None);
     }
 
     fn log_state(&self) {
@@ -708,12 +724,15 @@ impl GuildGate {
             .clone()
     }
 
-    fn publish(&self, snapshot: Snapshot) {
+    fn publish(&self, foreign: Option<Foreign>) {
         *self
             .inner
             .snapshot
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(Snapshot {
+            ready: self.inner.ready,
+            foreign,
+        });
     }
 }
 

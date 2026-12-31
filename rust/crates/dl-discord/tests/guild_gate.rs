@@ -71,6 +71,10 @@ async fn run(db: &TestDb, sql: &str) {
     sqlx::query(sql).execute(&**db).await.expect("sql");
 }
 
+fn ready_gate(pool: PgPool, home: u64) -> GuildGate {
+    GuildGate::with_ready_features(pool, home, None, FeatureKey::ALL)
+}
+
 async fn active_server() -> (TestDb, InstallService, GuildGate) {
     let db = test_pool().await.expect("test database");
     let installs = InstallService::new(db.clone());
@@ -81,7 +85,7 @@ async fn active_server() -> (TestDb, InstallService, GuildGate) {
     installs.setup_complete(SERVER_ID, 5).await.expect("setup");
     switch(&db, SERVER_ID, FeatureKey::Tickets, true).await;
     foreign_enabled(&db, true).await;
-    let gate = GuildGate::new(db.clone(), HOME, None);
+    let gate = ready_gate(db.clone(), HOME);
     (db, installs, gate)
 }
 
@@ -113,7 +117,7 @@ async fn home_stays_on_with_an_empty_store_an_off_row_and_a_lost_store() {
     let pool = PgPool::connect_with((*db.connect_options()).clone())
         .await
         .expect("second pool");
-    let gate = GuildGate::new(pool.clone(), HOME, None);
+    let gate = ready_gate(pool.clone(), HOME);
     assert_home_open(&gate, HOME);
     gate.refresh().await.expect("refresh");
     assert_home_open(&gate, HOME);
@@ -139,7 +143,7 @@ async fn a_start_without_a_database_keeps_home_on_and_every_other_server_closed(
         .acquire_timeout(Duration::from_millis(200))
         .connect_lazy("postgres://nobody@127.0.0.1:1/none")
         .expect("lazy pool");
-    let gate = GuildGate::new(pool, HOME, None);
+    let gate = ready_gate(pool, HOME);
     assert!(gate.refresh().await.is_err());
     assert_home_open(&gate, HOME);
     for scope in [Scope::AlwaysOn, TICKETS] {
@@ -357,7 +361,7 @@ async fn switches_without_a_notice_are_provisional_until_read_again() {
         gate.check_current(SERVER, Scope::HomeOnly).await,
         Err(Denied::HomeOnly)
     );
-    let elsewhere = GuildGate::new(db.clone(), OTHER, None);
+    let elsewhere = ready_gate(db.clone(), OTHER);
     assert_eq!(
         elsewhere.check_current(SERVER, patches).await,
         Err(Denied::StoreUnavailable)
@@ -370,7 +374,7 @@ async fn a_lost_store_refuses_a_current_check_abroad_and_keeps_home() {
     let pool = PgPool::connect_with((*db.connect_options()).clone())
         .await
         .expect("second pool");
-    let gate = GuildGate::new(pool.clone(), HOME, None);
+    let gate = ready_gate(pool.clone(), HOME);
     gate.refresh().await.expect("refresh");
     assert!(gate.check_current(SERVER, TICKETS).await.is_ok());
     pool.close().await;
@@ -418,7 +422,7 @@ async fn a_server_that_returns_has_the_features_it_had() {
 #[tokio::test]
 async fn a_database_with_another_home_closes_foreign_servers_only() {
     let (db, _installs, _) = active_server().await;
-    let gate = GuildGate::new(db.clone(), OTHER, None);
+    let gate = ready_gate(db.clone(), OTHER);
     gate.refresh().await.expect("refresh");
     assert_home_open(&gate, OTHER);
     for guild in [SERVER, HOME] {
@@ -474,4 +478,38 @@ async fn a_running_gate_follows_notices_and_heals_after_a_lost_listener() {
     )
     .await;
     until(&gate, TICKETS, Ok(GuildState::Active)).await;
+}
+
+#[tokio::test]
+async fn a_switched_on_feature_stays_closed_abroad_until_it_works_per_server() {
+    let (db, _installs, converted) = active_server().await;
+    for feature in [FeatureKey::ActivityStats, FeatureKey::MissYou] {
+        switch(&db, SERVER_ID, feature, true).await;
+    }
+    converted.refresh().await.expect("refresh");
+    let live = GuildGate::new(db.clone(), HOME, None);
+    live.refresh().await.expect("refresh");
+    for feature in [
+        FeatureKey::Tickets,
+        FeatureKey::ActivityStats,
+        FeatureKey::MissYou,
+    ] {
+        let scope = Scope::Feature(feature);
+        assert!(converted.check(SERVER, scope).is_ok(), "{feature}");
+        assert_eq!(
+            live.check(SERVER, scope).map(|context| context.guild_id),
+            Err(Denied::SchemaNotReady),
+            "{feature}"
+        );
+        assert_eq!(
+            live.check_current(SERVER, scope)
+                .await
+                .map(|context| context.guild_id),
+            Err(Denied::SchemaNotReady),
+            "{feature}"
+        );
+        assert_eq!(live.guilds_with(feature).len(), 1, "{feature}");
+    }
+    assert!(live.check(SERVER, Scope::AlwaysOn).is_ok());
+    assert_home_open(&live, HOME);
 }
