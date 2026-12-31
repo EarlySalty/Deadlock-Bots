@@ -39,7 +39,7 @@ scripts/deploy.sh                      # dl-bot, dl-web, dl-ai-gateway
 scripts/deploy.sh dl-web               # only the named binaries
 ```
 
-It builds through `deploy-release`, so a newer deploy that covers the same binaries replaces a waiting or building one, also from another checkout. It copies the live release to a new folder under `/opt/deadlock/bots/releases`, puts in the rebuilt binaries (plus `assets` with `dl-bot`, `service/static` with `dl-web`, the gateway config with `dl-ai-gateway`), switches `/opt/deadlock/bots/current`, restarts the affected units and checks their health. An unhealthy release is switched back. `BUILD-PROVENANCE.toml` records the commit of every release.
+It builds through `deploy-release`, so a newer deploy that covers the same binaries replaces a waiting or building one, also from another checkout. It copies the live release to a new folder under `/opt/deadlock/bots/releases`, puts in the rebuilt binaries (plus `assets` with `dl-bot`, `service/static` and `assets/visual-brain.json` with `dl-web`, the gateway config with `dl-ai-gateway`), switches `/opt/deadlock/bots/current`, restarts the affected units and checks their health. An unhealthy release is switched back. `BUILD-PROVENANCE.toml` records the commit of every release.
 
 Exit code 81 means replaced: a newer deploy contains this commit, nothing was installed or restarted here.
 

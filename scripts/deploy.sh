@@ -5,6 +5,8 @@ BASE=/opt/deadlock/bots
 GATEWAY_CONFIG=$HOME/.config/deadlock-bots/dl-ai-gateway.toml
 MIGRATIONS=rust/crates/dl-central-db/migrations
 DEFAULT=(dl-bot dl-web dl-ai-gateway)
+WEB_ASSET=assets/visual-brain.json
+stage=''
 self=$(realpath "$0")
 root=$(git -C "$(dirname "$self")" rev-parse --show-toplevel)
 cd "$root"
@@ -72,7 +74,7 @@ restart_names() {
   local binary
   for binary in "$@"; do
     case "$binary" in
-      dl-bot | dl-web | dl-ai-gateway | dl-knowledge) echo "$binary" ;;
+      dl-bot | dl-web | dl-ai-gateway) echo "$binary" ;;
       dl-infisical-env) printf '%s\n' dl-bot dl-web dl-ai-gateway ;;
     esac
   done | sort -u
@@ -94,9 +96,6 @@ service_healthy() {
     dl-ai-gateway)
       systemctl --user is-active --quiet dl-ai-gateway.service &&
         curl -sS -o /dev/null --max-time 3 http://127.0.0.1:18790/ 2>/dev/null
-      ;;
-    dl-knowledge)
-      systemctl --user is-active --quiet dl-knowledge.service
       ;;
   esac
 }
@@ -144,6 +143,14 @@ refresh_tree() {
   sudo -n chmod -R u=rwX,go=rX "$stage/$tree"
 }
 
+web_files() {
+  local previous=$1 stage=$2 source=$1
+  shift 2
+  [[ " $* " != *" dl-web "* ]] || source=$root
+  [ -f "$source/$WEB_ASSET" ] || [ "$source" = "$root" ] || return 0
+  sudo -n install -D -o root -g root -m 0644 "$source/$WEB_ASSET" "$stage/$WEB_ASSET"
+}
+
 write_provenance() {
   local sha=$1 previous=$2 stage=$3 binary list='' hashes='' digest
   shift 3
@@ -159,7 +166,7 @@ write_provenance() {
 }
 
 install_release() {
-  local sha=$1 previous previous_name stage name target binary saved='' restarts
+  local sha=$1 previous previous_name name target binary saved='' restarts
   shift
   require_clean
   [ "$(git rev-parse HEAD)" = "$sha" ] || fail "HEAD moved away from $sha"
@@ -191,6 +198,7 @@ install_release() {
       dl-web) refresh_tree service/static "$stage" ;;
     esac
   done
+  web_files "$previous" "$stage" "${todo[@]}"
   write_provenance "$sha" "$previous_name" "$stage" "${todo[@]}"
   sudo -n chmod 0755 "$stage"
 
