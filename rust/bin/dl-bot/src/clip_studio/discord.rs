@@ -66,9 +66,9 @@ fn job_marker(job_id: i64) -> String {
     format!("clip_studio:post:{job_id}")
 }
 
-async fn post(
+async fn post_keep_pending(
     studio: &Studio,
-    job_id: i64,
+    pending_ns: &str,
     channel_id: Option<i64>,
     body: &Map<String, Value>,
     marker: &str,
@@ -79,7 +79,7 @@ async fn post(
     crate::modglue::send_once_by_marker(
         &studio.pool,
         &studio.adapter,
-        &job_marker(job_id),
+        pending_ns,
         channel_id,
         body,
         marker,
@@ -87,6 +87,21 @@ async fn post(
     .await
     .map_err(|error| error.text)?;
     Ok(Outcome::Done)
+}
+
+async fn post(
+    studio: &Studio,
+    job_id: i64,
+    channel_id: Option<i64>,
+    body: &Map<String, Value>,
+    marker: &str,
+) -> Result<Outcome, String> {
+    let pending_ns = job_marker(job_id);
+    let outcome = post_keep_pending(studio, &pending_ns, channel_id, body, marker).await?;
+    if matches!(outcome, Outcome::Done) {
+        panel_post::clear_pending(&studio.pool, &pending_ns).await;
+    }
+    Ok(outcome)
 }
 
 pub async fn announce(
@@ -171,12 +186,6 @@ async fn notify_once(
         return Ok(());
     };
     tracing::info!(%error, pending_ns, "Clip Studio: Creator-DM nicht zugestellt");
-    if error.failure_kind() == DmFailureKind::Unclear {
-        return Ok(());
-    }
-    kv::delete(&studio.pool, pending_ns, &key)
-        .await
-        .map_err(|error| error.to_string())?;
     let refused = matches!(error, DmError::OptedOut)
         || matches!(
             error.discord(),
@@ -184,9 +193,12 @@ async fn notify_once(
                 serenity::http::HttpError::UnsuccessfulRequest(response)
             )) if response.status_code.is_client_error()
         );
-    if refused {
+    if error.failure_kind() == DmFailureKind::Unclear || refused {
         return Ok(());
     }
+    kv::delete(&studio.pool, pending_ns, &key)
+        .await
+        .map_err(|error| error.to_string())?;
     Err(error.to_string())
 }
 
@@ -283,11 +295,13 @@ pub async fn post_result(
         .page_url(&format!("/abstimmung/{publication_id}#ergebnis"));
     let body = message(content, vec![("Ergebnis ansehen", result_url.clone())]);
     let channel_id = studio.settings().announce_channel_id;
-    let outcome = post(studio, job_id, channel_id, &body, &result_url).await?;
+    let pending_ns = job_marker(job_id);
+    let outcome = post_keep_pending(studio, &pending_ns, channel_id, &body, &result_url).await?;
     if matches!(outcome, Outcome::Done) {
         voting::mark_result_posted(&studio.pool, publication_id)
             .await
             .map_err(|e| e.to_string())?;
+        panel_post::clear_pending(&studio.pool, &pending_ns).await;
         studio
             .events
             .publish("publication", publication_id, publication.revision);
@@ -540,6 +554,98 @@ mod tests {
         team_notify(&studio, 2, second, Utc::now()).await?;
         team_notify(&studio, 1, first, Utc::now()).await?;
         assert_eq!(state.posts(), 2);
+        assert!(panel_post::pending_since(db.pool(), &job_marker(1))
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?
+            .is_none());
+        assert!(panel_post::pending_since(db.pool(), &job_marker(2))
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?
+            .is_none());
+        Ok(())
+    }
+
+    async fn dm_forbidden_adapter(
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Arc<DiscordAdapter> {
+        use axum::http::{Method, StatusCode, Uri};
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+            let attempts = attempts.clone();
+            async move {
+                let path = uri.path().trim_start_matches("/api/v10");
+                if method == Method::POST && path == "/users/@me/channels" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "100", "type": 1,
+                            "recipients": [{ "id": "555", "username": "user", "discriminator": "0", "avatar": null }]
+                        })),
+                    );
+                }
+                if method == Method::POST && path.ends_with("/messages") {
+                    attempts.fetch_add(1, SeqCst);
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "message": "Cannot send messages to this user", "code": 50007 })),
+                    );
+                }
+                (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({ "message": "Not Found", "code": 0 })),
+                )
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        DiscordAdapter::local_simulator(addr)
+    }
+
+    #[tokio::test]
+    async fn creator_dm_4xx_refusal_keeps_note_for_same_job_only_and_privacy_erases_it(
+    ) -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let db = dl_central_db::testing::test_pool().await?;
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        dl_central_db::dm_optout::register_suppression_policy(db.pool()).await?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let adapter = dm_forbidden_adapter(attempts.clone()).await;
+        adapter.link_dm_gate(db.pool().clone());
+        let studio = studio(db.pool(), adapter).await?;
+        let body = message("Test DM".to_string(), Vec::new());
+        let first_ns = format!("{CREATOR_DM_NS}:10");
+        let second_ns = format!("{CREATOR_DM_NS}:11");
+
+        notify_once(&studio, &first_ns, 555, &body)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        assert_eq!(attempts.load(SeqCst), 1);
+        assert!(kv::get(db.pool(), &first_ns, "555").await?.is_some());
+
+        notify_once(&studio, &first_ns, 555, &body)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        assert_eq!(attempts.load(SeqCst), 1);
+
+        notify_once(&studio, &second_ns, 555, &body)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        assert_eq!(attempts.load(SeqCst), 2);
+
+        let summary =
+            dl_community::privacy::delete_user_data(db.pool(), 555, "test".to_string(), 1_000)
+                .await?;
+        assert_eq!(summary.counts.get("kv_clip_studio_creator_dm"), Some(&2));
+        assert!(kv::get(db.pool(), &first_ns, "555").await?.is_none());
+        assert!(kv::get(db.pool(), &second_ns, "555").await?.is_none());
         Ok(())
     }
 }

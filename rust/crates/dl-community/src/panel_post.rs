@@ -4,10 +4,7 @@ use sqlx::PgPool;
 
 pub const PENDING_KV_KEY: &str = "post_pending_since";
 
-pub async fn pending_since(
-    pool: &PgPool,
-    ns: &str,
-) -> Result<Option<DateTime<Utc>>, String> {
+pub async fn pending_since(pool: &PgPool, ns: &str) -> Result<Option<DateTime<Utc>>, String> {
     let raw = kv::get(pool, ns, PENDING_KV_KEY)
         .await
         .map_err(|err| err.to_string())?;
