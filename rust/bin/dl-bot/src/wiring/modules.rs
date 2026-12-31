@@ -1,12 +1,31 @@
 use super::author_is_admin;
+use super::brain::BrainAnswers;
+use super::brain_answer_timeout;
 use super::cached_member_is_admin;
+use super::chat_text_generator;
+use super::env;
+use super::env_bool_default;
+use super::env_u64_default;
 use super::find_own_marked_message;
 use super::is_channel_not_found;
 use super::is_discord_cannot_send_messages;
 use super::is_message_not_found;
 use super::is_thread_kind;
 use super::private_channel_overwrites_are_owner_only;
+use super::voice::TempVoiceServices;
+use super::Shared;
+use crate::aiglue;
+use crate::build_publisher;
+use crate::clip_studio;
+use crate::coaching_seam;
+use crate::pugglue;
+use crate::scrim_adapter;
+use crate::scrimglue;
+use crate::turnierglue;
+use crate::turnierlobby;
+use anyhow::Context;
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
+use dl_core::runtime_config::lookup as operating_value;
 use dl_discord::dm_gate::attach_optout_button;
 use dl_discord::dm_gate::DmError;
 use dl_discord::dm_gate::DmFailureKind;
@@ -25,13 +44,391 @@ use serenity::all::UserId;
 use serenity::builder::GetMessages;
 use serenity::http::HttpError;
 use std::collections::HashSet;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
+
+pub(crate) struct Coaching<'a> {
+    coaching_website: Option<Arc<dl_community::coaching::WebsiteClient>>,
+    coaching_options: &'a dl_core::runtime_config::CommunityOptions,
+    coaching_future_only: bool,
+    coaching_requests: Arc<dl_community::coaching_requests::CoachingRequests>,
+}
+
+pub(crate) fn build_scrim_signup(
+    shared: &Shared,
+    reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort>,
+) -> Arc<dl_community::scrim_signup::ScrimSignup> {
+    let Shared { central_pool, .. } = shared;
+    dl_community::scrim_signup::ScrimSignup::new(central_pool.clone(), reaction_role_port)
+}
+
+pub(crate) fn register_tournaments(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+) -> Arc<turnierglue::TurnierProposalService> {
+    let Shared { adapter, .. } = shared;
+    // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
+    // ueber das Compliance-Gate statt am Gate vorbei.
+    let turnier_model = model_from_lookup(env, "TURNIER_AI_MODEL", dl_ai::DEFAULT_OPENAI_MODEL);
+    let turnier_generator = chat_text_generator(dl_ai::LlmUseCase::TurnierVorschlag, false);
+    let turnier_proposals = Arc::new(turnierglue::TurnierProposalService::from_env(
+        adapter.clone(),
+        turnier_generator,
+        turnier_model,
+        operating_value,
+    ));
+    turnierglue::register(router, turnier_proposals.clone());
+    turnierlobby::register(
+        router,
+        Arc::new(turnierlobby::TurnierLobbyHandler::from_env(operating_value)),
+    );
+    match pugglue::PugService::from_env(operating_value) {
+        Ok(pug) => {
+            pug.register(router);
+            pug.spawn_sync(adapter.clone());
+        }
+        Err(error) => tracing::error!(%error, "PUG-Bedienung nicht gestartet"),
+    }
+    turnier_proposals
+}
+
+pub(crate) fn register_scrims(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    scrim_signup: Arc<dl_community::scrim_signup::ScrimSignup>,
+) -> scrim_adapter::ScrimRuntimeGate {
+    let Shared { central_pool, .. } = shared;
+    dl_community::scrim_signup::register(router, scrim_signup);
+    let scrim_runtime_gate =
+        scrim_adapter::ScrimRuntimeGate::with_default_ttl(central_pool.clone());
+    let scrim_relay_handler = scrim_adapter::relay_handler(central_pool.clone(), operating_value);
+    tracing::info!("Scrim-Ownership wird ueber scrim.runtime_control entschieden");
+    scrimglue::register(
+        router,
+        central_pool.clone(),
+        scrim_runtime_gate.clone(),
+        scrim_relay_handler,
+    );
+    scrim_runtime_gate
+}
+
+pub(crate) fn build_concierge_config(
+    shared: &Shared,
+    router_lobby_fill_enabled: bool,
+) -> (
+    dl_community::concierge::ConciergeConfig,
+    Option<dl_community::concierge::ConciergeStore>,
+) {
+    let Shared {
+        adapter,
+        central_pool,
+        operating,
+        ..
+    } = shared;
+    let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
+    concierge_config.bot_user_id = adapter.bot_user_id_cell();
+    concierge_config.answer_timeout = brain_answer_timeout(&operating.runtime.ai);
+    concierge_config.router_lobby_fill_enabled = router_lobby_fill_enabled;
+    let concierge_memory_store = concierge_config
+        .enabled
+        .then(|| dl_community::concierge::ConciergeStore::new(central_pool.clone()));
+    (concierge_config, concierge_memory_store)
+}
+
+pub(crate) async fn register_coaching<'a>(
+    shared: &'a Shared,
+    router: &mut dl_discord::InteractionRouter,
+) -> anyhow::Result<Coaching<'a>> {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        operating,
+        ..
+    } = shared;
+    // Coaching (7): Panel postet nur noch einen Link zur Website. Die frühere
+    // Discord-Anfrageaufnahme samt KI-Analyse/Rollen-/Stale-Recovery bleibt im
+    // Rust-Cutover bewusst aus (Website-driven intake, #17/#18 dropped).
+    // Der Website-Client wird weiter für CoachingSync (Roster/Termin-DMs)
+    // geteilt. None = kein interner Token → Sync inaktiv.
+    let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
+    let coaching_options = &operating.runtime.community;
+    let coaching_future_only = dl_community::coaching_requests::future_only_active(central_pool)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
+        central_pool.clone(),
+        Arc::new(
+            coaching_seam::coaching_glue(
+                adapter.clone(),
+                coaching_options,
+                coaching_website.clone(),
+                coaching_future_only,
+            )
+            .context("HTTP-Client für Coaching-Karten")?,
+        ),
+        chat_text_generator(dl_ai::LlmUseCase::CoachingAnfrage, false),
+        1289721245281292288,
+        coaching_website
+            .clone()
+            .map(|client| client as Arc<dyn dl_community::coaching::CoachingWebsiteSyncClient>),
+    );
+    dl_community::coaching_requests::register(router, coaching_requests.clone());
+    coaching_seam::spawn_coach_role_hook(coaching_requests.clone(), dispatcher);
+    coaching_requests.ensure_panel().await;
+    Ok(Coaching {
+        coaching_website,
+        coaching_options,
+        coaching_future_only,
+        coaching_requests,
+    })
+}
+
+pub(crate) fn register_concierge(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    brain_answers: &BrainAnswers,
+    concierge_config: &dl_community::concierge::ConciergeConfig,
+    concierge_twitch_link: impl dl_community::concierge_community::TwitchLinkSource + 'static,
+) -> Arc<dl_community::concierge::Concierge> {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    let BrainAnswers {
+        community_brain,
+        brain_privacy_notices,
+        brain_daily_limit,
+        ..
+    } = brain_answers;
+    let asker_scope = brain_answers.asker_scope;
+    let concierge_port = Arc::new(ConciergeGlue {
+        adapter: adapter.clone(),
+        asker_scope,
+    });
+    let concierge = dl_community::concierge::Concierge::brain_only(
+        central_pool.clone(),
+        concierge_port,
+        concierge_config.clone(),
+        community_brain.clone(),
+    );
+    concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
+    concierge.install_daily_limit(brain_daily_limit.clone());
+    concierge.install_privacy_notices(brain_privacy_notices.clone());
+    dl_community::concierge::register(router, concierge.clone());
+    concierge
+}
+
+pub(crate) async fn prepare_concierge(
+    shared: &Shared,
+    concierge: &Arc<dl_community::concierge::Concierge>,
+) -> anyhow::Result<()> {
+    let Shared {
+        repository_root, ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    if concierge.enabled() {
+        concierge
+            .import_legacy_pate_requests()
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("Alte Patenanfragen vor dem Bot-Start importieren")?;
+        concierge.ensure_pate_leitfaden(repository_root).await;
+        concierge.ensure_pate_panel(repository_root).await;
+        let paten_inventar = concierge.paten_inventar(our_guild_id).await;
+        tracing::info!("{}", aiglue::paten_inventory_line(&paten_inventar));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_scrim_lagebild() -> (bool, Option<Arc<dyn dl_ai::ChatProvider>>) {
+    let scrim_lagebild_enabled = dl_squads::lagebild::enabled(env);
+    if !scrim_lagebild_enabled {
+        tracing::info!("Scrim-Lagebild deaktiviert (DL_SCRIM_LAGEBILD_ENABLED)");
+    }
+    let scrim_lagebild_ai = match dl_ai::LlmProviderConfig::from_env(operating_value) {
+        _ if !scrim_lagebild_enabled => None,
+        Ok(cfg) => {
+            match cfg.build_provider_for_env(dl_ai::LlmUseCase::ScrimLagebild, operating_value) {
+                Ok(provider) => Some(provider),
+                Err(err) => {
+                    tracing::warn!(%err, "Scrim-Lagebild-AI im Bot inaktiv");
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Scrim-Lagebild-AI-Konfiguration im Bot ungueltig");
+            None
+        }
+    };
+    (scrim_lagebild_enabled, scrim_lagebild_ai)
+}
+
+pub(crate) async fn mount_broker_routes(
+    shared: &Shared,
+    mut broker_app: axum::Router,
+    scrim_lagebild_enabled: bool,
+    scrim_lagebild_ai: &Option<Arc<dyn dl_ai::ChatProvider>>,
+    lagebild_token: String,
+    broker_addr: &str,
+    broker_token: &str,
+) -> axum::Router {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        operating,
+        ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    if scrim_lagebild_enabled {
+        broker_app = broker_app.merge(scrim_adapter::lagebild_router(
+            scrim_adapter::LagebildApiState {
+                provider: scrim_lagebild_ai.clone(),
+                channel_history: Some(Arc::new(scrim_adapter::DiscordChannelHistory::new(
+                    adapter.as_ref(),
+                ))),
+                token: lagebild_token,
+                pool: central_pool.clone(),
+            },
+        ));
+    }
+    match clip_studio::start(
+        clip_studio::Deps {
+            pool: central_pool.clone(),
+            adapter: adapter.clone(),
+            options: operating.runtime.clip_studio.clone(),
+            default_guild: our_guild_id,
+            broker_base: format!("http://{broker_addr}"),
+            internal_token: broker_token.to_owned(),
+        },
+        dispatcher,
+    )
+    .await
+    {
+        Ok(Some(router)) => broker_app = broker_app.merge(router),
+        Ok(None) => {}
+        Err(error) => tracing::error!(error = %format!("{error:#}"), "Clip Studio nicht gestartet"),
+    }
+    broker_app
+}
+
+pub(crate) fn start_scrim_matches(
+    shared: &Shared,
+    tempvoice_services: &TempVoiceServices,
+    scrim_runtime_gate: scrim_adapter::ScrimRuntimeGate,
+    scrim_lagebild_enabled: bool,
+    scrim_lagebild_ai: Option<Arc<dyn dl_ai::ChatProvider>>,
+) -> tokio::task::JoinHandle<()> {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    let TempVoiceServices { tempvoice, .. } = tempvoice_services;
+    let scrim_voice_config = scrimglue::ScrimVoiceConfig {
+        enabled: env_bool_default("DL_SCRIM_VISIBLE_VCS_ENABLED", false),
+        category_id: NonZeroU64::new(env_u64_default("DL_SCRIM_VISIBLE_VCS_CATEGORY_ID", 0))
+            .map(NonZeroU64::get),
+    };
+    scrimglue::spawn(
+        central_pool.clone(),
+        adapter.clone(),
+        tempvoice.clone(),
+        scrim_voice_config,
+        scrim_runtime_gate,
+        scrimglue::ScrimLagebildSettings {
+            enabled: scrim_lagebild_enabled,
+            ai: scrim_lagebild_ai,
+        },
+        scrimglue::scrim_lobby_timeouts(operating_value),
+    )
+}
+
+pub(crate) fn start_coaching_sync(
+    shared: &Shared,
+    coaching: &Coaching<'_>,
+    coaching_wake: &Arc<tokio::sync::Notify>,
+) {
+    let Shared {
+        adapter,
+        dispatcher,
+        ..
+    } = shared;
+    let Coaching {
+        coaching_website,
+        coaching_options,
+        coaching_requests,
+        ..
+    } = coaching;
+    let coaching_future_only = coaching.coaching_future_only;
+    // Coaching-Plattform-Brücke (7): Rollen-Sync 10min + Notifications 60s
+    // + Roster-Resync bei Coach-Rollen-Änderung (Debounce). Teilt sich den
+    // oben gebauten Website-Client mit CoachingRequests.
+    match coaching_website.clone() {
+        Some(client) => {
+            let sync = Arc::new(dl_community::coaching::CoachingSync {
+                client,
+                port: Arc::new(CoachingGlue {
+                    adapter: adapter.clone(),
+                    guild_id: 1289721245281292288,
+                    recipients: coaching_seam::RecipientPolicy::for_launch(
+                        if coaching_future_only {
+                            None
+                        } else {
+                            coaching_options.coaching_recipient_allowlist.clone()
+                        },
+                        false,
+                    ),
+                }),
+                request_sink: Some(coaching_requests.clone()),
+            });
+            dl_community::coaching::spawn(sync, dispatcher, coaching_wake.clone());
+        }
+        None => tracing::info!("Coaching-Sync inaktiv (kein interner Token)"),
+    }
+}
+
+pub(crate) fn start_concierge(
+    shared: &Shared,
+    concierge: &Arc<dl_community::concierge::Concierge>,
+    brain_answers: &BrainAnswers,
+) {
+    let Shared { dispatcher, .. } = shared;
+    let BrainAnswers {
+        brain_reply_owners, ..
+    } = brain_answers;
+    let _concierge_tasks =
+        dl_community::concierge::spawn(concierge.clone(), dispatcher, brain_reply_owners.clone());
+}
+
+pub(crate) fn start_build_publisher(shared: &Shared) {
+    let Shared { central_pool, .. } = shared;
+    // Build-Publisher (#23): DB-only Queue-Steuerlogik fuer BUILD_PUBLISH.
+    // Gateway-gated, damit dormant Rust-Starts nicht parallel zum Python-Cog
+    // dieselbe steam_tasks-Queue befuellen.
+    let _build_publisher_tasks = build_publisher::spawn(central_pool.clone());
+}
+
+pub(crate) fn start_coaching_requests(shared: &Shared, coaching: &Coaching<'_>) {
+    let Shared { dispatcher, .. } = shared;
+    let Coaching {
+        coaching_requests, ..
+    } = coaching;
+    // Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt
+    // website-driven (#17/#18), aber abgeschlossene Sessions muessen wie in
+    // Python Reward-Rolle + Feedback-DM bekommen.
+    let _coaching_request_tasks =
+        dl_community::coaching_requests::spawn(coaching_requests.clone(), dispatcher);
+}
 
 /// Modellwahl aus dem geprüften Betriebssnapshot. Der Anbieter kommt aus dem Gate,
 /// das bestehende Modell wandert als `GenerateRequest::model`
 /// bis in die Anfrage.
-pub(crate) fn model_from_lookup(
+fn model_from_lookup(
     lookup: impl Fn(&str) -> Option<String>,
     key: &str,
     default_model: &str,

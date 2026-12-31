@@ -133,7 +133,6 @@ feedback.enabled	code	setting	feedback.enabled
 team_applications.enabled	code	setting	team_applications.enabled
 invite_tracking.enabled	code	setting	invite_tracking.enabled
 home_only:bin/dl-bot/src/coaching_launch.rs	code:bin/dl-bot/src/coaching_launch.rs#GUILD_ID*1	home_only	-
-home_only:bin/dl-bot/src/main.rs	code:bin/dl-bot/src/main.rs#main*4	home_only	-
 home_only:bin/dl-bot/src/master.rs	code:bin/dl-bot/src/master.rs#DEFAULT_GUILD_ID*1	home_only	-
 home_only:bin/dl-bot/src/mcp/self_invite.rs	code:bin/dl-bot/src/mcp/self_invite.rs#read_owned*2	home_only	-
 home_only:bin/dl-bot/src/scrimglue.rs	code:bin/dl-bot/src/scrimglue.rs#MAIN_GUILD_ID*1	home_only	-
@@ -148,6 +147,9 @@ home_only:bin/dl-bot/src/serversync/welcome_team.rs	code:bin/dl-bot/src/serversy
 home_only:bin/dl-bot/src/wiring/activity.rs	code:bin/dl-bot/src/wiring/activity.rs#JUICE_KAMMER_ID*1+bin/dl-bot/src/wiring/activity.rs#LFG_CATEGORIES*4+bin/dl-bot/src/wiring/activity.rs#LFG_STAGINGS*3	home_only	-
 home_only:bin/dl-bot/src/wiring/brain/direct.rs	code:bin/dl-bot/src/wiring/brain/direct.rs#guide_channel*2	home_only	-
 home_only:bin/dl-bot/src/wiring/brain/handler.rs	code:bin/dl-bot/src/wiring/brain/handler.rs#BRAIN_PRIVATE_HELP*2	home_only	-
+home_only:bin/dl-bot/src/wiring/community.rs	code:bin/dl-bot/src/wiring/community.rs#start_website_invites*1	home_only	-
+home_only:bin/dl-bot/src/wiring/modules.rs	code:bin/dl-bot/src/wiring/modules.rs#register_coaching*1+bin/dl-bot/src/wiring/modules.rs#start_coaching_sync*1	home_only	-
+home_only:bin/dl-bot/src/wiring/voice.rs	code:bin/dl-bot/src/wiring/voice.rs#start_panel_refresh*1	home_only	-
 home_only:bin/dl-unit-failure-notify/src/main.rs	code:bin/dl-unit-failure-notify/src/main.rs#BOTLOGS_CHANNEL*1	home_only	-
 home_only:bin/dl-verbinder/src/main.rs	code:bin/dl-verbinder/src/main.rs#DEFAULT_GUILD_ID*1+bin/dl-verbinder/src/main.rs#DEFAULT_ROUTER_VC_ID*1	home_only	-
 home_only:crates/dl-activity/src/lfg.rs	code:crates/dl-activity/src/lfg.rs#COACH_REQUEST_CHANNEL_ID*1+crates/dl-activity/src/lfg.rs#LFG_CHANNEL_ID*1+crates/dl-activity/src/lfg.rs#LFG_LOG_CHANNEL_ID*1+crates/dl-activity/src/lfg.rs#NEW_PLAYER_LANE_ID*1+crates/dl-activity/src/lfg.rs#OUTPUT_CHANNEL_ID*1+crates/dl-activity/src/lfg.rs#STAGING_CASUAL_ID*1+crates/dl-activity/src/lfg.rs#STAGING_RANKED_ID*1+crates/dl-activity/src/lfg.rs#STAGING_STREET_BRAWL_ID*1	home_only	-

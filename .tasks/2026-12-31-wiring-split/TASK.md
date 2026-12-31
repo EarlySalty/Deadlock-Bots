@@ -32,6 +32,7 @@ Run them in this folder with the toolchain's `rustfmt` on `PATH`. `REV` is any c
 | `port.py OLD NEW` | prints the change between two old states as a patch for the new layout |
 | `verify.py REV` | proof, writes `side-effects-before.txt` and `side-effects-after.txt`; last output in `proof.txt` |
 | `table.py REV` | prints the tables below |
+| `tests.py BEFORE AFTER` | compares two test lists by name; `tests-before.txt` and `tests-after.txt` hold the 713 names |
 
 ### A branch that still edits main.rs or modglue.rs
 

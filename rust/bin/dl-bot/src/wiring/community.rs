@@ -1,4 +1,6 @@
 use super::author_is_admin;
+use super::brain::BrainAnswers;
+use super::brain_answer_timeout;
 use super::brain_v2_body;
 use super::cached_channel_place;
 use super::find_own_marked_message;
@@ -6,7 +8,12 @@ use super::is_channel_not_found;
 use super::is_discord_cannot_send_messages;
 use super::is_message_not_found;
 use super::private_channel_overwrites_are_owner_only;
+use super::steam::TwitchServices;
+use super::voice::TempVoiceServices;
+use super::Shared;
+use crate::onboardglue;
 use dl_community::concierge::CONCIERGE_OWNER_TOPIC_PREFIX;
+use dl_core::runtime_config::lookup as operating_value;
 use dl_discord::dm_gate::attach_optout_button;
 use dl_discord::dm_gate::DmError;
 use dl_discord::dm_gate::DmFailureKind;
@@ -23,6 +30,339 @@ use serenity::all::RoleId;
 use serenity::all::UserId;
 use serenity::http::HttpError;
 use std::sync::Arc;
+
+pub(crate) struct CommunityServices {
+    feedback_hub: Arc<dl_community::feedback_hub::FeedbackHub>,
+    streamer_suggestions: Arc<dl_community::streamer_suggest::StreamerSuggestions>,
+    leave_survey: Arc<dl_community::leave_survey::LeaveSurvey>,
+    retention_port: Arc<dyn dl_community::retention::RetentionPort>,
+}
+
+pub(crate) fn build_reaction_roles(
+    shared: &Shared,
+) -> (
+    Arc<dl_community::reaction_roles::ReactionRoleService>,
+    Arc<dyn dl_community::reaction_roles::ReactionRolePort>,
+) {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    let reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort> =
+        Arc::new(ReactionRoleGlue {
+            adapter: adapter.clone(),
+        });
+    let reaction_roles = dl_community::reaction_roles::ReactionRoleService::new(
+        central_pool.clone(),
+        reaction_role_port.clone(),
+    );
+    (reaction_roles, reaction_role_port)
+}
+
+pub(crate) fn register_tags(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+) -> Arc<dl_community::tags::TagService> {
+    let Shared { central_pool, .. } = shared;
+    // Tag-System (6/7): Single Source of Truth, von TempVoice-Filtern genutzt
+    let tag_service = dl_community::tags::TagService::new(central_pool.clone());
+    // /meine-tags-Selbstverwaltung (Slash + Select/Reset-Komponenten).
+    dl_community::tags_ui::register(router, tag_service.clone());
+    tag_service
+}
+
+pub(crate) async fn register_team_applications(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+) {
+    let Shared {
+        adapter,
+        central_pool,
+        repository_root,
+        ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    // Team-Bewerbungen: öffentliches Components-V2-Panel, Modal-Aufnahme und
+    // interne Beiträge in moderator-only. Der Streamer-Weg bleibt ein Website-Link.
+    let team_applications = dl_community::team_applications::TeamApplications::new(
+        central_pool.clone(),
+        Arc::new(TeamApplicationGlue {
+            adapter: adapter.clone(),
+        }),
+        our_guild_id,
+        repository_root,
+    );
+    dl_community::team_applications::register(router, team_applications.clone());
+    team_applications.ensure_panel().await;
+    tokio::spawn(team_applications.clone().run_maintenance_loop());
+}
+
+pub(crate) fn register_faq(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    brain_answers: &BrainAnswers,
+) -> Arc<dl_community::faq::FaqChat> {
+    let Shared {
+        adapter,
+        central_pool,
+        operating,
+        ..
+    } = shared;
+    let BrainAnswers {
+        community_brain, ..
+    } = brain_answers;
+    let asker_scope = brain_answers.asker_scope;
+    let faq_port = Arc::new(FaqGlue {
+        adapter: adapter.clone(),
+        asker_scope,
+    });
+    let faq = dl_community::faq::FaqChat::brain_only(
+        central_pool.clone(),
+        faq_port,
+        community_brain.clone(),
+        brain_answer_timeout(&operating.runtime.ai),
+    );
+    dl_community::faq::register(router, faq.clone());
+    faq
+}
+
+pub(crate) fn register_privacy(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    concierge: &Arc<dl_community::concierge::Concierge>,
+    twitch_services: &TwitchServices,
+) -> Option<Arc<dl_community::scout_privacy::ReceiptKeys>> {
+    let Shared { central_pool, .. } = shared;
+    let TwitchServices { twitch_client, .. } = twitch_services;
+    // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
+    // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
+    let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
+        .and_then(|value| {
+            dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
+        })
+        .map(Arc::new);
+    if scout_receipt_keys.is_none() {
+        tracing::warn!("Scout receipt key unavailable; pending delivery retained");
+    }
+    dl_community::privacy_ui::register_with_scout_receipts(
+        router,
+        central_pool.clone(),
+        {
+            let concierge = concierge.clone();
+            Arc::new(move |user_id| concierge.clear_user_runtime(user_id))
+        },
+        twitch_client.clone(),
+        scout_receipt_keys.clone(),
+    );
+    scout_receipt_keys
+}
+
+pub(crate) fn register_feedback(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    twitch_services: &TwitchServices,
+) -> CommunityServices {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    let TwitchServices { twitch_client, .. } = twitch_services;
+    // Anonymes Feedback (6) — Button + Modal; DM an den Empfänger.
+    // !fhub-Panel-Post folgt mit der Prefix-Dispatch-Infra; persistente
+    // custom_ids halten ein bereits gepostetes Panel über den Cutover hinweg.
+    let feedback_hub = Arc::new(dl_community::feedback_hub::FeedbackHub {
+        port: Arc::new(FeedbackGlue {
+            adapter: adapter.clone(),
+        }),
+        pool: central_pool.clone(),
+    });
+    dl_community::feedback_hub::register(router, feedback_hub.clone());
+
+    // Streamer vorschlagen (Paket F): Knopf am Clip-Panel, Weitergabe an den
+    // Twitch-Bot über den vorhandenen internen API-Client; ohne Token wird nur
+    // gespeichert und der Retry-Loop holt die Weitergabe später nach.
+    let streamer_suggestions = dl_community::streamer_suggest::StreamerSuggestions::new(
+        central_pool.clone(),
+        twitch_client
+            .clone()
+            .map(|client| client as Arc<dyn dl_community::streamer_suggest::SuggestionForwarder>),
+    );
+    dl_community::streamer_suggest::register(router, streamer_suggestions.clone());
+
+    // Leave-Survey (6) — Select/Modal brauchen den Router, Trigger ist gateway-gated
+    let leave_survey = dl_community::leave_survey::LeaveSurvey::new(
+        central_pool.clone(),
+        Arc::new(SurveyGlue {
+            adapter: adapter.clone(),
+        }),
+        "Deutsche Deadlock Community",
+    );
+    dl_community::leave_survey::register(router, leave_survey.clone());
+
+    // Retention-Miss-You: Feedback-Button + -Modal der „Wir-vermissen-dich"-DM.
+    // Der Port versorgt sowohl die Buttons als auch den gateway-gated Loop.
+    let retention_port: Arc<dyn dl_community::retention::RetentionPort> = Arc::new(RetentionGlue {
+        adapter: adapter.clone(),
+    });
+    dl_community::retention::register(router, central_pool.clone(), retention_port.clone());
+
+    // Alt-Buttons bleiben klickbar (kein Rollen-Grant). Steam-Login bleibt.
+    onboardglue::register(
+        router,
+        dl_bridges::steam::SteamBotClient::from_env(operating_value),
+    );
+    CommunityServices {
+        feedback_hub,
+        streamer_suggestions,
+        leave_survey,
+        retention_port,
+    }
+}
+
+pub(crate) async fn start_tags(
+    tag_service: &Arc<dl_community::tags::TagService>,
+    tempvoice_services: &TempVoiceServices,
+) {
+    let TempVoiceServices { tempvoice, .. } = tempvoice_services;
+    // Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung
+    if let Err(err) = tag_service.rehydrate().await {
+        tracing::warn!(%err, "Tags nicht lesbar, neuer Versuch folgt");
+        tokio::spawn({
+            let tags = tag_service.clone();
+            let tempvoice = tempvoice.clone();
+            async move {
+                tags.load_until_ready().await;
+                tempvoice.set_tag_service(tags).await;
+                tempvoice.recheck_tag_filters().await;
+            }
+        });
+    } else {
+        tempvoice.set_tag_service(tag_service.clone()).await;
+    }
+    dl_community::tags::spawn_cleanup(tag_service.clone());
+    dl_voice::tempvoice::engine::spawn_tag_listener(tempvoice.clone(), tag_service.clone());
+}
+
+pub(crate) fn start_website_invites(shared: &Shared) {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    // Website-Invites (5): permanente Codes je Unterseite sicherstellen
+    let website_invites = dl_community::invites::WebsiteInvites {
+        store: dl_community::invites::InviteStore {
+            pool: central_pool.clone(),
+        },
+        port: Arc::new(InviteGlue {
+            adapter: adapter.clone(),
+        }),
+        guild_id: 1289721245281292288,
+        welcome_channel_id: dl_community::invites::DEFAULT_WELCOME_CHANNEL_ID,
+    };
+    tokio::spawn(async move {
+        // kurz warten bis das Gateway steht (Invite-Liste braucht REST)
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        website_invites.ensure_invites().await;
+    });
+}
+
+pub(crate) fn start_retentions(shared: &Shared) {
+    let Shared { central_pool, .. } = shared;
+    let _rollback_artifact_retention =
+        dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
+    let _build_receipt_retention =
+        dl_community::privacy::spawn_build_receipt_retention(central_pool.clone());
+    let _moderation_content_retention =
+        dl_community::privacy::spawn_moderation_content_retention(central_pool.clone());
+}
+
+pub(crate) fn start_community(
+    shared: &Shared,
+    community_services: &CommunityServices,
+    twitch_services: &TwitchServices,
+    scout_receipt_keys: &Option<Arc<dl_community::scout_privacy::ReceiptKeys>>,
+    faq: &Arc<dl_community::faq::FaqChat>,
+    brain_answers: &BrainAnswers,
+) {
+    let Shared {
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    let CommunityServices {
+        streamer_suggestions,
+        leave_survey,
+        retention_port,
+        ..
+    } = community_services;
+    let TwitchServices { twitch_client, .. } = twitch_services;
+    let BrainAnswers {
+        brain_reply_owners, ..
+    } = brain_answers;
+    // Retention-Tracking (Daten-Layer): Voice-Join → user_retention_tracking
+    // + 30-min avg_weekly_sessions-Sync (Quelle der Leave-Survey-Einstufung)
+    // + stündlicher Miss-You-Check (Embed-DM an inaktive Stamm-User).
+    dl_community::retention::spawn(
+        dl_community::retention::RetentionTracker::new(central_pool.clone()),
+        retention_port.clone(),
+        dispatcher,
+    );
+    dl_community::leave_survey::spawn(leave_survey.clone(), dispatcher);
+    let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy_receipts(
+        streamer_suggestions.clone(),
+        twitch_client.clone(),
+        scout_receipt_keys.clone(),
+    );
+    dl_community::faq::spawn(faq.clone(), dispatcher, brain_reply_owners.clone());
+}
+
+pub(crate) fn start_invite_lounge(
+    shared: &Shared,
+    steam_client: &Arc<dl_bridges::steam::SteamBotClient>,
+    brain_answers: &BrainAnswers,
+) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    let BrainAnswers {
+        community_brain,
+        brain_reply_owners,
+        ..
+    } = brain_answers;
+    let _invite_lounge_watcher = dl_community::invite_lounge::spawn(
+        central_pool.clone(),
+        adapter.clone(),
+        steam_client.clone(),
+        community_brain.clone(),
+        onboardglue::MAIN_GUILD_ID,
+        dispatcher,
+        brain_reply_owners.clone(),
+    );
+}
+
+pub(crate) fn start_feedback_hub(shared: &Shared, community_services: &CommunityServices) {
+    let Shared { dispatcher, .. } = shared;
+    let CommunityServices { feedback_hub, .. } = community_services;
+    // !fhub-Panel-Listener (Admin postet/editiert das Feedback-Panel)
+    dl_community::feedback_hub::spawn(feedback_hub.clone(), dispatcher);
+}
+
+pub(crate) fn start_reaction_backfill(
+    reaction_roles: &Arc<dl_community::reaction_roles::ReactionRoleService>,
+) {
+    let reaction_backfill = reaction_roles.clone();
+    tokio::spawn(async move {
+        if let Err(err) = reaction_backfill.run_pending_backfills().await {
+            tracing::warn!(%err, "Reaction-Role-Backfill fehlgeschlagen");
+        }
+    });
+}
 
 fn is_user_not_found(err: &serenity::Error) -> bool {
     matches!(

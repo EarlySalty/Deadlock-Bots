@@ -37,68 +37,18 @@ mod wiring;
 
 use anyhow::Context;
 use dl_core::runtime_config::lookup as operating_value;
-use dl_core::runtime_config::BROKER_TOKEN_NAMES;
-use dl_core::runtime_config::TWITCH_TOKEN_NAME;
 use dl_webcore::WebConfig;
-use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use wiring::activity::legacy_lfg_responder_enabled;
-use wiring::activity::spawn_message_archive;
-use wiring::activity::ActivityBackfillGlue;
-use wiring::activity::LfgFreetextGlue;
-use wiring::activity::LfgGlue;
-use wiring::brain::brain_command_spec;
-use wiring::brain::community_brain_for_answers;
-use wiring::brain::discord_brain_answerer;
-use wiring::brain::followup_budget;
-use wiring::brain::followup_classifier;
-use wiring::brain::spawn_brain_command;
-use wiring::brain::BrainHandler;
-use wiring::brain::MemberReadableChannels;
-use wiring::brain::MentionOwner;
-use wiring::brain_answer_timeout;
-use wiring::broker_token_chain;
-use wiring::build_dev_access;
-use wiring::changelog_command_spec;
-use wiring::chat_text_generator;
-use wiring::chat_text_generator_with;
-use wiring::community::FaqGlue;
-use wiring::community::FeedbackGlue;
-use wiring::community::InviteGlue;
-use wiring::community::ReactionRoleGatewayGlue;
-use wiring::community::ReactionRoleGlue;
-use wiring::community::RetentionGlue;
-use wiring::community::SurveyGlue;
-use wiring::community::TeamApplicationGlue;
+use wiring::activity;
+use wiring::brain;
+use wiring::community;
 use wiring::env;
 use wiring::env_bool_default;
-use wiring::env_f64_default;
-use wiring::env_i64_default;
-use wiring::env_u64_default;
-use wiring::moderation::moderation_vision_client;
-use wiring::moderation::parse_invite_allowlist_fallback;
-use wiring::moderation::register_aimod;
-use wiring::moderation::BehaviorDetectorGlue;
-use wiring::moderation::ModGlue;
-use wiring::modules::model_from_lookup;
-use wiring::modules::CoachingGlue;
-use wiring::modules::ConciergeGlue;
-use wiring::steam::matcher_provider_choice;
-use wiring::steam::MatcherProviderChoice;
-use wiring::validate_voice_worker_token;
-use wiring::voice::lfg_cutover_active;
-use wiring::voice::lfg_forum_channel_id_from_env;
-use wiring::voice::lfg_panel_channel_id_from_env;
-use wiring::voice::wait_for_gateway_cache_ready;
-use wiring::voice::VoiceFeedbackGlue;
-use wiring::voice::VoiceNudgeGlue;
-use wiring::warn_if_lagebild_token_empty;
-use wiring::BrokerChannelInfoGlue;
-use wiring::CentralTwitchLinks;
-use wiring::ChangelogPostCommand;
-use wiring::ReadinessReset;
+use wiring::moderation;
+use wiring::modules;
+use wiring::steam;
+use wiring::voice;
+use wiring::Shared;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -135,15 +85,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let startup_text = master::startup_text_now();
 
     let _web_cfg = WebConfig::from_env();
-    let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
-        .context("Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot.")?;
-    let central_pool =
-        dl_central_db::connect_pool_profile(central_dsn, &dl_central_db::PoolProfile::BOT)
-            .await
-            .map_err(|_| anyhow::anyhow!("Zentrale Datenbankverbindung fehlgeschlagen."))?;
-    dl_ai::usage::initialize(central_pool.clone(), "dl-bot").map_err(anyhow::Error::msg)?;
-    tracing::info!("Zentrale DB verbunden");
-
+    let central_pool = wiring::connect_central_pool().await?;
     // Discord-Adapter (REST sofort, Cache erst mit Gateway)
     let Some(discord_token) = env("DISCORD_TOKEN") else {
         anyhow::bail!("DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten");
@@ -156,1646 +98,266 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         &discord_token,
         dl_discord::GuildScope::new(our_guild_id, []),
     );
-    match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
-        Some(value) => {
-            if let Err(error) =
-                dl_central_db::dm_optout::start_suppression_authority(&central_pool, value).await
-            {
-                tracing::error!(%error, "DM suppression authority not registered; proactive DMs denied until registration succeeds");
-            }
-        }
-        None => tracing::error!("CCS_DM_SUPPRESSION_KEYS missing; proactive DMs denied"),
-    }
-    let privacy_backfill_pool = central_pool.clone();
-    tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            timer.tick().await;
-            if dl_central_db::dm_optout::register_suppression_policy(&privacy_backfill_pool)
-                .await
-                .is_err()
-            {
-                tracing::warn!("DM suppression policy registration pending");
-            }
-            if dl_central_db::dm_optout::backfill_batch(&privacy_backfill_pool, 100)
-                .await
-                .is_err()
-            {
-                tracing::warn!("DM suppression backfill pending");
-            }
-        }
-    });
-    adapter.link_dm_gate(central_pool.clone());
-    // Application-ID auf dem REST-Http-Client setzen — sonst scheitern
-    // Interaction-Followups nach einem Defer (POST /webhooks/{app_id}/{token})
-    // mit „Application id was expected but missing", und der User sieht nichts.
-    if let Err(err) = adapter.init_application_id().await {
-        tracing::error!(%err, "Application-ID nicht setzbar — Interaction-Followups schlagen fehl");
-    }
-    let _audit_log_poller = dl_discord::audit_log::spawn(
-        central_pool.clone(),
-        adapter.clone(),
-        dl_server_as_code::DEFAULT_GUILD_ID,
-    );
-    // KI-Transparenz-Log: jede Modellantwort wird im Transparenz-Kanal mitlesbar.
-    // Die Senke wird bei jedem chat()-Aufruf neu aufgeloest, deshalb ist es
-    // ungefaehrlich, sie hier vor dem Bau der Provider zu registrieren.
-    let transparency_config = dl_ai::TransparencyConfig::from_env(operating_value);
-    let _transparency_log = transparency_config.enabled.then(|| {
-        let log = dl_ai::TransparencyLog::spawn(
-            Arc::new(aiglue::DiscordTransparencyMessenger {
-                adapter: adapter.clone(),
-            }),
-            transparency_config.clone(),
-        );
-        dl_ai::set_transparency_sink(log.sink());
-        log
-    });
-
+    wiring::start_dm_suppression(&adapter, &central_pool).await;
+    let _audit_log_poller = wiring::start_audit_log_poller(&adapter, &central_pool);
+    let (transparency_config, _transparency_log) = brain::start_transparency(&adapter);
     let changelog = dl_changelog::ChangelogState::new(adapter.clone(), env("CHANGELOG_API_TOKEN"));
     let owner_id = master::owner_id_from_lookup(operating_value);
     if owner_id.is_none() {
         tracing::warn!("OWNER_ID fehlt — Owner-Commands bleiben gesperrt");
     }
-    let supporter_config = supporter::SupporterConfig::new(
-        &operating.runtime.community,
-        &operating.services.steam_api_url,
-        operating_value,
-    );
-    supporter_config.log_effective();
-    let supporter_links = supporter::links::HttpSupporterLinks::new(&supporter_config)
-        .context("HTTP-Client für die Unterstützer-Knöpfe")?;
+    let (supporter_config, supporter_links) = wiring::build_supporter(&operating)?;
     let voice_lane_panel_enabled = operating
         .runtime
         .community
         .voice_lane_panel_enabled
         .unwrap_or(false);
-    let serversync_concrete = serversync::ServerSyncService::new(
-        central_pool.clone(),
-        adapter.clone(),
-        discord_token.clone(),
-        serversync::GUILD_ID,
-        supporter_links.clone(),
+    let serversync_services = wiring::build_serversync(
+        &adapter,
+        &central_pool,
+        &discord_token,
+        &supporter_links,
         voice_lane_panel_enabled,
-    )
-    .context("HTTP-Client für Discord-Aufrufe der Serversync")?;
-    let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
+    )?;
     let dispatcher = Arc::new(dl_discord::Dispatcher::new(adapter.guild_scope().clone()));
-    let reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort> =
-        Arc::new(ReactionRoleGlue {
-            adapter: adapter.clone(),
-        });
-    let reaction_roles = dl_community::reaction_roles::ReactionRoleService::new(
-        central_pool.clone(),
-        reaction_role_port.clone(),
-    );
-    let scrim_signup =
-        dl_community::scrim_signup::ScrimSignup::new(central_pool.clone(), reaction_role_port);
-
+    let shared = Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        operating,
+        repository_root,
+        discord_token,
+        our_guild_id,
+        owner_id,
+        voice_lane_panel_enabled,
+    };
+    let (reaction_roles, reaction_role_port) = community::build_reaction_roles(&shared);
+    let scrim_signup = modules::build_scrim_signup(&shared, reaction_role_port);
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
     let mut router = dl_discord::InteractionRouter::new();
-    dl_discord::dm_gate::register(&mut router, central_pool.clone());
-    // Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
-    // ueber das Compliance-Gate statt am Gate vorbei.
-    let turnier_model = model_from_lookup(env, "TURNIER_AI_MODEL", dl_ai::DEFAULT_OPENAI_MODEL);
-    let turnier_generator = chat_text_generator(dl_ai::LlmUseCase::TurnierVorschlag, false);
-    let turnier_proposals = Arc::new(turnierglue::TurnierProposalService::from_env(
-        adapter.clone(),
-        turnier_generator,
-        turnier_model,
-        operating_value,
-    ));
-    turnierglue::register(&mut router, turnier_proposals.clone());
-    turnierlobby::register(
+    dl_discord::dm_gate::register(&mut router, shared.central_pool.clone());
+    let turnier_proposals = modules::register_tournaments(&shared, &mut router);
+    let steam_client = steam::register_steam(&shared, &mut router);
+    let concierge_twitch_link = wiring::register_home_commands(
+        &shared,
         &mut router,
-        Arc::new(turnierlobby::TurnierLobbyHandler::from_env(operating_value)),
+        &changelog,
+        &serversync_services,
+        &supporter_config,
+        supporter_links,
+        &cfg,
     );
-    match pugglue::PugService::from_env(operating_value) {
-        Ok(pug) => {
-            pug.register(&mut router);
-            pug.spawn_sync(adapter.clone());
-        }
-        Err(error) => tracing::error!(%error, "PUG-Bedienung nicht gestartet"),
-    }
-    let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
-    dl_bridges::steam::register_with_db(&mut router, steam_client.clone(), central_pool.clone());
-    router.on_command_with_defer(
-        "changelog post",
-        changelog_command_spec(),
-        dl_discord::ImmediateDefer::Ephemeral,
-        Arc::new(ChangelogPostCommand {
-            state: changelog.clone(),
-        }),
-    );
-    serversync::register_commands(&mut router, serversync_service.clone(), owner_id);
-    serversync::register_regelwerk_components(&mut router);
-    serversync::register_faq_components(&mut router);
-    serversync::register_welcome_components(&mut router, serversync_concrete.clone());
-    supporter::register(&mut router, supporter_links, &supporter_config);
-    let concierge_twitch_link = serversync::register_twitch_link_components(
-        &mut router,
-        format!("http://127.0.0.1:{}", cfg.ports.dashboard),
-        broker_token_chain(),
-    );
-    dl_community::scrim_signup::register(&mut router, scrim_signup);
-    let scrim_runtime_gate =
-        scrim_adapter::ScrimRuntimeGate::with_default_ttl(central_pool.clone());
-    let scrim_relay_handler = scrim_adapter::relay_handler(central_pool.clone(), operating_value);
-    tracing::info!("Scrim-Ownership wird ueber scrim.runtime_control entschieden");
-    scrimglue::register(
-        &mut router,
-        central_pool.clone(),
-        scrim_runtime_gate.clone(),
-        scrim_relay_handler,
-    );
-    let twitch_registry = dl_bridges::twitch::TrackingRegistry::new();
-    let twitch_client = dl_bridges::twitch::TwitchApiClient::from_env(operating_value);
-    dl_bridges::scam_revoke::register(
-        &mut router,
-        twitch_client.clone(),
-        adapter.clone(),
-        our_guild_id,
-    );
-    dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone(), adapter.clone());
-    dl_bridges::twitch::register_crew_ban(
-        &mut router,
-        twitch_client.clone(),
-        adapter.clone(),
-        owner_id,
-    );
-    dl_bridges::twitch::register(&mut router, twitch_client.clone(), twitch_registry.clone());
-    // Streamer-Partner-Verknüpfung (vereinfacht): /streamer verweist auf die
-    // Website und merkt sich die Discord-ID im 1-h-Fenster. Der Korrelations-
-    // Watcher (mappt neu auftauchende Streamer auf die Absicht) folgt.
-    let streamer_intents = dl_bridges::streamer_intent::StreamerIntents::new(central_pool.clone());
-    if let Err(err) = streamer_intents.ensure_schema().await {
-        tracing::warn!(%err, "streamer_link_intents-Schema konnte nicht angelegt werden");
-    }
-    dl_bridges::streamer_intent::register(&mut router, streamer_intents.clone());
-
-    let matcher = match &twitch_client {
-        Some(twitch_client) => {
-            let matcher_config = dl_bridges::matcher::MatcherConfig::from_env(operating_value);
-            let glue = Arc::new(dl_bridges::glue::AdapterGlue {
-                adapter: adapter.clone(),
-                notify_channel_id: matcher_config.notify_channel_id,
-            });
-            // AI-Scoring: STREAMER_LINK_AI_PROVIDER waehlt weiter den Anbieter,
-            // aber ueber das Compliance-Gate statt ueber eigene Clients.
-            let scorer: Arc<dyn dl_bridges::matcher::AiScorer> = match matcher_provider_choice(
-                operating_value("STREAMER_LINK_AI_PROVIDER"),
-            ) {
-                MatcherProviderChoice::Off(raw) => {
-                    tracing::info!(
-                        provider = %raw,
-                        "Streamer-Matcher ohne KI-Scoring: STREAMER_LINK_AI_PROVIDER nennt keinen Anbieter des Gates"
-                    );
-                    Arc::new(dl_bridges::matcher::NoAi)
-                }
-                MatcherProviderChoice::Gate(override_provider) => {
-                    let generator = chat_text_generator_with(
-                        dl_ai::LlmUseCase::StreamerMatcher,
-                        false,
-                        |key| match (key, override_provider.as_deref()) {
-                            ("DL_LLM_PROVIDER_STREAMER_MATCHER", Some(provider)) => {
-                                operating_value(key).or_else(|| Some(provider.to_string()))
-                            }
-                            _ => operating_value(key),
-                        },
-                    );
-                    match generator {
-                        Some(generator) => Arc::new(dl_ai::MatcherScorer { generator }),
-                        None => Arc::new(dl_bridges::matcher::NoAi),
-                    }
-                }
-            };
-            let matcher = dl_bridges::matcher::Matcher::new(
-                matcher_config,
-                twitch_client.clone(),
-                glue.clone(),
-                glue,
-                scorer,
-                Arc::new(dl_bridges::matcher::PgLinkStore::new(central_pool.clone())),
-                Arc::new(streamer_intents.clone()),
-            );
-            matcher.log_loaded_state().await;
-            Some(matcher)
-        }
-        None => {
-            tracing::warn!("{TWITCH_TOKEN_NAME} fehlt, Twitch-Live-Bridge und Matcher inaktiv");
-            None
-        }
-    };
-    dl_bridges::matcher::register(&mut router, matcher.clone());
-
+    let scrim_runtime_gate = modules::register_scrims(&shared, &mut router, scrim_signup);
+    let (twitch_registry, twitch_client) = steam::build_twitch_clients();
+    moderation::register_scam_revoke(&shared, &mut router, &twitch_client);
+    let twitch_services =
+        steam::register_twitch(&shared, &mut router, twitch_registry, twitch_client).await;
     let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
-    let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
-    concierge_config.bot_user_id = adapter.bot_user_id_cell();
-    concierge_config.answer_timeout = brain_answer_timeout(&operating.runtime.ai);
-    concierge_config.router_lobby_fill_enabled = router_lobby_fill_enabled;
-    let concierge_memory_store = concierge_config
-        .enabled
-        .then(|| dl_community::concierge::ConciergeStore::new(central_pool.clone()));
-
-    // Startinventar: nach dem Hochfahren steht im Journal, welcher Anbieter
-    // welchen KI-Pfad bedient und welcher Pfad still ohne Modell weiterlaeuft.
-    aiglue::log_ai_startup_inventory(
-        &dl_ai::LlmProviderConfig::from_env(operating_value),
-        operating_value,
-        &transparency_config,
+    let (concierge_config, concierge_memory_store) =
+        modules::build_concierge_config(&shared, router_lobby_fill_enabled);
+    brain::log_ai_inventory(&transparency_config, &concierge_config);
+    let voice_nudge = voice::register_nudge(
+        &shared,
+        &mut router,
+        &concierge_memory_store,
         &concierge_config,
     );
-
-    // Steam-Link-Nudge (4c) — standardmäßig deaktiviert. Der Close-Button bleibt
-    // registriert, damit bereits versandte DMs weiterhin geschlossen werden können.
-    let steam_voice_nudge_enabled = env_bool_default("DL_STEAM_VOICE_NUDGE_ENABLED", false);
-    let nudge = dl_voice::nudge::VoiceNudge::new(
-        central_pool.clone(),
-        Arc::new(VoiceNudgeGlue {
-            inner: dl_voice::glue::NudgeGlue {
-                adapter: adapter.clone(),
-                steam: dl_bridges::steam::SteamBotClient::from_env(operating_value),
-                log_channel_id: dl_voice::nudge::LOG_CHANNEL_ID,
-            },
-            concierge_store: concierge_memory_store.clone(),
-            concierge_guild_id: concierge_config.main_guild_id,
-        }),
-    );
-    dl_voice::nudge::register(&mut router, nudge.clone());
-
-    // TempVoice-Engine (4b/4c) — Panel-Buttons brauchen den Router,
-    // der Event-Subscriber startet erst mit dem Gateway
-    let voice_pair_store = Arc::new(dl_voice::voice_pair_guard::VoicePairGuardStore::new(
-        central_pool.clone(),
-    ));
-    let voice_pair_operations =
-        Arc::new(dl_voice::voice_pair_guard::VoicePairOperationLock::new(()));
-    let cache_snapshot = Arc::new(dl_voice::glue::CacheSnapshot {
-        live_streamer_access: twitch_client.as_ref().map(|client| {
-            dl_voice::tempvoice::live_streamer::LiveStreamerAccess::new(
-                client.clone(),
-                dl_bridges::matcher::MatcherConfig::from_env(operating_value).role_id,
-            )
-        }),
-        adapter: adapter.clone(),
-        voice_pair_store: voice_pair_store.clone(),
-        voice_pair_operations: voice_pair_operations.clone(),
-    });
-    let recording_main_manager = dl_voice::scrim_record::recording_songbird_manager();
-    let recording_worker_manager = dl_voice::scrim_record::recording_songbird_manager();
-    let recording_main_readiness = Arc::new(AtomicBool::new(false));
-    let recording_worker_readiness = Arc::new(AtomicBool::new(false));
-    let recording_backend = Arc::new(
-        dl_voice::scrim_record::SongbirdRecordingBackend::new(
-            recording_main_manager.clone(),
-            recording_main_readiness.clone(),
-            recording_worker_manager.clone(),
-            recording_worker_readiness.clone(),
-        )
-        .map_err(anyhow::Error::msg)
-        .context("Scrim-Record-Backend bauen")?,
-    );
-    // Nicht XDG_RUNTIME_DIR: das ist eine tmpfs von rund 1,5 GB, und eine sechsstuendige
-    // Aufnahme braucht 2,1 GB. Der Zwischenspeicher gehoert deshalb auf die Platte.
-    let recording_state_dir = operating
-        .runtime
-        .community
-        .recording_state_dir
-        .clone()
-        .or_else(|| std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from))
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .map(|home| home.join(".local/state"))
-        })
-        .context("XDG_STATE_HOME und HOME fehlen fuer Scrim-Record")?;
-    // Der Elternordner muss privat sein (0700), sonst lehnt prepare_recording_temp_dir ab.
-    // Deshalb ein eigener, selbst angelegter Ordner statt des vorgefundenen State-Verzeichnisses.
-    let recording_base_dir = recording_state_dir.join("deadlock-bots");
-    tokio::fs::create_dir_all(&recording_base_dir)
-        .await
-        .context("Scrim-Record-Basisverzeichnis erstellen")?;
-    tokio::fs::set_permissions(&recording_base_dir, std::fs::Permissions::from_mode(0o700))
-        .await
-        .context("Scrim-Record-Basisverzeichnis absichern")?;
-    let recording_temp_dir = recording_base_dir.join("scrim-recordings");
-    dl_voice::scrim_record::prepare_recording_temp_dir(&recording_temp_dir)
-        .await
-        .map_err(anyhow::Error::msg)
-        .context("Scrim-Record-Temp-Verzeichnis erstellen")?;
-    // Ziel der Aufnahmen ist der Google-Drive-Ordner hinter dem rclone-Remote; beides
-    // ist konfigurierbar, damit ein Umzug keinen Rebuild braucht.
-    let rclone_path = operating_value("SCRIM_RECORD_RCLONE_PATH")
-        .unwrap_or_else(|| "/usr/local/bin/rclone".to_string());
-    let archive_base = operating_value("SCRIM_RECORD_ARCHIVE_BASE")
-        .unwrap_or_else(|| "gdrive:Deadlock/Scrim-Aufnahmen".to_string());
-    let scrim_recorder = dl_voice::scrim_record::ScrimRecorder::new(
-        cache_snapshot.clone(),
-        recording_backend,
-        Arc::new(dl_voice::scrim_record::FfmpegTranscoder),
-        Arc::new(dl_voice::scrim_record::RcloneArchive::new(
-            rclone_path,
-            archive_base,
-        )),
-        recording_temp_dir,
-    );
-    dl_voice::scrim_record::register(
+    let voice_state = voice::build_voice_state(&shared, &twitch_services);
+    let scrim_recording =
+        voice::register_scrim_recording(&shared, &mut router, &voice_state).await?;
+    let (tempvoice_services, lfg_channels) = voice::register_tempvoice(
+        &shared,
         &mut router,
-        dl_voice::scrim_record::RecordCommandHandler::new(scrim_recorder.clone()),
-    );
-    let voice_pair_guard = dl_voice::voice_pair_guard::VoicePairGuard::new(
-        voice_pair_store.clone(),
-        cache_snapshot.clone(),
-        voice_pair_operations.clone(),
-    );
-    let mut tempvoice_config = dl_voice::tempvoice::TempVoiceConfig::production();
-    tempvoice_config.empty_lane_grace_seconds = operating.tempvoice.empty_lane_grace_seconds;
-    let tempvoice = dl_voice::tempvoice::TempVoiceEngine::new_with_voice_pair_operations(
-        tempvoice_config,
-        dl_voice::tempvoice::TempVoiceStore::new(central_pool.clone()),
-        cache_snapshot.clone(),
-        voice_pair_operations.clone(),
-    );
-    let lfg_forum_cutover_enabled = env_bool_default("DL_LFG_FORUM_CUTOVER", false);
-    let (lfg_panel_channel_id, lfg_panel_channel_reason) = lfg_panel_channel_id_from_env();
-    let (lfg_forum_channel_id, lfg_forum_channel_reason) = lfg_forum_channel_id_from_env();
-    let lfg_cutover_active = lfg_cutover_active(lfg_forum_cutover_enabled, lfg_forum_channel_id);
-    let bot_maintains_lane_chats = dl_voice::voice_surfaces::VoiceSurface::LaneChats
-        .maintainer(voice_lane_panel_enabled)
-        == dl_voice::voice_surfaces::SurfaceMaintainer::BotLanePanels;
-    let lane_panels = bot_maintains_lane_chats.then(|| {
-        dl_voice::tempvoice::lane_panel::service::LanePanels::new(
-            tempvoice.clone(),
-            cache_snapshot.clone(),
-            lfg_forum_channel_id.filter(|_| lfg_cutover_active),
-        )
-    });
-    dl_voice::tempvoice::lane_panel::my_lane::register(
-        &mut router,
-        tempvoice.clone(),
-        lane_panels.clone(),
-    );
-    let tempvoice_interface = dl_voice::tempvoice::interface::TempVoiceInterface::with_lane_panels(
-        tempvoice.clone(),
-        cache_snapshot.clone(),
-        lfg_cutover_active,
+        &voice_state,
         router_lobby_fill_enabled,
-        lane_panels,
     );
-
-    // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
-    let activity = dl_activity::analyzer::ActivityAnalyzer::new(
-        central_pool.clone(),
-        Arc::new(dl_activity::glue::CacheVoiceGroups {
-            adapter: adapter.clone(),
-        }),
-    );
-
-    // Lane-Router (4c-Rest) — Panel-Buttons brauchen den Interaction-Router
-    let router_glue = Arc::new(dl_voice::glue::RouterGlue {
-        adapter: adapter.clone(),
-    });
-    let lane_router = dl_voice::router::LaneRouter::new_with_auto_move(
-        central_pool.clone(),
-        router_glue.clone(),
-        tempvoice.clone(),
-        Some(activity.clone()),
-        dl_voice::router::RouterAutoMoveConfig {
-            enabled: env_bool_default("DL_ROUTER_AUTO_MOVE_ENABLED", true),
-            delay: std::time::Duration::from_secs(env_u64_default(
-                "DL_ROUTER_AUTO_MOVE_DELAY_SECONDS",
-                60,
-            )),
-            lobby_fill_enabled: router_lobby_fill_enabled,
-        },
-    );
-    tracing::info!(
+    let activity = activity::build_analyzer(&shared);
+    let lane_routing = voice::register_lane_router(
+        &shared,
+        &mut router,
+        &tempvoice_services,
+        &activity,
         router_lobby_fill_enabled,
-        "Router: Lobby-Fill-Konfiguration geladen"
     );
-    dl_voice::router::register(&mut router, lane_router.clone(), voice_lane_panel_enabled);
-
-    retired_buttons::register(&mut router, central_pool.clone());
-
-    let router_interface = dl_voice::router::RouterInterface::with_open_panel(
-        central_pool.clone(),
-        router_glue.clone(),
-        voice_lane_panel_enabled,
-    );
-    router_interface.ensure_panel().await;
-    if lfg_forum_cutover_enabled && !lfg_cutover_active {
-        let reason = lfg_forum_channel_reason
-            .as_deref()
-            .unwrap_or("DL_LFG_FORUM_CHANNEL_ID fehlt oder ist ungueltig");
-        tracing::warn!(%reason, "LFG-Cutover deaktiviert: ungueltige Forum-Kanal-Konfiguration");
-    }
-    if lfg_cutover_active && lfg_panel_channel_id.is_none() {
-        let reason = lfg_panel_channel_reason
-            .as_deref()
-            .unwrap_or("DL_LFG_PANEL_CHANNEL_ID fehlt oder ist ungueltig");
-        tracing::warn!(%reason, "LFG-Panel deaktiviert: ungueltige Panel-Kanal-Konfiguration");
-    }
-    let lfg_panel_interface = dl_voice::lfg_panel::LfgPanelInterface::new_with_split_channel_config(
-        central_pool.clone(),
-        router_glue.clone(),
-        lfg_panel_channel_id,
-        lfg_panel_channel_reason,
-        lfg_forum_channel_id,
-        lfg_forum_channel_reason,
-        lfg_cutover_active,
-    );
-    lfg_panel_interface
-        .set_lane_spawner(dl_voice::lfg_panel::RouterLfgLaneSpawner::new(
-            lane_router.clone(),
-        ))
-        .await;
-    if lfg_cutover_active {
-        tempvoice.set_lfg_panel(lfg_panel_interface.clone()).await;
-    }
-    serversync_concrete
-        .set_lfg_panel_interface(lfg_panel_interface.clone())
-        .await;
-    dl_voice::tempvoice::interface::register(
+    retired_buttons::register(&mut router, shared.central_pool.clone());
+    let lfg_panel_interface = voice::register_lfg_panel(
+        &shared,
         &mut router,
-        tempvoice.clone(),
-        lfg_cutover_active.then_some(lfg_panel_interface.clone()),
-        tempvoice_interface.router_lobby_fill_enabled(),
-    );
-    dl_voice::lfg_panel::register(&mut router, lfg_panel_interface.clone());
-
-    // Voice-Feedback-DMs (4a-Rest) — Button/Modal brauchen den Router
-    let voice_feedback = dl_voice::feedback::VoiceFeedback::new(
-        central_pool.clone(),
-        Arc::new(VoiceFeedbackGlue {
-            inner: dl_voice::glue::FeedbackGlue {
-                adapter: adapter.clone(),
-            },
-            concierge_store: concierge_memory_store.clone(),
-            concierge_guild_id: concierge_config.main_guild_id,
-        }),
-    );
-    dl_voice::feedback::register(&mut router, voice_feedback.clone());
-
-    // Community-Puls: Interactions bleiben für bereits versandte DMs aktiv;
-    // nur die Wellen-Planung läuft hinter dem Opt-in-Flag.
-    let survey_pulse_config = dl_activity::survey_pulse::SurveyPulseConfig::from_lookup(env);
-    let survey_pulse_handler =
-        dl_activity::survey_pulse::SurveyPulseHandler::new(central_pool.clone());
-    dl_activity::survey_pulse::register(&mut router, survey_pulse_handler);
-
-    // Outbox-Zustellung: eigener Lebenszyklus, läuft immer und an keinem Flag.
-    // Zugestellt wird ausschließlich, wofür hier ein Handler registriert ist —
-    // alles andere bleibt pending und wird pro Zyklus gezählt gemeldet.
-    let _outbox_dispatcher = dl_activity::outbox::spawn(
-        dl_activity::outbox::OutboxDispatcher::new(central_pool.clone()).register(
-            dl_activity::survey_pulse::SURVEY_PULSE_ACTION_TYPE,
-            dl_activity::survey_pulse::SurveyPulseOutboxHandler::new(adapter.clone()),
-        ),
-    );
-
-    let _survey_pulse = if survey_pulse_config.enabled {
-        let guild_id = i64::try_from(concierge_config.main_guild_id)
-            .context("SURVEY_PULSE: Guild-ID außerhalb des BIGINT-Bereichs")?;
-        tracing::info!(
-            interval_days = survey_pulse_config.interval_days,
-            "Umfragen-Puls-Wellen aktiviert"
-        );
-        Some(dl_activity::survey_pulse::spawn_scheduler(
-            central_pool.clone(),
-            guild_id,
-            survey_pulse_config,
-        ))
-    } else {
-        tracing::info!("Umfragen-Puls-Wellen deaktiviert, Outbox-Zustellung läuft weiter");
-        None
-    };
-
-    // Tag-System (6/7): Single Source of Truth, von TempVoice-Filtern genutzt
-    let tag_service = dl_community::tags::TagService::new(central_pool.clone());
-    // /meine-tags-Selbstverwaltung (Slash + Select/Reset-Komponenten).
-    dl_community::tags_ui::register(&mut router, tag_service.clone());
-
-    let moderation_channel_id =
-        dl_moderation::moderation_channel::moderation_channel_id_from_lookup(|k| {
-            operating_value(k)
-        });
-    let moderation_scan_channel_ids =
-        dl_moderation::moderation_channel::scan_channel_ids_from_lookup(operating_value);
-
-    let moderation_text_analyze_client =
-        chat_text_generator(dl_ai::LlmUseCase::ModerationText, true);
-    let moderation_text_analyze_model =
-        dl_ai::gateway_model_label(dl_ai::LlmUseCase::ModerationText.as_str());
-    let moderation_image_analyze_client = Some(moderation_vision_client(
-        env,
-        dl_ai::MODERATION_IMAGE_SLOT,
-        "moderation.image_analyze",
-    ));
-    let moderation_verify_vision_client = Some(moderation_vision_client(
-        env,
-        dl_ai::LlmUseCase::ModerationVerify.as_str(),
-        "moderation.image_verify",
-    ));
-    let moderation_verify_text_client =
-        chat_text_generator(dl_ai::LlmUseCase::ModerationVerify, false);
-    tracing::info!(
-        image_analyze_model = moderation_image_analyze_client
-            .as_ref()
-            .map(|(_, model)| model.as_str())
-            .unwrap_or("nicht_verfügbar"),
-        image_verify_model = moderation_verify_vision_client
-            .as_ref()
-            .map(|(_, model)| model.as_str())
-            .unwrap_or("nicht_verfügbar"),
-        "Moderation Bildprüfung konfiguriert"
-    );
-    let fallback_invites = env("INVITE_ALLOWLIST_FALLBACK")
-        .map(|raw| parse_invite_allowlist_fallback(&raw))
-        .unwrap_or_default();
-    let behavior_glue = Arc::new(BehaviorDetectorGlue::new(
-        adapter.clone(),
-        our_guild_id,
-        fallback_invites,
-    ));
-    behavior_glue.refresh_invite_allowlist().await;
-    let moderation_enforce = operating.moderation.enforce;
-    tracing::info!(
-        enforce = moderation_enforce,
-        "Moderation Enforcement-Modus gelesen"
-    );
-    let behavior_detector = dl_moderation::behavior_detector::BehaviorDetector::new(behavior_glue);
-
-    let brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate> = Arc::new(
-        dl_community::brain_privacy::PgBrainPrivacyGate::new(central_pool.clone()),
-    );
-    let brain_privacy_budget =
-        dl_community::brain_privacy::privacy_check_budget(&operating.runtime.ai);
-    let community_brain = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
-        community_brain_for_answers(&operating.runtime.ai, || {
-            dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
-        }),
-        brain_privacy_gate.clone(),
-        brain_privacy_budget,
-    );
-
-    let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
-    let brain_privacy_notices = Arc::new(
-        dl_community::brain_privacy::PrivacyNotices::from_options(&operating.runtime.ai),
-    );
-    let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
-    let brain_daily_limit = Arc::new(
-        dl_community::brain_daily_limit::BrainDailyLimit::from_options(
-            &operating.runtime.ai,
-            Arc::new(dl_community::brain_daily_limit::PgDailyUseCounter::new(
-                central_pool.clone(),
-            )),
-            Arc::new(asker_scope::MemberRoles::new(
-                adapter.clone(),
-                asker_scope,
-                our_guild_id,
-            )),
-        ),
-    );
-    let dev_access = build_dev_access(
-        &repository_root,
-        adapter.clone(),
-        central_pool.clone(),
-        operating.gateway_watchdog.clone(),
-        dev_access::PrivacyCheck {
-            gate: brain_privacy_gate.clone(),
-            budget: brain_privacy_budget,
-        },
-    );
-    dev_access::register(&mut router, dev_access.clone());
-    let brain_handler = {
-        let options = &operating.runtime.ai;
-        let enabled = options.brain_command_enabled.unwrap_or(false);
-        if !enabled {
-            tracing::info!("Direkte Discord-Brain-Antworten deaktiviert");
-            None
-        } else {
-            let answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
-                discord_brain_answerer(
-                    options,
-                    dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN"),
-                )?,
-                brain_privacy_gate.clone(),
-                brain_privacy_budget,
-            );
-            tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
-            let emoji_index = Arc::new(brain_names::BrainEmojiIndex::default());
-            brain_emoji_sync::spawn(emoji_index.clone(), adapter.clone(), central_pool.clone());
-            Some(Arc::new(BrainHandler {
-                adapter: adapter.clone(),
-                config: Arc::new(dl_brain::BrainConfig {
-                    max_question_len: options.brain_max_question_len.unwrap_or(300),
-                }),
-                daily_limit: brain_daily_limit.clone(),
-                privacy_gate: brain_privacy_gate.clone(),
-                privacy_budget: brain_privacy_budget,
-                followup_budget: followup_budget(options),
-                privacy_notices: brain_privacy_notices.clone(),
-                answer_timeout: brain_answer_timeout(options),
-                answerer,
-                followup_classifier: followup_classifier(followup_budget(options), operating_value),
-                channel_allowlist: None,
-                all_guild_channels: false,
-                emoji_index,
-                guide_pending: Default::default(),
-                conversations: Default::default(),
-                followup_decisions: Default::default(),
-                reply_owners: brain_reply_owners.clone(),
-                asker_scope,
-                dev_access: dev_access.clone(),
-            }))
-        }
-    };
-    if let Some(handler) = &brain_handler {
-        router.on_command_with_defer(
-            "brain",
-            brain_command_spec(handler.config.max_question_len),
-            dl_discord::ImmediateDefer::Public,
-            handler.clone(),
-        );
-    }
-
-    // Coaching (7): Panel postet nur noch einen Link zur Website. Die frühere
-    // Discord-Anfrageaufnahme samt KI-Analyse/Rollen-/Stale-Recovery bleibt im
-    // Rust-Cutover bewusst aus (Website-driven intake, #17/#18 dropped).
-    // Der Website-Client wird weiter für CoachingSync (Roster/Termin-DMs)
-    // geteilt. None = kein interner Token → Sync inaktiv.
-    let coaching_website = dl_community::coaching::WebsiteClient::from_env(operating_value);
-    let coaching_options = &operating.runtime.community;
-    let coaching_future_only = dl_community::coaching_requests::future_only_active(&central_pool)
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let coaching_requests = dl_community::coaching_requests::CoachingRequests::new(
-        central_pool.clone(),
-        Arc::new(
-            coaching_seam::coaching_glue(
-                adapter.clone(),
-                coaching_options,
-                coaching_website.clone(),
-                coaching_future_only,
-            )
-            .context("HTTP-Client für Coaching-Karten")?,
-        ),
-        chat_text_generator(dl_ai::LlmUseCase::CoachingAnfrage, false),
-        1289721245281292288,
-        coaching_website
-            .clone()
-            .map(|client| client as Arc<dyn dl_community::coaching::CoachingWebsiteSyncClient>),
-    );
-    dl_community::coaching_requests::register(&mut router, coaching_requests.clone());
-    coaching_seam::spawn_coach_role_hook(coaching_requests.clone(), &dispatcher);
-    coaching_requests.ensure_panel().await;
-
-    // Team-Bewerbungen: öffentliches Components-V2-Panel, Modal-Aufnahme und
-    // interne Beiträge in moderator-only. Der Streamer-Weg bleibt ein Website-Link.
-    let team_applications = dl_community::team_applications::TeamApplications::new(
-        central_pool.clone(),
-        Arc::new(TeamApplicationGlue {
-            adapter: adapter.clone(),
-        }),
-        our_guild_id,
-        &repository_root,
-    );
-    dl_community::team_applications::register(&mut router, team_applications.clone());
-    team_applications.ensure_panel().await;
-    tokio::spawn(team_applications.clone().run_maintenance_loop());
-
-    let faq_port = Arc::new(FaqGlue {
-        adapter: adapter.clone(),
-        asker_scope,
-    });
-    let faq = dl_community::faq::FaqChat::brain_only(
-        central_pool.clone(),
-        faq_port,
-        community_brain.clone(),
-        brain_answer_timeout(&operating.runtime.ai),
-    );
-    dl_community::faq::register(&mut router, faq.clone());
-
-    let concierge_port = Arc::new(ConciergeGlue {
-        adapter: adapter.clone(),
-        asker_scope,
-    });
-    let concierge = dl_community::concierge::Concierge::brain_only(
-        central_pool.clone(),
-        concierge_port,
-        concierge_config.clone(),
-        community_brain.clone(),
-    );
-    concierge.install_twitch_link_source(Arc::new(concierge_twitch_link));
-    concierge.install_daily_limit(brain_daily_limit.clone());
-    concierge.install_privacy_notices(brain_privacy_notices.clone());
-    dl_community::concierge::register(&mut router, concierge.clone());
-    let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|id| *id > 0)
-        .map(|channel_id| {
-            Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
-                channel_id,
-                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
-                community_brain.clone(),
-                adapter.clone(),
-                Arc::new(MemberReadableChannels {
-                    adapter: adapter.clone(),
-                    asker_scope,
-                }),
-                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
-                brain_reply_owners.clone(),
-            ))
-        });
-    let voice_hint_responder = Arc::new(
-        dl_community::voice_change_hint::VoiceChangeHintResponder::new(
-            dl_community::voice_change_hint::enabled_from_lookup(operating_value),
-            community_brain.clone(),
-            adapter.clone(),
-            brain_reply_owners.clone(),
-        ),
-    );
-    {
-        let mut owners: Vec<Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>> = vec![
-            Arc::new(dl_community::invite_lounge::InviteLoungeOwner::new(
-                onboardglue::MAIN_GUILD_ID,
-            )),
-            faq.clone(),
-            concierge.clone(),
-            voice_hint_responder.owner(),
-        ];
-        owners.extend(brain_handler.as_ref().map(|handler| {
-            MentionOwner::new(handler)
-                as Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>
-        }));
-        owners.extend(
-            passive_help_responder
-                .as_ref()
-                .map(|responder| responder.owner()),
-        );
-        brain_reply_owners
-            .install(owners)
-            .map_err(anyhow::Error::msg)
-            .context("Brain-Antwortzuständigkeit festlegen")?;
-    }
-    if concierge.enabled() {
-        concierge
-            .import_legacy_pate_requests()
-            .await
-            .map_err(anyhow::Error::msg)
-            .context("Alte Patenanfragen vor dem Bot-Start importieren")?;
-        concierge.ensure_pate_leitfaden(&repository_root).await;
-        concierge.ensure_pate_panel(&repository_root).await;
-        let paten_inventar = concierge.paten_inventar(our_guild_id).await;
-        tracing::info!("{}", aiglue::paten_inventory_line(&paten_inventar));
-    }
-    // Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
-    // Nach erfolgreicher Loeschung wird auch der fluechtige Concierge-Zustand entfernt.
-    let scout_receipt_keys = dl_core::token_snapshot::value("CCS_SCOUT_ACK_KEYS")
-        .and_then(|value| {
-            dl_community::scout_privacy::ReceiptKeys::from_protected_snapshot(value).ok()
-        })
-        .map(Arc::new);
-    if scout_receipt_keys.is_none() {
-        tracing::warn!("Scout receipt key unavailable; pending delivery retained");
-    }
-    dl_community::privacy_ui::register_with_scout_receipts(
+        &lane_routing,
+        &tempvoice_services,
+        lfg_channels,
+        &serversync_services,
+    )
+    .await;
+    let voice_feedback = voice::register_voice_feedback(
+        &shared,
         &mut router,
-        central_pool.clone(),
-        {
-            let concierge = concierge.clone();
-            Arc::new(move |user_id| concierge.clear_user_runtime(user_id))
-        },
-        twitch_client.clone(),
-        scout_receipt_keys.clone(),
+        &concierge_memory_store,
+        &concierge_config,
     );
-
-    // Anonymes Feedback (6) — Button + Modal; DM an den Empfänger.
-    // !fhub-Panel-Post folgt mit der Prefix-Dispatch-Infra; persistente
-    // custom_ids halten ein bereits gepostetes Panel über den Cutover hinweg.
-    let feedback_hub = Arc::new(dl_community::feedback_hub::FeedbackHub {
-        port: Arc::new(FeedbackGlue {
-            adapter: adapter.clone(),
-        }),
-        pool: central_pool.clone(),
-    });
-    dl_community::feedback_hub::register(&mut router, feedback_hub.clone());
-
-    // Streamer vorschlagen (Paket F): Knopf am Clip-Panel, Weitergabe an den
-    // Twitch-Bot über den vorhandenen internen API-Client; ohne Token wird nur
-    // gespeichert und der Retry-Loop holt die Weitergabe später nach.
-    let streamer_suggestions = dl_community::streamer_suggest::StreamerSuggestions::new(
-        central_pool.clone(),
-        twitch_client
-            .clone()
-            .map(|client| client as Arc<dyn dl_community::streamer_suggest::SuggestionForwarder>),
-    );
-    dl_community::streamer_suggest::register(&mut router, streamer_suggestions.clone());
-
-    // Leave-Survey (6) — Select/Modal brauchen den Router, Trigger ist gateway-gated
-    let leave_survey = dl_community::leave_survey::LeaveSurvey::new(
-        central_pool.clone(),
-        Arc::new(SurveyGlue {
-            adapter: adapter.clone(),
-        }),
-        "Deutsche Deadlock Community",
-    );
-    dl_community::leave_survey::register(&mut router, leave_survey.clone());
-
-    // Retention-Miss-You: Feedback-Button + -Modal der „Wir-vermissen-dich"-DM.
-    // Der Port versorgt sowohl die Buttons als auch den gateway-gated Loop.
-    let retention_port: Arc<dyn dl_community::retention::RetentionPort> = Arc::new(RetentionGlue {
-        adapter: adapter.clone(),
-    });
-    dl_community::retention::register(&mut router, central_pool.clone(), retention_port.clone());
-
-    // Alt-Buttons bleiben klickbar (kein Rollen-Grant). Steam-Login bleibt.
-    onboardglue::register(
+    let (_outbox_dispatcher, _survey_pulse) =
+        activity::start_survey_pulse(&shared, &mut router, &concierge_config)?;
+    let tag_service = community::register_tags(&shared, &mut router);
+    let moderation_setup = moderation::prepare(&shared).await;
+    let brain_answers = brain::build_answers(&shared);
+    let dev_access = wiring::register_dev_access(&shared, &mut router, &brain_answers);
+    let brain_handler = brain::register_command(&shared, &mut router, &brain_answers, &dev_access)?;
+    let coaching = modules::register_coaching(&shared, &mut router).await?;
+    community::register_team_applications(&shared, &mut router).await;
+    let faq = community::register_faq(&shared, &mut router, &brain_answers);
+    let concierge = modules::register_concierge(
+        &shared,
         &mut router,
-        dl_bridges::steam::SteamBotClient::from_env(operating_value),
+        &brain_answers,
+        &concierge_config,
+        concierge_twitch_link,
     );
-
-    let moderator = match (
-        moderation_text_analyze_client.clone(),
-        moderation_image_analyze_client.clone(),
-        moderation_verify_vision_client.clone(),
-        moderation_verify_text_client.clone(),
-    ) {
-        (
-            Some(analyze_text),
-            Some((image_analyze_client, image_analyze_model)),
-            Some((verify_client, verify_model)),
-            Some(verify_text),
-        ) => {
-            let analyze_vision: Arc<dyn dl_ai::VisionGenerator> = image_analyze_client;
-            let verify_vision: Arc<dyn dl_ai::VisionGenerator> = verify_client;
-            let pipeline = dl_moderation::content_analyzer::ContentModerationPipeline::new(
-                dl_moderation::content_analyzer::ContentAnalyzer::new(
-                    analyze_text,
-                    Some(analyze_vision),
-                    dl_moderation::content_analyzer::ContentAnalyzerConfig {
-                        text_model: moderation_text_analyze_model.clone(),
-                        image_model: image_analyze_model,
-                    },
-                ),
-                dl_moderation::content_verifier::ContentVerifier::new(
-                    verify_text,
-                    Some(verify_vision),
-                    dl_moderation::content_verifier::ContentVerifierConfig {
-                        model: verify_model,
-                    },
-                ),
-            );
-            let policy = dl_moderation::action_policy::ActionPolicy::new(
-                dl_moderation::action_policy::ActionPolicyConfig {
-                    auto_execute_verified_confidence: env_f64_default(
-                        "MOD_AUTO_VERIFY_THRESHOLD",
-                        0.85,
-                    ),
-                    proposal_verified_confidence: env_f64_default(
-                        "MOD_PROPOSE_VERIFY_THRESHOLD",
-                        0.60,
-                    ),
-                    timeout_minutes: env_i64_default("MOD_TIMEOUT_MINUTES", 1440),
-                    behavior_proposal_timeout_minutes: env_i64_default(
-                        "MOD_BEHAVIOR_PROPOSAL_TIMEOUT_MINUTES",
-                        60,
-                    ),
-                },
-            );
-            let moderator = dl_moderation::ModerationSystem::new_with_behavior_detector(
-                central_pool.clone(),
-                pipeline,
-                Some(behavior_detector.clone()),
-                policy,
-                Arc::new(ModGlue {
-                    adapter: adapter.clone(),
-                    tags: tag_service.clone(),
-                }),
-                dl_moderation::moderation_system::ModerationSystemConfig {
-                    scan_channel_ids: moderation_scan_channel_ids.clone(),
-                    moderation_channel_id,
-                    enforce: moderation_enforce,
-                },
-            );
-            Some(moderator)
-        }
-        _ => None,
-    };
-    register_aimod(&mut router, moderator.clone());
-
+    let brain_responders =
+        brain::install_reply_owners(&shared, &brain_answers, &faq, &concierge, &brain_handler)?;
+    modules::prepare_concierge(&shared, &concierge).await?;
+    let scout_receipt_keys =
+        community::register_privacy(&shared, &mut router, &concierge, &twitch_services);
+    let community_services = community::register_feedback(&shared, &mut router, &twitch_services);
+    let moderator =
+        moderation::register_moderator(&shared, &mut router, &moderation_setup, &tag_service);
     let router = Arc::new(router);
-    let command_sync_config = master::CommandSyncStartupConfig::from_lookup(operating_value);
-    let command_sync = Arc::new(master::DiscordCommandSync::new(
-        adapter.clone(),
-        router.clone(),
-        command_sync_config.guild_id,
-    ));
+    let (command_sync_config, command_sync) = wiring::build_command_sync(&shared, &router);
     let (master_action_tx, mut master_action_rx) =
         tokio::sync::mpsc::unbounded_channel::<master::MasterAction>();
-
-    // Listener: member_remove → Steam-Bot, !steam_*-Admin-Kommandos
-    let _member_listener =
-        dl_bridges::steam::spawn_member_remove_listener(&dispatcher, steam_client.clone());
-    let _admin_listener = dl_bridges::steam::spawn_admin_command_listener(
-        &dispatcher,
-        steam_client.clone(),
-        adapter.clone(),
-    );
-
-    let scrim_lagebild_enabled = dl_squads::lagebild::enabled(env);
-    if !scrim_lagebild_enabled {
-        tracing::info!("Scrim-Lagebild deaktiviert (DL_SCRIM_LAGEBILD_ENABLED)");
-    }
-    let scrim_lagebild_ai = match dl_ai::LlmProviderConfig::from_env(operating_value) {
-        _ if !scrim_lagebild_enabled => None,
-        Ok(cfg) => {
-            match cfg.build_provider_for_env(dl_ai::LlmUseCase::ScrimLagebild, operating_value) {
-                Ok(provider) => Some(provider),
-                Err(err) => {
-                    tracing::warn!(%err, "Scrim-Lagebild-AI im Bot inaktiv");
-                    None
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(%err, "Scrim-Lagebild-AI-Konfiguration im Bot ungueltig");
-            None
-        }
-    };
-
-    let broker_token = broker_token_chain()
-        .with_context(|| format!("Broker-Token fehlt ({})", BROKER_TOKEN_NAMES.join("/")))?;
-    let twitch_invites = twitch_invites::TwitchInvites::new(
-        central_pool.clone(),
-        adapter.clone(),
-        &dl_core::config::process_bot_config()?.snapshot(),
-    );
-    twitch_invites.reset_voice_clock().await?;
-    let broker = dl_broker::BrokerState::new_with_channel_info(
-        adapter.clone(),
-        Arc::new(BrokerChannelInfoGlue {
-            adapter: adapter.clone(),
-        }),
-        broker_token.clone(),
-        operating_value,
+    let (_member_listener, _admin_listener) = steam::start_listeners(&shared, &steam_client);
+    let (scrim_lagebild_enabled, scrim_lagebild_ai) = modules::build_scrim_lagebild();
+    let (broker_binding, broker_app) =
+        wiring::bind_broker(&shared, &cfg, turnier_proposals).await?;
+    let wiring::BrokerBinding {
+        broker_token,
+        twitch_invites,
+        coaching_wake,
+        broker_addr,
+        broker_listener,
+        lagebild_token,
+    } = broker_binding;
+    let broker_app = modules::mount_broker_routes(
+        &shared,
+        broker_app,
+        scrim_lagebild_enabled,
+        &scrim_lagebild_ai,
+        lagebild_token,
+        &broker_addr,
+        &broker_token,
     )
-    .map_err(|e| anyhow::anyhow!(e))?;
-    let coaching_wake = broker.coaching_wake.clone();
-    let broker_host =
-        operating_value("MASTER_BROKER_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
-    let broker_addr = format!("{broker_host}:{}", cfg.ports.master_broker);
-    let broker_listener = tokio::net::TcpListener::bind(&broker_addr)
-        .await
-        .with_context(|| format!("Broker-Port binden: {broker_addr}"))?;
-    tracing::info!(addr = %broker_addr, "Master-Broker gebunden");
-    let lagebild_token = env("TURNIER_INTERNAL_API_TOKEN").unwrap_or_default();
-    warn_if_lagebild_token_empty(&lagebild_token);
-    let mut broker_app = dl_broker::router(broker.clone())
-        .merge(dl_broker::twitch_invites::router(
-            broker.clone(),
-            twitch_invites.clone(),
-        ))
-        .merge(dl_broker::twitch_links_router(Arc::new(
-            CentralTwitchLinks {
-                pool: central_pool.clone(),
-            },
-        )))
-        .merge(turnierglue::publisher_router(
-            turnier_proposals,
-            broker_token.clone(),
-        ));
-    if scrim_lagebild_enabled {
-        broker_app = broker_app.merge(scrim_adapter::lagebild_router(
-            scrim_adapter::LagebildApiState {
-                provider: scrim_lagebild_ai.clone(),
-                channel_history: Some(Arc::new(scrim_adapter::DiscordChannelHistory::new(
-                    adapter.as_ref(),
-                ))),
-                token: lagebild_token,
-                pool: central_pool.clone(),
-            },
-        ));
-    }
-    match clip_studio::start(
-        clip_studio::Deps {
-            pool: central_pool.clone(),
-            adapter: adapter.clone(),
-            options: operating.runtime.clip_studio.clone(),
-            default_guild: our_guild_id,
-            broker_base: format!("http://{broker_addr}"),
-            internal_token: broker_token.clone(),
-        },
-        &dispatcher,
-    )
-    .await
-    {
-        Ok(Some(router)) => broker_app = broker_app.merge(router),
-        Ok(None) => {}
-        Err(error) => tracing::error!(error = %format!("{error:#}"), "Clip Studio nicht gestartet"),
-    }
+    .await;
     let broker_server = axum::serve(
         broker_listener,
         broker_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     );
-
-    // Changelog-Empfänger :8899
-    let changelog_addr = format!("127.0.0.1:{}", cfg.ports.changelog_api);
-    let changelog_listener = tokio::net::TcpListener::bind(&changelog_addr)
-        .await
-        .with_context(|| format!("Changelog-Port binden: {changelog_addr}"))?;
-    tracing::info!(addr = %changelog_addr, "Changelog-Empfänger gebunden");
+    let changelog_listener = wiring::bind_changelog(&cfg).await?;
     let changelog_server = axum::serve(
         changelog_listener,
         dl_changelog::router(changelog)
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     );
-
-    // Server-Sync-Orchestrator :8901 — loopback-only plus X-Internal-Token.
-    let serversync_token = env("SERVERSYNC_INTERNAL_TOKEN").or_else(broker_token_chain);
-    if serversync_token.is_none() {
-        tracing::warn!(
-            "Kein interner Token (SERVERSYNC_INTERNAL_TOKEN/{}), Server-Sync-HTTP-Routen liefern 403",
-            BROKER_TOKEN_NAMES.join("/")
-        );
-    }
-    let serversync_addr = format!("127.0.0.1:{}", serversync::PORT);
-    let serversync_listener = tokio::net::TcpListener::bind(&serversync_addr)
-        .await
-        .with_context(|| format!("Server-Sync-Port binden: {serversync_addr}"))?;
-    tracing::info!(addr = %serversync_addr, "Server-Sync-API gebunden");
+    let (serversync_token, serversync_listener) = wiring::bind_serversync().await?;
     let serversync_server = axum::serve(
         serversync_listener,
-        serversync::router(serversync_service.clone(), serversync_token)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        serversync::router(
+            serversync_services.serversync_service.clone(),
+            serversync_token,
+        )
+        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     );
-
-    // MCP-Connector :8890 — TOML-Betriebswerte, bestehender Infisical-Token,
-    // feste Loopback-Bindung. Ohne internen Token startet kein offener Endpunkt.
-    let mcp_token = dl_core::runtime_config::secret_value(TWITCH_TOKEN_NAME);
-    let mcp_state = Arc::new(
-        mcp::McpState::from_config(discord_token.clone(), mcp_token, &operating.runtime.start)
-            .context("MCP-Connector-State")?
-            .with_public_source(adapter.clone(), central_pool.clone(), our_guild_id)
-            .with_public_access(
-                dl_core::runtime_config::secret_value("DISCORD_PUBLIC_FACTS_TOKEN"),
-                tempvoice.clone(),
-                voice_lane_panel_enabled,
-            )?,
-    );
-    let mcp_addr = mcp::McpState::bind_addr(&operating.runtime.start);
-    let mcp_listener = tokio::net::TcpListener::bind(&mcp_addr)
-        .await
-        .with_context(|| format!("MCP-Connector-Port binden: {mcp_addr}"))?;
-    tracing::info!(addr = %mcp_addr, "MCP-Connector gebunden");
+    let (mcp_state, mcp_listener) = wiring::bind_mcp(&shared, &tempvoice_services).await?;
     let mcp_server = axum::serve(mcp_listener, mcp::router(mcp_state));
-
-    let scrim_voice_config = scrimglue::ScrimVoiceConfig {
-        enabled: env_bool_default("DL_SCRIM_VISIBLE_VCS_ENABLED", false),
-        category_id: NonZeroU64::new(env_u64_default("DL_SCRIM_VISIBLE_VCS_CATEGORY_ID", 0))
-            .map(NonZeroU64::get),
-    };
-    let mut scrim_match_driver = scrimglue::spawn(
-        central_pool.clone(),
-        adapter.clone(),
-        tempvoice.clone(),
-        scrim_voice_config,
+    let mut scrim_match_driver = modules::start_scrim_matches(
+        &shared,
+        &tempvoice_services,
         scrim_runtime_gate,
-        scrimglue::ScrimLagebildSettings {
-            enabled: scrim_lagebild_enabled,
-            ai: scrim_lagebild_ai,
-        },
-        scrimglue::scrim_lobby_timeouts(operating_value),
+        scrim_lagebild_enabled,
+        scrim_lagebild_ai,
     );
-
     // Gateway: user-gated — Python hält die Session bis zum Cutover
     let gateway_enabled = operating_value("DL_BOT_GATEWAY").as_deref() == Some("1");
     let mut gateway_task = if gateway_enabled {
-        let main_gateway_link = gateway_watchdog::GatewayLink::new("main");
-        let worker_gateway_link = gateway_watchdog::GatewayLink::new("voice_worker");
-        gateway_watchdog::spawn(
-            operating.gateway_watchdog.clone(),
-            central_pool.clone(),
-            [main_gateway_link.clone(), worker_gateway_link.clone()],
-            master_action_tx.clone(),
+        let gateway_setup = wiring::prepare_gateway(&shared, &master_action_tx)?;
+        steam::start_twitch(&shared, &twitch_services);
+        wiring::start_home_control(
+            &shared,
+            &serversync_services,
+            &supporter_config,
+            &command_sync,
+            &router,
+            &startup_text,
+            &master_action_tx,
         );
-        let voice_worker_token = env("DISCORD_TOKEN_RANKED");
-        let voice_worker_token =
-            validate_voice_worker_token(&discord_token, voice_worker_token.as_deref())
-                .map(str::to_owned)
-                .map_err(anyhow::Error::msg)?;
-        let presence_intent_enabled = operating.runtime.start.presence_intent.unwrap_or(false);
-        if presence_intent_enabled {
-            tracing::info!("GUILD_PRESENCES-Intent aktiviert via DL_ENABLE_PRESENCE_INTENT");
-        }
-        // Aktive Twitch-Live-Ankündigungen rehydrieren (Klick-Routing)
-        if let Some(twitch_client) = &twitch_client {
-            dl_bridges::twitch::spawn_restore(twitch_client.clone(), twitch_registry.clone());
-        }
-        // Streamer-Link-Matcher: 6h-Scan + Admin-Kommandos (brauchen Gateway-Cache)
-        if let Some(matcher) = &matcher {
-            dl_bridges::matcher::spawn_scan_loop(matcher.clone());
-            dl_bridges::matcher::spawn_command_listener(&dispatcher, matcher.clone());
-            // Streamer-Intent-Watcher: korreliert neu auftauchende Streamer mit
-            // offenen /streamer-Absichten (1-h-Fenster) und verknüpft sie.
-            dl_bridges::streamer_intent::spawn_watcher(
-                streamer_intents.clone(),
-                matcher.client.clone(),
-            );
-        }
-        supporter::SupporterSync::new(
-            central_pool.clone(),
-            adapter.http.clone(),
-            serversync::GUILD_ID,
-            serversync_concrete.clone(),
-            supporter_config.clone(),
+        brain::start_command(&shared, &brain_handler);
+        voice::start_voice(
+            &shared,
+            &voice_state,
+            &scrim_recording,
+            &tempvoice_services,
+            &voice_feedback,
+            &twitch_invites,
         )
-        .spawn();
-        master::spawn_control(
-            &dispatcher,
-            adapter.clone(),
-            command_sync.clone(),
-            Arc::new(master::DiscordStatusPort::new(
-                adapter.clone(),
-                router.clone(),
-                startup_text.clone(),
-            )),
-            owner_id,
-            master_action_tx.clone(),
+        .await;
+        community::start_tags(&tag_service, &tempvoice_services).await;
+        voice::start_ranks_and_dms(
+            &shared,
+            &voice_state,
+            &tempvoice_services,
+            &voice_nudge,
+            &voice_feedback,
         );
-        if let Some(brain_handler) = &brain_handler {
-            spawn_brain_command(brain_handler.clone(), &dispatcher);
-        }
-
-        // Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
-        // Channel-Umbenennung. init() VOR den Voice-Subscribern, damit deren
-        // Rename-Wuensche eingereiht statt direkt ausgefuehrt werden; EIN Worker
-        // drainiert FIFO mit >=360s Abstand pro Channel.
-        dl_voice::rename_queue::init(central_pool.clone());
-        let live_dot = dl_voice::live_dot::LiveDot::new(
-            adapter.clone(),
-            dl_voice::live_dot::LiveDotConfig::new(our_guild_id, operating_value),
+        activity::start_player_search(&shared);
+        community::start_website_invites(&shared);
+        modules::start_coaching_sync(&shared, &coaching, &coaching_wake);
+        moderation::start(&shared, &moderator).await;
+        activity::start_analyzer(&activity);
+        wiring::start_twitch_invites(&shared, &twitch_invites)?;
+        activity::start_member_tracking(&shared);
+        community::start_retentions(&shared);
+        activity::start_journey_events(&shared);
+        modules::start_concierge(&shared, &concierge, &brain_answers);
+        activity::start_statistics(&shared, &tag_service).await;
+        modules::start_build_publisher(&shared);
+        community::start_community(
+            &shared,
+            &community_services,
+            &twitch_services,
+            &scout_receipt_keys,
+            &faq,
+            &brain_answers,
         );
-        dl_voice::rename_queue::spawn_worker(
-            central_pool.clone(),
-            Arc::new(dl_voice::glue::RenameExecGlue {
-                adapter: adapter.clone(),
-                live_dot: Some(live_dot.clone()),
-            }),
-        );
-        dl_voice::live_dot::spawn(live_dot, &dispatcher);
-
-        // Voice-Session-Tracker (4a): Subscriber + Wartungs-Loops
-        let voice_tracker =
-            dl_voice::tracker::VoiceTracker::new(central_pool.clone(), cache_snapshot.clone());
-        voice_tracker.set_feedback(voice_feedback.clone()).await;
-        voice_tracker
-            .set_activity_observer(twitch_invites.clone())
-            .await;
-        tempvoice.set_voice_tracker(&voice_tracker).await;
-        // Voice-Statistik-Befehle (!vstats, !vleaderboard/!vlb/!voicetop):
-        // teilen sich den Tracker (Live-Session-Zuschlag) + Cache (Namen,
-        // Rollen, Guild-Name). Bewusst ohne Admin-Gate (jeder darf abfragen).
-        let voice_stats = dl_voice::stats::VoiceStatsCommands::new(
-            central_pool.clone(),
-            voice_tracker.clone(),
-            cache_snapshot.clone(),
-            Some(voice_feedback.clone()),
-        );
-        dl_voice::stats::spawn_command(voice_stats, &dispatcher, adapter.clone());
-        dl_voice::tracker::spawn(voice_tracker, &dispatcher);
-        let _scrim_record_tasks =
-            dl_voice::scrim_record::spawn(scrim_recorder.clone(), &dispatcher);
-
-        // Serverweiter Voice-Pair-Guard vor den TempVoice-spezifischen Subscribern.
-        dl_voice::voice_pair_guard::spawn(voice_pair_guard.clone(), &dispatcher);
-
-        // TempVoice-Engine (4b): Join-to-create + Owner-Lifecycle
-        dl_voice::tempvoice::interface::spawn_command(
-            tempvoice_interface.clone(),
-            &dispatcher,
-            adapter.clone(),
-        );
-        dl_voice::tempvoice::engine::spawn(tempvoice.clone(), &dispatcher);
-        // Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung
-        if let Err(err) = tag_service.rehydrate().await {
-            tracing::warn!(%err, "Tags nicht lesbar, neuer Versuch folgt");
-            tokio::spawn({
-                let tags = tag_service.clone();
-                let tempvoice = tempvoice.clone();
-                async move {
-                    tags.load_until_ready().await;
-                    tempvoice.set_tag_service(tags).await;
-                    tempvoice.recheck_tag_filters().await;
-                }
-            });
-        } else {
-            tempvoice.set_tag_service(tag_service.clone()).await;
-        }
-        dl_community::tags::spawn_cleanup(tag_service.clone());
-        dl_voice::tempvoice::engine::spawn_tag_listener(tempvoice.clone(), tag_service.clone());
-
-        // Rank-Voice-Manager (4c): Anker + Rang-Rechte auf Comp-Lanes
-        let rank_manager = dl_voice::rank::RankVoiceManager::new(
-            central_pool.clone(),
-            Arc::new(dl_voice::glue::RankGlue {
-                adapter: adapter.clone(),
-                voice_pair_store: voice_pair_store.clone(),
-                voice_pair_operations: voice_pair_operations.clone(),
-            }),
-            Arc::new({
-                let tempvoice = tempvoice.clone();
-                move |channel_id| tempvoice.initial_owner_blocking(channel_id)
-            }),
-        );
-        // !rrang-Admin-Gruppe (toggle/anker/vcstatus/debug/aktualisieren/…):
-        // Prefix-Listener über denselben Manager (gemeinsamer Anker-State).
-        let rank_commands = dl_voice::rank::RankCommands::new(rank_manager.clone());
-        dl_voice::rank::spawn(rank_manager, &dispatcher);
-        dl_voice::rank::spawn_command(rank_commands, &dispatcher, adapter.clone());
-
-        // Steam-Link-Nudge (4c): DM nach 30 min Voice am zweiten Tag.
-        // Opt-in, damit der automatische DM-Nudge produktiv standardmäßig aus bleibt.
-        if steam_voice_nudge_enabled {
-            dl_voice::nudge::spawn_restore(nudge.clone());
-            dl_voice::nudge::spawn(nudge.clone(), &dispatcher);
-            // !nudgesend/!t30-Admin-Test: schickt die Nudge-DM an ein Ziel.
-            dl_voice::nudge::spawn_command(nudge.clone(), &dispatcher, adapter.clone());
-        } else {
-            tracing::info!(
-                "Steam-Link-Voice-Nudge deaktiviert (DL_STEAM_VOICE_NUDGE_ENABLED nicht gesetzt)"
-            );
-        }
-        // Voice-Feedback: Freitext-Antworten auf Feedback-DMs.
-        dl_voice::feedback::spawn_dm_responses(
-            voice_feedback.clone(),
-            &dispatcher,
-            adapter.clone(),
-        );
-
-        // Player-Finder (5): portiert, aber per Flag deaktiviert (Redesign geplant)
-        if dl_activity::player_finder::enabled(operating_value) {
-            let _finder = dl_activity::player_finder::PlayerFinder::new(central_pool.clone());
-            tracing::warn!(
-                "PLAYER_FINDER_ENABLED=1 gesetzt — Kern portiert, Message-Flow folgt mit dem Redesign"
-            );
-        } else {
-            tracing::info!("Player-Finder deaktiviert (PLAYER_FINDER_ENABLED nicht gesetzt)");
-        }
-
-        match dl_activity::lfg_freetext::config_from_lookup(env) {
-            Ok(None) => {
-                tracing::info!("LFG-Freitext deaktiviert (DL_LFG_FREITEXT_ENABLED nicht gesetzt)")
-            }
-            Err(error) => {
-                tracing::warn!(%error, "LFG-Freitext deaktiviert: ungueltige Konfiguration")
-            }
-            Ok(Some(config)) => match dl_ai::LlmProviderConfig::from_env(env) {
-                Err(error) => {
-                    tracing::warn!(%error, "LFG-Freitext deaktiviert: LLM-Konfiguration ungueltig")
-                }
-                Ok(provider_config) => match provider_config
-                    .build_provider_for_env(dl_ai::LlmUseCase::LfgFreitext, env)
-                {
-                    Err(error) => {
-                        tracing::warn!(%error, "LFG-Freitext deaktiviert: LLM-Provider nicht verfuegbar")
-                    }
-                    Ok(provider) => {
-                        let channel_id = config.channel_id;
-                        let handler = dl_activity::lfg_freetext::FreetextLfg::new(
-                            config,
-                            central_pool.clone(),
-                            provider,
-                            Arc::new(LfgFreetextGlue {
-                                adapter: adapter.clone(),
-                            }),
-                        );
-                        let _lfg_freetext = dl_activity::lfg_freetext::spawn(handler, &dispatcher);
-                        tracing::info!(channel_id, "LFG-Freitext aktiviert");
-                    }
-                },
-            },
-        }
-
-        // Website-Invites (5): permanente Codes je Unterseite sicherstellen
-        let website_invites = dl_community::invites::WebsiteInvites {
-            store: dl_community::invites::InviteStore {
-                pool: central_pool.clone(),
-            },
-            port: Arc::new(InviteGlue {
-                adapter: adapter.clone(),
-            }),
-            guild_id: 1289721245281292288,
-            welcome_channel_id: dl_community::invites::DEFAULT_WELCOME_CHANNEL_ID,
-        };
-        tokio::spawn(async move {
-            // kurz warten bis das Gateway steht (Invite-Liste braucht REST)
-            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-            website_invites.ensure_invites().await;
-        });
-
-        // Coaching-Plattform-Brücke (7): Rollen-Sync 10min + Notifications 60s
-        // + Roster-Resync bei Coach-Rollen-Änderung (Debounce). Teilt sich den
-        // oben gebauten Website-Client mit CoachingRequests.
-        match coaching_website.clone() {
-            Some(client) => {
-                let sync = Arc::new(dl_community::coaching::CoachingSync {
-                    client,
-                    port: Arc::new(CoachingGlue {
-                        adapter: adapter.clone(),
-                        guild_id: 1289721245281292288,
-                        recipients: coaching_seam::RecipientPolicy::for_launch(
-                            if coaching_future_only {
-                                None
-                            } else {
-                                coaching_options.coaching_recipient_allowlist.clone()
-                            },
-                            false,
-                        ),
-                    }),
-                    request_sink: Some(coaching_requests.clone()),
-                });
-                dl_community::coaching::spawn(sync, &dispatcher, coaching_wake.clone());
-            }
-            None => tracing::info!("Coaching-Sync inaktiv (kein interner Token)"),
-        }
-
-        // Moderation (6): Scan-Kanal-Subscriber
-        // Der automatische Text-Scan ist per Default AUS (AI_MODERATOR_ENABLE),
-        // bis der überarbeitete, GPT-verifizierte Moderations-Guard live ist.
-        // Das Schema wird weiter angelegt und die aimod:-Review-Buttons bleiben
-        // registriert, damit bestehende Fälle abgearbeitet werden können.
-        if let Some(moderator) = &moderator {
-            if let Err(err) = moderator.store.ensure_schema().await {
-                tracing::warn!(%err, "Moderation: Schema-Anlage fehlgeschlagen");
-            }
-            if env_bool_default("AI_MODERATOR_ENABLE", false) {
-                dl_moderation::moderation_system::spawn(moderator.clone(), &dispatcher);
-            } else {
-                tracing::info!("AI-Moderator-Scan deaktiviert (AI_MODERATOR_ENABLE nicht gesetzt)");
-            }
-        } else {
-            tracing::info!("AI-Moderator inaktiv (kein MiniMax- oder OpenAI-Key)");
-        }
-
-        // Aktivitäts-Analyzer (5): Loops starten (Instanz oben gebaut)
-        dl_activity::analyzer::spawn(activity.clone());
-        let _qualified_invites = twitch_invites.clone().spawn();
-        let _twitch_invite_sync = twitch_invite_sync::spawn(
-            central_pool.clone(),
-            adapter.clone(),
-            &dl_core::config::process_bot_config()?.snapshot(),
-        );
-        dl_activity::analyzer::spawn_member_events(central_pool.clone(), &dispatcher);
-        // Der Task wartet intern auf READY + Cache-Guilds und retryt leere
-        // Member-Snapshots, statt nach einem fixen Startup-Fenster aufzugeben.
-        dl_activity::analyzer::spawn_member_backfill(
-            central_pool.clone(),
-            Arc::new(ActivityBackfillGlue {
-                adapter: adapter.clone(),
-            }),
-        );
-        dl_activity::analyzer::spawn_message_activity(central_pool.clone(), &dispatcher);
-        let _journey_ingestion =
-            dl_activity::journey::spawn_ingestion(central_pool.clone(), &dispatcher);
-        let _journey_retention = dl_activity::journey::spawn_retention(central_pool.clone());
-        spawn_message_archive(central_pool.clone(), adapter.http.clone(), &dispatcher);
-        let _rollback_artifact_retention =
-            dl_community::privacy::spawn_rollback_artifact_retention(central_pool.clone());
-        let _build_receipt_retention =
-            dl_community::privacy::spawn_build_receipt_retention(central_pool.clone());
-        let _moderation_content_retention =
-            dl_community::privacy::spawn_moderation_content_retention(central_pool.clone());
-        let _journey_role_events =
-            journeyglue::spawn_role_events(central_pool.clone(), &dispatcher);
-        let _journey_native_onboarding_completed = journeyglue::spawn_native_onboarding_completed(
-            central_pool.clone(),
-            adapter.clone(),
-            &dispatcher,
-            onboardglue::MAIN_GUILD_ID,
-        );
-        let _concierge_tasks = dl_community::concierge::spawn(
-            concierge.clone(),
-            &dispatcher,
-            brain_reply_owners.clone(),
-        );
-        let _journey_tag_events = journeyglue::spawn_tag_events(
-            central_pool.clone(),
-            tag_service.clone(),
-            onboardglue::MAIN_GUILD_ID,
-        );
-        // Text-Gamification (5): Konversations-Punkte → text_stats (speist das
-        // öffentliche Text-Leaderboard) + 60-s-Flush-Loop.
-        let text_sessions = Arc::new(dl_activity::text_stats::TextSessions::new(
-            central_pool.clone(),
-        ));
-        if let Err(err) = text_sessions.ensure_schema().await {
-            tracing::warn!(%err, "text_stats-Schema konnte nicht angelegt werden");
-        }
-        dl_activity::text_stats::spawn_text_stats(text_sessions, &dispatcher);
-        // Aktivitäts-/Text-Statistik-Befehle als Prefix-Listener:
-        // !useranalysis/!ua/!analyze, !myactivity, !tleaderboard/!tlb/!texttop,
-        // !messagestats/!msgstats, !serverstats (nur Letzteres admin-gegated).
-        let activity_stats = dl_activity::stats_cmd::ActivityStatsCommands::new(
-            central_pool.clone(),
-            Arc::new(dl_activity::glue::StatsNames {
-                adapter: adapter.clone(),
-            }),
-        );
-        dl_activity::stats_cmd::spawn_command(activity_stats, &dispatcher, adapter.clone());
-        // Build-Publisher (#23): DB-only Queue-Steuerlogik fuer BUILD_PUBLISH.
-        // Gateway-gated, damit dormant Rust-Starts nicht parallel zum Python-Cog
-        // dieselbe steam_tasks-Queue befuellen.
-        let _build_publisher_tasks = build_publisher::spawn(central_pool.clone());
-        // Retention-Tracking (Daten-Layer): Voice-Join → user_retention_tracking
-        // + 30-min avg_weekly_sessions-Sync (Quelle der Leave-Survey-Einstufung)
-        // + stündlicher Miss-You-Check (Embed-DM an inaktive Stamm-User).
-        dl_community::retention::spawn(
-            dl_community::retention::RetentionTracker::new(central_pool.clone()),
-            retention_port.clone(),
-            &dispatcher,
-        );
-        dl_community::leave_survey::spawn(leave_survey.clone(), &dispatcher);
-        let _streamer_suggest_retry = dl_community::streamer_suggest::spawn_with_privacy_receipts(
-            streamer_suggestions.clone(),
-            twitch_client.clone(),
-            scout_receipt_keys.clone(),
-        );
-        dl_community::faq::spawn(faq.clone(), &dispatcher, brain_reply_owners.clone());
-        if let Some(responder) = passive_help_responder.clone() {
-            let _passive_help = dl_community::passive_help::spawn(responder, &dispatcher);
-            tracing::info!("Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert");
-        } else {
-            tracing::info!("Automatische Brain-Hilfe inaktiv: Zielkanal fehlt");
-        }
-        let _invite_lounge_watcher = dl_community::invite_lounge::spawn(
-            central_pool.clone(),
-            adapter.clone(),
-            steam_client.clone(),
-            community_brain.clone(),
-            onboardglue::MAIN_GUILD_ID,
-            &dispatcher,
-            brain_reply_owners.clone(),
-        );
-        let _voice_change_hint_responder =
-            dl_community::voice_change_hint::spawn(voice_hint_responder.clone(), &dispatcher);
-        // Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt
-        // website-driven (#17/#18), aber abgeschlossene Sessions muessen wie in
-        // Python Reward-Rolle + Feedback-DM bekommen.
-        let _coaching_request_tasks =
-            dl_community::coaching_requests::spawn(coaching_requests.clone(), &dispatcher);
-        // !fhub-Panel-Listener (Admin postet/editiert das Feedback-Panel)
-        dl_community::feedback_hub::spawn(feedback_hub.clone(), &dispatcher);
-
-        // LFG-Lobby-Finder (5): Antworten im alten Suche-Kanal bis zum Forum-Cutover.
-        if legacy_lfg_responder_enabled(lfg_cutover_active) {
-            let lfg_responder = dl_activity::lfg::LfgResponder::new(
-                central_pool.clone(),
-                Arc::new(LfgGlue {
-                    adapter: adapter.clone(),
-                }),
-            );
-            dl_activity::lfg::spawn_responder(lfg_responder, &dispatcher);
-        } else {
-            tracing::info!("Alter LFG-Text-Responder wegen DL_LFG_FORUM_CUTOVER deaktiviert");
-        }
-
-        // Lane-Router (4c-Rest): Join auf den Router-VC einsortieren
-        dl_voice::router::spawn(lane_router.clone(), &dispatcher);
-        if lfg_cutover_active {
-            dl_voice::lfg_panel::spawn(lfg_panel_interface.clone(), &dispatcher);
-        }
-
-        // Adaptive Spezial-Lanes: Anfänger-Routing + Duo + Sortierung
-        let adaptive = dl_voice::adaptive::AdaptiveLanes::new(cache_snapshot.clone());
-        adaptive.set_tempvoice(tempvoice.clone()).await;
-        tempvoice.set_adaptive(adaptive.clone()).await;
-        dl_voice::adaptive::spawn(adaptive, &dispatcher);
-
-        // Voice-Status-Worker (4c): LiveMatch-Suffixe an Lane-Namen
-        let status_worker = dl_voice::status::VoiceStatusWorker::new(
-            central_pool.clone(),
-            Arc::new(dl_voice::glue::StatusGlue {
-                adapter: adapter.clone(),
-                tempvoice: Some(tempvoice.clone()),
-            }),
-        );
-        dl_voice::status::spawn(status_worker.clone());
-        dl_voice::status::spawn_routing(status_worker.clone(), &dispatcher);
-        let status_commands = dl_voice::status::StatusCommands::new(status_worker.clone());
-        dl_voice::status::spawn_command(status_commands, &dispatcher, adapter.clone());
-        // Slash-Commands syncen: Python-Default ist on + guild-scope.
-        if command_sync_config.enabled {
-            let summary = command_sync.sync_scope(command_sync_config.scope).await;
-            match summary.status.as_str() {
-                "synced" => tracing::info!(
-                    scope = summary.scope.as_str(),
-                    global = summary.global_count,
-                    guilds = summary.guild_counts.len(),
-                    "Slash-Commands synchronisiert"
-                ),
-                "partial" => tracing::warn!(
-                    scope = summary.scope.as_str(),
-                    global = summary.global_count,
-                    guilds = summary.guild_counts.len(),
-                    errors = summary.errors.len(),
-                    "Slash-Command-Sync teilweise fehlgeschlagen"
-                ),
-                _ => tracing::error!(
-                    scope = summary.scope.as_str(),
-                    errors = summary.errors.len(),
-                    "Slash-Command-Sync fehlgeschlagen"
-                ),
-            }
-        } else {
-            tracing::info!(
-                scope = command_sync_config.scope.as_str(),
-                "Startup app-command sync disabled via DL_BOT_COMMAND_SYNC; registering missing commands only."
-            );
-            let missing_sync = command_sync.clone();
-            let scope = command_sync_config.scope;
-            tokio::spawn(async move { missing_sync.register_missing(scope).await });
-        }
-        let mut client = dl_discord::gateway::build_client(
-            &discord_token,
-            adapter.clone(),
-            dispatcher.clone(),
-            router.clone(),
-            dl_discord::gateway::GatewayClientOptions {
-                reaction_roles: Some(Arc::new(ReactionRoleGatewayGlue {
-                    service: reaction_roles.clone(),
-                })),
-                pool: central_pool.clone(),
-                presence_status: operating_value("DL_BOT_PRESENCE_STATUS")
-                    .unwrap_or_else(|| dl_discord::gateway::DEFAULT_PRESENCE_STATUS.to_string()),
-                enable_presence_intent: presence_intent_enabled,
-                recording_readiness: recording_main_readiness.clone(),
-                recording_guild_id: dl_server_as_code::DEFAULT_GUILD_ID,
-            },
-            recording_main_manager.clone(),
+        brain::start_passive_help(&shared, &brain_responders);
+        community::start_invite_lounge(&shared, &steam_client, &brain_answers);
+        brain::start_voice_change_hint(&shared, &brain_responders);
+        modules::start_coaching_requests(&shared, &coaching);
+        community::start_feedback_hub(&shared, &community_services);
+        activity::start_lfg_responder(&shared, tempvoice_services.lfg_cutover_active);
+        voice::start_lanes(
+            &shared,
+            &voice_state,
+            &tempvoice_services,
+            &lane_routing,
+            &lfg_panel_interface,
         )
-        .await
-        .context("Gateway-Client bauen")?;
-        main_gateway_link.connect(client.shard_manager.clone());
-        // KRITISCH: serenity legt beim Build einen EIGENEN Cache an. Ohne diese
-        // Kopplung läse die gesamte Glue aus einem leeren Adapter-Cache (alle
-        // Voice-/Channel-/Member-Lookups None → TempVoice baut keine Lanes usw.).
-        adapter.link_cache(client.cache.clone());
-        let mut voice_worker_client = dl_discord::gateway::build_voice_worker_client(
-            &voice_worker_token,
-            recording_worker_manager.clone(),
-            recording_worker_readiness.clone(),
-            dl_server_as_code::DEFAULT_GUILD_ID,
+        .await;
+        wiring::sync_commands(&command_sync_config, &command_sync).await;
+        let gateway_clients = wiring::build_gateway_clients(
+            &shared,
+            &router,
+            &reaction_roles,
+            &scrim_recording,
+            &gateway_setup,
         )
-        .await
-        .context("Scrim-Record-Voice-Worker bauen")?;
-        worker_gateway_link.connect(voice_worker_client.shard_manager.clone());
-        let _vanity_snapshots = vanity::spawn_vanity_snapshots(
-            central_pool.clone(),
-            discord_token.clone(),
-            &dispatcher,
-        );
-        let _member_directory_sweep = vanity::spawn_member_directory_sweep(
-            central_pool.clone(),
-            discord_token.clone(),
-            &dispatcher,
-        );
-        let mut panel_cache_ready = dispatcher.subscribe_gateway();
-        let tempvoice_interface_ready = tempvoice_interface.clone();
-        tokio::spawn(async move {
-            wait_for_gateway_cache_ready(
-                &mut panel_cache_ready,
-                1289721245281292288,
-                "voice_panels",
-            )
-            .await;
-            tempvoice_interface_ready.refresh_all_interfaces().await;
-        });
-        let _router_outage_recovery =
-            lane_router.spawn_outage_recovery(&dispatcher, dl_voice::router::ROUTER_GUILD_ID);
-        dl_bridges::steam::spawn_panel_restore(
-            steam_client.clone(),
-            central_pool.clone(),
-            adapter.clone(),
-        );
-        let reaction_backfill = reaction_roles.clone();
-        tokio::spawn(async move {
-            if let Err(err) = reaction_backfill.run_pending_backfills().await {
-                tracing::warn!(%err, "Reaction-Role-Backfill fehlgeschlagen");
-            }
-        });
-        tracing::warn!(
-            "Gateway AKTIV — sicherstellen, dass der Python-Bot die Events abgegeben hat"
-        );
-        Some(tokio::spawn(async move {
-            let _main_readiness_reset = ReadinessReset(recording_main_readiness);
-            let _worker_readiness_reset = ReadinessReset(recording_worker_readiness);
-            tokio::select! {
-                result = client.start() => result,
-                result = voice_worker_client.start() => result,
-            }
-        }))
+        .await?;
+        wiring::start_vanity(&shared);
+        voice::start_panel_refresh(&shared, &tempvoice_services, &lane_routing);
+        steam::start_panel_restore(&shared, &steam_client);
+        community::start_reaction_backfill(&reaction_roles);
+        wiring::run_gateway_clients(
+            gateway_clients,
+            scrim_recording.recording_main_readiness,
+            scrim_recording.recording_worker_readiness,
+        )
     } else {
         tracing::info!("Gateway inaktiv (DL_BOT_GATEWAY != 1) — nur REST/Broker/Changelog");
         None
@@ -1851,7 +413,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             Ok(())
         },
     };
-    scrim_recorder.shutdown().await;
+    scrim_recording.scrim_recorder.shutdown().await;
     scrim_match_driver.abort();
     if let Some(task) = gateway_task {
         task.abort();

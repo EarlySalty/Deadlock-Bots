@@ -7,19 +7,304 @@ mod reply;
 
 use super::brain_answer_timeout;
 use super::strip_mentions;
+use super::Shared;
+use crate::aiglue;
+use crate::asker_scope;
+use crate::brain_emoji_sync;
+use crate::brain_names;
+use crate::dev_access::DevAccess;
+use crate::onboardglue;
+use anyhow::Context;
 use conversation::BRAIN_CONVERSATION_TTL;
-pub(crate) use direct::MemberReadableChannels;
-pub(crate) use handler::brain_command_spec;
+use direct::MemberReadableChannels;
+use dl_core::runtime_config::lookup as operating_value;
+use dl_discord::DiscordAdapter;
+use handler::brain_command_spec;
 #[cfg(test)]
 use handler::parse_brain_channel_allowlist;
-pub(crate) use handler::spawn_brain_command;
-pub(crate) use handler::BrainHandler;
-pub(crate) use handler::MentionOwner;
+use handler::spawn_brain_command;
+use handler::BrainHandler;
+use handler::MentionOwner;
 #[cfg(test)]
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub(crate) fn followup_classifier(
+pub(crate) struct BrainAnswers {
+    pub(crate) brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate>,
+    pub(crate) brain_privacy_budget: std::time::Duration,
+    pub(crate) community_brain: Arc<dyn dl_brain::AiAnswerer>,
+    pub(crate) brain_reply_owners: Arc<dl_community::brain_reply_owner::BrainReplyOwners>,
+    pub(crate) brain_privacy_notices: Arc<dl_community::brain_privacy::PrivacyNotices>,
+    pub(crate) asker_scope: asker_scope::AskerScopeLimits,
+    pub(crate) brain_daily_limit: Arc<dl_community::brain_daily_limit::BrainDailyLimit>,
+}
+
+pub(crate) struct BrainResponders {
+    passive_help_responder: Option<Arc<dl_community::passive_help::PassiveHelpResponder>>,
+    voice_hint_responder: Arc<dl_community::voice_change_hint::VoiceChangeHintResponder>,
+}
+
+pub(crate) fn start_transparency(
+    adapter: &Arc<DiscordAdapter>,
+) -> (dl_ai::TransparencyConfig, Option<dl_ai::TransparencyLog>) {
+    // KI-Transparenz-Log: jede Modellantwort wird im Transparenz-Kanal mitlesbar.
+    // Die Senke wird bei jedem chat()-Aufruf neu aufgeloest, deshalb ist es
+    // ungefaehrlich, sie hier vor dem Bau der Provider zu registrieren.
+    let transparency_config = dl_ai::TransparencyConfig::from_env(operating_value);
+    let _transparency_log = transparency_config.enabled.then(|| {
+        let log = dl_ai::TransparencyLog::spawn(
+            Arc::new(aiglue::DiscordTransparencyMessenger {
+                adapter: adapter.clone(),
+            }),
+            transparency_config.clone(),
+        );
+        dl_ai::set_transparency_sink(log.sink());
+        log
+    });
+    (transparency_config, _transparency_log)
+}
+
+pub(crate) fn log_ai_inventory(
+    transparency_config: &dl_ai::TransparencyConfig,
+    concierge_config: &dl_community::concierge::ConciergeConfig,
+) {
+    // Startinventar: nach dem Hochfahren steht im Journal, welcher Anbieter
+    // welchen KI-Pfad bedient und welcher Pfad still ohne Modell weiterlaeuft.
+    aiglue::log_ai_startup_inventory(
+        &dl_ai::LlmProviderConfig::from_env(operating_value),
+        operating_value,
+        transparency_config,
+        concierge_config,
+    );
+}
+
+pub(crate) fn build_answers(shared: &Shared) -> BrainAnswers {
+    let Shared {
+        adapter,
+        central_pool,
+        operating,
+        ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    let brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate> = Arc::new(
+        dl_community::brain_privacy::PgBrainPrivacyGate::new(central_pool.clone()),
+    );
+    let brain_privacy_budget =
+        dl_community::brain_privacy::privacy_check_budget(&operating.runtime.ai);
+    let community_brain = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
+        community_brain_for_answers(&operating.runtime.ai, || {
+            dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN")
+        }),
+        brain_privacy_gate.clone(),
+        brain_privacy_budget,
+    );
+
+    let brain_reply_owners = dl_community::brain_reply_owner::BrainReplyOwners::new();
+    let brain_privacy_notices = Arc::new(
+        dl_community::brain_privacy::PrivacyNotices::from_options(&operating.runtime.ai),
+    );
+    let asker_scope = asker_scope::AskerScopeLimits::from_options(&operating.runtime.ai);
+    let brain_daily_limit = Arc::new(
+        dl_community::brain_daily_limit::BrainDailyLimit::from_options(
+            &operating.runtime.ai,
+            Arc::new(dl_community::brain_daily_limit::PgDailyUseCounter::new(
+                central_pool.clone(),
+            )),
+            Arc::new(asker_scope::MemberRoles::new(
+                adapter.clone(),
+                asker_scope,
+                our_guild_id,
+            )),
+        ),
+    );
+    BrainAnswers {
+        brain_privacy_gate,
+        brain_privacy_budget,
+        community_brain,
+        brain_reply_owners,
+        brain_privacy_notices,
+        asker_scope,
+        brain_daily_limit,
+    }
+}
+
+pub(crate) fn register_command(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    brain_answers: &BrainAnswers,
+    dev_access: &Option<Arc<DevAccess>>,
+) -> anyhow::Result<Option<Arc<BrainHandler>>> {
+    let Shared {
+        adapter,
+        central_pool,
+        operating,
+        ..
+    } = shared;
+    let BrainAnswers {
+        brain_privacy_gate,
+        brain_reply_owners,
+        brain_privacy_notices,
+        brain_daily_limit,
+        ..
+    } = brain_answers;
+    let brain_privacy_budget = brain_answers.brain_privacy_budget;
+    let asker_scope = brain_answers.asker_scope;
+    let brain_handler = {
+        let options = &operating.runtime.ai;
+        let enabled = options.brain_command_enabled.unwrap_or(false);
+        if !enabled {
+            tracing::info!("Direkte Discord-Brain-Antworten deaktiviert");
+            None
+        } else {
+            let answerer = dl_community::brain_privacy::PrivacyGatedAnswerer::wrap(
+                discord_brain_answerer(
+                    options,
+                    dl_core::runtime_config::secret_value("DISCORD_BRAIN_CLIENT_TOKEN"),
+                )?,
+                brain_privacy_gate.clone(),
+                brain_privacy_budget,
+            );
+            tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
+            let emoji_index = Arc::new(brain_names::BrainEmojiIndex::default());
+            brain_emoji_sync::spawn(emoji_index.clone(), adapter.clone(), central_pool.clone());
+            Some(Arc::new(BrainHandler {
+                adapter: adapter.clone(),
+                config: Arc::new(dl_brain::BrainConfig {
+                    max_question_len: options.brain_max_question_len.unwrap_or(300),
+                }),
+                daily_limit: brain_daily_limit.clone(),
+                privacy_gate: brain_privacy_gate.clone(),
+                privacy_budget: brain_privacy_budget,
+                followup_budget: followup_budget(options),
+                privacy_notices: brain_privacy_notices.clone(),
+                answer_timeout: brain_answer_timeout(options),
+                answerer,
+                followup_classifier: followup_classifier(followup_budget(options), operating_value),
+                channel_allowlist: None,
+                all_guild_channels: false,
+                emoji_index,
+                guide_pending: Default::default(),
+                conversations: Default::default(),
+                followup_decisions: Default::default(),
+                reply_owners: brain_reply_owners.clone(),
+                asker_scope,
+                dev_access: dev_access.clone(),
+            }))
+        }
+    };
+    if let Some(handler) = &brain_handler {
+        router.on_command_with_defer(
+            "brain",
+            brain_command_spec(handler.config.max_question_len),
+            dl_discord::ImmediateDefer::Public,
+            handler.clone(),
+        );
+    }
+    Ok(brain_handler)
+}
+
+pub(crate) fn install_reply_owners(
+    shared: &Shared,
+    brain_answers: &BrainAnswers,
+    faq: &Arc<dl_community::faq::FaqChat>,
+    concierge: &Arc<dl_community::concierge::Concierge>,
+    brain_handler: &Option<Arc<BrainHandler>>,
+) -> anyhow::Result<BrainResponders> {
+    let Shared {
+        adapter, operating, ..
+    } = shared;
+    let BrainAnswers {
+        community_brain,
+        brain_reply_owners,
+        ..
+    } = brain_answers;
+    let asker_scope = brain_answers.asker_scope;
+    let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .map(|channel_id| {
+            Arc::new(dl_community::passive_help::PassiveHelpResponder::new(
+                channel_id,
+                operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
+                community_brain.clone(),
+                adapter.clone(),
+                Arc::new(MemberReadableChannels {
+                    adapter: adapter.clone(),
+                    asker_scope,
+                }),
+                std::time::Duration::from_secs(operating.concierge.timeout_seconds),
+                brain_reply_owners.clone(),
+            ))
+        });
+    let voice_hint_responder = Arc::new(
+        dl_community::voice_change_hint::VoiceChangeHintResponder::new(
+            dl_community::voice_change_hint::enabled_from_lookup(operating_value),
+            community_brain.clone(),
+            adapter.clone(),
+            brain_reply_owners.clone(),
+        ),
+    );
+    {
+        let mut owners: Vec<Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>> = vec![
+            Arc::new(dl_community::invite_lounge::InviteLoungeOwner::new(
+                onboardglue::MAIN_GUILD_ID,
+            )),
+            faq.clone(),
+            concierge.clone(),
+            voice_hint_responder.owner(),
+        ];
+        owners.extend(brain_handler.as_ref().map(|handler| {
+            MentionOwner::new(handler)
+                as Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>
+        }));
+        owners.extend(
+            passive_help_responder
+                .as_ref()
+                .map(|responder| responder.owner()),
+        );
+        brain_reply_owners
+            .install(owners)
+            .map_err(anyhow::Error::msg)
+            .context("Brain-Antwortzuständigkeit festlegen")?;
+    }
+    Ok(BrainResponders {
+        passive_help_responder,
+        voice_hint_responder,
+    })
+}
+
+pub(crate) fn start_command(shared: &Shared, brain_handler: &Option<Arc<BrainHandler>>) {
+    let Shared { dispatcher, .. } = shared;
+    if let Some(brain_handler) = brain_handler {
+        spawn_brain_command(brain_handler.clone(), dispatcher);
+    }
+}
+
+pub(crate) fn start_passive_help(shared: &Shared, brain_responders: &BrainResponders) {
+    let Shared { dispatcher, .. } = shared;
+    let BrainResponders {
+        passive_help_responder,
+        ..
+    } = brain_responders;
+    if let Some(responder) = passive_help_responder.clone() {
+        let _passive_help = dl_community::passive_help::spawn(responder, dispatcher);
+        tracing::info!("Automatische Brain-Hilfe in der Mitspieler-Suche aktiviert");
+    } else {
+        tracing::info!("Automatische Brain-Hilfe inaktiv: Zielkanal fehlt");
+    }
+}
+
+pub(crate) fn start_voice_change_hint(shared: &Shared, brain_responders: &BrainResponders) {
+    let Shared { dispatcher, .. } = shared;
+    let BrainResponders {
+        voice_hint_responder,
+        ..
+    } = brain_responders;
+    let _voice_change_hint_responder =
+        dl_community::voice_change_hint::spawn(voice_hint_responder.clone(), dispatcher);
+}
+
+fn followup_classifier(
     budget: std::time::Duration,
     lookup: impl Fn(&str) -> Option<String> + Copy,
 ) -> Option<Arc<dyn dl_ai::TextGenerator>> {
@@ -49,7 +334,7 @@ fn brain_channel_allowlist_from_value(raw: Option<&str>) -> Option<HashSet<u64>>
     raw.and_then(parse_brain_channel_allowlist)
 }
 
-pub(crate) fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
+fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
     std::time::Duration::from_millis(
         options
             .brain_followup_check_timeout_ms
@@ -57,7 +342,7 @@ pub(crate) fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> s
     )
 }
 
-pub(crate) fn discord_brain_answerer(
+fn discord_brain_answerer(
     options: &dl_core::runtime_config::AiOptions,
     token: Option<String>,
 ) -> anyhow::Result<Arc<dyn dl_brain::AiAnswerer>> {
@@ -162,7 +447,7 @@ fn community_brain_answerer(
     }
 }
 
-pub(crate) fn community_brain_for_answers(
+fn community_brain_for_answers(
     options: &dl_core::runtime_config::AiOptions,
     token: impl FnOnce() -> Option<String>,
 ) -> Arc<dyn dl_brain::AiAnswerer> {

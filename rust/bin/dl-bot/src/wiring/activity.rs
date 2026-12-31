@@ -1,6 +1,11 @@
+use super::env;
+use super::Shared;
+use crate::journeyglue;
 use crate::onboardglue;
+use anyhow::Context;
 use dl_core::ranks;
 use dl_core::ranks::Rank;
+use dl_core::runtime_config::lookup as operating_value;
 use dl_discord::DiscordAdapter;
 use serde_json::json;
 use serde_json::Map;
@@ -9,7 +14,224 @@ use serenity::all::GuildId;
 use serenity::all::UserId;
 use std::sync::Arc;
 
-pub(crate) fn spawn_message_archive(
+pub(crate) fn build_analyzer(shared: &Shared) -> Arc<dl_activity::analyzer::ActivityAnalyzer> {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    // Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
+    dl_activity::analyzer::ActivityAnalyzer::new(
+        central_pool.clone(),
+        Arc::new(dl_activity::glue::CacheVoiceGroups {
+            adapter: adapter.clone(),
+        }),
+    )
+}
+
+pub(crate) fn start_survey_pulse(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    concierge_config: &dl_community::concierge::ConciergeConfig,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    Option<tokio::task::JoinHandle<()>>,
+)> {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    // Community-Puls: Interactions bleiben für bereits versandte DMs aktiv;
+    // nur die Wellen-Planung läuft hinter dem Opt-in-Flag.
+    let survey_pulse_config = dl_activity::survey_pulse::SurveyPulseConfig::from_lookup(env);
+    let survey_pulse_handler =
+        dl_activity::survey_pulse::SurveyPulseHandler::new(central_pool.clone());
+    dl_activity::survey_pulse::register(router, survey_pulse_handler);
+
+    // Outbox-Zustellung: eigener Lebenszyklus, läuft immer und an keinem Flag.
+    // Zugestellt wird ausschließlich, wofür hier ein Handler registriert ist —
+    // alles andere bleibt pending und wird pro Zyklus gezählt gemeldet.
+    let _outbox_dispatcher = dl_activity::outbox::spawn(
+        dl_activity::outbox::OutboxDispatcher::new(central_pool.clone()).register(
+            dl_activity::survey_pulse::SURVEY_PULSE_ACTION_TYPE,
+            dl_activity::survey_pulse::SurveyPulseOutboxHandler::new(adapter.clone()),
+        ),
+    );
+
+    let _survey_pulse = if survey_pulse_config.enabled {
+        let guild_id = i64::try_from(concierge_config.main_guild_id)
+            .context("SURVEY_PULSE: Guild-ID außerhalb des BIGINT-Bereichs")?;
+        tracing::info!(
+            interval_days = survey_pulse_config.interval_days,
+            "Umfragen-Puls-Wellen aktiviert"
+        );
+        Some(dl_activity::survey_pulse::spawn_scheduler(
+            central_pool.clone(),
+            guild_id,
+            survey_pulse_config,
+        ))
+    } else {
+        tracing::info!("Umfragen-Puls-Wellen deaktiviert, Outbox-Zustellung läuft weiter");
+        None
+    };
+    Ok((_outbox_dispatcher, _survey_pulse))
+}
+
+pub(crate) fn start_player_search(shared: &Shared) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    // Player-Finder (5): portiert, aber per Flag deaktiviert (Redesign geplant)
+    if dl_activity::player_finder::enabled(operating_value) {
+        let _finder = dl_activity::player_finder::PlayerFinder::new(central_pool.clone());
+        tracing::warn!(
+            "PLAYER_FINDER_ENABLED=1 gesetzt — Kern portiert, Message-Flow folgt mit dem Redesign"
+        );
+    } else {
+        tracing::info!("Player-Finder deaktiviert (PLAYER_FINDER_ENABLED nicht gesetzt)");
+    }
+
+    match dl_activity::lfg_freetext::config_from_lookup(env) {
+        Ok(None) => {
+            tracing::info!("LFG-Freitext deaktiviert (DL_LFG_FREITEXT_ENABLED nicht gesetzt)")
+        }
+        Err(error) => {
+            tracing::warn!(%error, "LFG-Freitext deaktiviert: ungueltige Konfiguration")
+        }
+        Ok(Some(config)) => match dl_ai::LlmProviderConfig::from_env(env) {
+            Err(error) => {
+                tracing::warn!(%error, "LFG-Freitext deaktiviert: LLM-Konfiguration ungueltig")
+            }
+            Ok(provider_config) => {
+                match provider_config.build_provider_for_env(dl_ai::LlmUseCase::LfgFreitext, env) {
+                    Err(error) => {
+                        tracing::warn!(%error, "LFG-Freitext deaktiviert: LLM-Provider nicht verfuegbar")
+                    }
+                    Ok(provider) => {
+                        let channel_id = config.channel_id;
+                        let handler = dl_activity::lfg_freetext::FreetextLfg::new(
+                            config,
+                            central_pool.clone(),
+                            provider,
+                            Arc::new(LfgFreetextGlue {
+                                adapter: adapter.clone(),
+                            }),
+                        );
+                        let _lfg_freetext = dl_activity::lfg_freetext::spawn(handler, dispatcher);
+                        tracing::info!(channel_id, "LFG-Freitext aktiviert");
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub(crate) fn start_analyzer(activity: &Arc<dl_activity::analyzer::ActivityAnalyzer>) {
+    // Aktivitäts-Analyzer (5): Loops starten (Instanz oben gebaut)
+    dl_activity::analyzer::spawn(activity.clone());
+}
+
+pub(crate) fn start_member_tracking(shared: &Shared) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    dl_activity::analyzer::spawn_member_events(central_pool.clone(), dispatcher);
+    // Der Task wartet intern auf READY + Cache-Guilds und retryt leere
+    // Member-Snapshots, statt nach einem fixen Startup-Fenster aufzugeben.
+    dl_activity::analyzer::spawn_member_backfill(
+        central_pool.clone(),
+        Arc::new(ActivityBackfillGlue {
+            adapter: adapter.clone(),
+        }),
+    );
+    dl_activity::analyzer::spawn_message_activity(central_pool.clone(), dispatcher);
+    let _journey_ingestion =
+        dl_activity::journey::spawn_ingestion(central_pool.clone(), dispatcher);
+    let _journey_retention = dl_activity::journey::spawn_retention(central_pool.clone());
+    spawn_message_archive(central_pool.clone(), adapter.http.clone(), dispatcher);
+}
+
+pub(crate) fn start_journey_events(shared: &Shared) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    let _journey_role_events = journeyglue::spawn_role_events(central_pool.clone(), dispatcher);
+    let _journey_native_onboarding_completed = journeyglue::spawn_native_onboarding_completed(
+        central_pool.clone(),
+        adapter.clone(),
+        dispatcher,
+        onboardglue::MAIN_GUILD_ID,
+    );
+}
+
+pub(crate) async fn start_statistics(
+    shared: &Shared,
+    tag_service: &Arc<dl_community::tags::TagService>,
+) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    let _journey_tag_events = journeyglue::spawn_tag_events(
+        central_pool.clone(),
+        tag_service.clone(),
+        onboardglue::MAIN_GUILD_ID,
+    );
+    // Text-Gamification (5): Konversations-Punkte → text_stats (speist das
+    // öffentliche Text-Leaderboard) + 60-s-Flush-Loop.
+    let text_sessions = Arc::new(dl_activity::text_stats::TextSessions::new(
+        central_pool.clone(),
+    ));
+    if let Err(err) = text_sessions.ensure_schema().await {
+        tracing::warn!(%err, "text_stats-Schema konnte nicht angelegt werden");
+    }
+    dl_activity::text_stats::spawn_text_stats(text_sessions, dispatcher);
+    // Aktivitäts-/Text-Statistik-Befehle als Prefix-Listener:
+    // !useranalysis/!ua/!analyze, !myactivity, !tleaderboard/!tlb/!texttop,
+    // !messagestats/!msgstats, !serverstats (nur Letzteres admin-gegated).
+    let activity_stats = dl_activity::stats_cmd::ActivityStatsCommands::new(
+        central_pool.clone(),
+        Arc::new(dl_activity::glue::StatsNames {
+            adapter: adapter.clone(),
+        }),
+    );
+    dl_activity::stats_cmd::spawn_command(activity_stats, dispatcher, adapter.clone());
+}
+
+pub(crate) fn start_lfg_responder(shared: &Shared, lfg_cutover_active: bool) {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        ..
+    } = shared;
+    // LFG-Lobby-Finder (5): Antworten im alten Suche-Kanal bis zum Forum-Cutover.
+    if legacy_lfg_responder_enabled(lfg_cutover_active) {
+        let lfg_responder = dl_activity::lfg::LfgResponder::new(
+            central_pool.clone(),
+            Arc::new(LfgGlue {
+                adapter: adapter.clone(),
+            }),
+        );
+        dl_activity::lfg::spawn_responder(lfg_responder, dispatcher);
+    } else {
+        tracing::info!("Alter LFG-Text-Responder wegen DL_LFG_FORUM_CUTOVER deaktiviert");
+    }
+}
+
+fn spawn_message_archive(
     pool: sqlx::PgPool,
     http: Arc<serenity::http::Http>,
     dispatcher: &dl_discord::Dispatcher,
@@ -42,7 +264,7 @@ pub(crate) fn spawn_message_archive(
     }
 }
 
-pub(crate) fn legacy_lfg_responder_enabled(lfg_cutover_active: bool) -> bool {
+pub(super) fn legacy_lfg_responder_enabled(lfg_cutover_active: bool) -> bool {
     !lfg_cutover_active
 }
 

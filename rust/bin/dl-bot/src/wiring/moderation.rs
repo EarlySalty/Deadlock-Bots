@@ -1,9 +1,16 @@
 //! Discord-Glue für dl-moderation (ModPort + aimod:*-Review-Buttons).
 
 use super::category_label;
+use super::chat_text_generator;
+use super::env;
+use super::env_bool_default;
+use super::env_f64_default;
+use super::env_i64_default;
 use super::is_message_not_found;
 use super::strip_mentions;
 use super::truncate_chars;
+use super::Shared;
+use dl_core::runtime_config::lookup as operating_value;
 use dl_discord::dm_gate::DmError;
 use dl_discord::dm_gate::DmFailureKind;
 use dl_discord::dm_gate::DmIntent;
@@ -29,6 +36,213 @@ use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 
+pub(crate) struct ModerationSetup {
+    moderation_channel_id: u64,
+    moderation_scan_channel_ids: Vec<u64>,
+    moderation_text_analyze_client: Option<Arc<dyn dl_ai::TextGenerator>>,
+    moderation_text_analyze_model: String,
+    moderation_image_analyze_client: Option<(Arc<dyn dl_ai::VisionGenerator>, String)>,
+    moderation_verify_vision_client: Option<(Arc<dyn dl_ai::VisionGenerator>, String)>,
+    moderation_verify_text_client: Option<Arc<dyn dl_ai::TextGenerator>>,
+    moderation_enforce: bool,
+    behavior_detector: Arc<dl_moderation::behavior_detector::BehaviorDetector>,
+}
+
+pub(crate) fn register_scam_revoke(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    twitch_client: &Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
+) {
+    let Shared { adapter, .. } = shared;
+    let our_guild_id = shared.our_guild_id;
+    dl_bridges::scam_revoke::register(router, twitch_client.clone(), adapter.clone(), our_guild_id);
+}
+
+pub(crate) async fn prepare(shared: &Shared) -> ModerationSetup {
+    let Shared {
+        adapter, operating, ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    let moderation_channel_id =
+        dl_moderation::moderation_channel::moderation_channel_id_from_lookup(|k| {
+            operating_value(k)
+        });
+    let moderation_scan_channel_ids =
+        dl_moderation::moderation_channel::scan_channel_ids_from_lookup(operating_value);
+
+    let moderation_text_analyze_client =
+        chat_text_generator(dl_ai::LlmUseCase::ModerationText, true);
+    let moderation_text_analyze_model =
+        dl_ai::gateway_model_label(dl_ai::LlmUseCase::ModerationText.as_str());
+    let moderation_image_analyze_client = Some(moderation_vision_client(
+        env,
+        dl_ai::MODERATION_IMAGE_SLOT,
+        "moderation.image_analyze",
+    ));
+    let moderation_verify_vision_client = Some(moderation_vision_client(
+        env,
+        dl_ai::LlmUseCase::ModerationVerify.as_str(),
+        "moderation.image_verify",
+    ));
+    let moderation_verify_text_client =
+        chat_text_generator(dl_ai::LlmUseCase::ModerationVerify, false);
+    tracing::info!(
+        image_analyze_model = moderation_image_analyze_client
+            .as_ref()
+            .map(|(_, model)| model.as_str())
+            .unwrap_or("nicht_verfügbar"),
+        image_verify_model = moderation_verify_vision_client
+            .as_ref()
+            .map(|(_, model)| model.as_str())
+            .unwrap_or("nicht_verfügbar"),
+        "Moderation Bildprüfung konfiguriert"
+    );
+    let fallback_invites = env("INVITE_ALLOWLIST_FALLBACK")
+        .map(|raw| parse_invite_allowlist_fallback(&raw))
+        .unwrap_or_default();
+    let behavior_glue = Arc::new(BehaviorDetectorGlue::new(
+        adapter.clone(),
+        our_guild_id,
+        fallback_invites,
+    ));
+    behavior_glue.refresh_invite_allowlist().await;
+    let moderation_enforce = operating.moderation.enforce;
+    tracing::info!(
+        enforce = moderation_enforce,
+        "Moderation Enforcement-Modus gelesen"
+    );
+    let behavior_detector = dl_moderation::behavior_detector::BehaviorDetector::new(behavior_glue);
+    ModerationSetup {
+        moderation_channel_id,
+        moderation_scan_channel_ids,
+        moderation_text_analyze_client,
+        moderation_text_analyze_model,
+        moderation_image_analyze_client,
+        moderation_verify_vision_client,
+        moderation_verify_text_client,
+        moderation_enforce,
+        behavior_detector,
+    }
+}
+
+pub(crate) fn register_moderator(
+    shared: &Shared,
+    router: &mut dl_discord::InteractionRouter,
+    moderation_setup: &ModerationSetup,
+    tag_service: &Arc<dl_community::tags::TagService>,
+) -> Option<Arc<dl_moderation::ModerationSystem>> {
+    let Shared {
+        adapter,
+        central_pool,
+        ..
+    } = shared;
+    let ModerationSetup {
+        moderation_scan_channel_ids,
+        moderation_text_analyze_client,
+        moderation_text_analyze_model,
+        moderation_image_analyze_client,
+        moderation_verify_vision_client,
+        moderation_verify_text_client,
+        behavior_detector,
+        ..
+    } = moderation_setup;
+    let moderation_channel_id = moderation_setup.moderation_channel_id;
+    let moderation_enforce = moderation_setup.moderation_enforce;
+    let moderator = match (
+        moderation_text_analyze_client.clone(),
+        moderation_image_analyze_client.clone(),
+        moderation_verify_vision_client.clone(),
+        moderation_verify_text_client.clone(),
+    ) {
+        (
+            Some(analyze_text),
+            Some((image_analyze_client, image_analyze_model)),
+            Some((verify_client, verify_model)),
+            Some(verify_text),
+        ) => {
+            let analyze_vision: Arc<dyn dl_ai::VisionGenerator> = image_analyze_client;
+            let verify_vision: Arc<dyn dl_ai::VisionGenerator> = verify_client;
+            let pipeline = dl_moderation::content_analyzer::ContentModerationPipeline::new(
+                dl_moderation::content_analyzer::ContentAnalyzer::new(
+                    analyze_text,
+                    Some(analyze_vision),
+                    dl_moderation::content_analyzer::ContentAnalyzerConfig {
+                        text_model: moderation_text_analyze_model.clone(),
+                        image_model: image_analyze_model,
+                    },
+                ),
+                dl_moderation::content_verifier::ContentVerifier::new(
+                    verify_text,
+                    Some(verify_vision),
+                    dl_moderation::content_verifier::ContentVerifierConfig {
+                        model: verify_model,
+                    },
+                ),
+            );
+            let policy = dl_moderation::action_policy::ActionPolicy::new(
+                dl_moderation::action_policy::ActionPolicyConfig {
+                    auto_execute_verified_confidence: env_f64_default(
+                        "MOD_AUTO_VERIFY_THRESHOLD",
+                        0.85,
+                    ),
+                    proposal_verified_confidence: env_f64_default(
+                        "MOD_PROPOSE_VERIFY_THRESHOLD",
+                        0.60,
+                    ),
+                    timeout_minutes: env_i64_default("MOD_TIMEOUT_MINUTES", 1440),
+                    behavior_proposal_timeout_minutes: env_i64_default(
+                        "MOD_BEHAVIOR_PROPOSAL_TIMEOUT_MINUTES",
+                        60,
+                    ),
+                },
+            );
+            let moderator = dl_moderation::ModerationSystem::new_with_behavior_detector(
+                central_pool.clone(),
+                pipeline,
+                Some(behavior_detector.clone()),
+                policy,
+                Arc::new(ModGlue {
+                    adapter: adapter.clone(),
+                    tags: tag_service.clone(),
+                }),
+                dl_moderation::moderation_system::ModerationSystemConfig {
+                    scan_channel_ids: moderation_scan_channel_ids.clone(),
+                    moderation_channel_id,
+                    enforce: moderation_enforce,
+                },
+            );
+            Some(moderator)
+        }
+        _ => None,
+    };
+    register_aimod(router, moderator.clone());
+    moderator
+}
+
+pub(crate) async fn start(
+    shared: &Shared,
+    moderator: &Option<Arc<dl_moderation::ModerationSystem>>,
+) {
+    let Shared { dispatcher, .. } = shared;
+    // Moderation (6): Scan-Kanal-Subscriber
+    // Der automatische Text-Scan ist per Default AUS (AI_MODERATOR_ENABLE),
+    // bis der überarbeitete, GPT-verifizierte Moderations-Guard live ist.
+    // Das Schema wird weiter angelegt und die aimod:-Review-Buttons bleiben
+    // registriert, damit bestehende Fälle abgearbeitet werden können.
+    if let Some(moderator) = moderator {
+        if let Err(err) = moderator.store.ensure_schema().await {
+            tracing::warn!(%err, "Moderation: Schema-Anlage fehlgeschlagen");
+        }
+        if env_bool_default("AI_MODERATOR_ENABLE", false) {
+            dl_moderation::moderation_system::spawn(moderator.clone(), dispatcher);
+        } else {
+            tracing::info!("AI-Moderator-Scan deaktiviert (AI_MODERATOR_ENABLE nicht gesetzt)");
+        }
+    } else {
+        tracing::info!("AI-Moderator inaktiv (kein MiniMax- oder OpenAI-Key)");
+    }
+}
+
 #[cfg(test)]
 fn moderation_enforce_from_lookup<F>(lookup: F) -> bool
 where
@@ -48,7 +262,7 @@ where
         })
 }
 
-pub(crate) fn moderation_vision_client(
+fn moderation_vision_client(
     lookup: impl Fn(&str) -> Option<String>,
     slot: &str,
     purpose: &'static str,

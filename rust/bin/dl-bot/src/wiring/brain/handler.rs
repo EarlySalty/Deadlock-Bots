@@ -80,7 +80,7 @@ pub struct BrainHandler {
 }
 
 pub struct MentionOwner {
-    pub(crate) handler: Weak<BrainHandler>,
+    pub(super) handler: Weak<BrainHandler>,
     pub(super) replies: Arc<dyn BrainDirectReplyPort>,
 }
 
