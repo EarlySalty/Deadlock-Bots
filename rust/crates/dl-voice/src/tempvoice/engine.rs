@@ -7,6 +7,7 @@
 //! Lurker-Flow, New-Player-Routing-Hook, RTC-Region-Apply und die
 //! Rang-Permission-Kopplung (kommt mit dem rank_voice_manager-Port in 4c).
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -124,7 +125,7 @@ fn mode_for_staging_id(staging_id: u64) -> Option<&'static str> {
 }
 
 async fn wait_for_cache_ready(
-    events: &mut tokio::sync::broadcast::Receiver<GatewayEvent>,
+    events: &mut dl_discord::ScopedReceiver<GatewayEvent>,
     guild_id: u64,
 ) {
     loop {
@@ -3431,9 +3432,9 @@ pub fn spawn_tag_listener(
 
 /// Engine als Dispatcher-Subscriber starten.
 pub fn spawn(engine: Arc<TempVoiceEngine>, dispatcher: &Dispatcher) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_voice();
-    let mut channel_events = dispatcher.subscribe_channels();
-    let mut gateway_events = dispatcher.subscribe_gateway();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::VoiceLanes));
+    let mut channel_events = dispatcher.subscribe_channels(Scope::Feature(FeatureKey::VoiceLanes));
+    let mut gateway_events = dispatcher.subscribe_gateway(Scope::Feature(FeatureKey::VoiceLanes));
     let rehydrated = Arc::new(tokio::sync::Notify::new());
     let purge_rehydrated = rehydrated.clone();
     let purge_engine = engine.clone();

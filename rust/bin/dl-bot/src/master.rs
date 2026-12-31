@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -508,7 +509,9 @@ pub fn spawn_control(
     owner_id: Option<u64>,
     action_tx: mpsc::UnboundedSender<MasterAction>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher
+        .subscribe_messages(Scope::BotOwner)
+        .with_direct_messages();
     tokio::spawn(async move {
         loop {
             let event = match messages.recv().await {

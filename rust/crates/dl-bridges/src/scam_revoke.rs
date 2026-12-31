@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::sync::Arc;
 
 use dl_discord::{
@@ -397,6 +398,7 @@ pub fn register(
     let card_editor: Arc<dyn ScamRevokeCardEditor> = adapter;
     router.on_prefix(
         SCAM_REVOKE_PREFIX,
+        Scope::HomeOnly,
         Arc::new(ScamRevokeHandler::new(
             client,
             card_editor,

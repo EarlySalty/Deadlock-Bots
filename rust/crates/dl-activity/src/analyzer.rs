@@ -12,6 +12,7 @@
 //! `user_co_players` (Doppelzählung zusätzlich zum 10-min-Tracker, stiller
 //! Akkumulations-Bug). Der 10-min-Pfad ist der korrekte Schreiber.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -468,7 +469,7 @@ pub fn spawn_member_events(
     pool: PgPool,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_members();
+    let mut events = dispatcher.subscribe_members(Scope::Feature(FeatureKey::ActivityStats));
     tokio::spawn(async move {
         loop {
             match events.recv().await {
@@ -852,7 +853,7 @@ pub fn spawn_message_activity(
     pool: PgPool,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::ActivityStats));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

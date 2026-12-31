@@ -1,8 +1,8 @@
+use dl_discord::{Scope, ScopedReceiver};
 use std::sync::Arc;
 
 use sqlx::PgPool;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::broadcast::Receiver;
 
 use super::cipher::ArchiveKeyring;
 use super::store::{mark_deleted, record_live_message, record_revision};
@@ -24,9 +24,9 @@ fn received<T>(stream: &'static str, result: Result<T, RecvError>, wrap: fn(T) -
 }
 
 async fn next_event(
-    messages: &mut Receiver<dl_discord::MessageEvent>,
-    revisions: &mut Receiver<dl_discord::MessageRevisionEvent>,
-    deletes: &mut Receiver<dl_discord::MessageDeleteEvent>,
+    messages: &mut ScopedReceiver<dl_discord::MessageEvent>,
+    revisions: &mut ScopedReceiver<dl_discord::MessageRevisionEvent>,
+    deletes: &mut ScopedReceiver<dl_discord::MessageDeleteEvent>,
 ) -> Next {
     tokio::select! {
         biased;
@@ -76,9 +76,9 @@ pub fn spawn_live(
     dispatcher: &dl_discord::Dispatcher,
     guild_id: u64,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
-    let mut revisions = dispatcher.subscribe_message_revisions();
-    let mut deletes = dispatcher.subscribe_message_deletes();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
+    let mut revisions = dispatcher.subscribe_message_revisions(Scope::HomeOnly);
+    let mut deletes = dispatcher.subscribe_message_deletes(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             let next = next_event(&mut messages, &mut revisions, &mut deletes).await;

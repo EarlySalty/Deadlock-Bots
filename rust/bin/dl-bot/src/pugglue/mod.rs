@@ -5,6 +5,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,8 +45,14 @@ impl PugService {
             client: self.client.clone(),
             wake: self.wake.clone(),
         });
-        router.on_prefix(PREFIX, handler.clone());
-        router.on_command_with_defer(COMMAND, command_spec(), ImmediateDefer::Ephemeral, handler);
+        router.on_prefix(PREFIX, Scope::Feature(FeatureKey::Pugs), handler.clone());
+        router.on_command_with_defer(
+            COMMAND,
+            Scope::Feature(FeatureKey::Pugs),
+            command_spec(),
+            ImmediateDefer::Ephemeral,
+            handler,
+        );
     }
 
     pub fn spawn_sync(&self, adapter: Arc<DiscordAdapter>) -> Option<tokio::task::JoinHandle<()>> {

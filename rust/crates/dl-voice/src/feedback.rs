@@ -7,6 +7,7 @@
 //! an den Owner weitergeleitet. Zweit-Feedback nach ≥ 4 verschiedenen
 //! Voice-Tagen, einmalig.
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use dl_discord::interactions::{ChannelSender, ModalField, ModalSpec};
@@ -888,8 +889,16 @@ impl InteractionHandler for FeedbackHandler {
 
 pub fn register(router: &mut InteractionRouter, feedback: Arc<VoiceFeedback>) {
     let handler = Arc::new(FeedbackHandler { feedback });
-    router.on_custom_id(START_CUSTOM_ID, handler.clone());
-    router.on_prefix(format!("{MODAL_CUSTOM_ID}:"), handler);
+    router.on_custom_id(
+        START_CUSTOM_ID,
+        Scope::Feature(FeatureKey::DmVoiceFeedback),
+        handler.clone(),
+    );
+    router.on_prefix(
+        format!("{MODAL_CUSTOM_ID}:"),
+        Scope::Feature(FeatureKey::DmVoiceFeedback),
+        handler,
+    );
 }
 
 pub fn spawn_dm_responses(
@@ -897,7 +906,9 @@ pub fn spawn_dm_responses(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher
+        .subscribe_messages(Scope::Feature(FeatureKey::DmVoiceFeedback))
+        .with_direct_messages();
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

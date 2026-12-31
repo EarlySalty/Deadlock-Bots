@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -330,9 +331,14 @@ pub fn register(
         runtime_gate: runtime_gate.clone(),
         relay_handler: relay_handler.clone(),
     });
-    router.on_prefix(MATCH_REQUEST_RESPONSE_PREFIX, handler);
+    router.on_prefix(
+        MATCH_REQUEST_RESPONSE_PREFIX,
+        Scope::Feature(FeatureKey::Scrims),
+        handler,
+    );
     router.on_prefix(
         SCRIM_LOBBY_PREFIX,
+        Scope::Feature(FeatureKey::Scrims),
         Arc::new(ScrimLobbyButtonHandler {
             pool: handler_pool,
             runtime_gate: runtime_gate.clone(),
@@ -341,6 +347,7 @@ pub fn register(
     );
     router.on_prefix(
         scrim_adapter::SCRIMREPL_PREFIX,
+        Scope::Feature(FeatureKey::Scrims),
         Arc::new(RuntimeAwareReplacementRequestResponseHandler {
             runtime_gate,
             relay_handler,

@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -305,7 +306,7 @@ pub fn spawn_native_onboarding_completed_with_lookup(
     guild_id_filter: u64,
     reread_delay: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_members();
+    let mut events = dispatcher.subscribe_members(Scope::HomeOnly);
     let process_dedupe = Arc::new(NativeOnboardingProcessDedupe::new(
         NATIVE_ONBOARDING_PROCESS_DEDUPE_LIMIT,
     ));
@@ -397,7 +398,7 @@ pub fn spawn_role_events(
     pool: PgPool,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_roles();
+    let mut events = dispatcher.subscribe_roles(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match events.recv().await {

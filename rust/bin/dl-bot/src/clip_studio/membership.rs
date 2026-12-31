@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,7 +33,7 @@ pub fn spawn(studio: Shared, dispatcher: &Dispatcher) {
     let sync = Arc::new(Sync::default());
     tokio::spawn(listen(
         studio.clone(),
-        dispatcher.subscribe_members(),
+        dispatcher.subscribe_members(Scope::Feature(FeatureKey::ClipStudio)),
         sync.clone(),
     ));
     tokio::spawn(reconcile_loop(studio, sync));
@@ -40,7 +41,7 @@ pub fn spawn(studio: Shared, dispatcher: &Dispatcher) {
 
 async fn listen(
     studio: Shared,
-    mut events: tokio::sync::broadcast::Receiver<MemberEvent>,
+    mut events: dl_discord::ScopedReceiver<MemberEvent>,
     sync: Arc<Sync>,
 ) {
     loop {

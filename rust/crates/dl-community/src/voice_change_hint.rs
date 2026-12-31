@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -248,7 +249,7 @@ pub fn spawn(
     responder: Arc<VoiceChangeHintResponder>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

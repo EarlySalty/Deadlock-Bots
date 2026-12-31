@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,7 +132,7 @@ impl InteractionHandler for TurnierLobbyHandler {
 }
 
 pub fn register(router: &mut InteractionRouter, handler: Arc<TurnierLobbyHandler>) {
-    router.on_prefix(PREFIX, handler);
+    router.on_prefix(PREFIX, Scope::Feature(FeatureKey::Tournaments), handler);
 }
 
 fn request_timeout(configured: Option<String>) -> Duration {

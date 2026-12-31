@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use dl_discord::interactions::{
@@ -60,6 +61,7 @@ pub fn register(
 ) {
     router.on_custom_id(
         MY_LANE_CUSTOM_ID,
+        Scope::Feature(FeatureKey::VoiceLanes),
         Arc::new(MyLaneHandler { engine, panels }),
     );
 }

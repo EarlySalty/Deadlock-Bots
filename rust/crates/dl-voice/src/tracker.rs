@@ -15,6 +15,7 @@
 
 mod reconcile;
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -863,7 +864,7 @@ pub fn spawn(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
 
-    let mut events = dispatcher.subscribe_voice();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::ActivityStats));
     let event_tracker = tracker.clone();
     handles.push(tokio::spawn(async move {
         loop {

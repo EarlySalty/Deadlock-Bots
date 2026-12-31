@@ -12,6 +12,7 @@ pub(crate) mod voice_ux_publish;
 mod welcome_publish;
 mod welcome_team;
 
+use dl_discord::Scope;
 use dl_voice::voice_surfaces::{serversync_channel_ids, SurfaceMaintainer, VoiceSurface};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -7040,72 +7041,84 @@ pub fn register_commands(
     let spec = command_spec();
     router.on_command_with_defer(
         "serversync snapshot",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync rollback-export",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync diff",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync restore",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync onboarding-preview",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync serverguide-preview",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync archive-enable",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync archive-disable",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync regelwerk-publish",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync onboarding-apply",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync serverguide-apply",
+        Scope::HomeOnly,
         spec.clone(),
         dl_discord::ImmediateDefer::Ephemeral,
         handler.clone(),
     );
     router.on_command_with_defer(
         "serversync apply",
+        Scope::HomeOnly,
         spec,
         dl_discord::ImmediateDefer::Ephemeral,
         handler,

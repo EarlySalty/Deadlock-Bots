@@ -9,6 +9,7 @@
 //! → Nachfrage-Modal → alles in `member_leave_surveys` (+ Web-Link mit
 //! Einmal-Token für ausführliches Feedback).
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use dl_discord::interactions::{ModalField, ModalSpec};
@@ -716,8 +717,16 @@ impl InteractionHandler for SurveyHandler {
 
 pub fn register(router: &mut InteractionRouter, survey: Arc<LeaveSurvey>) {
     let handler = Arc::new(SurveyHandler { survey });
-    router.on_prefix("leave_survey:reason:", handler.clone());
-    router.on_prefix("leave_survey:modal:", handler);
+    router.on_prefix(
+        "leave_survey:reason:",
+        Scope::Feature(FeatureKey::LeaveSurvey),
+        handler.clone(),
+    );
+    router.on_prefix(
+        "leave_survey:modal:",
+        Scope::Feature(FeatureKey::LeaveSurvey),
+        handler,
+    );
 }
 
 /// Member-Remove-Subscriber.
@@ -725,7 +734,7 @@ pub fn spawn(
     survey: Arc<LeaveSurvey>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_members();
+    let mut events = dispatcher.subscribe_members(Scope::Feature(FeatureKey::LeaveSurvey));
     tokio::spawn(async move {
         loop {
             match events.recv().await {

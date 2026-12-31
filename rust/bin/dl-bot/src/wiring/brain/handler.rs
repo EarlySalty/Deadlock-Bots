@@ -31,6 +31,7 @@ use dl_discord::BridgeReply;
 use dl_discord::CommandSpec;
 use dl_discord::DiscordAdapter;
 use dl_discord::InteractionHandler;
+use dl_discord::{FeatureKey, Scope};
 use serde_json::json;
 use serde_json::Map;
 use serde_json::Value;
@@ -1306,7 +1307,9 @@ pub(super) fn spawn_brain_command_with_replies(
     dispatcher: &dl_discord::Dispatcher,
     replies: Arc<dyn BrainDirectReplyPort>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher
+        .subscribe_messages(Scope::Feature(FeatureKey::Brain))
+        .with_direct_messages();
     tokio::spawn(async move {
         let mut guides = tokio::task::JoinSet::new();
         let mut guide_task: Option<tokio::task::AbortHandle> = None;

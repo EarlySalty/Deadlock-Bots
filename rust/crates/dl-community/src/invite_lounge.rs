@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, MutexGuard};
 use std::time::Duration;
@@ -1982,7 +1983,7 @@ pub fn spawn(
     let watcher = Arc::new(InviteLoungeWatcher::new(
         pool, port, invite, brain, guild_id,
     ));
-    let messages = dispatcher.subscribe_messages();
+    let messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::PlaytestInvites));
     let started_at_millis = (watcher.clock_millis)();
     let (queue, inbox) = tokio::sync::mpsc::channel(LIVE_QUEUE);
     let reader = tokio::spawn(read_live(watcher.clone(), inbox));
@@ -2023,7 +2024,7 @@ fn log_follow_up(result: Result<(), tokio::task::JoinError>) {
 
 async fn watch(
     watcher: Arc<InviteLoungeWatcher>,
-    mut messages: tokio::sync::broadcast::Receiver<dl_discord::MessageEvent>,
+    mut messages: dl_discord::ScopedReceiver<dl_discord::MessageEvent>,
     queue: tokio::sync::mpsc::Sender<LoungeMessage>,
     started_at_millis: i64,
     owners: Arc<crate::brain_reply_owner::BrainReplyOwners>,

@@ -6,6 +6,7 @@
 //! im Fenster dürfen connecten (Batch-Overwrites, @everyone deny), der
 //! Kanal heißt nach dem Anker („Phantom 3"). Niemals kicken — nur Rechte.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ pub const MAIN_GUILD_ID: u64 = 1289721245281292288;
 pub const RRANG_INFO_BALANCING_RULE: &str = "Balancing-Regel";
 
 async fn wait_for_cache_ready(
-    events: &mut tokio::sync::broadcast::Receiver<GatewayEvent>,
+    events: &mut dl_discord::ScopedReceiver<GatewayEvent>,
     guild_id: u64,
 ) {
     loop {
@@ -824,8 +825,8 @@ pub fn spawn(
     manager: Arc<RankVoiceManager>,
     dispatcher: &Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_voice();
-    let mut gateway_events = dispatcher.subscribe_gateway();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::RankVoice));
+    let mut gateway_events = dispatcher.subscribe_gateway(Scope::Feature(FeatureKey::RankVoice));
     tokio::spawn(async move {
         manager.rehydrate().await;
         wait_for_cache_ready(&mut gateway_events, MAIN_GUILD_ID).await;
@@ -1445,7 +1446,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::RankVoice));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

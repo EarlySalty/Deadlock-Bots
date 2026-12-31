@@ -29,8 +29,11 @@ pub mod voice_cache;
 pub use adapter::{DiscordAdapter, DISCORD_CALL_TIMEOUT_MESSAGE};
 pub use dispatcher::{
     ChannelEvent, Dispatcher, GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment,
-    MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent, VoiceEvent,
+    MessageDeleteEvent, MessageEvent, MessageRevisionEvent, PresenceEvent, RoleEvent,
+    ScopedReceiver, VoiceEvent,
 };
+pub use dl_core::feature_key::FeatureKey;
+pub use guild_gate::{log_scope_registrations, GuildGate, Scope};
 pub use guild_scope::GuildScope;
 pub use interactions::{
     BridgeAttachment, BridgeInteraction, BridgeReply, ChannelSender, CommandSpec, ImmediateDefer,

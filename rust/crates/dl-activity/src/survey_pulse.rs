@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -478,7 +479,11 @@ impl InteractionHandler for SurveyPulseHandler {
 }
 
 pub fn register(router: &mut InteractionRouter, handler: Arc<SurveyPulseHandler>) {
-    router.on_prefix("survey_pulse:", handler);
+    router.on_prefix(
+        "survey_pulse:",
+        Scope::Feature(FeatureKey::SurveyPulse),
+        handler,
+    );
 }
 
 #[async_trait::async_trait]

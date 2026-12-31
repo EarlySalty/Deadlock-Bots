@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,11 +156,18 @@ fn register_record_commands(router: &mut InteractionRouter, handler: Arc<dyn Int
     let spec = record_command_spec();
     router.on_command_with_defer(
         "record start",
+        Scope::HomeOnly,
         spec.clone(),
         ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_command_with_defer("record stop", spec, ImmediateDefer::Ephemeral, handler);
+    router.on_command_with_defer(
+        "record stop",
+        Scope::HomeOnly,
+        spec,
+        ImmediateDefer::Ephemeral,
+        handler,
+    );
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -431,7 +432,7 @@ pub fn spawn(
     responder: Arc<PassiveHelpResponder>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::PassiveHelp));
     let queue = crate::user_queue::UserQueue::new("passive_help");
     tokio::spawn(async move {
         loop {

@@ -9,6 +9,7 @@
 //! ohne verfügbaren AIConnector (nur eindeutige Exakt-Treffer erreichen den
 //! Auto-Bereich).
 
+use dl_discord::Scope;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1517,7 +1518,11 @@ impl InteractionHandler for ReviewHandler {
 }
 
 pub fn register(router: &mut InteractionRouter, matcher: Option<Arc<Matcher>>) {
-    router.on_prefix(REVIEW_PREFIX, Arc::new(ReviewHandler { matcher }));
+    router.on_prefix(
+        REVIEW_PREFIX,
+        Scope::HomeOnly,
+        Arc::new(ReviewHandler { matcher }),
+    );
 }
 
 /// 6h-Loop (erste Iteration wird übersprungen — Backfill nur manuell).
@@ -1540,7 +1545,7 @@ pub fn spawn_command_listener(
     dispatcher: &dl_discord::Dispatcher,
     matcher: Arc<Matcher>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_messages();
+    let mut events = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             let event = match events.recv().await {
@@ -2715,7 +2720,7 @@ pub(crate) mod tests {
             Vec::new(),
             notifier,
         );
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
         register(&mut router, Some(matcher));
         let router = Arc::new(router);
 
@@ -2796,7 +2801,7 @@ pub(crate) mod tests {
             }),
         )
         .await;
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
         register(&mut router, Some(matcher));
         let router = Arc::new(router);
 
@@ -2990,7 +2995,7 @@ pub(crate) mod tests {
             }],
             notifier,
         );
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
         register(&mut router, Some(matcher));
         let router = Arc::new(router);
 

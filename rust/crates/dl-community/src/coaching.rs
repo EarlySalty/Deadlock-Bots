@@ -10,6 +10,7 @@
 //!   (`/notifications/ack`). Termin-DMs bleiben wortgleich; deaktivierte DMs
 //!   werden geackt statt endlos wiederholt.
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -554,7 +555,7 @@ pub fn spawn(
     // ein außerplanmäßiger Sync angestoßen — statt bis zum 600-s-Timer zu
     // warten. Mehrere Änderungen kurz hintereinander werden zu einem Lauf
     // zusammengefasst: jedes neue Event verschiebt das Fenster nach hinten.
-    let mut roles = dispatcher.subscribe_roles();
+    let mut roles = dispatcher.subscribe_roles(Scope::Feature(FeatureKey::Coaching));
     let resync = sync.clone();
     let role_event_task = tokio::spawn(async move {
         loop {

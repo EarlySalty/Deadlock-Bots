@@ -7,6 +7,7 @@
 //! `voice_stats` sind global (kein Guild-Filter, wie im Original); der Live-
 //! Zuschlag stammt aus der laufenden Session der aktuellen Guild.
 
+use dl_discord::Scope;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -695,7 +696,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

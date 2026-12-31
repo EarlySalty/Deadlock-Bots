@@ -10,6 +10,7 @@
 //! keinen serverseitigen Sitzungszustand. Die Ansicht ist ephemer, daher ersetzt
 //! die Sichtbarkeit den `interaction_check` (nur der Owner sieht/bedient sie).
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -468,6 +469,7 @@ fn mod_tag_group_spec() -> CommandSpec {
 pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     router.on_command(
         "meine-tags",
+        Scope::Feature(FeatureKey::Tags),
         command_spec(),
         Arc::new(TagsHandler {
             service: service.clone(),
@@ -476,6 +478,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     );
     router.on_custom_id(
         "tags:age",
+        Scope::Feature(FeatureKey::Tags),
         Arc::new(TagsHandler {
             service: service.clone(),
             action: Action::SelectAge,
@@ -483,6 +486,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     );
     router.on_custom_id(
         "tags:tone",
+        Scope::Feature(FeatureKey::Tags),
         Arc::new(TagsHandler {
             service: service.clone(),
             action: Action::SelectTone,
@@ -490,6 +494,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     );
     router.on_custom_id(
         "tags:reset",
+        Scope::Feature(FeatureKey::Tags),
         Arc::new(TagsHandler {
             service: service.clone(),
             action: Action::Reset,
@@ -500,6 +505,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     // trägt die volle Gruppendefinition (Router dedupt nach name).
     router.on_command(
         "mod-tag set",
+        Scope::Feature(FeatureKey::Tags),
         mod_tag_group_spec(),
         Arc::new(ModTagHandler {
             service: service.clone(),
@@ -508,6 +514,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     );
     router.on_command(
         "mod-tag remove",
+        Scope::Feature(FeatureKey::Tags),
         mod_tag_group_spec(),
         Arc::new(ModTagHandler {
             service: service.clone(),
@@ -516,6 +523,7 @@ pub fn register(router: &mut InteractionRouter, service: Arc<TagService>) {
     );
     router.on_command(
         "mod-tag list",
+        Scope::Feature(FeatureKey::Tags),
         mod_tag_group_spec(),
         Arc::new(ModTagHandler {
             service,

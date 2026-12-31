@@ -16,6 +16,7 @@
 //! (`coaching-survey-senden`, `coaching-session-beenden`) sind manuelle
 //! Overrides des Automatik-Flows und bleiben vorerst aus.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -5228,7 +5229,11 @@ const COMPONENT_PREFIXES: &[&str] = &["coach_", "coaching_"];
 
 fn register_component_routes(router: &mut InteractionRouter, handler: Arc<dyn InteractionHandler>) {
     for prefix in COMPONENT_PREFIXES {
-        router.on_prefix(*prefix, handler.clone());
+        router.on_prefix(
+            *prefix,
+            Scope::Feature(FeatureKey::Coaching),
+            handler.clone(),
+        );
     }
 }
 
@@ -5236,6 +5241,7 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
     let handler = Arc::new(CoachingHandler { coaching });
     router.on_command(
         "coaching-anfrage",
+        Scope::Feature(FeatureKey::Coaching),
         CommandSpec {
             definition: json!({
                 "name": "coaching-anfrage",
@@ -5247,6 +5253,7 @@ pub fn register(router: &mut InteractionRouter, coaching: Arc<CoachingRequests>)
     );
     router.on_command(
         "coaching-status",
+        Scope::Feature(FeatureKey::Coaching),
         CommandSpec {
             definition: json!({
                 "name": "coaching-status",
@@ -5292,7 +5299,7 @@ pub fn spawn(
         }
     });
 
-    let mut voice_events = dispatcher.subscribe_voice();
+    let mut voice_events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::Coaching));
     let voice_task = tokio::spawn(async move {
         loop {
             match voice_events.recv().await {

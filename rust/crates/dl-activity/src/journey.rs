@@ -5,6 +5,7 @@
 //! in anonyme Tagesaggregate verdichtet und geloescht.
 
 mod voice_reconcile;
+use dl_discord::Scope;
 pub use voice_reconcile::reconcile_voice_open_sessions;
 
 use std::collections::HashSet;
@@ -1273,7 +1274,7 @@ pub fn spawn_ingestion(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(5);
 
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     let message_pool = pool.clone();
     handles.push(tokio::spawn(async move {
         loop {
@@ -1291,7 +1292,7 @@ pub fn spawn_ingestion(
         }
     }));
 
-    let mut members = dispatcher.subscribe_members();
+    let mut members = dispatcher.subscribe_members(Scope::HomeOnly);
     let member_pool = pool.clone();
     handles.push(tokio::spawn(async move {
         loop {
@@ -1309,7 +1310,7 @@ pub fn spawn_ingestion(
         }
     }));
 
-    let mut voice = dispatcher.subscribe_voice();
+    let mut voice = dispatcher.subscribe_voice(Scope::HomeOnly);
     let voice_pool = pool.clone();
     handles.push(tokio::spawn(async move {
         loop {
@@ -1327,7 +1328,7 @@ pub fn spawn_ingestion(
         }
     }));
 
-    let mut interactions = dispatcher.subscribe_interactions();
+    let mut interactions = dispatcher.subscribe_interactions(Scope::HomeOnly);
     let interaction_pool = pool.clone();
     handles.push(tokio::spawn(async move {
         loop {
@@ -1345,7 +1346,7 @@ pub fn spawn_ingestion(
         }
     }));
 
-    let mut presences = dispatcher.subscribe_presence();
+    let mut presences = dispatcher.subscribe_presence(Scope::HomeOnly);
     handles.push(tokio::spawn(async move {
         let mut day = Utc::now().date_naive();
         let mut seen: HashSet<(u64, u64)> = HashSet::new();

@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::Location;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -11,10 +12,13 @@ use sqlx::PgPool;
 use tokio::sync::{broadcast, Mutex};
 use tokio::time::MissedTickBehavior;
 
+use crate::dispatcher::Dispatcher;
+use crate::interactions::InteractionRouter;
+
 const COMPARE_INTERVAL: Duration = Duration::from_secs(60);
 const LIVE_APPLICATION_ID: u64 = 1_355_078_189_894_078_597;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
     HomeOnly,
     AlwaysOn,
@@ -22,7 +26,65 @@ pub enum Scope {
     Feature(FeatureKey),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Scope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HomeOnly => "home_only",
+            Self::AlwaysOn => "always_on",
+            Self::BotOwner => "bot_owner",
+            Self::Feature(feature) => feature.as_str(),
+        }
+    }
+
+    pub const fn listens_abroad(self) -> bool {
+        matches!(self, Self::AlwaysOn | Self::Feature(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Registration {
+    scope: Scope,
+    entry: String,
+}
+
+impl Registration {
+    pub(crate) fn new(scope: Scope, call: &str, id: &str, at: &Location<'_>) -> Self {
+        Self {
+            scope,
+            entry: format!("{call} {id} ({}:{})", at.file(), at.line()),
+        }
+    }
+}
+
+fn entries_by_scope(
+    registrations: impl IntoIterator<Item = Registration>,
+) -> BTreeMap<Scope, Vec<String>> {
+    let mut by_scope: BTreeMap<Scope, Vec<String>> = BTreeMap::new();
+    for registration in registrations {
+        by_scope
+            .entry(registration.scope)
+            .or_default()
+            .push(registration.entry);
+    }
+    by_scope
+}
+
+pub fn log_scope_registrations(dispatcher: &Dispatcher, router: &InteractionRouter) {
+    let registrations = dispatcher
+        .registrations()
+        .into_iter()
+        .chain(router.registrations().iter().cloned());
+    for (scope, entries) in entries_by_scope(registrations) {
+        tracing::info!(
+            scope = scope.label(),
+            count = entries.len(),
+            registrations = %entries.join(", "),
+            "scope registrations"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Denied {
     NotInstalled,
     SetupIncomplete,
@@ -256,12 +318,34 @@ struct Reported {
     unknown_features: BTreeSet<String>,
 }
 
+#[derive(Default)]
+struct Denials {
+    counts: BTreeMap<(Scope, Denied), u64>,
+    changed: BTreeSet<(Scope, Denied)>,
+}
+
+impl Denials {
+    fn add(&mut self, scope: Scope, reason: Denied) {
+        let count = self.counts.entry((scope, reason)).or_default();
+        *count = count.saturating_add(1);
+        self.changed.insert((scope, reason));
+    }
+
+    fn take_changed(&mut self) -> Vec<(Scope, Denied, u64)> {
+        std::mem::take(&mut self.changed)
+            .into_iter()
+            .map(|key| (key.0, key.1, self.counts.get(&key).copied().unwrap_or(0)))
+            .collect()
+    }
+}
+
 struct Inner {
     home: u64,
     application_id: Option<u64>,
     pool: PgPool,
     snapshot: RwLock<Arc<Snapshot>>,
     writer: Mutex<Reported>,
+    denials: std::sync::Mutex<Denials>,
 }
 
 #[derive(Clone)]
@@ -278,8 +362,127 @@ impl GuildGate {
                 pool,
                 snapshot: RwLock::default(),
                 writer: Mutex::default(),
+                denials: std::sync::Mutex::default(),
             }),
         }
+    }
+
+    pub fn home(&self) -> u64 {
+        self.inner.home
+    }
+
+    pub fn enforce(&self, guild_id: u64, scope: Scope) -> Result<GuildContext, Denied> {
+        self.check(guild_id, scope).inspect_err(|&reason| {
+            if guild_id == self.inner.home {
+                tracing::warn!(
+                    scope = scope.label(),
+                    ?reason,
+                    "guild gate denied the home server"
+                );
+            }
+            self.denials().add(scope, reason);
+        })
+    }
+
+    pub fn is_active(&self, guild_id: u64) -> bool {
+        if guild_id == self.inner.home {
+            return true;
+        }
+        self.snapshot()
+            .installed(guild_id)
+            .is_ok_and(|(foreign, server, state)| {
+                state == GuildState::Active
+                    && !server.stopped
+                    && foreign.multi_server.foreign_enabled
+            })
+    }
+
+    pub fn language(&self, guild_id: u64) -> Language {
+        if guild_id == self.inner.home {
+            return Language::De;
+        }
+        self.snapshot()
+            .foreign
+            .as_ref()
+            .and_then(|foreign| foreign.servers.get(&guild_id))
+            .map_or(Language::De, |server| server.language)
+    }
+
+    fn denials(&self) -> std::sync::MutexGuard<'_, Denials> {
+        self.inner
+            .denials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn report_denials(&self) {
+        let changed = self.denials().take_changed();
+        for (scope, reason, total) in changed {
+            tracing::info!(scope = scope.label(), ?reason, total, "guild gate denials");
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing(home: u64, active: &[(u64, &[FeatureKey])]) -> Self {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .host("127.0.0.1")
+                    .port(1),
+            );
+        let gate = Self::new(pool, home, None);
+        gate.testing_publish(active);
+        gate
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing_publish(&self, active: &[(u64, &[FeatureKey])]) {
+        let home = i64::try_from(self.inner.home).unwrap_or_default();
+        let id = |guild_id: u64| i64::try_from(guild_id).unwrap_or_default();
+        let state = GateState {
+            home_guild_id: home,
+            home_rows: vec![home],
+            servers: active
+                .iter()
+                .map(|&(guild_id, _)| gate_state::Server {
+                    guild_id: id(guild_id),
+                    status: "active".to_owned(),
+                    unavailable: false,
+                    deletion_requested: false,
+                    paused: false,
+                    stopped: false,
+                    language: None,
+                    revision: 1,
+                })
+                .collect(),
+            switches: active
+                .iter()
+                .flat_map(|&(guild_id, features)| {
+                    features
+                        .iter()
+                        .map(move |&feature| gate_state::FeatureSwitch {
+                            guild_id: id(guild_id),
+                            feature,
+                            enabled: true,
+                            revision: 1,
+                        })
+                })
+                .collect(),
+            unknown_features: BTreeSet::new(),
+            multi_server: Some(MultiServer {
+                foreign_enabled: true,
+                ..MultiServer::off()
+            }),
+        };
+        self.testing_apply(&state);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing_apply(&self, state: &GateState) {
+        self.publish(Snapshot {
+            foreign: Some(foreign_from(state, HashMap::new())),
+        });
     }
 
     pub fn check(&self, guild_id: u64, scope: Scope) -> Result<GuildContext, Denied> {
@@ -386,7 +589,10 @@ impl GuildGate {
         compare.tick().await;
         loop {
             tokio::select! {
-                _ = compare.tick() => self.refresh_logged().await,
+                _ = compare.tick() => {
+                    self.report_denials();
+                    self.refresh_logged().await;
+                }
                 signal = signals.recv() => match signal {
                     Ok(Signal::Changed(Notice { guild_id: Some(guild_id), .. })) => {
                         if let Ok(guild_id) = u64::try_from(guild_id) {

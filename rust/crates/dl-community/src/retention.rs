@@ -12,6 +12,7 @@
 //! Link-Buttons + Feedback-Button. Der Feedback-Button öffnet ein Modal, dessen
 //! Antwort als `message_type='feedback'` in `user_retention_messages` landet.
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1711,6 +1712,7 @@ pub fn register(router: &mut InteractionRouter, pool: PgPool, port: Arc<dyn Rete
     let tracker = RetentionTracker::new(pool.clone());
     router.on_command(
         "retention-optout",
+        Scope::Feature(FeatureKey::MissYou),
         optout_command_spec(
             "retention-optout",
             "Deaktiviere 'Wir vermissen dich'-Nachrichten",
@@ -1722,6 +1724,7 @@ pub fn register(router: &mut InteractionRouter, pool: PgPool, port: Arc<dyn Rete
     );
     router.on_command(
         "retention-optin",
+        Scope::Feature(FeatureKey::MissYou),
         optout_command_spec(
             "retention-optin",
             "Hebt deine Abmeldung für 'Wir vermissen dich'-Nachrichten auf",
@@ -1733,8 +1736,16 @@ pub fn register(router: &mut InteractionRouter, pool: PgPool, port: Arc<dyn Rete
     );
 
     let handler = Arc::new(FeedbackHandler { pool, port });
-    router.on_prefix(FEEDBACK_BTN_PREFIX, handler.clone());
-    router.on_prefix(FEEDBACK_MODAL_PREFIX, handler);
+    router.on_prefix(
+        FEEDBACK_BTN_PREFIX,
+        Scope::Feature(FeatureKey::MissYou),
+        handler.clone(),
+    );
+    router.on_prefix(
+        FEEDBACK_MODAL_PREFIX,
+        Scope::Feature(FeatureKey::MissYou),
+        handler,
+    );
 }
 
 /// Spawnt den Voice-Join-Subscriber, den 30-min-Sync-Loop und den stündlichen
@@ -1772,7 +1783,7 @@ pub fn spawn(
         });
     }
 
-    let mut events = dispatcher.subscribe_voice();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::ActivityStats));
     tokio::spawn(async move {
         loop {
             match events.recv().await {

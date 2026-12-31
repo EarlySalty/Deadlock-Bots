@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::{sync::Arc, time::Duration};
 
 use dl_discord::{DiscordAdapter, Dispatcher, GatewayEvent, RoleEvent, VoiceEvent, STREAMER_VC};
@@ -259,9 +260,9 @@ fn voice_event_channels(event: &VoiceEvent, guild: u64) -> Vec<u64> {
 }
 
 pub fn spawn(live_dot: Arc<LiveDot>, dispatcher: &Dispatcher) -> tokio::task::JoinHandle<()> {
-    let mut voice = dispatcher.subscribe_voice();
-    let mut roles = dispatcher.subscribe_roles();
-    let mut gateway = dispatcher.subscribe_gateway();
+    let mut voice = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::LiveDot));
+    let mut roles = dispatcher.subscribe_roles(Scope::Feature(FeatureKey::LiveDot));
+    let mut gateway = dispatcher.subscribe_gateway(Scope::Feature(FeatureKey::LiveDot));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -12,6 +12,7 @@
 //! New-Player-Routing-Hook (eigene Anfänger-Kategorie) — das Original
 //! behandelt einen fehlenden Hook identisch (kein Reroute).
 
+use dl_discord::{FeatureKey, Scope};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -1159,7 +1160,7 @@ impl LaneRouter {
         dispatcher: &Dispatcher,
         guild_id: u64,
     ) -> tokio::task::JoinHandle<()> {
-        let mut events = dispatcher.subscribe_gateway();
+        let mut events = dispatcher.subscribe_gateway(Scope::HomeOnly);
         let router = self.clone();
         tokio::spawn(async move {
             loop {
@@ -2337,18 +2338,50 @@ impl InteractionHandler for RouterPanelHandler {
 
 pub fn register(router_panel: &mut InteractionRouter, router: Arc<LaneRouter>, open_panel: bool) {
     let handler = Arc::new(RouterPanelHandler { router, open_panel });
-    router_panel.on_prefix("router_spawn_", handler.clone());
-    router_panel.on_prefix("router_mode_", handler.clone());
-    router_panel.on_custom_id("router_autojoin_toggle", handler.clone());
-    router_panel.on_custom_id("router_dm_done", handler.clone());
-    router_panel.on_custom_id(ROUTER_FEEDBACK_START_CUSTOM_ID, handler.clone());
-    router_panel.on_custom_id(ROUTER_FEEDBACK_OPTOUT_CUSTOM_ID, handler.clone());
-    router_panel.on_custom_id(ROUTER_FEEDBACK_MODAL_CUSTOM_ID, handler.clone());
-    router_panel.on_custom_id("voice:guide:detail", handler);
+    router_panel.on_prefix(
+        "router_spawn_",
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler.clone(),
+    );
+    router_panel.on_prefix(
+        "router_mode_",
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        "router_autojoin_toggle",
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        "router_dm_done",
+        Scope::Feature(FeatureKey::DmRouterIntro),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        ROUTER_FEEDBACK_START_CUSTOM_ID,
+        Scope::Feature(FeatureKey::DmRouterFeedback),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        ROUTER_FEEDBACK_OPTOUT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::DmRouterFeedback),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        ROUTER_FEEDBACK_MODAL_CUSTOM_ID,
+        Scope::Feature(FeatureKey::DmRouterFeedback),
+        handler.clone(),
+    );
+    router_panel.on_custom_id(
+        "voice:guide:detail",
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler,
+    );
 }
 
 pub fn spawn(router: Arc<LaneRouter>, dispatcher: &Dispatcher) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_voice();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::VoiceLanes));
     tokio::spawn(async move {
         if let Err(err) = router.ensure_schema().await {
             tracing::warn!(%err, "Router: Schema-Anlage fehlgeschlagen");

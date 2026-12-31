@@ -1,6 +1,7 @@
 //! Team-Bewerbungen über ein öffentliches Components-V2-Panel und den internen Mod-Chat.
 
 use crate::panel_post;
+use dl_discord::{FeatureKey, Scope};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1803,7 +1804,11 @@ impl InteractionHandler for Handler {
 }
 
 pub fn register(router: &mut InteractionRouter, service: Arc<TeamApplications>) {
-    router.on_prefix("team_apply:", Arc::new(Handler { service }));
+    router.on_prefix(
+        "team_apply:",
+        Scope::Feature(FeatureKey::TeamApplications),
+        Arc::new(Handler { service }),
+    );
 }
 
 #[cfg(test)]

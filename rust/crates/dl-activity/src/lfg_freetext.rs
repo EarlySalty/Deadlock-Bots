@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Duration, FixedOffset, Timelike, Utc};
 use dl_ai::{ChatMessage, ChatParams, ChatProvider, ChatProviderError};
 use dl_central_db::{is_proactive_dm_allowed, ProactiveDmDenialReason, ProactiveDmEligibility};
+use dl_discord::{FeatureKey, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -692,7 +693,7 @@ pub fn spawn(
     handler: Arc<FreetextLfg>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::Lfg));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

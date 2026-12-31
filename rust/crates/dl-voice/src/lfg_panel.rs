@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -3292,27 +3293,79 @@ impl InteractionHandler for LfgPanelInterface {
 }
 
 pub fn register(router: &mut InteractionRouter, interface: Arc<LfgPanelInterface>) {
-    router.on_prefix("lfg:create:", interface.clone());
-    router.on_custom_id(LFG_WATCH_START_CUSTOM_ID, interface.clone());
-    router.on_prefix(LFG_WATCH_MODE_PREFIX, interface.clone());
-    router.on_custom_id(LFG_RANK_FROM_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_RANK_TO_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_SLOTS_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_WHEN_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_WATCH_RANK_FROM_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_WATCH_RANK_TO_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_WATCH_WINDOW_SELECT_CUSTOM_ID, interface.clone());
-    router.on_custom_id(LFG_WATCH_ACTIVATE_CUSTOM_ID, interface.clone());
-    router.on_prefix(LFG_POST_PREFIX, interface.clone());
-    router.on_prefix(LFG_OPEN_LANE_PREFIX, interface.clone());
-    router.on_prefix(LFG_JOIN_PREFIX, interface);
+    router.on_prefix(
+        "lfg:create:",
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WATCH_START_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_prefix(
+        LFG_WATCH_MODE_PREFIX,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_RANK_FROM_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_RANK_TO_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_SLOTS_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WHEN_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WATCH_RANK_FROM_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WATCH_RANK_TO_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WATCH_WINDOW_SELECT_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_custom_id(
+        LFG_WATCH_ACTIVATE_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_prefix(
+        LFG_POST_PREFIX,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_prefix(
+        LFG_OPEN_LANE_PREFIX,
+        Scope::Feature(FeatureKey::Lfg),
+        interface.clone(),
+    );
+    router.on_prefix(LFG_JOIN_PREFIX, Scope::Feature(FeatureKey::Lfg), interface);
 }
 
 pub fn spawn(interface: Arc<LfgPanelInterface>, dispatcher: &Dispatcher) {
     if !interface.cutover_active() {
         return;
     }
-    let mut events = dispatcher.subscribe_voice();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::Lfg));
     let event_interface = interface.clone();
     tokio::spawn(async move {
         loop {

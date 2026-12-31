@@ -2231,7 +2231,7 @@ async fn unconfigured_dev_access_replies_clearly_through_dispatcher() {
     adapter
         .http
         .set_application_id(serenity::all::ApplicationId::new(1));
-    let mut router = dl_discord::InteractionRouter::new();
+    let mut router = dl_discord::InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
     super::register(&mut router, None);
     let router = Arc::new(router);
 

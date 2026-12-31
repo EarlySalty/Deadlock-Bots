@@ -1,5 +1,9 @@
+use crate::guild_gate::{GuildGate, Registration, Scope};
 use crate::guild_scope::GuildScope;
+use std::panic::Location;
+use std::sync::{Mutex, PoisonError};
 use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
@@ -228,6 +232,15 @@ pub fn member_screening_completed_event(
 
 const CHANNEL_CAPACITY: usize = 1024;
 
+pub trait GatedEvent: Clone + Sized + sealed::Sealed {
+    fn reaches_home_lane(&self, direct_messages: bool) -> bool;
+    fn admitted(self, gate: &GuildGate, scope: Scope) -> Option<Self>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
 impl VoiceEvent {
     fn guild_id(&self) -> u64 {
         match self {
@@ -270,190 +283,482 @@ impl RoleEvent {
     }
 }
 
+fn admit_guild<T>(event: T, guild_id: u64, gate: &GuildGate, scope: Scope) -> Option<T> {
+    gate.enforce(guild_id, scope).is_ok().then_some(event)
+}
+
+macro_rules! server_events {
+    ($($event:ty => |$value:ident| $guild:expr;)*) => {
+        $(
+            impl sealed::Sealed for $event {}
+
+            impl GatedEvent for $event {
+                fn reaches_home_lane(&self, _direct_messages: bool) -> bool {
+                    true
+                }
+
+                fn admitted(self, gate: &GuildGate, scope: Scope) -> Option<Self> {
+                    let $value = &self;
+                    let guild_id = $guild;
+                    admit_guild(self, guild_id, gate, scope)
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! private_capable_events {
+    ($($event:ty;)*) => {
+        $(
+            impl sealed::Sealed for $event {}
+
+            impl GatedEvent for $event {
+                fn reaches_home_lane(&self, direct_messages: bool) -> bool {
+                    direct_messages || self.guild_id.is_some()
+                }
+
+                fn admitted(self, gate: &GuildGate, scope: Scope) -> Option<Self> {
+                    let guild_id = self.guild_id?;
+                    admit_guild(self, guild_id, gate, scope)
+                }
+            }
+        )*
+    };
+}
+
+server_events! {
+    VoiceEvent => |event| event.guild_id();
+    ChannelEvent => |event| event.guild_id();
+    MemberEvent => |event| event.guild_id();
+    RoleEvent => |event| event.guild_id();
+    PresenceEvent => |event| event.guild_id;
+    MessageRevisionEvent => |event| event.guild_id;
+    MessageDeleteEvent => |event| event.guild_id;
+}
+
+private_capable_events! {
+    MessageEvent;
+    InteractionEvent;
+}
+
+impl sealed::Sealed for GatewayEvent {}
+
+impl GatedEvent for GatewayEvent {
+    fn reaches_home_lane(&self, _direct_messages: bool) -> bool {
+        true
+    }
+
+    fn admitted(self, gate: &GuildGate, scope: Scope) -> Option<Self> {
+        match self {
+            Self::Ready { .. } => None,
+            Self::CacheReady { mut guild_ids } => {
+                guild_ids.retain(|&guild_id| gate.enforce(guild_id, scope).is_ok());
+                (!guild_ids.is_empty()).then_some(Self::CacheReady { guild_ids })
+            }
+            Self::GuildReloaded { guild_id } => {
+                admit_guild(Self::GuildReloaded { guild_id }, guild_id, gate, scope)
+            }
+        }
+    }
+}
+
+struct Lanes<T> {
+    home: broadcast::Sender<T>,
+    foreign: broadcast::Sender<T>,
+}
+
+impl<T: GatedEvent> Lanes<T> {
+    fn new() -> Self {
+        Self {
+            home: broadcast::channel(CHANNEL_CAPACITY).0,
+            foreign: broadcast::channel(CHANNEL_CAPACITY).0,
+        }
+    }
+
+    fn subscribe(
+        &self,
+        gate: Option<&GuildGate>,
+        scope: Scope,
+        stream: &'static str,
+    ) -> ScopedReceiver<T> {
+        let foreign = gate
+            .filter(|_| scope.listens_abroad())
+            .map(|gate| ForeignLane {
+                events: self.foreign.subscribe(),
+                gate: gate.clone(),
+            });
+        ScopedReceiver {
+            home: self.home.subscribe(),
+            home_closed: false,
+            foreign,
+            scope,
+            direct_messages: false,
+            stream,
+        }
+    }
+}
+
+struct ForeignLane<T> {
+    events: broadcast::Receiver<T>,
+    gate: GuildGate,
+}
+
+pub struct ScopedReceiver<T> {
+    home: broadcast::Receiver<T>,
+    home_closed: bool,
+    foreign: Option<ForeignLane<T>>,
+    scope: Scope,
+    direct_messages: bool,
+    stream: &'static str,
+}
+
+fn report_foreign_lag(stream: &'static str, scope: Scope, missed: u64) {
+    tracing::warn!(
+        stream,
+        scope = scope.label(),
+        missed,
+        "events from other servers were skipped"
+    );
+}
+
+impl<T: GatedEvent> ScopedReceiver<T> {
+    pub fn with_direct_messages(mut self) -> Self {
+        self.direct_messages = true;
+        self
+    }
+
+    pub async fn recv(&mut self) -> Result<T, RecvError> {
+        loop {
+            let Some(foreign) = &mut self.foreign else {
+                let event = self.home.recv().await?;
+                if event.reaches_home_lane(self.direct_messages) {
+                    return Ok(event);
+                }
+                continue;
+            };
+            tokio::select! {
+                biased;
+                received = self.home.recv(), if !self.home_closed => match received {
+                    Ok(event) => {
+                        if event.reaches_home_lane(self.direct_messages) {
+                            return Ok(event);
+                        }
+                    }
+                    Err(RecvError::Closed) => self.home_closed = true,
+                    Err(lagged) => return Err(lagged),
+                },
+                received = foreign.events.recv() => match received {
+                    Ok(event) => {
+                        if let Some(event) = event.admitted(&foreign.gate, self.scope) {
+                            return Ok(event);
+                        }
+                    }
+                    Err(RecvError::Lagged(missed)) => {
+                        report_foreign_lag(self.stream, self.scope, missed);
+                    }
+                    Err(RecvError::Closed) => self.foreign = None,
+                },
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        loop {
+            match self.home.try_recv() {
+                Ok(event) => {
+                    if event.reaches_home_lane(self.direct_messages) {
+                        return Ok(event);
+                    }
+                }
+                Err(state @ (TryRecvError::Empty | TryRecvError::Closed)) => {
+                    return self.try_recv_foreign().ok_or(state);
+                }
+                Err(lagged) => return Err(lagged),
+            }
+        }
+    }
+
+    fn try_recv_foreign(&mut self) -> Option<T> {
+        let foreign = self.foreign.as_mut()?;
+        loop {
+            match foreign.events.try_recv() {
+                Ok(event) => {
+                    if let Some(event) = event.admitted(&foreign.gate, self.scope) {
+                        return Some(event);
+                    }
+                }
+                Err(TryRecvError::Lagged(missed)) => {
+                    report_foreign_lag(self.stream, self.scope, missed);
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => return None,
+            }
+        }
+    }
+
+    pub fn resubscribe(&self) -> Self {
+        Self {
+            home: self.home.resubscribe(),
+            home_closed: false,
+            foreign: self.foreign.as_ref().map(|foreign| ForeignLane {
+                events: foreign.events.resubscribe(),
+                gate: foreign.gate.clone(),
+            }),
+            scope: self.scope,
+            direct_messages: self.direct_messages,
+            stream: self.stream,
+        }
+    }
+}
+
 pub struct Dispatcher {
-    scope: GuildScope,
-    voice_tx: broadcast::Sender<VoiceEvent>,
-    message_tx: broadcast::Sender<MessageEvent>,
-    message_edit_tx: broadcast::Sender<MessageEvent>,
-    message_revision_tx: broadcast::Sender<MessageRevisionEvent>,
-    message_delete_tx: broadcast::Sender<MessageDeleteEvent>,
-    member_tx: broadcast::Sender<MemberEvent>,
-    role_tx: broadcast::Sender<RoleEvent>,
-    channel_tx: broadcast::Sender<ChannelEvent>,
-    interaction_tx: broadcast::Sender<InteractionEvent>,
-    gateway_tx: broadcast::Sender<GatewayEvent>,
-    presence_tx: broadcast::Sender<PresenceEvent>,
+    home: u64,
+    gate: Option<GuildGate>,
+    voice: Lanes<VoiceEvent>,
+    messages: Lanes<MessageEvent>,
+    message_edits: Lanes<MessageEvent>,
+    message_revisions: Lanes<MessageRevisionEvent>,
+    message_deletes: Lanes<MessageDeleteEvent>,
+    members: Lanes<MemberEvent>,
+    roles: Lanes<RoleEvent>,
+    channels: Lanes<ChannelEvent>,
+    interactions: Lanes<InteractionEvent>,
+    gateway: Lanes<GatewayEvent>,
+    presence: Lanes<PresenceEvent>,
+    registrations: Mutex<Vec<Registration>>,
 }
 
 impl Dispatcher {
     pub fn new(scope: GuildScope) -> Self {
-        let (voice_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (message_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (message_edit_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (message_revision_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (message_delete_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (member_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (role_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (channel_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (interaction_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (gateway_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        let (presence_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        Self::build(scope.home(), None)
+    }
+
+    pub fn gated(gate: GuildGate) -> Self {
+        Self::build(gate.home(), Some(gate))
+    }
+
+    fn build(home: u64, gate: Option<GuildGate>) -> Self {
         Self {
-            scope,
-            voice_tx,
-            message_tx,
-            message_edit_tx,
-            message_revision_tx,
-            message_delete_tx,
-            member_tx,
-            role_tx,
-            channel_tx,
-            interaction_tx,
-            gateway_tx,
-            presence_tx,
+            home,
+            gate,
+            voice: Lanes::new(),
+            messages: Lanes::new(),
+            message_edits: Lanes::new(),
+            message_revisions: Lanes::new(),
+            message_deletes: Lanes::new(),
+            members: Lanes::new(),
+            roles: Lanes::new(),
+            channels: Lanes::new(),
+            interactions: Lanes::new(),
+            gateway: Lanes::new(),
+            presence: Lanes::new(),
+            registrations: Mutex::default(),
         }
     }
 
-    pub fn scope(&self) -> &GuildScope {
-        &self.scope
+    pub fn home(&self) -> u64 {
+        self.home
     }
 
-    pub fn subscribe_voice(&self) -> broadcast::Receiver<VoiceEvent> {
-        self.voice_tx.subscribe()
+    pub fn gate(&self) -> Option<&GuildGate> {
+        self.gate.as_ref()
     }
 
-    pub fn subscribe_messages(&self) -> broadcast::Receiver<MessageEvent> {
-        self.message_tx.subscribe()
+    pub(crate) fn registrations(&self) -> Vec<Registration> {
+        self.registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    pub fn subscribe_message_edits(&self) -> broadcast::Receiver<MessageEvent> {
-        self.message_edit_tx.subscribe()
+    fn register(&self, scope: Scope, call: &str, stream: &str, at: &Location<'_>) {
+        self.registrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Registration::new(scope, call, stream, at));
     }
 
-    pub fn subscribe_message_revisions(&self) -> broadcast::Receiver<MessageRevisionEvent> {
-        self.message_revision_tx.subscribe()
+    pub fn serves(&self, guild_id: u64) -> bool {
+        guild_id == self.home
+            || self
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.is_active(guild_id))
     }
 
-    pub fn subscribe_message_deletes(&self) -> broadcast::Receiver<MessageDeleteEvent> {
-        self.message_delete_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_voice(&self, scope: Scope) -> ScopedReceiver<VoiceEvent> {
+        self.register(scope, "subscribe", "voice", Location::caller());
+        self.voice.subscribe(self.gate.as_ref(), scope, "voice")
     }
 
-    pub fn subscribe_members(&self) -> broadcast::Receiver<MemberEvent> {
-        self.member_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_messages(&self, scope: Scope) -> ScopedReceiver<MessageEvent> {
+        self.register(scope, "subscribe", "messages", Location::caller());
+        self.messages
+            .subscribe(self.gate.as_ref(), scope, "messages")
     }
 
-    pub fn subscribe_roles(&self) -> broadcast::Receiver<RoleEvent> {
-        self.role_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_message_edits(&self, scope: Scope) -> ScopedReceiver<MessageEvent> {
+        self.register(scope, "subscribe", "message_edits", Location::caller());
+        self.message_edits
+            .subscribe(self.gate.as_ref(), scope, "message_edits")
     }
 
-    pub fn subscribe_channels(&self) -> broadcast::Receiver<ChannelEvent> {
-        self.channel_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_message_revisions(
+        &self,
+        scope: Scope,
+    ) -> ScopedReceiver<MessageRevisionEvent> {
+        self.register(scope, "subscribe", "message_revisions", Location::caller());
+        self.message_revisions
+            .subscribe(self.gate.as_ref(), scope, "message_revisions")
     }
 
-    pub fn subscribe_interactions(&self) -> broadcast::Receiver<InteractionEvent> {
-        self.interaction_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_message_deletes(&self, scope: Scope) -> ScopedReceiver<MessageDeleteEvent> {
+        self.register(scope, "subscribe", "message_deletes", Location::caller());
+        self.message_deletes
+            .subscribe(self.gate.as_ref(), scope, "message_deletes")
     }
 
-    pub fn subscribe_gateway(&self) -> broadcast::Receiver<GatewayEvent> {
-        self.gateway_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_members(&self, scope: Scope) -> ScopedReceiver<MemberEvent> {
+        self.register(scope, "subscribe", "members", Location::caller());
+        self.members.subscribe(self.gate.as_ref(), scope, "members")
     }
 
-    pub fn subscribe_presence(&self) -> broadcast::Receiver<PresenceEvent> {
-        self.presence_tx.subscribe()
+    #[track_caller]
+    pub fn subscribe_roles(&self, scope: Scope) -> ScopedReceiver<RoleEvent> {
+        self.register(scope, "subscribe", "roles", Location::caller());
+        self.roles.subscribe(self.gate.as_ref(), scope, "roles")
+    }
+
+    #[track_caller]
+    pub fn subscribe_channels(&self, scope: Scope) -> ScopedReceiver<ChannelEvent> {
+        self.register(scope, "subscribe", "channels", Location::caller());
+        self.channels
+            .subscribe(self.gate.as_ref(), scope, "channels")
+    }
+
+    #[track_caller]
+    pub fn subscribe_interactions(&self, scope: Scope) -> ScopedReceiver<InteractionEvent> {
+        self.register(scope, "subscribe", "interactions", Location::caller());
+        self.interactions
+            .subscribe(self.gate.as_ref(), scope, "interactions")
+    }
+
+    #[track_caller]
+    pub fn subscribe_gateway(&self, scope: Scope) -> ScopedReceiver<GatewayEvent> {
+        self.register(scope, "subscribe", "gateway", Location::caller());
+        self.gateway.subscribe(self.gate.as_ref(), scope, "gateway")
+    }
+
+    #[track_caller]
+    pub fn subscribe_presence(&self, scope: Scope) -> ScopedReceiver<PresenceEvent> {
+        self.register(scope, "subscribe", "presence", Location::caller());
+        self.presence
+            .subscribe(self.gate.as_ref(), scope, "presence")
+    }
+
+    fn route<T: GatedEvent>(&self, lanes: &Lanes<T>, guild_id: Option<u64>, event: T) {
+        match guild_id {
+            Some(guild_id) if guild_id != self.home => {
+                if self.serves(guild_id) {
+                    let _ = lanes.foreign.send(event);
+                }
+            }
+            _ => {
+                let _ = lanes.home.send(event);
+            }
+        }
     }
 
     pub fn publish_voice(&self, event: VoiceEvent) {
-        if self.scope.allows(event.guild_id()) {
-            let _ = self.voice_tx.send(event);
-        }
+        self.route(&self.voice, Some(event.guild_id()), event);
     }
 
     pub fn publish_message(&self, event: MessageEvent) {
-        if self.scope.allows_optional(event.guild_id) {
-            let _ = self.message_tx.send(event);
-        }
+        self.route(&self.messages, event.guild_id, event);
     }
 
     pub fn publish_message_edit(&self, event: MessageEvent) {
-        if self.scope.allows_optional(event.guild_id) {
-            let _ = self.message_edit_tx.send(event);
-        }
+        self.route(&self.message_edits, event.guild_id, event);
     }
 
     pub fn publish_message_revision(&self, event: MessageRevisionEvent) {
-        if self.scope.allows(event.guild_id) {
-            let _ = self.message_revision_tx.send(event);
-        }
+        self.route(&self.message_revisions, Some(event.guild_id), event);
     }
 
     pub fn publish_message_delete(&self, event: MessageDeleteEvent) {
-        if self.scope.allows(event.guild_id) {
-            let _ = self.message_delete_tx.send(event);
-        }
+        self.route(&self.message_deletes, Some(event.guild_id), event);
     }
 
     pub fn publish_member(&self, event: MemberEvent) {
-        if self.scope.allows(event.guild_id()) {
-            let _ = self.member_tx.send(event);
-        }
+        self.route(&self.members, Some(event.guild_id()), event);
     }
 
     pub fn publish_channel(&self, event: ChannelEvent) {
-        if self.scope.allows(event.guild_id()) {
-            let _ = self.channel_tx.send(event);
-        }
+        self.route(&self.channels, Some(event.guild_id()), event);
     }
 
     pub fn publish_interaction(&self, event: InteractionEvent) {
-        if self.scope.allows_optional(event.guild_id) {
-            let _ = self.interaction_tx.send(event);
-        }
+        self.route(&self.interactions, event.guild_id, event);
     }
 
     pub fn publish_gateway(&self, event: GatewayEvent) {
-        if let Some(event) = self.scoped_gateway_event(event) {
-            let _ = self.gateway_tx.send(event);
+        match event {
+            GatewayEvent::Ready { .. } => self.route(&self.gateway, None, event),
+            GatewayEvent::CacheReady { guild_ids } => self.publish_cache_ready(guild_ids),
+            GatewayEvent::GuildReloaded { guild_id } => {
+                self.route(&self.gateway, Some(guild_id), event);
+            }
         }
     }
 
-    fn scoped_gateway_event(&self, event: GatewayEvent) -> Option<GatewayEvent> {
-        match event {
-            GatewayEvent::Ready { guild_count } => Some(GatewayEvent::Ready { guild_count }),
-            GatewayEvent::CacheReady { guild_ids } => {
-                let had_guilds = !guild_ids.is_empty();
-                let guild_ids = self.scope.filter(guild_ids);
-                (!had_guilds || !guild_ids.is_empty())
-                    .then_some(GatewayEvent::CacheReady { guild_ids })
-            }
-            GatewayEvent::GuildReloaded { guild_id } => self
-                .scope
-                .allows(guild_id)
-                .then_some(GatewayEvent::GuildReloaded { guild_id }),
+    fn publish_cache_ready(&self, guild_ids: Vec<u64>) {
+        let had_guilds = !guild_ids.is_empty();
+        let (home, mut abroad): (Vec<u64>, Vec<u64>) = guild_ids
+            .into_iter()
+            .partition(|&guild_id| guild_id == self.home);
+        abroad.retain(|&guild_id| self.serves(guild_id));
+        if !had_guilds || !home.is_empty() {
+            let _ = self
+                .gateway
+                .home
+                .send(GatewayEvent::CacheReady { guild_ids: home });
+        }
+        if !abroad.is_empty() {
+            let _ = self
+                .gateway
+                .foreign
+                .send(GatewayEvent::CacheReady { guild_ids: abroad });
         }
     }
 
     pub fn publish_presence(&self, event: PresenceEvent) {
-        if self.scope.allows(event.guild_id) {
-            let _ = self.presence_tx.send(event);
-        }
+        self.route(&self.presence, Some(event.guild_id), event);
     }
 
     pub fn publish_role(&self, event: RoleEvent) {
-        if self.scope.allows(event.guild_id()) {
-            let _ = self.role_tx.send(event);
-        }
+        self.route(&self.roles, Some(event.guild_id()), event);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dl_core::feature_key::FeatureKey;
+
+    const HOME: u64 = 20;
+    const ABROAD: u64 = 10;
+    const ACTIVITY: Scope = Scope::Feature(FeatureKey::ActivityStats);
 
     #[tokio::test]
     async fn voice_events_erreichen_mehrere_subscriber() {
         let dispatcher = Dispatcher::new(GuildScope::new(1, []));
-        let mut a = dispatcher.subscribe_voice();
-        let mut b = dispatcher.subscribe_voice();
+        let mut a = dispatcher.subscribe_voice(Scope::HomeOnly);
+        let mut b = dispatcher.subscribe_voice(ACTIVITY);
         dispatcher.publish_voice(VoiceEvent::Join {
             guild_id: 1,
             user_id: 2,
@@ -548,44 +853,46 @@ mod tests {
 
     #[tokio::test]
     async fn foreign_events_reach_no_subscriber_while_direct_messages_do() {
-        const HOME: u64 = 20;
-        const FOREIGN: u64 = 10;
         let dispatcher = Dispatcher::new(GuildScope::new(HOME, []));
-        let mut voice = dispatcher.subscribe_voice();
-        let mut members = dispatcher.subscribe_members();
-        let mut roles = dispatcher.subscribe_roles();
-        let mut channels = dispatcher.subscribe_channels();
-        let mut presence = dispatcher.subscribe_presence();
-        let mut interactions = dispatcher.subscribe_interactions();
-        let mut revisions = dispatcher.subscribe_message_revisions();
-        let mut deletes = dispatcher.subscribe_message_deletes();
-        let mut gateway = dispatcher.subscribe_gateway();
+        let mut voice = dispatcher.subscribe_voice(ACTIVITY);
+        let mut members = dispatcher.subscribe_members(ACTIVITY);
+        let mut roles = dispatcher.subscribe_roles(ACTIVITY);
+        let mut channels = dispatcher.subscribe_channels(ACTIVITY);
+        let mut presence = dispatcher.subscribe_presence(ACTIVITY);
+        let mut interactions = dispatcher.subscribe_interactions(ACTIVITY);
+        let mut revisions = dispatcher.subscribe_message_revisions(ACTIVITY);
+        let mut deletes = dispatcher.subscribe_message_deletes(ACTIVITY);
+        let mut gateway = dispatcher.subscribe_gateway(ACTIVITY);
+        let mut undeclared = dispatcher.subscribe_interactions(ACTIVITY);
+        let mut declared = dispatcher
+            .subscribe_interactions(ACTIVITY)
+            .with_direct_messages();
 
         dispatcher.publish_voice(VoiceEvent::Join {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             user_id: 1,
             channel_id: 2,
         });
         dispatcher.publish_member(MemberEvent::ScreeningCompleted {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             user_id: 1,
         });
         dispatcher.publish_role(RoleEvent::Gained {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             user_id: 1,
             role_ids: vec![3],
         });
         dispatcher.publish_channel(ChannelEvent::VoiceChannelUpdated {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             channel_id: 2,
         });
         dispatcher.publish_presence(PresenceEvent {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             user_id: 1,
         });
-        dispatcher.publish_interaction(interaction(Some(FOREIGN)));
+        dispatcher.publish_interaction(interaction(Some(ABROAD)));
         dispatcher.publish_message_revision(MessageRevisionEvent {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             channel_id: 2,
             message_id: 4,
             author_id: None,
@@ -595,15 +902,15 @@ mod tests {
             attachments: None,
         });
         dispatcher.publish_message_delete(MessageDeleteEvent {
-            guild_id: FOREIGN,
+            guild_id: ABROAD,
             channel_id: 2,
             message_ids: vec![4],
             deleted_at: chrono::Utc::now(),
         });
         dispatcher.publish_gateway(GatewayEvent::CacheReady {
-            guild_ids: vec![FOREIGN],
+            guild_ids: vec![ABROAD],
         });
-        dispatcher.publish_gateway(GatewayEvent::GuildReloaded { guild_id: FOREIGN });
+        dispatcher.publish_gateway(GatewayEvent::GuildReloaded { guild_id: ABROAD });
 
         assert!(voice.try_recv().is_err());
         assert!(members.try_recv().is_err());
@@ -617,12 +924,141 @@ mod tests {
 
         dispatcher.publish_interaction(interaction(None));
         dispatcher.publish_gateway(GatewayEvent::CacheReady {
-            guild_ids: vec![FOREIGN, HOME],
+            guild_ids: vec![ABROAD, HOME],
         });
-        assert!(interactions.try_recv().is_ok());
+        assert!(interactions.try_recv().is_err());
+        assert!(undeclared.try_recv().is_err());
+        assert!(declared.try_recv().is_ok());
         assert!(matches!(
             gateway.try_recv(),
             Ok(GatewayEvent::CacheReady { guild_ids }) if guild_ids == [HOME]
         ));
+    }
+
+    fn join(guild_id: u64, user_id: u64) -> VoiceEvent {
+        VoiceEvent::Join {
+            guild_id,
+            user_id,
+            channel_id: 1,
+        }
+    }
+
+    fn joined(event: VoiceEvent) -> (u64, u64) {
+        match event {
+            VoiceEvent::Join {
+                guild_id, user_id, ..
+            } => (guild_id, user_id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_flood_never_lags_or_reorders_home() {
+        let gate = GuildGate::testing(HOME, &[(ABROAD, &[FeatureKey::ActivityStats])]);
+        let dispatcher = Dispatcher::gated(gate);
+        let mut voice = dispatcher.subscribe_voice(ACTIVITY);
+        for user_id in 0..100 {
+            dispatcher.publish_voice(join(HOME, user_id));
+            for foreign_user in 0..50 {
+                dispatcher.publish_voice(join(ABROAD, foreign_user));
+            }
+        }
+        for user_id in 0..100 {
+            assert_eq!(joined(voice.recv().await.expect("home")), (HOME, user_id));
+        }
+        assert_eq!(joined(voice.recv().await.expect("abroad")).0, ABROAD);
+    }
+
+    #[tokio::test]
+    async fn a_home_lag_is_still_reported() {
+        let dispatcher = Dispatcher::gated(GuildGate::testing(HOME, &[]));
+        let mut voice = dispatcher.subscribe_voice(ACTIVITY);
+        for user_id in 0..2000 {
+            dispatcher.publish_voice(join(HOME, user_id));
+        }
+        assert!(matches!(voice.recv().await, Err(RecvError::Lagged(_))));
+    }
+
+    #[tokio::test]
+    async fn switching_a_feature_off_closes_a_running_subscriber_at_once() {
+        let gate = GuildGate::testing(HOME, &[(ABROAD, &[FeatureKey::ActivityStats])]);
+        let dispatcher = Dispatcher::gated(gate.clone());
+        let mut voice = dispatcher.subscribe_voice(ACTIVITY);
+        dispatcher.publish_voice(join(ABROAD, 1));
+        assert_eq!(joined(voice.try_recv().expect("switched on")), (ABROAD, 1));
+
+        dispatcher.publish_voice(join(ABROAD, 2));
+        gate.testing_publish(&[(ABROAD, &[])]);
+        dispatcher.publish_voice(join(HOME, 3));
+        assert_eq!(joined(voice.try_recv().expect("home")), (HOME, 3));
+        assert!(matches!(voice.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn home_only_and_bot_owner_never_hear_other_servers() {
+        let gate = GuildGate::testing(HOME, &[(ABROAD, &[FeatureKey::ActivityStats])]);
+        let dispatcher = Dispatcher::gated(gate);
+        let mut home_only = dispatcher.subscribe_voice(Scope::HomeOnly);
+        let mut owner = dispatcher.subscribe_voice(Scope::BotOwner);
+        let mut always = dispatcher.subscribe_voice(Scope::AlwaysOn);
+        dispatcher.publish_voice(join(ABROAD, 1));
+        assert!(matches!(home_only.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(owner.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(joined(always.recv().await.expect("always on")), (ABROAD, 1));
+    }
+
+    #[tokio::test]
+    async fn home_passes_every_scope_before_the_gate_knows_anything() {
+        let lost = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(
+            sqlx::postgres::PgConnectOptions::new()
+                .host("127.0.0.1")
+                .port(1),
+        );
+        let dispatcher = Dispatcher::gated(GuildGate::new(lost, HOME, None));
+        let scopes = [Scope::HomeOnly, Scope::AlwaysOn, Scope::BotOwner, ACTIVITY];
+        let mut receivers: Vec<_> = scopes
+            .into_iter()
+            .map(|scope| dispatcher.subscribe_voice(scope))
+            .collect();
+        dispatcher.publish_voice(join(HOME, 1));
+        for voice in &mut receivers {
+            assert_eq!(joined(voice.recv().await.expect("home")), (HOME, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_dispatcher_drains_both_lanes_and_then_closes() {
+        let gate = GuildGate::testing(HOME, &[(ABROAD, &[FeatureKey::ActivityStats])]);
+        let dispatcher = Dispatcher::gated(gate);
+        let mut voice = dispatcher.subscribe_voice(ACTIVITY);
+        dispatcher.publish_voice(join(ABROAD, 1));
+        dispatcher.publish_voice(join(HOME, 2));
+        drop(dispatcher);
+        assert_eq!(joined(voice.recv().await.expect("home")), (HOME, 2));
+        assert_eq!(joined(voice.recv().await.expect("abroad")), (ABROAD, 1));
+        assert!(matches!(voice.recv().await, Err(RecvError::Closed)));
+        assert!(matches!(voice.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn cache_ready_is_split_by_lane() {
+        let gate = GuildGate::testing(HOME, &[(ABROAD, &[FeatureKey::ActivityStats])]);
+        let dispatcher = Dispatcher::gated(gate);
+        let mut feature = dispatcher.subscribe_gateway(ACTIVITY);
+        let mut home_only = dispatcher.subscribe_gateway(Scope::HomeOnly);
+        dispatcher.publish_gateway(GatewayEvent::CacheReady {
+            guild_ids: vec![ABROAD, HOME, 99],
+        });
+        for receiver in [&mut feature, &mut home_only] {
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(GatewayEvent::CacheReady { guild_ids }) if guild_ids == [HOME]
+            ));
+        }
+        assert!(matches!(
+            feature.try_recv(),
+            Ok(GatewayEvent::CacheReady { guild_ids }) if guild_ids == [ABROAD]
+        ));
+        assert!(matches!(home_only.try_recv(), Err(TryRecvError::Empty)));
     }
 }

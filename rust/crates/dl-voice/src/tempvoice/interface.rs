@@ -8,6 +8,7 @@
 //! `tv_lurker`, `tv_mode_switch_*` (Router-Lanes), `tv_minrank`/
 //! `tv_subrank_perm` (Min-Rang-Caps via Rank-Manager-Kopplung).
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use dl_discord::interactions::{ModalField, ModalSpec};
@@ -2646,12 +2647,28 @@ pub fn register(
         "tv_subrank_perm",
         "tv_subrank",
     ] {
-        router.on_custom_id(custom_id, handler.clone());
+        router.on_custom_id(
+            custom_id,
+            Scope::Feature(FeatureKey::VoiceLanes),
+            handler.clone(),
+        );
     }
-    router.on_prefix(MODERATION_PREFIX, handler.clone());
-    router.on_prefix(LANE_ACTION_PREFIX, handler.clone());
+    router.on_prefix(
+        MODERATION_PREFIX,
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler.clone(),
+    );
+    router.on_prefix(
+        LANE_ACTION_PREFIX,
+        Scope::Feature(FeatureKey::VoiceLanes),
+        handler.clone(),
+    );
     if lfg_active {
-        router.on_custom_id(crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID, handler);
+        router.on_custom_id(
+            crate::lfg_panel::LFG_PUBLISH_LANE_CUSTOM_ID,
+            Scope::Feature(FeatureKey::Lfg),
+            handler,
+        );
     }
 }
 
@@ -2683,7 +2700,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::VoiceLanes));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

@@ -6,6 +6,7 @@
 //! DM-Referenz in `steam_nudge_state` (Restore des Close-Buttons über die
 //! persistente custom_id `nudge_close`).
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -619,7 +620,11 @@ impl InteractionHandler for CloseHandler {
 }
 
 pub fn register(router: &mut InteractionRouter, nudge: Arc<VoiceNudge>) {
-    router.on_custom_id(CLOSE_CUSTOM_ID, Arc::new(CloseHandler { nudge }));
+    router.on_custom_id(
+        CLOSE_CUSTOM_ID,
+        Scope::Feature(FeatureKey::DmSteamNudge),
+        Arc::new(CloseHandler { nudge }),
+    );
 }
 
 impl VoiceNudge {
@@ -726,7 +731,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match messages.recv().await {
@@ -756,7 +761,7 @@ pub fn spawn_command(
 }
 
 pub fn spawn(nudge: Arc<VoiceNudge>, dispatcher: &Dispatcher) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_voice();
+    let mut events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::DmSteamNudge));
     tokio::spawn(async move {
         loop {
             match events.recv().await {

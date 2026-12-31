@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -2929,8 +2930,8 @@ pub fn spawn(
     moderator: Arc<ModerationSystem>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let creates = dispatcher.subscribe_messages();
-    let edits = dispatcher.subscribe_message_edits();
+    let creates = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::Moderation));
+    let edits = dispatcher.subscribe_message_edits(Scope::Feature(FeatureKey::Moderation));
     let (queue, mut pending) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(drain_gateway(creates, edits, queue));
     tokio::spawn(async move {
@@ -2946,8 +2947,8 @@ pub fn spawn(
 }
 
 async fn drain_gateway(
-    mut creates: tokio::sync::broadcast::Receiver<dl_discord::MessageEvent>,
-    mut edits: tokio::sync::broadcast::Receiver<dl_discord::MessageEvent>,
+    mut creates: dl_discord::ScopedReceiver<dl_discord::MessageEvent>,
+    mut edits: dl_discord::ScopedReceiver<dl_discord::MessageEvent>,
     queue: tokio::sync::mpsc::UnboundedSender<(dl_discord::MessageEvent, bool)>,
 ) {
     loop {

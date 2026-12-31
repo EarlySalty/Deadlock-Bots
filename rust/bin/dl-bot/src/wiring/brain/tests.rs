@@ -3610,9 +3610,9 @@ async fn gespraech_eventschleife_laesst_fortsetzung_ohne_erwaehnung_durch() {
     );
     let handler = Arc::new(handler);
     let replies = Arc::new(RecordingBrainReplies::default());
-    let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+    let dispatcher = dl_discord::Dispatcher::gated(dl_discord::GuildGate::testing(
         dl_discord::GuildScope::default().home(),
-        [1],
+        &[(1, &[dl_discord::FeatureKey::Brain])],
     ));
     let listener = spawn_brain_command_with_replies(handler, &dispatcher, replies.clone());
     dispatcher.publish_message(event.clone());
@@ -3833,9 +3833,9 @@ async fn guide_eventschleife_empfaengt_hilfe_und_bricht_laufenden_consumer_ab() 
     ));
     handler.adapter.bot_user_id_cell().set(42).expect("Testbot");
     let handler = Arc::new(handler);
-    let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+    let dispatcher = dl_discord::Dispatcher::gated(dl_discord::GuildGate::testing(
         dl_discord::GuildScope::default().home(),
-        [1],
+        &[(1, &[dl_discord::FeatureKey::Brain])],
     ));
     let listener = spawn_brain_command(handler.clone(), &dispatcher);
     dispatcher.publish_message(question);
@@ -3863,9 +3863,9 @@ async fn guide_zustellung_blockiert_die_eventschleife_nicht_und_wird_nicht_abgeb
         ..Default::default()
     });
     let (started, release) = replies.guide_hold.as_ref().expect("Haltepunkt");
-    let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(
+    let dispatcher = dl_discord::Dispatcher::gated(dl_discord::GuildGate::testing(
         dl_discord::GuildScope::default().home(),
-        [1],
+        &[(1, &[dl_discord::FeatureKey::Brain])],
     ));
     let listener =
         spawn_brain_command_with_replies(Arc::new(handler), &dispatcher, replies.clone());

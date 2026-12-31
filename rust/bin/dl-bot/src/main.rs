@@ -119,11 +119,17 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         &supporter_links,
         voice_lane_panel_enabled,
     )?;
-    let dispatcher = Arc::new(dl_discord::Dispatcher::new(adapter.guild_scope().clone()));
+    let gate = dl_discord::GuildGate::new(
+        central_pool.clone(),
+        adapter.guild_scope().home(),
+        adapter.application_id(),
+    );
+    let dispatcher = Arc::new(dl_discord::Dispatcher::gated(gate.clone()));
     let shared = Shared {
         adapter,
         central_pool,
         dispatcher,
+        gate,
         operating,
         repository_root,
         discord_token,
@@ -134,7 +140,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let (reaction_roles, reaction_role_port) = community::build_reaction_roles(&shared);
     let scrim_signup = modules::build_scrim_signup(&shared, reaction_role_port);
     // Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
-    let mut router = dl_discord::InteractionRouter::new();
+    let mut router = dl_discord::InteractionRouter::gated(shared.gate.clone());
     dl_discord::dm_gate::register(&mut router, shared.central_pool.clone());
     let turnier_proposals = modules::register_tournaments(&shared, &mut router);
     let steam_client = steam::register_steam(&shared, &mut router);
@@ -352,6 +358,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         voice::start_panel_refresh(&shared, &tempvoice_services, &lane_routing);
         steam::start_panel_restore(&shared, &steam_client);
         community::start_reaction_backfill(&reaction_roles);
+        dl_discord::log_scope_registrations(&shared.dispatcher, &router);
         wiring::run_gateway_clients(
             gateway_clients,
             scrim_recording.recording_main_readiness,

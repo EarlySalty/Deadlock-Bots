@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -473,7 +474,11 @@ pub fn faq_answer_for_value(value: &str) -> Option<&'static str> {
 }
 
 pub fn register_components(router: &mut dl_discord::InteractionRouter) {
-    router.on_custom_id(FAQ_SELECT_CUSTOM_ID, Arc::new(FaqSelectHandler));
+    router.on_custom_id(
+        FAQ_SELECT_CUSTOM_ID,
+        Scope::HomeOnly,
+        Arc::new(FaqSelectHandler),
+    );
 }
 
 struct FaqSelectHandler;

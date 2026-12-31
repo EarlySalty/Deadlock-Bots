@@ -1,4 +1,5 @@
 use crate::panel_post;
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration as StdDuration;
@@ -8335,9 +8336,13 @@ pub fn register(router: &mut InteractionRouter, concierge: Arc<Concierge>) {
         PATE_PANEL_CUSTOM_ID,
         PATE_WITHDRAW_CUSTOM_ID,
     ] {
-        router.on_custom_id(id, handler.clone());
+        router.on_custom_id(id, Scope::Feature(FeatureKey::Mentors), handler.clone());
     }
-    router.on_prefix("concierge:pate:claim:", handler);
+    router.on_prefix(
+        "concierge:pate:claim:",
+        Scope::Feature(FeatureKey::Mentors),
+        handler,
+    );
 }
 
 pub fn spawn(
@@ -8364,7 +8369,7 @@ fn spawn_with_message_loop(
         return Vec::new();
     }
     let mut handles = Vec::new();
-    let mut members = dispatcher.subscribe_members();
+    let mut members = dispatcher.subscribe_members(Scope::Feature(FeatureKey::Mentors));
     let member_concierge = concierge.clone();
     handles.push(tokio::spawn(async move {
         loop {
@@ -8384,7 +8389,9 @@ fn spawn_with_message_loop(
     }));
 
     if let Some(owners) = message_loop {
-        let mut messages = dispatcher.subscribe_messages();
+        let mut messages = dispatcher
+            .subscribe_messages(Scope::Feature(FeatureKey::Mentors))
+            .with_direct_messages();
         let message_concierge = concierge.clone();
         let queue = crate::user_queue::UserQueue::new("concierge");
         handles.push(tokio::spawn(async move {
@@ -8416,7 +8423,7 @@ fn spawn_with_message_loop(
         }));
     }
 
-    let mut voice = dispatcher.subscribe_voice();
+    let mut voice = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::Mentors));
     let voice_concierge = concierge.clone();
     handles.push(tokio::spawn(async move {
         loop {

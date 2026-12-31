@@ -6,6 +6,7 @@
 //! (Callback, Speichern, Bestätigungsseite) erledigt das Dashboard; der Bot
 //! speichert nichts und sieht kein Token.
 
+use dl_discord::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -174,6 +175,7 @@ impl dl_community::concierge_community::TwitchLinkSource for ConciergeTwitchLink
 pub fn register(router: &mut dl_discord::InteractionRouter, source: Arc<dyn TwitchLinkUrlSource>) {
     router.on_custom_id(
         TWITCH_LINK_OPEN_CUSTOM_ID,
+        Scope::HomeOnly,
         Arc::new(TwitchLinkButtonHandler::new(source)),
     );
 }

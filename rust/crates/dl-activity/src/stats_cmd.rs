@@ -8,6 +8,7 @@
 //! beibehalten: Leaderboards nutzen den deutschen Punkt als Tausender-Trenner,
 //! `!messagestats`/`!serverstats` das Python-Komma.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1275,7 +1276,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::ActivityStats));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

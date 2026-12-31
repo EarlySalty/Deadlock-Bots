@@ -26,6 +26,7 @@ use dl_core::runtime_config::token_by_names;
 use dl_core::runtime_config::BROKER_TOKEN_NAMES;
 use dl_core::runtime_config::TWITCH_TOKEN_NAME;
 use dl_discord::DiscordAdapter;
+use dl_discord::Scope;
 use serde_json::json;
 use serde_json::Map;
 use serde_json::Value;
@@ -45,6 +46,7 @@ pub(crate) struct Shared {
     pub(crate) adapter: Arc<DiscordAdapter>,
     pub(crate) central_pool: sqlx::PgPool,
     pub(crate) dispatcher: Arc<dl_discord::Dispatcher>,
+    pub(crate) gate: dl_discord::GuildGate,
     pub(crate) operating: Arc<BotConfig>,
     pub(crate) repository_root: std::path::PathBuf,
     pub(crate) discord_token: String,
@@ -201,6 +203,7 @@ pub(crate) fn register_home_commands(
     } = serversync_services;
     router.on_command_with_defer(
         "changelog post",
+        Scope::HomeOnly,
         changelog_command_spec(),
         dl_discord::ImmediateDefer::Ephemeral,
         Arc::new(ChangelogPostCommand {
@@ -573,6 +576,7 @@ pub(crate) async fn build_gateway_clients(
         central_pool,
         dispatcher,
         discord_token,
+        gate,
         ..
     } = shared;
     let ScrimRecording {
@@ -589,12 +593,7 @@ pub(crate) async fn build_gateway_clients(
         ..
     } = gateway_setup;
     let presence_intent_enabled = gateway_setup.presence_intent_enabled;
-    dl_discord::guild_gate::GuildGate::new(
-        central_pool.clone(),
-        adapter.guild_scope().home(),
-        adapter.application_id(),
-    )
-    .start(dl_guild_settings::cache::SettingsCache::new(
+    gate.start(dl_guild_settings::cache::SettingsCache::new(
         central_pool.clone(),
     ))
     .await;

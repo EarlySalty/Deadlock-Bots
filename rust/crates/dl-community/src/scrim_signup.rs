@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::{collections::BTreeMap, sync::Arc};
 
 use dl_central_db::scrim_runtime::{
@@ -240,6 +241,7 @@ impl InteractionHandler for ScrimSignup {
 pub fn register(router: &mut InteractionRouter, signup: Arc<ScrimSignup>) {
     router.on_command(
         SCRIM_SIGNUP_COMMAND,
+        Scope::Feature(FeatureKey::Scrims),
         CommandSpec {
             definition: json!({
                 "name": SCRIM_SIGNUP_COMMAND,
@@ -250,8 +252,16 @@ pub fn register(router: &mut InteractionRouter, signup: Arc<ScrimSignup>) {
         },
         signup.clone(),
     );
-    router.on_custom_id(SCRIM_SIGNUP_OPEN_CUSTOM_ID, signup.clone());
-    router.on_custom_id(SCRIM_SIGNUP_MODAL_CUSTOM_ID, signup);
+    router.on_custom_id(
+        SCRIM_SIGNUP_OPEN_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Scrims),
+        signup.clone(),
+    );
+    router.on_custom_id(
+        SCRIM_SIGNUP_MODAL_CUSTOM_ID,
+        Scope::Feature(FeatureKey::Scrims),
+        signup,
+    );
 }
 
 fn scrim_signup_modal() -> ModalSpec {

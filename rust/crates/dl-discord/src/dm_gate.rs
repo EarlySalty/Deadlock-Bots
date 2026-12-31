@@ -3,6 +3,7 @@ use serenity::all::{ButtonStyle, ChannelId, CreateActionRow, CreateButton};
 use sqlx::PgPool;
 
 use crate::adapter::DiscordAdapter;
+use crate::guild_gate::Scope;
 use crate::interactions::{BridgeInteraction, BridgeReply, InteractionHandler, InteractionRouter};
 
 pub const DM_OPTOUT_CUSTOM_ID: &str = "dm_optout:global";
@@ -399,8 +400,12 @@ impl InteractionHandler for DmOptinHandler {
     }
 }
 pub fn register(router: &mut InteractionRouter, pool: PgPool) {
-    router.on_custom_id(DM_OPTOUT_CUSTOM_ID, DmOptoutHandler::new(pool.clone()));
+    router.on_custom_id(
+        DM_OPTOUT_CUSTOM_ID,
+        Scope::AlwaysOn,
+        DmOptoutHandler::new(pool.clone()),
+    );
     let optin = DmOptinHandler::new(pool);
-    router.on_custom_id(DM_OPTIN_CUSTOM_ID, optin.clone());
-    router.on_prefix("dm_optout:undo:", optin);
+    router.on_custom_id(DM_OPTIN_CUSTOM_ID, Scope::AlwaysOn, optin.clone());
+    router.on_prefix("dm_optout:undo:", Scope::AlwaysOn, optin);
 }

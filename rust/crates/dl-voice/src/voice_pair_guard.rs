@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::sync::Arc;
 
 use dl_discord::{Dispatcher, GatewayEvent, VoiceEvent};
@@ -531,8 +532,8 @@ impl VoicePairGuard {
 }
 
 pub fn spawn(guard: Arc<VoicePairGuard>, dispatcher: &Dispatcher) -> tokio::task::JoinHandle<()> {
-    let mut voice_events = dispatcher.subscribe_voice();
-    let mut gateway_events = dispatcher.subscribe_gateway();
+    let mut voice_events = dispatcher.subscribe_voice(Scope::HomeOnly);
+    let mut gateway_events = dispatcher.subscribe_gateway(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             tokio::select! {

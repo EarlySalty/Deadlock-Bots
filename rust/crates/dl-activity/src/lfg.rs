@@ -5,6 +5,7 @@
 //! Tag-Filter-Parsing. Der Discord-Flow (Routing-Antworten, Empfehlungen,
 //! AI-Zweitprüfung via dl-ai) folgt mit Phase 6.
 
+use dl_discord::Scope;
 use serde_json::json;
 
 const RANK_TOKENS: [&str; 38] = [
@@ -1610,7 +1611,7 @@ pub fn spawn_responder(
     responder: std::sync::Arc<LfgResponder>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

@@ -11,6 +11,7 @@
 //! - **Lane-Sortierung**: Chill-Lanes werden nach ihrem Rang-Label
 //!   (Haupt- + Unterrang) auf die vorhandenen Slots sortiert.
 
+use dl_discord::Scope;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ pub const PERMANENT_CHILL_ID: u64 = 1493690350580138114;
 pub const PINNED_CHILL_END_ID: u64 = 1505618194017161267;
 
 async fn wait_for_cache_ready(
-    events: &mut tokio::sync::broadcast::Receiver<GatewayEvent>,
+    events: &mut dl_discord::ScopedReceiver<GatewayEvent>,
     guild_id: u64,
 ) {
     loop {
@@ -587,9 +588,9 @@ pub fn spawn(
     adaptive: Arc<AdaptiveLanes>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_voice();
-    let mut channel_events = dispatcher.subscribe_channels();
-    let mut channel_gateway_events = dispatcher.subscribe_gateway();
+    let mut events = dispatcher.subscribe_voice(Scope::HomeOnly);
+    let mut channel_events = dispatcher.subscribe_channels(Scope::HomeOnly);
+    let mut channel_gateway_events = dispatcher.subscribe_gateway(Scope::HomeOnly);
     let channel_adaptive = adaptive.clone();
     tokio::spawn(async move {
         wait_for_cache_ready(&mut channel_gateway_events, MAIN_GUILD_ID).await;
@@ -613,7 +614,7 @@ pub fn spawn(
             }
         }
     });
-    let mut gateway_events = dispatcher.subscribe_gateway();
+    let mut gateway_events = dispatcher.subscribe_gateway(Scope::HomeOnly);
     tokio::spawn(async move {
         wait_for_cache_ready(&mut gateway_events, MAIN_GUILD_ID).await;
         adaptive.sync_new_player(MAIN_GUILD_ID).await;

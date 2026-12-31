@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use dl_core::runtime_config::{
     DISCORD_REQUEST_TIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS, HTTP_POOL_IDLE_TIMEOUT_MS,
 };
+use dl_discord::Scope;
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::collections::BTreeSet;
@@ -63,7 +64,7 @@ pub fn spawn_vanity_snapshots(
     token: String,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut gateway = dispatcher.subscribe_gateway();
+    let mut gateway = dispatcher.subscribe_gateway(Scope::HomeOnly);
     let client = discord_client();
     tokio::spawn(async move {
         let mut guilds = BTreeSet::new();
@@ -100,7 +101,7 @@ pub fn spawn_member_directory_sweep(
     token: String,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut gateway = dispatcher.subscribe_gateway();
+    let mut gateway = dispatcher.subscribe_gateway(Scope::HomeOnly);
     let client = discord_client();
     tokio::spawn(async move {
         let mut guilds = BTreeSet::new();

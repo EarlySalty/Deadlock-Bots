@@ -1,4 +1,6 @@
 use crate::panel_post;
+use dl_discord::FeatureKey;
+use dl_discord::Scope;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -2401,6 +2403,7 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
     let handler = Arc::new(FaqHandler { faq });
     router.on_command_with_defer(
         "faq",
+        Scope::Feature(FeatureKey::Faq),
         CommandSpec {
             definition: json!({
                 "name": "faq",
@@ -2414,6 +2417,7 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
     );
     router.on_command_with_defer(
         "faqpanel",
+        Scope::Feature(FeatureKey::Faq),
         CommandSpec {
             definition: json!({
                 "name": "faqpanel",
@@ -2426,8 +2430,12 @@ pub fn register(router: &mut InteractionRouter, faq: Arc<FaqChat>) {
         ImmediateDefer::Ephemeral,
         handler.clone(),
     );
-    router.on_custom_id("faq_chat:start", handler.clone());
-    router.on_prefix("faq_chat:close", handler);
+    router.on_custom_id(
+        "faq_chat:start",
+        Scope::Feature(FeatureKey::Faq),
+        handler.clone(),
+    );
+    router.on_prefix("faq_chat:close", Scope::Feature(FeatureKey::Faq), handler);
 }
 
 /// Message-Subscriber (FAQ-Kanäle + Ticket-Auto-Help) + Cleanup-Loop.
@@ -2436,7 +2444,7 @@ pub fn spawn(
     dispatcher: &dl_discord::Dispatcher,
     owners: Arc<crate::brain_reply_owner::BrainReplyOwners>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     let message_task = {
         let faq = faq.clone();
         tokio::spawn(async move {

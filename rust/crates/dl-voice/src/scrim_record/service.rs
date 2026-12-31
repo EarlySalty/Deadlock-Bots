@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1730,7 +1731,7 @@ pub fn spawn(
     dispatcher: &Dispatcher,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::with_capacity(3);
-    let mut voice_events = dispatcher.subscribe_voice();
+    let mut voice_events = dispatcher.subscribe_voice(Scope::HomeOnly);
     let event_recorder = recorder.clone();
     handles.push(tokio::spawn(async move {
         loop {

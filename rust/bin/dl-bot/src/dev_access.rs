@@ -14,6 +14,7 @@ pub use adapters::{
     TAILSCALE_API_BASE,
 };
 pub use config::DevAccessConfig;
+use dl_discord::Scope;
 pub use mailer::GatewayMailer;
 pub use reminder::TokenReminder;
 pub use service::{DevAccess, PrivacyCheck};
@@ -49,5 +50,5 @@ pub fn register(
         Some(dev_access) => dev_access,
         None => std::sync::Arc::new(UnconfiguredDevAccessHandler),
     };
-    router.on_prefix(CUSTOM_ID_PREFIX, handler);
+    router.on_prefix(CUSTOM_ID_PREFIX, Scope::HomeOnly, handler);
 }

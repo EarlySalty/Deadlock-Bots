@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::extract::{ConnectInfo, State};
@@ -996,7 +997,11 @@ impl InteractionHandler for ProposalHandler {
 }
 
 pub fn register(router: &mut InteractionRouter, service: Arc<TurnierProposalService>) {
-    router.on_prefix(PREFIX, Arc::new(ProposalHandler { service }));
+    router.on_prefix(
+        PREFIX,
+        Scope::Feature(FeatureKey::Tournaments),
+        Arc::new(ProposalHandler { service }),
+    );
 }
 
 #[derive(Clone)]

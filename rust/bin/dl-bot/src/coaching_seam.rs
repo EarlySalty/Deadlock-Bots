@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -397,7 +398,7 @@ pub fn spawn_coach_role_hook(
     coaching: Arc<CoachingRequests>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut roles = dispatcher.subscribe_roles();
+    let mut roles = dispatcher.subscribe_roles(Scope::Feature(FeatureKey::Coaching));
     tokio::spawn(async move {
         loop {
             match roles.recv().await {

@@ -5,6 +5,7 @@
 //! `link_button`/`buttons`) wird als Discord-Antwort gerendert. Einzige
 //! lokale UI: das Freundescode-Modal.
 
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -847,10 +848,11 @@ fn register_inner(
         client: client.clone(),
     });
     for id in PANEL_CUSTOM_IDS {
-        router.on_custom_id(id, forward.clone());
+        router.on_custom_id(id, Scope::Feature(FeatureKey::SteamLink), forward.clone());
     }
     router.on_custom_id(
         FRIEND_CODE_MODAL_CUSTOM_ID,
+        Scope::Feature(FeatureKey::SteamLink),
         Arc::new(FriendCodeSubmit {
             client: client.clone(),
         }),
@@ -860,7 +862,7 @@ fn register_inner(
     // slot_remove die SteamID64 im custom_id tragen. Weitergeleitet wird
     // unverändert; die Antwort baut `render` aus link_button und buttons, das
     // Format ist dasselbe wie beim Link-Panel.
-    router.on_prefix(PLUS_CUSTOM_ID_PREFIX, forward.clone());
+    router.on_prefix(PLUS_CUSTOM_ID_PREFIX, Scope::HomeOnly, forward.clone());
 
     let spec = |definition: Value| CommandSpec { definition };
     let forward_slash =
@@ -875,6 +877,7 @@ fn register_inner(
 
     router.on_command_with_defer(
         "account_verknüpfen",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(json!({
             "name": "account_verknüpfen",
             "description": "Zeigt den Steam-OpenID-Link zur Account-Verknüpfung.",
@@ -884,6 +887,7 @@ fn register_inner(
     );
     router.on_command_with_defer(
         "steam_rank",
+        Scope::Feature(FeatureKey::RankRoles),
         spec(json!({
             "name": "steam_rank",
             "description": "Fragt den Deadlock-Rang über die Steam PlayerCard ab.",
@@ -898,6 +902,7 @@ fn register_inner(
     );
     router.on_command_with_defer(
         "checkrank",
+        Scope::Feature(FeatureKey::RankRoles),
         spec(json!({
             "name": "checkrank",
             "description": "Prüft den Deadlock-Rang eines Discord-Users per @Mention.",
@@ -936,31 +941,35 @@ fn register_inner(
     });
     router.on_command_with_defer(
         "steam links",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(steam_group.clone()),
         ImmediateDefer::Ephemeral,
         forward_slash("steam_links", &[], 15),
     );
     router.on_command_with_defer(
         "steam whoami",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(steam_group.clone()),
         ImmediateDefer::Ephemeral,
         forward_slash("steam_whoami", &["steam"], 15),
     );
     router.on_command_with_defer(
         "steam setprimary",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(steam_group.clone()),
         ImmediateDefer::Ephemeral,
         forward_slash("steam_setprimary", &["steam", "name"], 15),
     );
     router.on_command_with_defer(
         "steam unlink",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(steam_group),
         ImmediateDefer::Ephemeral,
         forward_slash("steam_unlink", &["steam"], 15),
     );
 
     router.on_command_with_defer(
-        "invite",
+        "invite", Scope::Feature(FeatureKey::PlaytestInvites),
         spec(json!({
             "name": "invite",
             "description": "Lädt jemanden per Steam-Freundescode zum Playtest ein.",
@@ -988,6 +997,7 @@ fn register_inner(
     ] {
         router.on_command_with_defer(
             name,
+            Scope::HomeOnly,
             spec(json!({
                 "name": name,
                 "description": description,
@@ -1003,6 +1013,7 @@ fn register_inner(
     }
     router.on_command_with_defer(
         "publish_steam_panel",
+        Scope::Feature(FeatureKey::SteamLink),
         spec(json!({
             "name": "publish_steam_panel",
             "description": "(Admin) Steam-Verknüpfen-Panel in diesem Channel posten.",
@@ -1094,7 +1105,7 @@ pub fn spawn_member_remove_listener(
     dispatcher: &Dispatcher,
     client: Arc<SteamBotClient>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_members();
+    let mut events = dispatcher.subscribe_members(Scope::Feature(FeatureKey::SteamLink));
     tokio::spawn(async move {
         loop {
             match events.recv().await {
@@ -1130,7 +1141,7 @@ pub fn spawn_admin_command_listener(
     client: Arc<SteamBotClient>,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut events = dispatcher.subscribe_messages();
+    let mut events = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             let event = match events.recv().await {
@@ -2032,7 +2043,7 @@ mod tests {
     async fn friend_code_buttons_open_modal_without_defer_through_dispatcher() {
         for custom_id in FRIEND_CODE_MODAL_IDS {
             let (adapter, calls, _notify, discord_server) = mock_discord_api().await;
-            let mut router = InteractionRouter::new();
+            let mut router = InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
             register(&mut router, SteamBotClient::new("http://127.0.0.1:9", None));
             let router = Arc::new(router);
 
@@ -2104,7 +2115,7 @@ mod tests {
 
         for (label, interaction) in cases {
             let (adapter, calls, notify, discord_server) = mock_discord_api().await;
-            let mut router = InteractionRouter::new();
+            let mut router = InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
             register(
                 &mut router,
                 SteamBotClient::new(format!("http://{steam_addr}"), None),

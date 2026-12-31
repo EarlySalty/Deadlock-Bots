@@ -18,6 +18,7 @@ use dl_discord::BridgeInteraction;
 use dl_discord::BridgeReply;
 use dl_discord::DiscordAdapter;
 use dl_discord::InteractionHandler;
+use dl_discord::{FeatureKey, Scope};
 use serde_json::json;
 use serde_json::Value;
 use serenity::all::ChannelId;
@@ -1287,7 +1288,11 @@ pub fn register_aimod(
     router: &mut dl_discord::InteractionRouter,
     moderator: Option<Arc<dl_moderation::ModerationSystem>>,
 ) {
-    router.on_prefix("aimod:", Arc::new(ReviewHandler::new(moderator)));
+    router.on_prefix(
+        "aimod:",
+        Scope::Feature(FeatureKey::Moderation),
+        Arc::new(ReviewHandler::new(moderator)),
+    );
 }
 
 #[async_trait::async_trait]
@@ -1955,7 +1960,8 @@ mod tests {
         adapter
             .http
             .set_application_id(serenity::all::ApplicationId::new(1));
-        let mut router = dl_discord::InteractionRouter::new();
+        let mut router =
+            dl_discord::InteractionRouter::gated(dl_discord::GuildGate::testing(7, &[]));
         register_aimod(&mut router, None);
         let router = Arc::new(router);
 

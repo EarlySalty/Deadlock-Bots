@@ -12,9 +12,12 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::panic::Location;
 use std::sync::Arc;
 
 use serde_json::Value;
+
+use crate::guild_gate::{Denied, GuildGate, Language, Registration, Scope};
 
 /// Eingehende Interaction in normalisierter Form.
 #[derive(Debug, Clone, Default)]
@@ -397,12 +400,24 @@ pub struct CommandSpec {
     pub definition: Value,
 }
 
+pub(crate) struct Route {
+    pub(crate) scope: Scope,
+    pub(crate) handler: Arc<dyn InteractionHandler>,
+}
+
+pub(crate) struct Refusal {
+    pub(crate) reason: Denied,
+    pub(crate) language: Language,
+}
+
 #[derive(Default)]
 pub struct InteractionRouter {
-    component_routes: Vec<(Matcher, Arc<dyn InteractionHandler>)>,
-    command_routes: HashMap<String, Arc<dyn InteractionHandler>>,
+    gate: Option<GuildGate>,
+    component_routes: Vec<(Matcher, Route)>,
+    command_routes: HashMap<String, Route>,
     command_defers: HashMap<String, ImmediateDefer>,
     command_specs: Vec<CommandSpec>,
+    registrations: Vec<Registration>,
 }
 
 impl InteractionRouter {
@@ -410,36 +425,122 @@ impl InteractionRouter {
         Self::default()
     }
 
-    pub fn on_custom_id(&mut self, id: impl Into<String>, handler: Arc<dyn InteractionHandler>) {
-        self.component_routes
-            .push((Matcher::Exact(id.into()), handler));
+    pub fn gated(gate: GuildGate) -> Self {
+        Self {
+            gate: Some(gate),
+            ..Self::default()
+        }
     }
 
-    pub fn on_prefix(&mut self, prefix: impl Into<String>, handler: Arc<dyn InteractionHandler>) {
+    #[track_caller]
+    pub fn on_custom_id(
+        &mut self,
+        id: impl Into<String>,
+        scope: Scope,
+        handler: Arc<dyn InteractionHandler>,
+    ) {
+        let id = id.into();
+        self.registrations.push(Registration::new(
+            scope,
+            "on_custom_id",
+            &id,
+            Location::caller(),
+        ));
         self.component_routes
-            .push((Matcher::Prefix(prefix.into()), handler));
+            .push((Matcher::Exact(id), Route { scope, handler }));
     }
 
+    #[track_caller]
+    pub fn on_prefix(
+        &mut self,
+        prefix: impl Into<String>,
+        scope: Scope,
+        handler: Arc<dyn InteractionHandler>,
+    ) {
+        let prefix = prefix.into();
+        self.registrations.push(Registration::new(
+            scope,
+            "on_prefix",
+            &prefix,
+            Location::caller(),
+        ));
+        self.component_routes
+            .push((Matcher::Prefix(prefix), Route { scope, handler }));
+    }
+
+    #[track_caller]
     pub fn on_command(
         &mut self,
         qualified_name: impl Into<String>,
+        scope: Scope,
         spec: CommandSpec,
         handler: Arc<dyn InteractionHandler>,
     ) {
-        self.on_command_with_defer(qualified_name, spec, ImmediateDefer::None, handler);
+        self.on_command_with_defer(qualified_name, scope, spec, ImmediateDefer::None, handler);
     }
 
+    #[track_caller]
     pub fn on_command_with_defer(
         &mut self,
         qualified_name: impl Into<String>,
+        scope: Scope,
         spec: CommandSpec,
         immediate_defer: ImmediateDefer,
         handler: Arc<dyn InteractionHandler>,
     ) {
         let name = qualified_name.into();
-        self.command_routes.insert(name.clone(), handler);
+        self.registrations.push(Registration::new(
+            scope,
+            "on_command",
+            &name,
+            Location::caller(),
+        ));
+        self.command_routes
+            .insert(name.clone(), Route { scope, handler });
         self.command_defers.insert(name, immediate_defer);
         self.command_specs.push(spec);
+    }
+
+    pub(crate) fn registrations(&self) -> &[Registration] {
+        &self.registrations
+    }
+
+    pub(crate) fn component_route(&self, custom_id: &str) -> Option<&Route> {
+        self.component_routes
+            .iter()
+            .find(|(matcher, _)| matcher.matches(custom_id))
+            .map(|(_, route)| route)
+    }
+
+    pub(crate) fn command_route(&self, qualified_name: &str) -> Option<&Route> {
+        self.command_routes.get(qualified_name)
+    }
+
+    pub(crate) fn admit(
+        &self,
+        home: u64,
+        guild_id: Option<u64>,
+        scope: Scope,
+    ) -> Result<(), Refusal> {
+        let Some(guild_id) = guild_id else {
+            return Ok(());
+        };
+        let Some(gate) = &self.gate else {
+            return if guild_id == home {
+                Ok(())
+            } else {
+                Err(Refusal {
+                    reason: Denied::HomeOnly,
+                    language: Language::De,
+                })
+            };
+        };
+        gate.enforce(guild_id, scope)
+            .map(drop)
+            .map_err(|reason| Refusal {
+                reason,
+                language: gate.language(guild_id),
+            })
     }
 
     pub fn command_immediate_defer(&self, qualified_name: &str) -> ImmediateDefer {
@@ -463,14 +564,13 @@ impl InteractionRouter {
     }
 
     pub fn resolve_component(&self, custom_id: &str) -> Option<Arc<dyn InteractionHandler>> {
-        self.component_routes
-            .iter()
-            .find(|(matcher, _)| matcher.matches(custom_id))
-            .map(|(_, handler)| handler.clone())
+        self.component_route(custom_id)
+            .map(|route| route.handler.clone())
     }
 
     pub fn resolve_command(&self, qualified_name: &str) -> Option<Arc<dyn InteractionHandler>> {
-        self.command_routes.get(qualified_name).cloned()
+        self.command_route(qualified_name)
+            .map(|route| route.handler.clone())
     }
 }
 
@@ -491,8 +591,12 @@ mod tests {
     #[tokio::test]
     async fn exakt_vor_praefix_nach_registrierungsreihenfolge() {
         let mut router = InteractionRouter::new();
-        router.on_custom_id("betainvite:panel:start", Arc::new(Echo("exact")));
-        router.on_prefix("betainvite:", Arc::new(Echo("prefix")));
+        router.on_custom_id(
+            "betainvite:panel:start",
+            Scope::HomeOnly,
+            Arc::new(Echo("exact")),
+        );
+        router.on_prefix("betainvite:", Scope::HomeOnly, Arc::new(Echo("prefix")));
 
         let handler = router
             .resolve_component("betainvite:panel:start")
@@ -515,9 +619,24 @@ mod tests {
         let spec = |name: &str| CommandSpec {
             definition: json!({ "name": name, "description": "x" }),
         };
-        router.on_command("steam links", spec("steam"), Arc::new(Echo("a")));
-        router.on_command("steam unlink", spec("steam"), Arc::new(Echo("b")));
-        router.on_command("betainvite", spec("betainvite"), Arc::new(Echo("c")));
+        router.on_command(
+            "steam links",
+            Scope::HomeOnly,
+            spec("steam"),
+            Arc::new(Echo("a")),
+        );
+        router.on_command(
+            "steam unlink",
+            Scope::HomeOnly,
+            spec("steam"),
+            Arc::new(Echo("b")),
+        );
+        router.on_command(
+            "betainvite",
+            Scope::HomeOnly,
+            spec("betainvite"),
+            Arc::new(Echo("c")),
+        );
         assert_eq!(router.command_definitions().len(), 2);
         assert!(router.resolve_command("steam links").is_some());
         assert!(router.resolve_command("steam unlink").is_some());

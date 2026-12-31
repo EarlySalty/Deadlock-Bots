@@ -6,6 +6,7 @@ use super::Shared;
 use crate::twitch_invites::TwitchInvites;
 use anyhow::Context;
 use dl_core::runtime_config::lookup as operating_value;
+use dl_discord::{FeatureKey, Scope};
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicBool;
@@ -598,7 +599,8 @@ pub(crate) fn start_panel_refresh(
         ..
     } = tempvoice_services;
     let LaneRouting { lane_router, .. } = lane_routing;
-    let mut panel_cache_ready = dispatcher.subscribe_gateway();
+    let mut panel_cache_ready =
+        dispatcher.subscribe_gateway(Scope::Feature(FeatureKey::VoiceLanes));
     let tempvoice_interface_ready = tempvoice_interface.clone();
     tokio::spawn(async move {
         wait_for_gateway_cache_ready(&mut panel_cache_ready, 1289721245281292288, "voice_panels")
@@ -651,7 +653,7 @@ fn lfg_cutover_active(lfg_forum_cutover_enabled: bool, lfg_forum_channel_id: Opt
 }
 
 async fn wait_for_gateway_cache_ready(
-    events: &mut tokio::sync::broadcast::Receiver<dl_discord::GatewayEvent>,
+    events: &mut dl_discord::ScopedReceiver<dl_discord::GatewayEvent>,
     guild_id: u64,
     label: &'static str,
 ) {

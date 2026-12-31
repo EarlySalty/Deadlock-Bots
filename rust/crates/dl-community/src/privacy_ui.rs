@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::sync::Arc;
 
 use dl_discord::{
@@ -272,7 +273,7 @@ pub fn register_with_scout_receipts(
     receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
 ) {
     router.on_command(
-        "datenschutz",
+        "datenschutz", Scope::AlwaysOn,
         command_spec(
             "datenschutz",
             "Exportiere oder lösche deine erfassten Daten; nur die Löschung setzt zusätzlich den Opt-out.",
@@ -287,6 +288,7 @@ pub fn register_with_scout_receipts(
     );
     router.on_command_with_defer(
         "datenschutz-optin",
+        Scope::AlwaysOn,
         command_spec(
             "datenschutz-optin",
             "Reaktiviere Speicherung nach einem Opt-out.",
@@ -302,6 +304,7 @@ pub fn register_with_scout_receipts(
     );
     router.on_custom_id(
         "privacy:confirm",
+        Scope::AlwaysOn,
         Arc::new(PrivacyHandler {
             pool: pool.clone(),
             scout_client: scout_client.clone(),
@@ -312,6 +315,7 @@ pub fn register_with_scout_receipts(
     );
     router.on_custom_id(
         "privacy:export",
+        Scope::AlwaysOn,
         Arc::new(PrivacyHandler {
             pool,
             scout_client: scout_client.clone(),

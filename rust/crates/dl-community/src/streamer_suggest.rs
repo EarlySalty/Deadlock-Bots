@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -697,8 +698,8 @@ impl InteractionHandler for SuggestHandler {
 
 pub fn register(router: &mut InteractionRouter, service: Arc<StreamerSuggestions>) {
     let handler = Arc::new(SuggestHandler { service });
-    router.on_custom_id(OPEN_CUSTOM_ID, handler.clone());
-    router.on_custom_id(MODAL_CUSTOM_ID, handler);
+    router.on_custom_id(OPEN_CUSTOM_ID, Scope::HomeOnly, handler.clone());
+    router.on_custom_id(MODAL_CUSTOM_ID, Scope::HomeOnly, handler);
 }
 
 /// Retry-Loop für offene Weitergaben (alle 2 Minuten, Abstand je Vorschlag wächst).

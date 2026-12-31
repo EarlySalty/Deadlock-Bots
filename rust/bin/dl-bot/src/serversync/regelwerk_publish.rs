@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -414,7 +415,11 @@ pub fn regelwerk_section_text_for_custom_id(custom_id: &str) -> Option<&'static 
 }
 
 pub fn register_components(router: &mut dl_discord::InteractionRouter) {
-    router.on_prefix(REGELWERK_SHOW_PREFIX, Arc::new(RegelwerkSectionHandler));
+    router.on_prefix(
+        REGELWERK_SHOW_PREFIX,
+        Scope::HomeOnly,
+        Arc::new(RegelwerkSectionHandler),
+    );
 }
 
 struct RegelwerkSectionHandler;

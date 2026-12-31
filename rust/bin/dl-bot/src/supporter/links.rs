@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -608,9 +609,13 @@ pub fn register(
         (SUPPORT_BUTTON_MANAGE, SupportButton::Manage),
         (SUPPORT_BUTTON_TWITCH, SupportButton::Twitch),
     ] {
-        router.on_custom_id(custom_id, handler(button));
+        router.on_custom_id(custom_id, Scope::HomeOnly, handler(button));
     }
-    router.on_prefix(SUPPORT_TIER_BUTTON_PREFIX, handler(SupportButton::Tier));
+    router.on_prefix(
+        SUPPORT_TIER_BUTTON_PREFIX,
+        Scope::HomeOnly,
+        handler(SupportButton::Tier),
+    );
 }
 
 #[cfg(test)]

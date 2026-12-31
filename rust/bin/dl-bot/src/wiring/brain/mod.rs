@@ -19,6 +19,7 @@ use conversation::BRAIN_CONVERSATION_TTL;
 use direct::MemberReadableChannels;
 use dl_core::runtime_config::lookup as operating_value;
 use dl_discord::DiscordAdapter;
+use dl_discord::{FeatureKey, Scope};
 use handler::brain_command_spec;
 #[cfg(test)]
 use handler::parse_brain_channel_allowlist;
@@ -195,6 +196,7 @@ pub(crate) fn register_command(
     if let Some(handler) = &brain_handler {
         router.on_command_with_defer(
             "brain",
+            Scope::Feature(FeatureKey::Brain),
             brain_command_spec(handler.config.max_question_len),
             dl_discord::ImmediateDefer::Public,
             handler.clone(),

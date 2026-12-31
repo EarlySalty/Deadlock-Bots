@@ -16,8 +16,10 @@ use serenity::all::{
 };
 
 use crate::adapter::DiscordAdapter;
+use crate::guild_gate::{Denied, Language};
 use crate::interactions::{
     component_immediate_defer, BridgeInteraction, BridgeReply, ImmediateDefer, InteractionRouter,
+    Refusal,
 };
 
 /// Discord-Antwort-Typen (Interaction-Callback).
@@ -79,6 +81,69 @@ pub async fn dispatch(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Command,
+    Component,
+}
+
+fn denial_text(reason: Denied, surface: Surface, language: Language) -> &'static str {
+    let (german, english) = match reason {
+        Denied::HomeOnly => (
+            "Diese Funktion gibt es auf diesem Server nicht.",
+            "This feature is not available on this server.",
+        ),
+        Denied::SwitchedOff => (
+            "Diese Funktion ist auf diesem Server nicht eingeschaltet.",
+            "This feature is not switched on for this server.",
+        ),
+        Denied::NotInstalled | Denied::Removed => match surface {
+            Surface::Component => (
+                "Dieser Knopf ist nicht mehr aktiv.",
+                "This button is no longer active.",
+            ),
+            Surface::Command => setup_open_texts(),
+        },
+        Denied::SetupIncomplete => setup_open_texts(),
+        Denied::Paused | Denied::NotEntitled | Denied::BudgetReached => (
+            "Die KI-Antworten pausieren gerade.",
+            "AI answers are paused right now.",
+        ),
+        Denied::Outage
+        | Denied::Stopped
+        | Denied::SchemaNotReady
+        | Denied::StoreUnavailable
+        | Denied::ForeignDisabled => (
+            "Diese Funktion ist gerade nicht verfügbar.",
+            "This feature is currently not available.",
+        ),
+    };
+    match language {
+        Language::De => german,
+        Language::En => english,
+    }
+}
+
+fn setup_open_texts() -> (&'static str, &'static str) {
+    (
+        "Der Bot ist auf diesem Server noch nicht eingerichtet. Ein Admin kann das im Dashboard erledigen.",
+        "The bot has not been set up on this server yet. An admin can do that in the dashboard.",
+    )
+}
+
+async fn refuse(
+    adapter: &DiscordAdapter,
+    interaction_id: u64,
+    token: &str,
+    surface: Surface,
+    refusal: Refusal,
+) {
+    let reply = BridgeReply::ephemeral_text(denial_text(refusal.reason, surface, refusal.language));
+    if let Err(err) = create_response(adapter, interaction_id, token, CB_MESSAGE, &reply).await {
+        tracing::warn!(%err, "Ablehnungsantwort fehlgeschlagen");
+    }
+}
+
 async fn dispatch_command(
     adapter: &Arc<DiscordAdapter>,
     router: &Arc<InteractionRouter>,
@@ -86,10 +151,16 @@ async fn dispatch_command(
 ) {
     let (qualified_name, mut options) = flatten_command(&cmd.data.name, &cmd.data.options);
     resolve_attachments(&cmd.data.options, &cmd.data.resolved, &mut options);
-    let Some(handler) = router.resolve_command(&qualified_name) else {
+    let Some(route) = router.command_route(&qualified_name) else {
         tracing::warn!(command = %qualified_name, "Kein Handler für Slash-Command");
         return;
     };
+    let guild_id = cmd.guild_id.map(|g| g.get());
+    if let Err(refusal) = router.admit(adapter.guild_scope().home(), guild_id, route.scope) {
+        refuse(adapter, cmd.id.get(), &cmd.token, Surface::Command, refusal).await;
+        return;
+    }
+    let handler = route.handler.clone();
     let immediate_defer = router.command_immediate_defer(&qualified_name);
     let bridge = BridgeInteraction {
         command: qualified_name,
@@ -158,12 +229,25 @@ async fn dispatch_component(
     component: &ComponentInteraction,
 ) {
     let custom_id = component.data.custom_id.to_string();
-    let Some(handler) = router.resolve_component(&custom_id) else {
+    let Some(route) = router.component_route(&custom_id) else {
         // Unbekannte custom_ids sind okay — bis zum Voll-Cutover bedient
         // der Python-Bot seine eigenen Views.
         tracing::debug!(%custom_id, "Kein Handler für Komponente");
         return;
     };
+    let guild_id = component.guild_id.map(|g| g.get());
+    if let Err(refusal) = router.admit(adapter.guild_scope().home(), guild_id, route.scope) {
+        refuse(
+            adapter,
+            component.id.get(),
+            &component.token,
+            Surface::Component,
+            refusal,
+        )
+        .await;
+        return;
+    }
+    let handler = route.handler.clone();
     let values = match &component.data.kind {
         ComponentInteractionDataKind::StringSelect { values } => {
             values.iter().map(|v| v.to_string()).collect()
@@ -242,10 +326,23 @@ async fn dispatch_modal(
     modal: &ModalInteraction,
 ) {
     let custom_id = modal.data.custom_id.to_string();
-    let Some(handler) = router.resolve_component(&custom_id) else {
+    let Some(route) = router.component_route(&custom_id) else {
         tracing::debug!(%custom_id, "Kein Handler für Modal");
         return;
     };
+    let guild_id = modal.guild_id.map(|g| g.get());
+    if let Err(refusal) = router.admit(adapter.guild_scope().home(), guild_id, route.scope) {
+        refuse(
+            adapter,
+            modal.id.get(),
+            &modal.token,
+            Surface::Component,
+            refusal,
+        )
+        .await;
+        return;
+    }
+    let handler = route.handler.clone();
     let immediate_defer = modal_immediate_defer(&custom_id, modal.guild_id.is_none());
     let mut options = std::collections::HashMap::new();
     for row in &modal.data.components {
@@ -1743,9 +1840,10 @@ mod tests {
             .set_application_id(serenity::all::ApplicationId::new(1));
 
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
         router.on_command_with_defer(
             "slow_ephemeral",
+            crate::Scope::HomeOnly,
             crate::interactions::CommandSpec {
                 definition: json!({ "name": "slow_ephemeral", "description": "test" }),
             },
@@ -1809,9 +1907,10 @@ mod tests {
             .set_application_id(serenity::all::ApplicationId::new(1));
 
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
         router.on_command_with_defer(
             "slow_public",
+            crate::Scope::HomeOnly,
             crate::interactions::CommandSpec {
                 definition: json!({ "name": "slow_public", "description": "test" }),
             },
@@ -1882,9 +1981,10 @@ mod tests {
             .set_application_id(serenity::all::ApplicationId::new(1));
         let release = Arc::new(tokio::sync::Notify::new());
         release.notify_one();
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
         router.on_command_with_defer(
             "slow_public",
+            crate::Scope::HomeOnly,
             crate::interactions::CommandSpec {
                 definition: json!({ "name": "slow_public", "description": "test" }),
             },
@@ -1941,9 +2041,10 @@ mod tests {
             .http
             .set_application_id(serenity::all::ApplicationId::new(1));
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut router = InteractionRouter::new();
+        let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
         router.on_custom_id(
             custom_id,
+            crate::Scope::HomeOnly,
             Arc::new(GatedReplyHandler {
                 release: release.clone(),
                 reply,
@@ -2166,8 +2267,12 @@ mod tests {
         ] {
             let (addr, recorded, _notify, server) = spawn_recording_discord_server().await;
             let adapter = DiscordAdapter::local_simulator(addr);
-            let mut router = InteractionRouter::new();
-            router.on_custom_id(custom_id, Arc::new(ModalOpeningHandler(modal_id)));
+            let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
+            router.on_custom_id(
+                custom_id,
+                crate::Scope::HomeOnly,
+                Arc::new(ModalOpeningHandler(modal_id)),
+            );
             let router = Arc::new(router);
 
             dispatch(&adapter, &router, &test_component_interaction(custom_id)).await;
@@ -2196,9 +2301,10 @@ mod tests {
                 .set_application_id(serenity::all::ApplicationId::new(1));
 
             let release = Arc::new(tokio::sync::Notify::new());
-            let mut router = InteractionRouter::new();
+            let mut router = InteractionRouter::gated(crate::GuildGate::testing(7, &[]));
             router.on_custom_id(
                 custom_id,
+                crate::Scope::HomeOnly,
                 Arc::new(GatedReplyHandler {
                     release: release.clone(),
                     reply: BridgeReply::ephemeral_text("Gespeichert"),
@@ -2246,6 +2352,177 @@ mod tests {
             assert_eq!(calls[1].body["content"], "Gespeichert", "{custom_id}");
             assert_eq!(calls[1].body["flags"], EPHEMERAL_FLAG, "{custom_id}");
             server.abort();
+        }
+    }
+
+    struct CountingHandler {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::interactions::InteractionHandler for CountingHandler {
+        async fn handle(&self, _interaction: BridgeInteraction) -> BridgeReply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            BridgeReply::ephemeral_text("erledigt")
+        }
+    }
+
+    fn counting(calls: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<CountingHandler> {
+        Arc::new(CountingHandler {
+            calls: calls.clone(),
+        })
+    }
+
+    async fn calls_for(
+        router: InteractionRouter,
+        interaction: Interaction,
+    ) -> Vec<RecordedDiscordRequest> {
+        let (addr, recorded, _notify, server) = spawn_recording_discord_server().await;
+        let adapter = DiscordAdapter::local_simulator(addr);
+        adapter
+            .http
+            .set_application_id(serenity::all::ApplicationId::new(1));
+        dispatch(&adapter, &Arc::new(router), &interaction).await;
+        server.abort();
+        let calls = std::mem::take(&mut *recorded.lock().expect("lock"));
+        calls
+    }
+
+    fn assert_refused(calls: &[RecordedDiscordRequest], text: &str) {
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].body["type"], CB_MESSAGE);
+        assert_eq!(calls[0].body["data"]["content"], text);
+        assert_eq!(calls[0].body["data"]["flags"], EPHEMERAL_FLAG);
+    }
+
+    fn command_router(
+        gate: crate::GuildGate,
+        scope: crate::Scope,
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> InteractionRouter {
+        let mut router = InteractionRouter::gated(gate);
+        router.on_command_with_defer(
+            "gated",
+            scope,
+            crate::interactions::CommandSpec {
+                definition: json!({ "name": "gated", "description": "test" }),
+            },
+            ImmediateDefer::Ephemeral,
+            counting(calls),
+        );
+        router
+    }
+
+    #[tokio::test]
+    async fn denied_command_button_and_form_are_answered_before_any_defer() {
+        use crate::FeatureKey;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = crate::GuildGate::testing(1, &[(7, &[])]);
+        let switched_off = "Diese Funktion ist auf diesem Server nicht eingeschaltet.";
+
+        let router = command_router(gate.clone(), crate::Scope::Feature(FeatureKey::Lfg), &calls);
+        assert_refused(
+            &calls_for(router, test_command_interaction("gated")).await,
+            switched_off,
+        );
+
+        let mut router = InteractionRouter::gated(gate.clone());
+        router.on_custom_id("pug:pick:7", crate::Scope::HomeOnly, counting(&calls));
+        assert_refused(
+            &calls_for(router, test_component_interaction("pug:pick:7")).await,
+            "Diese Funktion gibt es auf diesem Server nicht.",
+        );
+
+        let mut router = InteractionRouter::gated(gate);
+        router.on_custom_id(
+            STEAM_FRIEND_CODE_MODAL_CUSTOM_ID,
+            crate::Scope::Feature(FeatureKey::SteamLink),
+            counting(&calls),
+        );
+        let interaction =
+            test_modal_interaction(STEAM_FRIEND_CODE_MODAL_CUSTOM_ID, "friend_code", "123456");
+        assert_refused(&calls_for(router, interaction).await, switched_off);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn always_on_answers_while_setup_is_still_open() {
+        use crate::FeatureKey;
+        use dl_guild_settings::gate_state::{self, GateState};
+        use dl_guild_settings::multi_server::MultiServer;
+
+        let gate = crate::GuildGate::testing(1, &[]);
+        for (language, expected) in [
+            (
+                None,
+                "Der Bot ist auf diesem Server noch nicht eingerichtet. Ein Admin kann das im Dashboard erledigen.",
+            ),
+            (
+                Some("en"),
+                "The bot has not been set up on this server yet. An admin can do that in the dashboard.",
+            ),
+        ] {
+            gate.testing_apply(&GateState {
+                home_guild_id: 1,
+                home_rows: vec![1],
+                servers: vec![gate_state::Server {
+                    guild_id: 7,
+                    status: "pending_setup".to_owned(),
+                    unavailable: false,
+                    deletion_requested: false,
+                    paused: false,
+                    stopped: false,
+                    language: language.map(str::to_owned),
+                    revision: 1,
+                }],
+                switches: Vec::new(),
+                unknown_features: Default::default(),
+                multi_server: Some(MultiServer {
+                    foreign_enabled: true,
+                    ..MultiServer::off()
+                }),
+            });
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let router = command_router(gate.clone(), crate::Scope::AlwaysOn, &calls);
+            calls_for(router, test_command_interaction("gated")).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let router = command_router(
+                gate.clone(),
+                crate::Scope::Feature(FeatureKey::Lfg),
+                &calls,
+            );
+            assert_refused(
+                &calls_for(router, test_command_interaction("gated")).await,
+                expected,
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_passes_every_scope_before_the_gate_ever_read_the_database() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .host("127.0.0.1")
+                    .port(1),
+            );
+        let gate = crate::GuildGate::new(pool, 7, None);
+        for scope in [
+            crate::Scope::HomeOnly,
+            crate::Scope::AlwaysOn,
+            crate::Scope::BotOwner,
+            crate::Scope::Feature(crate::FeatureKey::Lfg),
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let router = command_router(gate.clone(), scope, &calls);
+            calls_for(router, test_command_interaction("gated")).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{}", scope.label());
         }
     }
 }

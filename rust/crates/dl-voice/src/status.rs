@@ -4,6 +4,7 @@
 //! Trackt Voice-Status aus `live_player_state` (Steam-Presence-Worker) und
 //! `deadlock_party_members`. Kanalnamen werden nicht mehr automatisch geändert.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -1067,8 +1068,8 @@ pub fn spawn_routing(
     worker: Arc<VoiceStatusWorker>,
     dispatcher: &Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut channel_events = dispatcher.subscribe_channels();
-    let mut voice_events = dispatcher.subscribe_voice();
+    let mut channel_events = dispatcher.subscribe_channels(Scope::Feature(FeatureKey::VoiceStatus));
+    let mut voice_events = dispatcher.subscribe_voice(Scope::Feature(FeatureKey::VoiceStatus));
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -1207,7 +1208,7 @@ pub fn spawn_command(
     dispatcher: &Dispatcher,
     sender: Arc<dyn ChannelSender>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::VoiceStatus));
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

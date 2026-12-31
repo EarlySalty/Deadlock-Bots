@@ -7,6 +7,7 @@
 //! Discord-ID dann mit einem Streamer, der in genau diesem Fenster neu auf der
 //! Twitch-Bot-Seite auftaucht — die zeitliche Nähe ist das Korrelationssignal.
 
+use dl_discord::Scope;
 use std::collections::{HashMap, HashSet};
 use std::num::TryFromIntError;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -436,6 +437,7 @@ pub fn register(router: &mut InteractionRouter, intents: StreamerIntents) {
     let handler = Arc::new(StreamerHandler { intents });
     router.on_command_with_defer(
         "streamer",
+        Scope::HomeOnly,
         CommandSpec {
             definition: json!({
                 "name": "streamer",

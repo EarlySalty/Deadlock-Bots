@@ -1,3 +1,4 @@
+use dl_discord::{FeatureKey, Scope};
 use std::sync::Arc;
 
 use dl_community::concierge_community::STEAM_LINK_CUSTOM_ID;
@@ -41,11 +42,19 @@ pub fn register(
     steam: Arc<dl_bridges::steam::SteamBotClient>,
 ) {
     let handler = Arc::new(OnboardingHandler { steam });
-    router.on_custom_id(STEAM_LINK_CUSTOM_ID, handler.clone());
-    router.on_custom_id("steam:next", handler.clone());
-    router.on_custom_id("rp:panel:start", handler.clone());
-    router.on_prefix("wdm:", handler.clone());
-    router.on_prefix("aiob:", handler.clone());
-    router.on_prefix("ob:", handler.clone());
-    router.on_prefix("dma:", handler);
+    router.on_custom_id(
+        STEAM_LINK_CUSTOM_ID,
+        Scope::Feature(FeatureKey::SteamLink),
+        handler.clone(),
+    );
+    router.on_custom_id(
+        "steam:next",
+        Scope::Feature(FeatureKey::SteamLink),
+        handler.clone(),
+    );
+    router.on_custom_id("rp:panel:start", Scope::HomeOnly, handler.clone());
+    router.on_prefix("wdm:", Scope::HomeOnly, handler.clone());
+    router.on_prefix("aiob:", Scope::HomeOnly, handler.clone());
+    router.on_prefix("ob:", Scope::HomeOnly, handler.clone());
+    router.on_prefix("dma:", Scope::HomeOnly, handler);
 }

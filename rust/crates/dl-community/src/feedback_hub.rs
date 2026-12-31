@@ -8,6 +8,8 @@
 //! formatierter Text — der Inhalt ist identisch, die Anonymität bleibt.
 
 use crate::panel_post;
+use dl_discord::FeatureKey;
+use dl_discord::Scope;
 use std::sync::Arc;
 
 use dl_central_db::kv;
@@ -149,8 +151,16 @@ impl InteractionHandler for FeedbackHandler {
 /// Registriert den Feedback-Button und den Modal-Submit.
 pub fn register(router: &mut InteractionRouter, hub: Arc<FeedbackHub>) {
     let handler = Arc::new(FeedbackHandler { hub });
-    router.on_custom_id(PANEL_BUTTON_ID, handler.clone());
-    router.on_custom_id("feedback_hub:submit", handler);
+    router.on_custom_id(
+        PANEL_BUTTON_ID,
+        Scope::Feature(FeatureKey::Feedback),
+        handler.clone(),
+    );
+    router.on_custom_id(
+        "feedback_hub:submit",
+        Scope::Feature(FeatureKey::Feedback),
+        handler,
+    );
 }
 
 /// Baut den Panel-Body (Embed + Button) — identisch zum Python-`FeedbackHubView`.
@@ -275,7 +285,7 @@ pub fn spawn(
     hub: Arc<FeedbackHub>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> tokio::task::JoinHandle<()> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::HomeOnly);
     tokio::spawn(async move {
         loop {
             match messages.recv().await {

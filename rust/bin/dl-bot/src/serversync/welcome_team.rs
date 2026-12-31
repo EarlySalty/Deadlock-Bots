@@ -1,3 +1,4 @@
+use dl_discord::Scope;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,7 @@ struct WelcomeTeamHandler {
 pub(super) fn register_components(router: &mut InteractionRouter, service: Arc<ServerSyncService>) {
     router.on_custom_id(
         WELCOME_TEAM_CUSTOM_ID,
+        Scope::HomeOnly,
         Arc::new(WelcomeTeamHandler {
             service,
             cache: tokio::sync::Mutex::new(None),

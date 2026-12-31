@@ -11,6 +11,7 @@
 //! Diese Scheibe enthält Schema + Zustandslogik + Flush; die Anbindung an den
 //! `MessageEvent`-Strom (inkl. Reply-Erkennung) + der 60-s-Flush-Loop folgen.
 
+use dl_discord::{FeatureKey, Scope};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -298,7 +299,7 @@ pub fn spawn_text_stats(
     sessions: Arc<TextSessions>,
     dispatcher: &dl_discord::Dispatcher,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut messages = dispatcher.subscribe_messages();
+    let mut messages = dispatcher.subscribe_messages(Scope::Feature(FeatureKey::ActivityStats));
     let on_msg = {
         let sessions = sessions.clone();
         tokio::spawn(async move {

@@ -9,6 +9,7 @@
 //! - Den `twitch_live_tracking`-view_spec des Brokers mit Daten versorgen
 //!   (Registry-Eintrag beim Posten — löst die Phase-2-Kopplung auf).
 
+use dl_discord::Scope;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -1680,6 +1681,7 @@ pub fn register(
 ) {
     router.on_prefix(
         TRACKING_PREFIX,
+        Scope::HomeOnly,
         Arc::new(TrackingClickHandler { client, registry }),
     );
 }
@@ -1694,6 +1696,7 @@ pub fn register_spam_learning(
     let card_editor: Arc<dyn CardEditor> = adapter;
     router.on_prefix(
         SPAM_LEARNING_PREFIX,
+        Scope::HomeOnly,
         Arc::new(SpamLearningHandler::new(client, card_editor)),
     );
 }
@@ -1709,6 +1712,7 @@ pub fn register_crew_ban(
     let card_editor: Arc<dyn CardEditor> = adapter;
     router.on_prefix(
         CREW_BAN_PREFIX,
+        Scope::HomeOnly,
         Arc::new(CrewBanHandler::new(client, card_editor, owner_id)),
     );
 }
