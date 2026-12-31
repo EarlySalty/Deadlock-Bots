@@ -487,6 +487,7 @@ impl dl_community::leave_survey::SurveyPort for SurveyGlue {
     async fn post_log(&self, text: String) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(text));
+        body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         self.adapter
             .send_raw_bounded(dl_community::leave_survey::LOGS_CHANNEL_ID, &body)
             .await
