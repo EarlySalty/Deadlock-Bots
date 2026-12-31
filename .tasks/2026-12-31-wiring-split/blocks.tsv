@@ -1,0 +1,99 @@
+main_top	#[cfg(feature = "ccs-preview")]
+connect_pool	let central_dsn = dl_core::token_snapshot::value("DEADLOCK_CENTRAL_DSN")
+main_adapter	// Discord-Adapter (REST sofort, Cache erst mit Gateway)
+dm_suppression	match dl_core::token_snapshot::value("CCS_DM_SUPPRESSION_KEYS") {
+audit_log	let _audit_log_poller = dl_discord::audit_log::spawn(
+transparency	// KI-Transparenz-Log: jede Modellantwort wird im Transparenz-Kanal mitlesbar.
+main_changelog	let changelog = dl_changelog::ChangelogState::new(adapter.clone(), env("CHANGELOG_API_TOKEN"));
+supporter	let supporter_config = supporter::SupporterConfig::new(
+main_lane_panel	let voice_lane_panel_enabled = operating
+serversync	let serversync_concrete = serversync::ServerSyncService::new(
+main_dispatcher	let dispatcher = Arc::new(dl_discord::Dispatcher::new(adapter.guild_scope().clone()));
+reaction_roles	let reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort> =
+scrim_signup	let scrim_signup =
+main_router	// Interaction-Routing: Steam-Bridge + Twitch-Live-Bridge
+tournaments	// Modellwahl bleibt bei TURNIER_AI_MODEL; der Weg zum Modell laeuft jetzt
+steam	let steam_client = dl_bridges::steam::SteamBotClient::from_env(operating_value);
+home_commands	router.on_command_with_defer(
+scrims	dl_community::scrim_signup::register(&mut router, scrim_signup);
+twitch_clients	let twitch_registry = dl_bridges::twitch::TrackingRegistry::new();
+scam_revoke	dl_bridges::scam_revoke::register(
+twitch	dl_bridges::twitch::register_spam_learning(&mut router, twitch_client.clone(), adapter.clone());
+main_lobby_fill	let router_lobby_fill_enabled = env_bool_default("DL_ROUTER_LOBBY_FILL_ENABLED", false);
+concierge_config	let mut concierge_config = dl_community::concierge::ConciergeConfig::from_env(operating_value);
+ai_inventory	// Startinventar: nach dem Hochfahren steht im Journal, welcher Anbieter
+nudge	// Steam-Link-Nudge (4c) — standardmäßig deaktiviert. Der Close-Button bleibt
+voice_state	// TempVoice-Engine (4b/4c) — Panel-Buttons brauchen den Router,
+recording	let recording_main_manager = dl_voice::scrim_record::recording_songbird_manager();
+tempvoice	let voice_pair_guard = dl_voice::voice_pair_guard::VoicePairGuard::new(
+activity	// Aktivitäts-Analyzer (5) — auch Co-Spieler-Quelle für den Router
+lane_router	// Lane-Router (4c-Rest) — Panel-Buttons brauchen den Interaction-Router
+main_retired	retired_buttons::register(&mut router, central_pool.clone());
+lfg_panel	let router_interface = dl_voice::router::RouterInterface::with_open_panel(
+voice_feedback	// Voice-Feedback-DMs (4a-Rest) — Button/Modal brauchen den Router
+survey_pulse	// Community-Puls: Interactions bleiben für bereits versandte DMs aktiv;
+tags	// Tag-System (6/7): Single Source of Truth, von TempVoice-Filtern genutzt
+moderation_prepare	let moderation_channel_id =
+brain_answers	let brain_privacy_gate: Arc<dyn dl_community::brain_privacy::BrainPrivacyGate> = Arc::new(
+dev_access	let dev_access = build_dev_access(
+brain_command	let brain_handler = {
+coaching	// Coaching (7): Panel postet nur noch einen Link zur Website. Die frühere
+team_applications	// Team-Bewerbungen: öffentliches Components-V2-Panel, Modal-Aufnahme und
+faq	let faq_port = Arc::new(modglue::FaqGlue {
+concierge	let concierge_port = Arc::new(modglue::ConciergeGlue {
+reply_owners	let passive_help_responder = operating_value("DL_BRAIN_HELP_CHANNEL_ID")
+concierge_panels	if concierge.enabled() {
+privacy	// Privacy-Oberflaeche: /datenschutz + /datenschutz-optin (Loeschung/Opt-in).
+feedback	// Anonymes Feedback (6) — Button + Modal; DM an den Empfänger.
+moderator	let moderator = match (
+main_router_arc	let router = Arc::new(router);
+command_sync	let command_sync_config = master::CommandSyncStartupConfig::from_lookup(operating_value);
+main_actions	let (master_action_tx, mut master_action_rx) =
+steam_listeners	// Listener: member_remove → Steam-Bot, !steam_*-Admin-Kommandos
+lagebild	let scrim_lagebild_enabled = dl_squads::lagebild::enabled(env);
+broker	let broker_token = broker_token_chain()
+module_routes	if scrim_lagebild_enabled {
+main_broker_server	let broker_server = axum::serve(
+changelog_bind	// Changelog-Empfänger :8899
+main_changelog_server	let changelog_server = axum::serve(
+serversync_bind	// Server-Sync-Orchestrator :8901 — loopback-only plus X-Internal-Token.
+main_serversync_server	let serversync_server = axum::serve(
+mcp_bind	// MCP-Connector :8890 — TOML-Betriebswerte, bestehender Infisical-Token,
+main_mcp_server	let mcp_server = axum::serve(mcp_listener, mcp::router(mcp_state));
+scrim_matches	let scrim_voice_config = scrimglue::ScrimVoiceConfig {
+main_gateway_if	// Gateway: user-gated — Python hält die Session bis zum Cutover
+gateway_prepare	let main_gateway_link = gateway_watchdog::GatewayLink::new("main");
+twitch_start	// Aktive Twitch-Live-Ankündigungen rehydrieren (Klick-Routing)
+home_control	supporter::SupporterSync::new(
+brain_start	if let Some(brain_handler) = &brain_handler {
+voice_start	// Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
+tags_start	// Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung
+ranks	// Rank-Voice-Manager (4c): Anker + Rang-Rechte auf Comp-Lanes
+finder	// Player-Finder (5): portiert, aber per Flag deaktiviert (Redesign geplant)
+website_invites	// Website-Invites (5): permanente Codes je Unterseite sicherstellen
+coaching_sync	// Coaching-Plattform-Brücke (7): Rollen-Sync 10min + Notifications 60s
+moderation_start	// Moderation (6): Scan-Kanal-Subscriber
+activity_start	// Aktivitäts-Analyzer (5): Loops starten (Instanz oben gebaut)
+twitch_invites	let _qualified_invites = twitch_invites.clone().spawn();
+members	dl_activity::analyzer::spawn_member_events(central_pool.clone(), &dispatcher);
+retentions	let _rollback_artifact_retention =
+journey_events	let _journey_role_events =
+concierge_start	let _concierge_tasks = dl_community::concierge::spawn(
+statistics	let _journey_tag_events = journeyglue::spawn_tag_events(
+build_publisher	// Build-Publisher (#23): DB-only Queue-Steuerlogik fuer BUILD_PUBLISH.
+community_start	// Retention-Tracking (Daten-Layer): Voice-Join → user_retention_tracking
+passive_help	if let Some(responder) = passive_help_responder.clone() {
+invite_lounge	let _invite_lounge_watcher = dl_community::invite_lounge::spawn(
+voice_hint	let _voice_change_hint_responder =
+coaching_requests	// Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt
+feedback_hub	// !fhub-Panel-Listener (Admin postet/editiert das Feedback-Panel)
+lfg_responder	// LFG-Lobby-Finder (5): Antworten im alten Suche-Kanal bis zum Forum-Cutover.
+lanes	// Lane-Router (4c-Rest): Join auf den Router-VC einsortieren
+commands	// Slash-Commands syncen: Python-Default ist on + guild-scope.
+gateway_clients	let mut client = dl_discord::gateway::build_client(
+vanity	let _vanity_snapshots = vanity::spawn_vanity_snapshots(
+panel_refresh	let mut panel_cache_ready = dispatcher.subscribe_gateway();
+steam_panel	dl_bridges::steam::spawn_panel_restore(
+reaction_backfill	let reaction_backfill = reaction_roles.clone();
+gateway_run	tracing::warn!(
+main_end	} else {

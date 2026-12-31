@@ -174,9 +174,15 @@ fn owner(file: &str) -> &'static str {
         ("bin/dl-mcp", "P4"),
         ("dl-bot/src/master", "P4"),
         ("dl-bot/src/mcp", "P4"),
+        ("dl-bot/src/wiring/voice", "P6"),
+        ("dl-bot/src/wiring/activity", "P7"),
+        ("dl-bot/src/wiring/community", "P8"),
+        ("dl-bot/src/wiring/moderation", "P9"),
+        ("dl-bot/src/wiring/modules", "P10"),
+        ("dl-bot/src/wiring/steam", "P11"),
+        ("dl-bot/src/wiring/brain", "P13"),
         ("dl-bot/src/wiring", "P21"),
         ("dl-bot/src/main.rs", "P21"),
-        ("modglue", "P21"),
     ];
     OWNERS
         .iter()

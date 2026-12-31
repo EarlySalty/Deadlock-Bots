@@ -20,7 +20,6 @@ mod gateway_watchdog;
 mod journeyglue;
 mod master;
 mod mcp;
-mod modglue;
 mod onboardglue;
 mod pugglue;
 mod retired_buttons;
@@ -34,714 +33,72 @@ mod turnierlobby;
 mod twitch_invite_sync;
 mod twitch_invites;
 mod vanity;
-
-#[cfg(test)]
-use std::collections::HashSet;
-use std::{
-    num::NonZeroU64,
-    os::unix::fs::PermissionsExt,
-    sync::{atomic::AtomicBool, Arc},
-};
+mod wiring;
 
 use anyhow::Context;
 use dl_core::runtime_config::lookup as operating_value;
-use dl_core::runtime_config::{token_by_names, BROKER_TOKEN_NAMES, TWITCH_TOKEN_NAME};
+use dl_core::runtime_config::BROKER_TOKEN_NAMES;
+use dl_core::runtime_config::TWITCH_TOKEN_NAME;
 use dl_webcore::WebConfig;
-
-fn env(name: &str) -> Option<String> {
-    token_by_names(operating_value, &[name])
-}
-
-fn spawn_message_archive(
-    pool: sqlx::PgPool,
-    http: Arc<serenity::http::Http>,
-    dispatcher: &dl_discord::Dispatcher,
-) {
-    let keyring = dl_activity::message_archive::ArchiveKeyring::from_lookup(|name| {
-        dl_core::token_snapshot::value(name).map(str::to_owned)
-    });
-    match keyring {
-        Ok(Some(keyring)) => {
-            let keyring = Arc::new(keyring);
-            tracing::info!(key_id = keyring.current_key_id(), "Nachrichtenarchiv aktiv");
-            dl_activity::message_archive::install_keyring(keyring.clone());
-            dl_activity::message_archive::spawn_live(
-                pool.clone(),
-                keyring.clone(),
-                dispatcher,
-                onboardglue::MAIN_GUILD_ID,
-            );
-            dl_activity::message_archive::spawn_backfill(
-                pool,
-                http,
-                keyring,
-                onboardglue::MAIN_GUILD_ID,
-            );
-        }
-        Ok(None) => {
-            tracing::warn!("Nachrichtenarchiv inaktiv: kein MESSAGE_ARCHIVE_KEY_V<n> gesetzt")
-        }
-        Err(err) => tracing::error!(%err, "Nachrichtenarchiv inaktiv: Schlüssel ungültig"),
-    }
-}
-
-fn broker_token_chain() -> Option<String> {
-    token_by_names(operating_value, &BROKER_TOKEN_NAMES)
-}
-
-fn warn_if_lagebild_token_empty(token: &str) {
-    if token.is_empty() {
-        tracing::warn!(
-            "TURNIER_INTERNAL_API_TOKEN is empty; Lagebild endpoint will reject every request with 401"
-        );
-    }
-}
-
-fn env_bool_default(name: &str, default: bool) -> bool {
-    env(name)
-        .map(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(default)
-}
-
-fn validate_voice_worker_token<'a>(
-    main_token: &str,
-    worker_token: Option<&'a str>,
-) -> Result<&'a str, &'static str> {
-    let worker_token = worker_token
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or("DISCORD_TOKEN_RANKED fehlt oder ist leer")?;
-    if worker_token == main_token {
-        return Err("DISCORD_TOKEN_RANKED darf nicht der Main-Bot-Token sein");
-    }
-    Ok(worker_token)
-}
-
-struct ReadinessReset(Arc<AtomicBool>);
-
-impl Drop for ReadinessReset {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(test)]
-fn moderation_enforce_from_lookup<F>(lookup: F) -> bool
-where
-    F: Fn(&str) -> Option<String>,
-{
-    fn explicit_true(value: &str) -> bool {
-        matches!(value.to_ascii_lowercase().as_str(), "1" | "true")
-    }
-
-    lookup("MODERATION_ENFORCE")
-        .or_else(|| lookup("MOD_ENFORCE"))
-        .map(|value| explicit_true(&value))
-        .unwrap_or_else(|| {
-            lookup("SECURITY_GUARD_ENFORCE")
-                .map(|value| explicit_true(&value))
-                .unwrap_or(false)
-        })
-}
-
-fn env_u64_default(name: &str, default: u64) -> u64 {
-    env(name)
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-fn lfg_panel_channel_id_from_env() -> (Option<u64>, Option<String>) {
-    lfg_panel_channel_id_from_value(operating_value("DL_LFG_PANEL_CHANNEL_ID").as_deref())
-}
-
-fn lfg_forum_channel_id_from_env() -> (Option<u64>, Option<String>) {
-    lfg_forum_channel_id_from_value(operating_value("DL_LFG_FORUM_CHANNEL_ID").as_deref())
-}
-
-fn lfg_panel_channel_id_from_value(raw: Option<&str>) -> (Option<u64>, Option<String>) {
-    lfg_channel_id_from_value("DL_LFG_PANEL_CHANNEL_ID", raw)
-}
-
-fn lfg_forum_channel_id_from_value(raw: Option<&str>) -> (Option<u64>, Option<String>) {
-    lfg_channel_id_from_value("DL_LFG_FORUM_CHANNEL_ID", raw)
-}
-
-fn lfg_channel_id_from_value(name: &str, raw: Option<&str>) -> (Option<u64>, Option<String>) {
-    let Some(raw) = raw else {
-        return (None, Some(format!("{name} ist nicht gesetzt")));
-    };
-    let value = raw.trim();
-    if value.is_empty() {
-        return (None, Some(format!("{name} ist leer")));
-    }
-    match value.parse::<u64>() {
-        Ok(0) => (None, Some(format!("{name} darf nicht 0 sein"))),
-        Ok(id) => (
-            Some(NonZeroU64::new(id).expect("checked non-zero").get()),
-            None,
-        ),
-        Err(_) => (
-            None,
-            Some(format!("{name} ist keine gueltige positive Discord-ID")),
-        ),
-    }
-}
-
-fn lfg_cutover_active(lfg_forum_cutover_enabled: bool, lfg_forum_channel_id: Option<u64>) -> bool {
-    lfg_forum_cutover_enabled && lfg_forum_channel_id.is_some()
-}
-
-fn legacy_lfg_responder_enabled(lfg_cutover_active: bool) -> bool {
-    !lfg_cutover_active
-}
-
-fn env_i64_default(name: &str, default: i64) -> i64 {
-    env(name)
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(default)
-}
-
-fn env_f64_default(name: &str, default: f64) -> f64 {
-    env(name)
-        .and_then(|value| value.parse::<f64>().ok())
-        .map(|value| value.clamp(0.0, 1.0))
-        .unwrap_or(default)
-}
-
-fn build_dev_access(
-    release_root: &std::path::Path,
-    adapter: Arc<dl_discord::DiscordAdapter>,
-    pool: sqlx::PgPool,
-    mail_config: dl_core::bot_config::GatewayWatchdogConfig,
-    privacy: dev_access::PrivacyCheck,
-) -> Option<Arc<dev_access::DevAccess>> {
-    let config = match dev_access::DevAccessConfig::load(release_root) {
-        Ok(config) => Arc::new(config),
-        Err(error) => {
-            tracing::warn!(%error, "Dev-Zugang deaktiviert: Konfiguration fehlt oder ist ungültig");
-            return None;
-        }
-    };
-    let timeout = config.http_timeout();
-    let github = dl_core::runtime_config::secret_value(
-        dl_core::runtime_config::DEV_ACCESS_GITHUB_TOKEN_NAME,
-    )
-    .and_then(|token| {
-        dev_access::GithubHttp::new(
-            dev_access::GITHUB_API_BASE,
-            &config.github.owner,
-            &config.github.permission,
-            token,
-            timeout,
-        )
-        .map_err(|error| tracing::warn!(%error, "Dev-Zugang: GitHub-Client nicht gebaut"))
-        .ok()
-    });
-    let tailscale = dl_core::runtime_config::secret_value(
-        dl_core::runtime_config::DEV_ACCESS_TAILSCALE_TOKEN_NAME,
-    )
-    .and_then(|token| {
-        dev_access::TailscaleHttp::new(
-            dev_access::TAILSCALE_API_BASE,
-            &config.tailscale.tailnet,
-            token,
-            timeout,
-        )
-        .map_err(|error| tracing::warn!(%error, "Dev-Zugang: Tailscale-Client nicht gebaut"))
-        .ok()
-    });
-    tracing::info!(
-        github = github.is_some(),
-        tailscale = tailscale.is_some(),
-        "Dev-Zugang angeschlossen"
-    );
-    let store = dev_access::PgDevAccessStore::new(pool);
-    dev_access::TokenReminder::new(
-        config.reminder.clone(),
-        tailscale.clone().map(|client| client as Arc<_>),
-        dev_access::GatewayMailer::new(mail_config),
-        store.clone(),
-    )
-    .spawn();
-    let intent = chat_text_generator(dl_ai::LlmUseCase::BrainAntwort, true)
-        .map(|generator| dev_access::AiIntentExtractor::new(generator) as Arc<_>);
-    let dev_access = dev_access::DevAccess::new(
-        config,
-        dev_access::DiscordAccess::new(adapter),
-        github.map(|client| client as Arc<_>),
-        tailscale.map(|client| client as Arc<_>),
-        intent,
-        store,
-        privacy,
-    );
-    dev_access.spawn_recovery();
-    Some(dev_access)
-}
-
-/// Einziger Weg vom Bot zum Sprachmodell: Anbieterwahl und Compliance-Gate aus
-/// dl-ai, danach die TextGenerator-Bruecke. Jeder Ausgang wird geloggt, damit
-/// ein stiller Ausfall nicht wie "Feature aus" aussieht.
-fn chat_text_generator(
-    use_case: dl_ai::LlmUseCase,
-    json_mode: bool,
-) -> Option<Arc<dyn dl_ai::TextGenerator>> {
-    chat_text_generator_with(use_case, json_mode, operating_value)
-}
-
-fn followup_classifier(
-    budget: std::time::Duration,
-    lookup: impl Fn(&str) -> Option<String> + Copy,
-) -> Option<Arc<dyn dl_ai::TextGenerator>> {
-    let use_case = dl_ai::LlmUseCase::BrainFollowupAddressee;
-    let config = match dl_ai::LlmProviderConfig::from_env(lookup) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(
-                use_case = use_case.as_str(),
-                %error,
-                "LLM-Anbieterkonfiguration abgelehnt — Feature laeuft ohne KI"
-            );
-            return None;
-        }
-    };
-    let provider = config.build_gateway_provider_within(use_case, budget, lookup);
-    tracing::info!(
-        use_case = use_case.as_str(),
-        budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
-        "LLM ueber den geprueften Anbieterweg verdrahtet"
-    );
-    Some(dl_ai::ChatTextGenerator::new_json(provider, use_case) as Arc<dyn dl_ai::TextGenerator>)
-}
-
-fn chat_text_generator_with(
-    use_case: dl_ai::LlmUseCase,
-    json_mode: bool,
-    lookup: impl Fn(&str) -> Option<String> + Copy,
-) -> Option<Arc<dyn dl_ai::TextGenerator>> {
-    let config = match dl_ai::LlmProviderConfig::from_env(lookup) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(
-                use_case = use_case.as_str(),
-                %error,
-                "LLM-Anbieterkonfiguration abgelehnt — Feature laeuft ohne KI"
-            );
-            return None;
-        }
-    };
-    match config.build_provider_for_env(use_case, lookup) {
-        Ok(provider) => {
-            tracing::info!(
-                use_case = use_case.as_str(),
-                json_mode,
-                "LLM ueber den geprueften Anbieterweg verdrahtet"
-            );
-            Some(if json_mode {
-                dl_ai::ChatTextGenerator::new_json(provider, use_case)
-                    as Arc<dyn dl_ai::TextGenerator>
-            } else {
-                dl_ai::ChatTextGenerator::new(provider, use_case) as Arc<dyn dl_ai::TextGenerator>
-            })
-        }
-        Err(error) => {
-            tracing::warn!(
-                use_case = use_case.as_str(),
-                %error,
-                "LLM-Anbieter nicht verfuegbar — Feature laeuft ohne KI"
-            );
-            None
-        }
-    }
-}
-
-/// Modellwahl aus dem geprüften Betriebssnapshot. Der Anbieter kommt aus dem Gate,
-/// das bestehende Modell wandert als `GenerateRequest::model`
-/// bis in die Anfrage.
-fn model_from_lookup(
-    lookup: impl Fn(&str) -> Option<String>,
-    key: &str,
-    default_model: &str,
-) -> String {
-    lookup(key)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| default_model.to_string())
-}
-
-/// Legacy-Anbieterwahl des Streamer-Matchers.
-///
-/// Gesetzt und bekannt: der Wert wandert als Gate-Schluessel weiter, das
-/// Compliance-Gate entscheidet darueber. Gesetzt und unbekannt (frueher der
-/// `_ => NoAi`-Zweig, etwa `gemini` oder `off`): kein KI-Scoring. Nicht
-/// gesetzt: es gilt der Standard aus `DL_LLM_PROVIDER_STREAMER_MATCHER`.
-enum MatcherProviderChoice {
-    Gate(Option<String>),
-    Off(String),
-}
-
-fn moderation_vision_client(
-    lookup: impl Fn(&str) -> Option<String>,
-    slot: &str,
-    purpose: &'static str,
-) -> (Arc<dyn dl_ai::VisionGenerator>, String) {
-    let timeout = dl_ai::request_timeout_for(dl_ai::LlmUseCase::ModerationVerify, &lookup);
-    let (client, model) = dl_ai::gateway_vision_from_lookup(&lookup, slot, timeout);
-    (dl_ai::usage::vision(client, purpose), model)
-}
-
-fn matcher_provider_choice(raw: Option<String>) -> MatcherProviderChoice {
-    let Some(raw) = raw
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    else {
-        return MatcherProviderChoice::Gate(None);
-    };
-    match raw.parse::<dl_ai::LlmProviderKind>() {
-        Ok(kind) => MatcherProviderChoice::Gate(Some(kind.as_str().to_string())),
-        Err(_) => MatcherProviderChoice::Off(raw),
-    }
-}
-
-#[cfg(test)]
-fn brain_channel_allowlist_from_value(raw: Option<&str>) -> Option<HashSet<u64>> {
-    raw.and_then(modglue::parse_brain_channel_allowlist)
-}
-
-fn brain_answer_timeout(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
-    std::time::Duration::from_millis(
-        options
-            .brain_api_timeout_ms
-            .unwrap_or(dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS),
-    )
-}
-
-fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
-    std::time::Duration::from_millis(
-        options
-            .brain_followup_check_timeout_ms
-            .unwrap_or(dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS),
-    )
-}
-
-fn discord_brain_answerer(
-    options: &dl_core::runtime_config::AiOptions,
-    token: Option<String>,
-) -> anyhow::Result<Arc<dyn dl_brain::AiAnswerer>> {
-    let endpoint = options
-        .brain_api_endpoint
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("Brain-Endpunkt für direkte Discord-Antworten fehlt"))?;
-    let token = token
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Eigener Discord-Brain-Zugang fehlt"))?;
-    Ok(Arc::new(
-        dl_brain::brain_api::BrainApiAnswerer::new(
-            endpoint,
-            &token,
-            brain_answer_timeout(options),
-            "dl-bot-discord".into(),
-            std::collections::BTreeSet::from(["bot.public".into()]),
-        )?
-        .with_image_limits(brain_image_limits(options)?)?
-        .with_voice(brain_voice_switch(options)),
-    ))
-}
-
-fn brain_voice_switch(options: &dl_core::runtime_config::AiOptions) -> dl_brain::VoiceSwitch {
-    dl_brain::VoiceSwitch::new(
-        options.brain_voice.unwrap_or(false),
-        options.brain_voice_channels.iter().flatten().copied(),
-        options.brain_serious_channels.iter().flatten().copied(),
-    )
-}
-
-const _: () = {
-    use dl_core::runtime_config as rc;
-    assert!(*rc::BRAIN_IMAGE_MAX_COUNT_RANGE.start() == *dl_brain::IMAGE_COUNT_RANGE.start());
-    assert!(*rc::BRAIN_IMAGE_MAX_COUNT_RANGE.end() == *dl_brain::IMAGE_COUNT_RANGE.end());
-    assert!(*rc::BRAIN_IMAGE_MAX_DOWNLOAD_BYTES_RANGE.start() == dl_brain::DOWNLOAD_BYTES_MIN);
-    assert!(*rc::BRAIN_IMAGE_MAX_EDGE_RANGE.start() == *dl_brain::EDGE_RANGE.start() as u64);
-    assert!(*rc::BRAIN_IMAGE_MAX_EDGE_RANGE.end() == *dl_brain::EDGE_RANGE.end() as u64);
-    assert!(
-        *rc::BRAIN_IMAGE_JPEG_QUALITY_RANGE.start() == *dl_brain::JPEG_QUALITY_RANGE.start() as u64
-    );
-    assert!(
-        *rc::BRAIN_IMAGE_JPEG_QUALITY_RANGE.end() == *dl_brain::JPEG_QUALITY_RANGE.end() as u64
-    );
-};
-
-fn brain_image_limits(
-    options: &dl_core::runtime_config::AiOptions,
-) -> anyhow::Result<dl_brain::ImageLimits> {
-    let defaults = dl_brain::ImageLimits::default();
-    Ok(dl_brain::ImageLimits {
-        max_images: options.brain_image_max_count.unwrap_or(defaults.max_images),
-        max_download_bytes: options
-            .brain_image_max_download_bytes
-            .unwrap_or(defaults.max_download_bytes),
-        max_edge: options
-            .brain_image_max_edge
-            .map(u32::try_from)
-            .transpose()?
-            .unwrap_or(defaults.max_edge),
-        jpeg_quality: options
-            .brain_image_jpeg_quality
-            .map(u8::try_from)
-            .transpose()?
-            .unwrap_or(defaults.jpeg_quality),
-        followup_ttl: options
-            .brain_image_followup_seconds
-            .map(std::time::Duration::from_secs)
-            .unwrap_or(defaults.followup_ttl),
-    })
-}
-
-struct UnavailableCommunityBrain {
-    voice: dl_brain::VoiceSwitch,
-}
-
-#[async_trait::async_trait]
-impl dl_brain::AiAnswerer for UnavailableCommunityBrain {
-    fn voice_active(&self, channel_id: u64) -> bool {
-        self.voice.active(channel_id)
-    }
-
-    async fn answer(&self, _: &str) -> Result<dl_brain::BrainOutcome, dl_brain::BrainError> {
-        Err(dl_brain::BrainError::Backend(
-            "Brain-Antworten gerade nicht verfügbar".into(),
-        ))
-    }
-}
-
-fn community_brain_answerer(
-    options: &dl_core::runtime_config::AiOptions,
-    token: Option<String>,
-) -> Arc<dyn dl_brain::AiAnswerer> {
-    match discord_brain_answerer(options, token) {
-        Ok(answerer) => answerer,
-        Err(error) => {
-            tracing::warn!(%error, "Brain-Antworten für Concierge und FAQ nicht verfügbar");
-            Arc::new(UnavailableCommunityBrain {
-                voice: brain_voice_switch(options),
-            })
-        }
-    }
-}
-
-fn community_brain_for_answers(
-    options: &dl_core::runtime_config::AiOptions,
-    token: impl FnOnce() -> Option<String>,
-) -> Arc<dyn dl_brain::AiAnswerer> {
-    if options.community_brain_answers == Some(false) {
-        tracing::warn!(
-            "runtime.ai.community_brain_answers=false wird ignoriert, Concierge und FAQ nutzen immer das Brain"
-        );
-    }
-    tracing::info!("Concierge und FAQ antworten ausschließlich über das Brain");
-    community_brain_answerer(options, token())
-}
-
-async fn wait_for_gateway_cache_ready(
-    events: &mut tokio::sync::broadcast::Receiver<dl_discord::GatewayEvent>,
-    guild_id: u64,
-    label: &'static str,
-) {
-    loop {
-        match events.recv().await {
-            Ok(dl_discord::GatewayEvent::CacheReady { guild_ids }) => {
-                if guild_ids.contains(&guild_id) {
-                    tracing::info!(label, guild_id, "Gateway-Cache bereit");
-                    return;
-                }
-            }
-            Ok(
-                dl_discord::GatewayEvent::Ready { .. }
-                | dl_discord::GatewayEvent::GuildReloaded { .. },
-            ) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-        }
-    }
-}
-
-/// Liest `core.discord_platform_connections` fuer den Broker-Endpunkt
-/// `twitch-links`.
-struct CentralTwitchLinks {
-    pool: sqlx::PgPool,
-}
-
-#[async_trait::async_trait]
-impl dl_broker::TwitchLinkSource for CentralTwitchLinks {
-    async fn twitch_links(&self) -> Result<Vec<dl_broker::TwitchLinkEntry>, String> {
-        let links = dl_central_db::list_twitch_links(&self.pool)
-            .await
-            .map_err(|err| err.to_string())?;
-        Ok(links
-            .into_iter()
-            .filter_map(|link| {
-                Some(dl_broker::TwitchLinkEntry {
-                    discord_id: u64::try_from(link.discord_id).ok()?,
-                    twitch_user_id: link.twitch_user_id,
-                    twitch_login: link.twitch_login,
-                    verified: link.verified,
-                    updated_at: link.updated_at,
-                })
-            })
-            .collect())
-    }
-}
-
-struct BrokerChannelInfoGlue {
-    adapter: Arc<dl_discord::DiscordAdapter>,
-}
-
-fn cached_channel_info(channel: &serenity::all::GuildChannel) -> dl_broker::port::ChannelInfo {
-    dl_broker::port::ChannelInfo {
-        channel_id: channel.id.get(),
-        name: channel.name.clone(),
-        parent_id: channel.parent_id.map(|id| id.get()),
-        last_message_id: channel.last_message_id.map(|id| id.get()),
-    }
-}
-
-#[async_trait::async_trait]
-impl dl_broker::ChannelInfoPort for BrokerChannelInfoGlue {
-    async fn channel_info(
-        &self,
-        guild_id: Option<u64>,
-        channel_id: u64,
-    ) -> Result<dl_broker::port::ChannelInfo, dl_broker::PortError> {
-        if channel_id == 0 {
-            return Err(dl_broker::PortError::ChannelNotFound);
-        }
-        let cache = self.adapter.cache();
-        let preferred_guild_id = match guild_id {
-            Some(id) => serenity::all::GuildId::new(id),
-            None => self.adapter.home_guild(),
-        };
-        {
-            let Some(guild) = cache.guild(preferred_guild_id) else {
-                return Err(dl_broker::PortError::GuildNotFound);
-            };
-            if let Some(channel) = guild
-                .channels
-                .get(&serenity::all::ChannelId::new(channel_id))
-            {
-                return Ok(cached_channel_info(channel));
-            }
-        }
-        for candidate_guild_id in self.adapter.scoped_guild_ids() {
-            let Some(guild) = cache.guild(candidate_guild_id) else {
-                continue;
-            };
-            if let Some(channel) = guild
-                .channels
-                .get(&serenity::all::ChannelId::new(channel_id))
-            {
-                return Ok(cached_channel_info(channel));
-            }
-        }
-        Err(dl_broker::PortError::ChannelNotFound)
-    }
-}
-
-const BRD10_CHANGELOG_COMMAND_DESC: &str = "Changelog-Eintrag in Discord posten";
-const BRD10_CHANGELOG_POST_DESC: &str = "Changelog-Eintrag in Discord posten";
-const BRD10_CHANGELOG_TITLE_OPTION_DESC: &str = "Überschrift des Eintrags";
-const BRD10_CHANGELOG_CONTENT_OPTION_DESC: &str =
-    "Inhalt als Markdown (z. B. '- Feature A\n- Bug gefixt')";
-const BRD10_CHANGELOG_TARGET_OPTION_DESC: &str =
-    "Zielkanal: 'all' für alle Bots, 'twitch' für den Twitch-Bot";
-const BRD10_CHANGELOG_TARGET_ALL_CHOICE: &str = "Alle Bots (Dev Updates)";
-const BRD10_CHANGELOG_TARGET_TWITCH_CHOICE: &str = "Twitch Bot";
-const BRD10_CHANGELOG_NO_PERMISSION_MSG: &str = "Keine Berechtigung.";
-const BRD10_CHANGELOG_POSTED_MSG: &str = "✅ Changelog gepostet.";
-const BRD10_CHANGELOG_FAILED_MSG: &str = "❌ Changelog konnte nicht gepostet werden.";
-
-fn changelog_command_spec() -> dl_discord::CommandSpec {
-    dl_discord::CommandSpec {
-        definition: serde_json::json!({
-            "name": "changelog",
-            "description": BRD10_CHANGELOG_COMMAND_DESC,
-            "options": [{
-                "type": 1,
-                "name": "post",
-                "description": BRD10_CHANGELOG_POST_DESC,
-                "options": [
-                    {
-                        "type": 3,
-                        "name": "title",
-                        "description": BRD10_CHANGELOG_TITLE_OPTION_DESC,
-                        "required": true
-                    },
-                    {
-                        "type": 3,
-                        "name": "content",
-                        "description": BRD10_CHANGELOG_CONTENT_OPTION_DESC,
-                        "required": true
-                    },
-                    {
-                        "type": 3,
-                        "name": "target",
-                        "description": BRD10_CHANGELOG_TARGET_OPTION_DESC,
-                        "required": false,
-                        "choices": [
-                            { "name": BRD10_CHANGELOG_TARGET_ALL_CHOICE, "value": "all" },
-                            { "name": BRD10_CHANGELOG_TARGET_TWITCH_CHOICE, "value": "twitch" }
-                        ]
-                    }
-                ]
-            }],
-        }),
-    }
-}
-
-struct ChangelogPostCommand {
-    state: dl_changelog::SharedChangelog,
-}
-
-#[async_trait::async_trait]
-impl dl_discord::InteractionHandler for ChangelogPostCommand {
-    async fn handle(&self, interaction: dl_discord::BridgeInteraction) -> dl_discord::BridgeReply {
-        if !interaction.author_can_manage_guild {
-            return dl_discord::BridgeReply::ephemeral_text(BRD10_CHANGELOG_NO_PERMISSION_MSG);
-        }
-        let get = |key: &str| {
-            interaction
-                .options
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        };
-        let title = get("title");
-        let content = get("content");
-        let target = {
-            let value = get("target");
-            if value.is_empty() {
-                "all".to_string()
-            } else {
-                value
-            }
-        };
-        match dl_changelog::publish_changelog(&self.state, &title, &content, &target).await {
-            Ok(channel_id) => {
-                tracing::info!(channel_id, "Changelog per Slash-Command gepostet");
-                dl_discord::BridgeReply::ephemeral_text(BRD10_CHANGELOG_POSTED_MSG)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "Changelog Slash-Command fehlgeschlagen");
-                dl_discord::BridgeReply::ephemeral_text(BRD10_CHANGELOG_FAILED_MSG)
-            }
-        }
-    }
-}
+use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use wiring::activity::legacy_lfg_responder_enabled;
+use wiring::activity::spawn_message_archive;
+use wiring::activity::ActivityBackfillGlue;
+use wiring::activity::LfgFreetextGlue;
+use wiring::activity::LfgGlue;
+use wiring::brain::brain_command_spec;
+use wiring::brain::community_brain_for_answers;
+use wiring::brain::discord_brain_answerer;
+use wiring::brain::followup_budget;
+use wiring::brain::followup_classifier;
+use wiring::brain::spawn_brain_command;
+use wiring::brain::BrainHandler;
+use wiring::brain::MemberReadableChannels;
+use wiring::brain::MentionOwner;
+use wiring::brain_answer_timeout;
+use wiring::broker_token_chain;
+use wiring::build_dev_access;
+use wiring::changelog_command_spec;
+use wiring::chat_text_generator;
+use wiring::chat_text_generator_with;
+use wiring::community::FaqGlue;
+use wiring::community::FeedbackGlue;
+use wiring::community::InviteGlue;
+use wiring::community::ReactionRoleGatewayGlue;
+use wiring::community::ReactionRoleGlue;
+use wiring::community::RetentionGlue;
+use wiring::community::SurveyGlue;
+use wiring::community::TeamApplicationGlue;
+use wiring::env;
+use wiring::env_bool_default;
+use wiring::env_f64_default;
+use wiring::env_i64_default;
+use wiring::env_u64_default;
+use wiring::moderation::moderation_vision_client;
+use wiring::moderation::parse_invite_allowlist_fallback;
+use wiring::moderation::register_aimod;
+use wiring::moderation::BehaviorDetectorGlue;
+use wiring::moderation::ModGlue;
+use wiring::modules::model_from_lookup;
+use wiring::modules::CoachingGlue;
+use wiring::modules::ConciergeGlue;
+use wiring::steam::matcher_provider_choice;
+use wiring::steam::MatcherProviderChoice;
+use wiring::validate_voice_worker_token;
+use wiring::voice::lfg_cutover_active;
+use wiring::voice::lfg_forum_channel_id_from_env;
+use wiring::voice::lfg_panel_channel_id_from_env;
+use wiring::voice::wait_for_gateway_cache_ready;
+use wiring::voice::VoiceFeedbackGlue;
+use wiring::voice::VoiceNudgeGlue;
+use wiring::warn_if_lagebild_token_empty;
+use wiring::BrokerChannelInfoGlue;
+use wiring::CentralTwitchLinks;
+use wiring::ChangelogPostCommand;
+use wiring::ReadinessReset;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<std::process::ExitCode> {
@@ -886,7 +243,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let serversync_service: serversync::SharedServerSync = serversync_concrete.clone();
     let dispatcher = Arc::new(dl_discord::Dispatcher::new(adapter.guild_scope().clone()));
     let reaction_role_port: Arc<dyn dl_community::reaction_roles::ReactionRolePort> =
-        Arc::new(modglue::ReactionRoleGlue {
+        Arc::new(ReactionRoleGlue {
             adapter: adapter.clone(),
         });
     let reaction_roles = dl_community::reaction_roles::ReactionRoleService::new(
@@ -1055,7 +412,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     let steam_voice_nudge_enabled = env_bool_default("DL_STEAM_VOICE_NUDGE_ENABLED", false);
     let nudge = dl_voice::nudge::VoiceNudge::new(
         central_pool.clone(),
-        Arc::new(modglue::VoiceNudgeGlue {
+        Arc::new(VoiceNudgeGlue {
             inner: dl_voice::glue::NudgeGlue {
                 adapter: adapter.clone(),
                 steam: dl_bridges::steam::SteamBotClient::from_env(operating_value),
@@ -1270,7 +627,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Voice-Feedback-DMs (4a-Rest) — Button/Modal brauchen den Router
     let voice_feedback = dl_voice::feedback::VoiceFeedback::new(
         central_pool.clone(),
-        Arc::new(modglue::VoiceFeedbackGlue {
+        Arc::new(VoiceFeedbackGlue {
             inner: dl_voice::glue::FeedbackGlue {
                 adapter: adapter.clone(),
             },
@@ -1354,9 +711,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         "Moderation Bildprüfung konfiguriert"
     );
     let fallback_invites = env("INVITE_ALLOWLIST_FALLBACK")
-        .map(|raw| modglue::parse_invite_allowlist_fallback(&raw))
+        .map(|raw| parse_invite_allowlist_fallback(&raw))
         .unwrap_or_default();
-    let behavior_glue = Arc::new(modglue::BehaviorDetectorGlue::new(
+    let behavior_glue = Arc::new(BehaviorDetectorGlue::new(
         adapter.clone(),
         our_guild_id,
         fallback_invites,
@@ -1429,7 +786,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
             let emoji_index = Arc::new(brain_names::BrainEmojiIndex::default());
             brain_emoji_sync::spawn(emoji_index.clone(), adapter.clone(), central_pool.clone());
-            Some(Arc::new(modglue::BrainHandler {
+            Some(Arc::new(BrainHandler {
                 adapter: adapter.clone(),
                 config: Arc::new(dl_brain::BrainConfig {
                     max_question_len: options.brain_max_question_len.unwrap_or(300),
@@ -1457,7 +814,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     if let Some(handler) = &brain_handler {
         router.on_command_with_defer(
             "brain",
-            modglue::brain_command_spec(handler.config.max_question_len),
+            brain_command_spec(handler.config.max_question_len),
             dl_discord::ImmediateDefer::Public,
             handler.clone(),
         );
@@ -1498,7 +855,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // interne Beiträge in moderator-only. Der Streamer-Weg bleibt ein Website-Link.
     let team_applications = dl_community::team_applications::TeamApplications::new(
         central_pool.clone(),
-        Arc::new(modglue::TeamApplicationGlue {
+        Arc::new(TeamApplicationGlue {
             adapter: adapter.clone(),
         }),
         our_guild_id,
@@ -1508,7 +865,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     team_applications.ensure_panel().await;
     tokio::spawn(team_applications.clone().run_maintenance_loop());
 
-    let faq_port = Arc::new(modglue::FaqGlue {
+    let faq_port = Arc::new(FaqGlue {
         adapter: adapter.clone(),
         asker_scope,
     });
@@ -1520,7 +877,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     );
     dl_community::faq::register(&mut router, faq.clone());
 
-    let concierge_port = Arc::new(modglue::ConciergeGlue {
+    let concierge_port = Arc::new(ConciergeGlue {
         adapter: adapter.clone(),
         asker_scope,
     });
@@ -1543,7 +900,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 operating_value("COMMAND_PREFIX").unwrap_or_else(|| "!".to_string()),
                 community_brain.clone(),
                 adapter.clone(),
-                Arc::new(modglue::MemberReadableChannels {
+                Arc::new(MemberReadableChannels {
                     adapter: adapter.clone(),
                     asker_scope,
                 }),
@@ -1569,7 +926,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             voice_hint_responder.owner(),
         ];
         owners.extend(brain_handler.as_ref().map(|handler| {
-            modglue::MentionOwner::new(handler)
+            MentionOwner::new(handler)
                 as Arc<dyn dl_community::brain_reply_owner::BrainMessageOwner>
         }));
         owners.extend(
@@ -1618,7 +975,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // !fhub-Panel-Post folgt mit der Prefix-Dispatch-Infra; persistente
     // custom_ids halten ein bereits gepostetes Panel über den Cutover hinweg.
     let feedback_hub = Arc::new(dl_community::feedback_hub::FeedbackHub {
-        port: Arc::new(modglue::FeedbackGlue {
+        port: Arc::new(FeedbackGlue {
             adapter: adapter.clone(),
         }),
         pool: central_pool.clone(),
@@ -1639,7 +996,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
     // Leave-Survey (6) — Select/Modal brauchen den Router, Trigger ist gateway-gated
     let leave_survey = dl_community::leave_survey::LeaveSurvey::new(
         central_pool.clone(),
-        Arc::new(modglue::SurveyGlue {
+        Arc::new(SurveyGlue {
             adapter: adapter.clone(),
         }),
         "Deutsche Deadlock Community",
@@ -1648,10 +1005,9 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
 
     // Retention-Miss-You: Feedback-Button + -Modal der „Wir-vermissen-dich"-DM.
     // Der Port versorgt sowohl die Buttons als auch den gateway-gated Loop.
-    let retention_port: Arc<dyn dl_community::retention::RetentionPort> =
-        Arc::new(modglue::RetentionGlue {
-            adapter: adapter.clone(),
-        });
+    let retention_port: Arc<dyn dl_community::retention::RetentionPort> = Arc::new(RetentionGlue {
+        adapter: adapter.clone(),
+    });
     dl_community::retention::register(&mut router, central_pool.clone(), retention_port.clone());
 
     // Alt-Buttons bleiben klickbar (kein Rollen-Grant). Steam-Login bleibt.
@@ -1713,7 +1069,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 pipeline,
                 Some(behavior_detector.clone()),
                 policy,
-                Arc::new(modglue::ModGlue {
+                Arc::new(ModGlue {
                     adapter: adapter.clone(),
                     tags: tag_service.clone(),
                 }),
@@ -1727,7 +1083,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         }
         _ => None,
     };
-    modglue::register_aimod(&mut router, moderator.clone());
+    register_aimod(&mut router, moderator.clone());
 
     let router = Arc::new(router);
     let command_sync_config = master::CommandSyncStartupConfig::from_lookup(operating_value);
@@ -1969,7 +1325,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             master_action_tx.clone(),
         );
         if let Some(brain_handler) = &brain_handler {
-            modglue::spawn_brain_command(brain_handler.clone(), &dispatcher);
+            spawn_brain_command(brain_handler.clone(), &dispatcher);
         }
 
         // Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste
@@ -2111,7 +1467,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                             config,
                             central_pool.clone(),
                             provider,
-                            Arc::new(modglue::LfgFreetextGlue {
+                            Arc::new(LfgFreetextGlue {
                                 adapter: adapter.clone(),
                             }),
                         );
@@ -2127,7 +1483,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             store: dl_community::invites::InviteStore {
                 pool: central_pool.clone(),
             },
-            port: Arc::new(modglue::InviteGlue {
+            port: Arc::new(InviteGlue {
                 adapter: adapter.clone(),
             }),
             guild_id: 1289721245281292288,
@@ -2146,7 +1502,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             Some(client) => {
                 let sync = Arc::new(dl_community::coaching::CoachingSync {
                     client,
-                    port: Arc::new(modglue::CoachingGlue {
+                    port: Arc::new(CoachingGlue {
                         adapter: adapter.clone(),
                         guild_id: 1289721245281292288,
                         recipients: coaching_seam::RecipientPolicy::for_launch(
@@ -2196,7 +1552,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         // Member-Snapshots, statt nach einem fixen Startup-Fenster aufzugeben.
         dl_activity::analyzer::spawn_member_backfill(
             central_pool.clone(),
-            Arc::new(modglue::ActivityBackfillGlue {
+            Arc::new(ActivityBackfillGlue {
                 adapter: adapter.clone(),
             }),
         );
@@ -2296,7 +1652,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         if legacy_lfg_responder_enabled(lfg_cutover_active) {
             let lfg_responder = dl_activity::lfg::LfgResponder::new(
                 central_pool.clone(),
-                Arc::new(modglue::LfgGlue {
+                Arc::new(LfgGlue {
                     adapter: adapter.clone(),
                 }),
             );
@@ -2367,7 +1723,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
             dispatcher.clone(),
             router.clone(),
             dl_discord::gateway::GatewayClientOptions {
-                reaction_roles: Some(Arc::new(modglue::ReactionRoleGatewayGlue {
+                reaction_roles: Some(Arc::new(ReactionRoleGatewayGlue {
                     service: reaction_roles.clone(),
                 })),
                 pool: central_pool.clone(),
@@ -2507,553 +1863,4 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         return Ok(master::restart_exit_code());
     }
     Ok(std::process::ExitCode::SUCCESS)
-}
-
-#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn community_answers_use_brain_for_every_switch_value() {
-        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-
-        async fn answer(
-            State(calls): State<Arc<AtomicUsize>>,
-            headers: HeaderMap,
-            Json(query): Json<serde_json::Value>,
-        ) -> Json<serde_json::Value> {
-            assert_eq!(headers["x-discord-user-id"], "42");
-            assert_eq!(headers["x-discord-read-access"], "disabled");
-            assert_eq!(query["requested_scopes"], serde_json::json!(["bot.public"]));
-            calls.fetch_add(1, Ordering::SeqCst);
-            Json(serde_json::json!({
-                "contract_version": "brain.public.v1",
-                "request_id": query["request_id"],
-                "knowledge_release": "test-release",
-                "status": "insufficient_evidence",
-                "text": "",
-                "citations": []
-            }))
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("Testport");
-        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let router = Router::new()
-            .route("/v1/answer", post(answer))
-            .with_state(calls.clone());
-        let server =
-            tokio::spawn(async move { axum::serve(listener, router).await.expect("Testserver") });
-        for switch in [None, Some(false), Some(true)] {
-            let options = dl_core::runtime_config::AiOptions {
-                brain_api_endpoint: Some(endpoint.clone()),
-                community_brain_answers: switch,
-                ..Default::default()
-            };
-            let brain = super::community_brain_for_answers(&options, || {
-                Some("fixture-brain-consumer".into())
-            });
-            assert_eq!(
-                brain
-                    .answer_discord_task(
-                        "Synthetische Frage",
-                        42,
-                        &dl_brain::DiscordAnswerTask {
-                            capability: dl_brain::DiscordAnswerCapability::Faq,
-                            channel_id: 10,
-                        }
-                    )
-                    .await
-                    .expect("Brain-Antwort"),
-                dl_brain::BrainOutcome::NoAnswer
-            );
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn community_brain_ohne_zugang_bleibt_geschlossen_ohne_startfehler() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("Testport");
-        listener
-            .set_nonblocking(true)
-            .expect("Nichtblockierender Testport");
-        let endpoint = format!("http://{}", listener.local_addr().expect("Testadresse"));
-        for (endpoint, token) in [
-            (Some(endpoint.clone()), None),
-            (Some(endpoint), Some(" ".into())),
-            (None, Some("fixture-community-consumer".into())),
-            (
-                Some("https://example.invalid".into()),
-                Some("fixture-community-consumer".into()),
-            ),
-        ] {
-            let options = dl_core::runtime_config::AiOptions {
-                brain_api_endpoint: endpoint,
-                brain_command_enabled: Some(false),
-                ..Default::default()
-            };
-            assert!(super::discord_brain_answerer(&options, token.clone()).is_err());
-            let brain = super::community_brain_answerer(&options, token);
-            for capability in [
-                dl_brain::DiscordAnswerCapability::Concierge,
-                dl_brain::DiscordAnswerCapability::Faq,
-            ] {
-                assert!(matches!(
-                    brain
-                        .answer_discord_task(
-                            "Synthetische Frage",
-                            42,
-                            &dl_brain::DiscordAnswerTask {
-                                capability,
-                                channel_id: 10,
-                            },
-                        )
-                        .await,
-                    Err(dl_brain::BrainError::Backend(_))
-                ));
-            }
-            assert!(matches!(
-                brain.answer("Synthetische Frage").await,
-                Err(dl_brain::BrainError::Backend(_))
-            ));
-        }
-        assert_eq!(
-            listener.accept().expect_err("Keine Anfrage").kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
-
-    #[test]
-    fn typed_operating_snapshot_reaches_community_moderation_and_ai_constructors() {
-        let config = dl_core::bot_config::BotConfig::parse(
-            r#"
-schema_version=1
-[discord]
-guild_id="1234"
-[runtime.community]
-concierge_enabled=true
-concierge_proactive=true
-concierge_test_users=[55,66]
-survey_pulse=true
-survey_interval_days=30
-lfg_freetext=true
-lfg_freetext_channel_id=777
-[runtime.moderation]
-channel_id=888
-scan_channel_ids=[111,222]
-[runtime.ai]
-transparency_enabled=false
-"#,
-        )
-        .expect("synthetische Betriebskonfiguration");
-        let lookup = |key: &str| config.runtime_value(key);
-        let concierge = dl_community::concierge::ConciergeConfig::from_env(lookup);
-        assert!(concierge.enabled);
-        assert!(concierge.proactive);
-        assert_eq!(concierge.main_guild_id, 1234);
-        assert_eq!(concierge.test_user_allowlist.len(), 2);
-        let survey = dl_activity::survey_pulse::SurveyPulseConfig::from_lookup(lookup);
-        assert!(survey.enabled);
-        assert_eq!(survey.interval_days, 30);
-        assert!(dl_activity::lfg_freetext::config_from_lookup(lookup)
-            .expect("LFG-Konfiguration")
-            .is_some());
-        assert_eq!(
-            dl_moderation::moderation_channel::moderation_channel_id_from_lookup(lookup),
-            888
-        );
-        assert_eq!(
-            dl_moderation::moderation_channel::scan_channel_ids_from_lookup(lookup),
-            vec![111, 222]
-        );
-        assert!(!dl_ai::TransparencyConfig::from_env(lookup).enabled);
-    }
-
-    use super::{
-        brain_channel_allowlist_from_value, chat_text_generator_with, legacy_lfg_responder_enabled,
-        lfg_cutover_active, lfg_forum_channel_id_from_value, lfg_panel_channel_id_from_value,
-        matcher_provider_choice, model_from_lookup, moderation_enforce_from_lookup,
-        validate_voice_worker_token, warn_if_lagebild_token_empty, MatcherProviderChoice,
-    };
-    use std::{
-        collections::HashMap,
-        io::Write,
-        sync::{Arc, Mutex},
-    };
-
-    struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for LogWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("log buffer").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn lookup<'a>(vars: &'a HashMap<&'a str, &'a str>) -> impl Fn(&str) -> Option<String> + 'a {
-        |key| vars.get(key).map(|value| (*value).to_string())
-    }
-
-    #[test]
-    fn empty_lagebild_token_logs_that_endpoint_rejects_all_requests() {
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || LogWriter(writer.clone()))
-            .with_ansi(false)
-            .without_time()
-            .with_target(false)
-            .finish();
-
-        tracing::subscriber::with_default(subscriber, || warn_if_lagebild_token_empty(""));
-
-        let logs = logs.lock().expect("log buffer");
-        let logs = String::from_utf8_lossy(&logs);
-        assert!(logs.contains("TURNIER_INTERNAL_API_TOKEN"));
-        assert!(logs.contains("endpoint will reject every request with 401"));
-    }
-
-    #[test]
-    fn direkte_discord_antworten_nutzen_den_eigenen_brain_consumer() {
-        let source = include_str!("main.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("Quelldatei enthält Produktionsbereich");
-        assert!(!source.contains("LlmUseCase::BotPate"));
-        assert!(source.contains("FaqChat::brain_only("));
-        assert!(source.contains("Concierge::brain_only("));
-        for legacy in [
-            "FaqChat::with_brain(",
-            "Concierge::with_brain(",
-            "FaqChat::with_answers(",
-            "Concierge::with_answers(",
-            "match community_brain.clone()",
-            "shared_answers",
-            "CommunityRetriever",
-            "DL_BRAIN_RETRIEVAL_URL",
-            "/v1/retrieve",
-            "dl-knowledge",
-        ] {
-            assert!(!source.contains(legacy), "Aktiver Altpfad: {legacy}");
-        }
-        assert!(source.contains("discord_brain_answerer("));
-        assert_eq!(source.matches("discord_brain_answerer(").count(), 3);
-        assert_eq!(source.matches("community_brain_for_answers(").count(), 2);
-        for gated in [
-            "PrivacyGatedAnswerer::wrap(\n        community_brain_for_answers(",
-            "PrivacyGatedAnswerer::wrap(\n                discord_brain_answerer(",
-        ] {
-            assert!(
-                source.contains(gated),
-                "Brain ohne Datenschutz-Sperre: {gated}"
-            );
-        }
-        assert!(source.contains("secret_value(\"DISCORD_BRAIN_CLIENT_TOKEN\")"));
-        assert!(!source.contains("SharedBrainAnswerer"));
-        assert!(source.contains("passive_help::PassiveHelpResponder::new("));
-        assert!(!source.contains("passive_help::GroundedHelpBackend"));
-        assert!(!source.contains("BrainAiGlue"));
-        assert!(!source.contains("chat_text_generator(dl_ai::LlmUseCase::Faq"));
-    }
-
-    /// Der zweite KI-Weg ist zu, solange keine Quelle einen LLM-Client selbst
-    /// aus der Umgebung baut. Gelesen wird das Verzeichnis, nicht eine Liste —
-    /// eine neue Datei kann den Waechter sonst umgehen.
-    #[test]
-    fn dl_bot_baut_keine_llm_clients_mehr_selbst() {
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let forbidden = [
-            ["MiniMaxClient::", "from_env("].concat(),
-            ["FireworksClient::", "from_env("].concat(),
-            ["GeminiClient::", "from_env("].concat(),
-            ["OpenAiClient::text_", "from_env("].concat(),
-        ];
-        let entries = std::fs::read_dir(&src_dir).expect("dl-bot-Quellverzeichnis");
-        let mut checked = 0_usize;
-        for entry in entries {
-            let path = entry.expect("Verzeichniseintrag").path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                continue;
-            }
-            let source = std::fs::read_to_string(&path).expect("Quelldatei lesbar");
-            for needle in &forbidden {
-                assert!(
-                    !source.contains(needle.as_str()),
-                    "{} baut noch einen LLM-Client direkt ({needle}) — der Weg muss über das Compliance-Gate laufen",
-                    path.display()
-                );
-            }
-            checked += 1;
-        }
-        assert!(checked > 1, "es müssen mehrere Quelldateien geprüft werden");
-
-        let main_source = include_str!("main.rs");
-        let vision_client = ["OpenAiClient::", "new("].concat();
-        assert!(
-            !main_source.contains(vision_client.as_str()),
-            "auch Vision muss über den zentralen Connector laufen"
-        );
-        let direct_vision = ["dl_ai::fireworks_vision_", "from_lookup("].concat();
-        assert!(!main_source.contains(direct_vision.as_str()));
-        let gateway_vision = ["dl_ai::gateway_vision_", "from_lookup("].concat();
-        assert_eq!(main_source.matches(gateway_vision.as_str()).count(), 1);
-    }
-
-    /// Der Kern des Transparenz-Logs lag einmal vollstaendig im Baum, ohne dass
-    /// `aiglue` in einem `mod` hing: alle Modultests waren gruen, und im
-    /// laufenden Bot wurde trotzdem nie eine Zeile in den Kanal geschrieben.
-    /// Dieser Test prueft deshalb nicht das Verhalten der Bausteine, sondern
-    /// dass der Start sie ueberhaupt anfasst.
-    #[test]
-    fn start_registriert_die_transparenz_senke_und_das_inventar() {
-        // Die Nadeln werden zusammengesetzt: stuenden sie hier am Stueck, faende
-        // der Test sich selbst im eingebetteten Quelltext und bliebe auch dann
-        // gruen, wenn der Start die Verdrahtung verloren hat.
-        let main_source = include_str!("main.rs");
-        for (needle, warum) in [
-            (
-                ["mod ", "aiglue;"].concat(),
-                "ohne Modul-Einbindung wird der Discord-Weg nie kompiliert",
-            ),
-            (
-                ["set_transparency", "_sink("].concat(),
-                "ohne registrierte Senke verwirft der Decorator jede Interaktion",
-            ),
-            (
-                ["TransparencyLog::", "spawn("].concat(),
-                "ohne laufenden Sender bleibt die Warteschlange stehen",
-            ),
-            (
-                ["log_ai_startup", "_inventory("].concat(),
-                "ohne Inventar faellt ein KI-Pfad ohne Anbieter still aus",
-            ),
-        ] {
-            assert!(
-                main_source.contains(needle.as_str()),
-                "dl-bot verdrahtet das KI-Transparenz-Log nicht mehr: `{needle}` fehlt — {warum}"
-            );
-        }
-    }
-
-    #[test]
-    fn gate_verweigert_minimax_fuer_nutzertexte_und_laesst_erlaubten_anbieter_durch() {
-        let gesperrt = HashMap::from([
-            ("DL_LLM_PROVIDER_FAQ".to_string(), "minimax".to_string()),
-            ("MINIMAX_API_KEY".to_string(), "geheim".to_string()),
-            ("MISTRAL_API_KEY".to_string(), "geheim".to_string()),
-        ]);
-        assert!(
-            chat_text_generator_with(dl_ai::LlmUseCase::Faq, false, |key| gesperrt
-                .get(key)
-                .cloned())
-            .is_none(),
-            "MiniMax muss für Nutzertexte am Gate scheitern"
-        );
-
-        let erlaubt = HashMap::from([
-            ("DL_LLM_PROVIDER_FAQ".to_string(), "fireworks".to_string()),
-            ("FIREWORK_API_KEY".to_string(), "geheim".to_string()),
-        ]);
-        assert!(
-            chat_text_generator_with(dl_ai::LlmUseCase::Faq, false, |key| erlaubt
-                .get(key)
-                .cloned())
-            .is_some(),
-            "derselbe Anwendungsfall muss mit einem erlaubten Anbieter funktionieren"
-        );
-    }
-
-    #[test]
-    fn gate_ignoriert_minimax_dev_schluessel_ohne_zentralen_zugang() {
-        let mut vars = HashMap::from([
-            ("DL_LLM_PROVIDER_FAQ".to_string(), "minimax".to_string()),
-            ("MINIMAX_API_KEY".to_string(), "geheim".to_string()),
-        ]);
-        assert!(
-            chat_text_generator_with(dl_ai::LlmUseCase::Faq, false, |key| vars.get(key).cloned())
-                .is_none()
-        );
-
-        vars.insert(
-            "DL_LLM_ALLOW_MINIMAX_USER_CONTENT_DEV_ONLY".to_string(),
-            "ich-weiss-was-ich-tue".to_string(),
-        );
-        assert!(
-            chat_text_generator_with(dl_ai::LlmUseCase::Faq, false, |key| vars.get(key).cloned())
-                .is_none(),
-            "die alte Dev-Ausnahme darf keinen anderen Textanbieter aktivieren"
-        );
-        vars.insert("FIREWORK_API_KEY".to_string(), "geheim".to_string());
-        assert!(
-            chat_text_generator_with(dl_ai::LlmUseCase::Faq, false, |key| vars.get(key).cloned())
-                .is_some(),
-            "der zentrale Textanbieter muss mit seinem Zugang funktionieren"
-        );
-    }
-
-    #[test]
-    fn modellwahl_bleibt_an_der_bisherigen_env() {
-        let vars = HashMap::from([
-            (
-                "TURNIER_AI_MODEL".to_string(),
-                "gpt-eigenes-turniermodell".to_string(),
-            ),
-            ("MOD_TEXT_ANALYZE_MODEL".to_string(), "  ".to_string()),
-        ]);
-        let lookup = |key: &str| vars.get(key).cloned();
-
-        assert_eq!(
-            model_from_lookup(lookup, "TURNIER_AI_MODEL", dl_ai::DEFAULT_OPENAI_MODEL),
-            "gpt-eigenes-turniermodell"
-        );
-        assert_eq!(
-            model_from_lookup(
-                lookup,
-                "MOD_TEXT_ANALYZE_MODEL",
-                dl_ai::DEFAULT_FIREWORKS_MODEL
-            ),
-            dl_ai::DEFAULT_FIREWORKS_MODEL,
-            "leere Werte dürfen nicht als Modellname durchgehen"
-        );
-        assert_eq!(
-            model_from_lookup(lookup, "MOD_VERIFY_MODEL", dl_ai::DEFAULT_OPENAI_MODEL),
-            dl_ai::DEFAULT_OPENAI_MODEL
-        );
-    }
-
-    #[test]
-    fn matcher_anbieterwahl_bleibt_an_streamer_link_ai_provider() {
-        assert!(matches!(
-            matcher_provider_choice(Some("openai".to_string())),
-            MatcherProviderChoice::Gate(Some(provider)) if provider == "openai"
-        ));
-        assert!(matches!(
-            matcher_provider_choice(Some("MiniMax".to_string())),
-            MatcherProviderChoice::Gate(Some(provider)) if provider == "minimax"
-        ));
-        assert!(matches!(
-            matcher_provider_choice(None),
-            MatcherProviderChoice::Gate(None)
-        ));
-        assert!(matches!(
-            matcher_provider_choice(Some("   ".to_string())),
-            MatcherProviderChoice::Gate(None)
-        ));
-        // gemini kennt das Gate nicht — frueher der `_ => NoAi`-Zweig.
-        assert!(matches!(
-            matcher_provider_choice(Some("gemini".to_string())),
-            MatcherProviderChoice::Off(raw) if raw == "gemini"
-        ));
-    }
-
-    #[test]
-    fn moderation_enforce_defaults_to_shadow_when_all_vars_are_unset() {
-        let vars = HashMap::new();
-
-        assert!(!moderation_enforce_from_lookup(lookup(&vars)));
-    }
-
-    #[test]
-    fn voice_worker_token_must_exist_and_differ_from_main_token() {
-        assert_eq!(
-            validate_voice_worker_token("main", Some("worker")),
-            Ok("worker")
-        );
-        assert!(validate_voice_worker_token("main", None).is_err());
-        assert!(validate_voice_worker_token("main", Some("")).is_err());
-        assert!(validate_voice_worker_token("main", Some("main")).is_err());
-    }
-
-    #[test]
-    fn moderation_enforce_uses_ordered_strict_true_vars() {
-        let vars = HashMap::from([
-            ("MODERATION_ENFORCE", "false"),
-            ("MOD_ENFORCE", "true"),
-            ("SECURITY_GUARD_ENFORCE", "true"),
-        ]);
-        assert!(!moderation_enforce_from_lookup(lookup(&vars)));
-
-        let vars = HashMap::from([("MOD_ENFORCE", "1")]);
-        assert!(moderation_enforce_from_lookup(lookup(&vars)));
-
-        let vars = HashMap::from([("SECURITY_GUARD_ENFORCE", "true")]);
-        assert!(moderation_enforce_from_lookup(lookup(&vars)));
-
-        let vars = HashMap::from([("MODERATION_ENFORCE", "yes")]);
-        assert!(!moderation_enforce_from_lookup(lookup(&vars)));
-    }
-
-    #[test]
-    fn brain_startup_aktiviert_nur_nichtleere_gueltige_allowlist() {
-        for raw in [None, Some(""), Some(" \n\t"), Some("nope"), Some("0")] {
-            assert_eq!(brain_channel_allowlist_from_value(raw), None, "{raw:?}");
-        }
-        for raw in [Some("123, nope, 456"), Some("123, 0, 456")] {
-            assert_eq!(brain_channel_allowlist_from_value(raw), None, "{raw:?}");
-        }
-        assert_eq!(
-            brain_channel_allowlist_from_value(Some("123, 456")),
-            Some(std::collections::HashSet::from([123, 456]))
-        );
-    }
-
-    #[test]
-    fn lfg_panel_channel_id_parst_nur_positive_nonzero_ids() {
-        assert_eq!(
-            lfg_panel_channel_id_from_value(Some("12345")),
-            (Some(12345), None)
-        );
-
-        for raw in [None, Some(""), Some("0"), Some("abc")] {
-            let (channel_id, reason) = lfg_panel_channel_id_from_value(raw);
-            assert_eq!(channel_id, None);
-            assert!(
-                reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("DL_LFG_PANEL_CHANNEL_ID")),
-                "reason fehlt fuer {raw:?}: {reason:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn lfg_forum_channel_id_parst_nur_positive_nonzero_ids() {
-        assert_eq!(
-            lfg_forum_channel_id_from_value(Some("54321")),
-            (Some(54321), None)
-        );
-
-        for raw in [None, Some(""), Some("0"), Some("abc")] {
-            let (channel_id, reason) = lfg_forum_channel_id_from_value(raw);
-            assert_eq!(channel_id, None);
-            assert!(
-                reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("DL_LFG_FORUM_CHANNEL_ID")),
-                "reason fehlt fuer {raw:?}: {reason:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn forum_cutover_haengt_an_forum_id_nicht_an_panel_id() {
-        assert!(legacy_lfg_responder_enabled(lfg_cutover_active(
-            false,
-            Some(123)
-        )));
-        assert!(legacy_lfg_responder_enabled(lfg_cutover_active(true, None)));
-        assert!(!legacy_lfg_responder_enabled(lfg_cutover_active(
-            true,
-            Some(123)
-        )));
-    }
 }
