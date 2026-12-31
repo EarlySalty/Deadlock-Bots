@@ -2315,9 +2315,9 @@ mod tests {
     #[test]
     fn answer_actions_survive_the_projection_only_on_a_shown_answer() {
         let mut wire = serde_json::to_value(answered("Antwort", vec![])).expect("Antwortvertrag");
-        wire["actions"] = serde_json::json!([{"kind": "steam_link"}, {"kind": "open_url"}]);
+        wire["actions"] = serde_json::json!(["steam_link", "open_url"]);
         let mut response: PublicAnswerResponse =
-            serde_json::from_value(wire).expect("Objektform der Aktionen");
+            serde_json::from_value(wire).expect("Wortform der Aktionen");
         assert_eq!(
             project(response.clone()).expect("Projektion"),
             BrainOutcome::Answer("Antwort".into()).linked(vec![crate::AnswerAction::SteamLink])

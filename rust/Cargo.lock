@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "brain-client"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=0cc29a9eef2595cbafb3c029815d54be6645c4da#0cc29a9eef2595cbafb3c029815d54be6645c4da"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=aa797a5551e302b9f154472f88ee24517f136af9#aa797a5551e302b9f154472f88ee24517f136af9"
 dependencies = [
  "brain-contracts",
  "reqwest",
@@ -428,7 +428,7 @@ dependencies = [
 [[package]]
 name = "brain-contracts"
 version = "0.1.0"
-source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=0cc29a9eef2595cbafb3c029815d54be6645c4da#0cc29a9eef2595cbafb3c029815d54be6645c4da"
+source = "git+https://github.com/EarlySalty/Deadlock-Brain.git?rev=aa797a5551e302b9f154472f88ee24517f136af9#aa797a5551e302b9f154472f88ee24517f136af9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
