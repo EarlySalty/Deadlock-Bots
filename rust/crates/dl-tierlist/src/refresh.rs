@@ -23,12 +23,12 @@ pub enum RefreshError {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct HeroStats {
-    hero_id: i64,
-    matches: i64,
+pub(crate) struct HeroStats {
+    pub(crate) hero_id: i64,
+    pub(crate) matches: i64,
     wins: i64,
     losses: i64,
-    winrate: f64,
+    pub(crate) winrate: f64,
 }
 
 async fn fetch_json(
@@ -198,6 +198,27 @@ fn normalize_hero_stats(payload: &Value) -> Vec<HeroStats> {
         );
     }
     by_hero.into_values().collect()
+}
+
+pub(crate) async fn fetch_hero_stats(
+    app: &SharedApp,
+    min_badge: i64,
+    max_badge: i64,
+    min_unix: i64,
+    max_unix: Option<i64>,
+) -> Result<Vec<HeroStats>, RefreshError> {
+    let mut params = vec![
+        ("min_average_badge", min_badge.to_string()),
+        ("max_average_badge", max_badge.to_string()),
+        ("min_unix_timestamp", min_unix.to_string()),
+        ("game_mode", "normal".to_string()),
+    ];
+    if let Some(max_unix) = max_unix {
+        params.push(("max_unix_timestamp", max_unix.to_string()));
+    }
+    let url = format!("{}/analytics/hero-stats", app.api_base);
+    let payload = fetch_json(app, &url, &params).await?;
+    Ok(normalize_hero_stats(&payload))
 }
 
 async fn allocate_fetched_at(
@@ -417,18 +438,8 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
 
     let mut bucket_results: Vec<(&str, Vec<HeroStats>)> = Vec::new();
     for (bucket, min_badge, max_badge) in BUCKETS {
-        let payload = fetch_json(
-            app,
-            &format!("{}/analytics/hero-stats", app.api_base),
-            &[
-                ("min_average_badge", min_badge.to_string()),
-                ("max_average_badge", max_badge.to_string()),
-                ("min_unix_timestamp", patch_unix.to_string()),
-                ("game_mode", "normal".to_string()),
-            ],
-        )
-        .await?;
-        let stats: Vec<HeroStats> = normalize_hero_stats(&payload)
+        let stats: Vec<HeroStats> = fetch_hero_stats(app, *min_badge, *max_badge, patch_unix, None)
+            .await?
             .into_iter()
             .filter(|s| known.contains(&s.hero_id))
             .collect();

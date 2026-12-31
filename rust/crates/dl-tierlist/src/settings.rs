@@ -1,6 +1,8 @@
 //! Settings-Verwaltung über die Bestands-Tabelle `tierlist_settings(k, v, updated_at)`.
 //! Semantik exakt wie tierlist_public.py (_ensure_default_settings/_get_settings).
 
+use std::time::Duration;
+
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -12,6 +14,10 @@ use crate::util::{coerce_float, coerce_int, now_utc, parse_unix_or_iso, py_round
 pub const REFRESH_DEFAULT_SECONDS: i64 = 8 * 60 * 60;
 pub const SNAPSHOT_RETENTION_PER_BUCKET: i64 = 30;
 pub const SESSION_COOKIE: &str = "master_dash_session";
+pub const WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
+pub const WEEK_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const WEEK_FAILURE_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const WEEK_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// (Bucket-Name, min_average_badge, max_average_badge) — Reihenfolge wie Python.
 pub const BUCKETS: &[(&str, i64, i64)] = &[
@@ -214,6 +220,15 @@ pub fn tier_for_winrate(winrate: f64, t: &Thresholds) -> &'static str {
     } else {
         "C"
     }
+}
+
+pub fn ranked_tier(
+    winrate: f64,
+    matches: i64,
+    min_matches: i64,
+    t: &Thresholds,
+) -> Option<&'static str> {
+    (matches >= min_matches).then(|| tier_for_winrate(winrate, t))
 }
 
 pub fn tier_bounds(tier: &str, t: &Thresholds) -> (Option<f64>, Option<f64>) {

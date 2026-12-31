@@ -12,6 +12,7 @@ pub const AGENT_RULES: &[Rule] = &[
         Blocked(Category::Other),
     ),
     ("GET", "/api/admin/me", Read),
+    ("GET", "/api/admin/overview", Read),
     ("GET", "/api/admin/hero/{hero_id}", Read),
     (
         "PUT",
