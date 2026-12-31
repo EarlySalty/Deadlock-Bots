@@ -7,7 +7,7 @@ use sqlx::PgPool;
 
 use crate::error::{Result, TierlistError};
 use crate::settings::{
-    tier_bounds, tier_for_winrate, Settings, SNAPSHOT_RETENTION_PER_BUCKET, TIER_ORDER,
+    ranked_tier, tier_bounds, tier_for_winrate, Settings, SNAPSHOT_RETENTION_PER_BUCKET, TIER_ORDER,
 };
 use crate::util::py_round2;
 
@@ -80,7 +80,7 @@ pub async fn heroes_payload(pool: &PgPool) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-async fn load_descriptions(pool: &PgPool) -> Result<HashMap<i64, String>> {
+pub(crate) async fn load_descriptions(pool: &PgPool) -> Result<HashMap<i64, String>> {
     let rows = sqlx::query!(
         r#"
         SELECT hero_id, description
@@ -96,7 +96,7 @@ async fn load_descriptions(pool: &PgPool) -> Result<HashMap<i64, String>> {
         .collect())
 }
 
-async fn load_builds_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>>> {
+pub(crate) async fn load_builds_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>>> {
     let rows = sqlx::query!(
         r#"
         SELECT hb.hero_id,
@@ -177,7 +177,7 @@ async fn load_builds_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>>> 
     Ok(out)
 }
 
-async fn load_streamers_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>>> {
+pub(crate) async fn load_streamers_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>>> {
     let rows = sqlx::query!(
         r#"
         SELECT id,
@@ -205,17 +205,18 @@ async fn load_streamers_by_hero(pool: &PgPool) -> Result<HashMap<i64, Vec<Value>
     Ok(out)
 }
 
-struct SnapshotMeta {
-    id: i64,
-    patch_id: String,
-    patch_unix: i64,
-    fetched_at: i64,
+pub(crate) struct SnapshotMeta {
+    pub(crate) id: i64,
+    pub(crate) patch_id: String,
+    pub(crate) patch_unix: i64,
+    pub(crate) patch_manual: bool,
+    pub(crate) fetched_at: i64,
 }
 
-async fn latest_snapshot(pool: &PgPool, bucket: &str) -> Result<Option<SnapshotMeta>> {
+pub(crate) async fn latest_snapshot(pool: &PgPool, bucket: &str) -> Result<Option<SnapshotMeta>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, patch_id, patch_at, fetched_at
+        SELECT id, patch_id, patch_at, patch_manual, fetched_at
           FROM tierlist.tierlist_snapshots
          WHERE bucket = $1
          ORDER BY fetched_at DESC, id DESC
@@ -230,6 +231,7 @@ async fn latest_snapshot(pool: &PgPool, bucket: &str) -> Result<Option<SnapshotM
         id: row.id,
         patch_id: row.patch_id,
         patch_unix: row.patch_at.timestamp(),
+        patch_manual: row.patch_manual,
         fetched_at: row.fetched_at.timestamp(),
     }))
 }
@@ -338,11 +340,10 @@ pub async fn tierlist_payload(pool: &PgPool, bucket: &str, settings: &Settings) 
         let Some(hero) = heroes.get(&row.hero_id) else {
             continue;
         };
-        if row.matches < min_matches {
-            continue;
-        }
         let winrate = py_round2(row.winrate);
-        let tier = tier_for_winrate(winrate, thresholds);
+        let Some(tier) = ranked_tier(winrate, row.matches, min_matches, thresholds) else {
+            continue;
+        };
         let wr_change = previous_wr
             .get(&row.hero_id)
             .map(|prior| py_round2(winrate - prior));
@@ -417,7 +418,7 @@ pub async fn tierlist_payload(pool: &PgPool, bucket: &str, settings: &Settings) 
     }))
 }
 
-async fn snapshot_hero_rows(
+pub(crate) async fn snapshot_hero_rows(
     pool: &PgPool,
     snapshot_ids: &[i64],
 ) -> Result<HashMap<i64, Vec<(i64, i64, f64)>>> {

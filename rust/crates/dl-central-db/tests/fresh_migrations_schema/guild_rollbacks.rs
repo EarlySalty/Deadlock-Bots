@@ -4,10 +4,20 @@ use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
 
 const LAST_BEFORE: i64 = 20261230120000;
+const LAST_PACKAGE: i64 = 20261231090800;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 14] = [
+pub(crate) const ROLLBACKS: [&str; 23] = [
+    include_str!("../../rollbacks/20261231090800_guild_module_registry_rollback.sql"),
+    include_str!("../../rollbacks/20261231090700_turnier_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090600_scrim_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090500_coaching_guild_parent_triggers_rollback.sql"),
+    include_str!("../../rollbacks/20261231090400_guild_parent_function_rollback.sql"),
+    include_str!("../../rollbacks/20261231090300_guild_module_unique_indexes_rollback.sql"),
+    include_str!("../../rollbacks/20261231090200_turnier_guild_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261231090100_scrim_guild_columns_rollback.sql"),
+    include_str!("../../rollbacks/20261231090000_coaching_guild_columns_rollback.sql"),
     include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
     include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
     include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
@@ -324,8 +334,17 @@ where
     }
 }
 
-pub(crate) async fn migrate_all(pool: &PgPool) {
-    sqlx::migrate!("./migrations")
+pub(crate) async fn migrate_server_packages(pool: &PgPool) {
+    let mut packages = sqlx::migrate!("./migrations");
+    packages.migrations = Cow::Owned(
+        packages
+            .migrations
+            .iter()
+            .filter(|migration| migration.version <= LAST_PACKAGE)
+            .cloned()
+            .collect(),
+    );
+    packages
         .run(pool)
         .await
         .expect("new migrations on existing data");
@@ -346,6 +365,7 @@ async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
           WHERE schemaname <> 'pg_catalog'
+            AND schemaname NOT IN ('coaching', 'scrim', 'turnier')
             AND (schemaname, tablename) <> ('portal', 'member_sessions')",
     )
     .fetch_all(pool)
@@ -365,10 +385,10 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
     upgrade_from(BEFORE_OPTOUT, |pool| async move {
         let before = optout_objects(&pool).await;
         let indexes_before = index_definitions(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_ne!(optout_objects(&pool).await, before);
         let indexes_migrated = index_definitions(&pool).await;
-        let (since_optout, older) = ROLLBACKS.split_at(3);
+        let (since_optout, older) = ROLLBACKS.split_at(12);
         for rollback in since_optout {
             execute(&pool, rollback).await;
         }
@@ -394,7 +414,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
 async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     upgrade_from(LAST_BEFORE, |pool| async move {
         seed_todays_rows(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_revision_counts_saves_once(&pool).await;
         assert_sender_rules(&pool).await;
         assert_home_rules(&pool).await;
@@ -492,7 +512,7 @@ async fn assert_enabled_at_rules(pool: &PgPool) {
 async fn zusatzspalten_lassen_bestandszeilen_stehen() {
     upgrade_from(BASE_SCHEMA, |pool| async move {
         seed_changed_tables(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         for table in CHANGED_TABLES {
             let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
                 .fetch_one(&pool)

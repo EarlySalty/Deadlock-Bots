@@ -119,6 +119,8 @@ impl CoachingRequests {
     pub async fn run_coaching_tick(&self) {
         self.run_deadline_tick().await;
         self.run_followups().await;
+        self.expire_roles().await;
+        self.process_discord_erasure_queue().await;
     }
 
     pub async fn run_deadline_tick(&self) {
@@ -126,6 +128,7 @@ impl CoachingRequests {
         self.retry_failed_closes().await;
         self.reconcile_claimed_threads().await;
         self.reconcile_cards().await;
+        self.reconcile_suggestions().await;
         self.reconcile_active_roles().await;
         self.reconcile_completion_rewards().await;
         let snapshots = match self.load_deadline_snapshots().await {

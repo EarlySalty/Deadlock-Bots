@@ -16,11 +16,14 @@ use super::{upload, Studio};
 const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
 const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
+const DISK_FULL: &str = "Speicher voll";
+const MAX_DOWNLOAD_ATTEMPTS: i32 = 3;
 
 #[derive(Debug)]
 pub enum Outcome {
     Done,
     Retry(String),
+    Wait(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +130,49 @@ pub async fn stage_upload(
     let dir = work_dir(studio, clip_id);
     tokio::fs::create_dir_all(&dir).await?;
     tokio::fs::rename(&finished.path, dir.join(format!("media.{}", finished.ext))).await
+}
+
+pub async fn discard_work(studio: &Studio, clip_id: i64) -> bool {
+    match tokio::fs::remove_dir_all(work_dir(studio, clip_id)).await {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::error!(%error, clip_id, "Clip Studio: Arbeitsordner nicht löschbar");
+            false
+        }
+    }
+}
+
+pub async fn sweep_work(studio: &Studio, orphan_age: Duration) {
+    let Ok(mut entries) = tokio::fs::read_dir(studio.cfg.storage_root.join("work")).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(clip_id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let abandoned = match clips::get(&studio.pool, clip_id).await {
+            Ok(clip) => clip.state != ClipState::Processing.as_str(),
+            Err(dl_clip_studio::Error::NotFound) => entry
+                .metadata()
+                .await
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.elapsed().ok())
+                .is_some_and(|age| age >= orphan_age),
+            Err(error) => {
+                tracing::warn!(%error, clip_id, "Clip Studio: Arbeitsordner nicht prüfbar");
+                false
+            }
+        };
+        if abandoned {
+            discard_work(studio, clip_id).await;
+        }
+    }
 }
 
 fn output_lines(text: &str) -> impl DoubleEndedIterator<Item = &str> {
@@ -342,9 +388,9 @@ async fn download(studio: &Studio, clip: &Clip, dir: &Path) -> Result<Downloaded
         .as_deref()
         .and_then(parse_link)
         .ok_or_else(|| "Quelle nicht erlaubt".to_string())?;
-    if !upload::disk_has_room(studio, studio.cfg.max_upload_bytes) {
-        return Err("Speicher voll".to_string());
-    }
+    let Some(_reservation) = upload::reserve_import(studio).await else {
+        return Err(DISK_FULL.to_string());
+    };
     clear_dir(dir).await?;
     let mut command = Command::new(&studio.cfg.ytdlp_path);
     command
@@ -454,10 +500,14 @@ fn verdict_state(kind: SourceKind, reputation: Reputation) -> Option<ClipState> 
 pub async fn give_up(studio: &Studio, clip_id: i64) -> Result<(), String> {
     let clip = match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => clip,
-        Err(dl_clip_studio::Error::NotFound) => return Ok(()),
+        Err(dl_clip_studio::Error::NotFound) => {
+            discard_work(studio, clip_id).await;
+            return Ok(());
+        }
         Err(error) => return Err(error.to_string()),
     };
     if clip.state != ClipState::Processing.as_str() {
+        discard_work(studio, clip_id).await;
         return Ok(());
     }
     reject(studio, &clip, "processing_failed").await.map(|_| ())
@@ -466,10 +516,14 @@ pub async fn give_up(studio: &Studio, clip_id: i64) -> Result<(), String> {
 pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Outcome, String> {
     let clip = match clips::get(&studio.pool, clip_id).await {
         Ok(clip) => clip,
-        Err(dl_clip_studio::Error::NotFound) => return Ok(Outcome::Done),
+        Err(dl_clip_studio::Error::NotFound) => {
+            discard_work(studio, clip_id).await;
+            return Ok(Outcome::Done);
+        }
         Err(error) => return Err(error.to_string()),
     };
     if clip.state != ClipState::Processing.as_str() {
+        discard_work(studio, clip_id).await;
         return Ok(Outcome::Done);
     }
     let kind = SourceKind::parse(&clip.source_kind).unwrap_or(SourceKind::File);
@@ -483,7 +537,10 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
             }
             Err(error) => {
                 tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
-                if attempts >= 3 {
+                if error == DISK_FULL {
+                    return Ok(Outcome::Wait(error));
+                }
+                if attempts >= MAX_DOWNLOAD_ATTEMPTS {
                     return reject(studio, &clip, "download_failed").await;
                 }
                 return Ok(Outcome::Retry(error));
