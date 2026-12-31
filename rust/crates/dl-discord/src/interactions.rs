@@ -147,9 +147,9 @@ pub trait ResponseMessageHook: Send + Sync {
 }
 
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-pub const SCAM_REVOKE_PREFIX: &str = "scam-revoke:";
+pub const SCAM_REVOKE_PREFIX: &str = dl_changelog::SCAM_REVOKE_PREFIX;
 pub const TWITCH_LIVE_TRACKING_PREFIX: &str = "twitch-live:";
-pub const SPAM_LEARNING_PREFIX: &str = "spam-learning:";
+pub const SPAM_LEARNING_PREFIX: &str = dl_changelog::SPAM_LEARNING_PREFIX;
 pub const CREW_BAN_PREFIX: &str = "crew_ban:";
 pub const SLM_LINK_PREFIX: &str = "slm:link:";
 pub const SLM_REJECT_PREFIX: &str = "slm:reject:";

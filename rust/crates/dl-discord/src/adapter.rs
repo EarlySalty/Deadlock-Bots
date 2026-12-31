@@ -1683,6 +1683,27 @@ impl ChangelogDiscord for DiscordAdapter {
         .map_err(|err| ChangelogError::Discord(err.to_string()))
     }
 
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        embeds: &[Value],
+        components: &Value,
+    ) -> Result<(), ChangelogError> {
+        let mut body = Map::new();
+        body.insert("embeds".into(), json!(embeds));
+        body.insert("components".into(), components.clone());
+        self.edit_raw_public(channel_id, message_id, &body)
+            .await
+            .map_err(|err| {
+                if Self::is_unknown_channel(&err) {
+                    ChangelogError::ChannelNotFound(channel_id)
+                } else {
+                    ChangelogError::Discord(err.to_string())
+                }
+            })
+    }
+
     async fn send_file(
         &self,
         channel_id: u64,

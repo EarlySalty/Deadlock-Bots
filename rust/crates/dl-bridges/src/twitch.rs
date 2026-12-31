@@ -17,6 +17,7 @@ use std::time::Duration;
 use dl_core::runtime_config;
 use dl_discord::{
     BridgeInteraction, BridgeReply, DiscordAdapter, InteractionHandler, InteractionRouter,
+    SCAM_REVOKE_PREFIX,
 };
 use reqwest::Url;
 use serde_json::{json, Value};
@@ -1098,7 +1099,7 @@ enum SpamUndo {
 }
 
 impl SpamUndo {
-    fn button(self) -> Value {
+    fn button(self, verdict_id: Option<i64>) -> Value {
         let (style, label, target) = match self {
             SpamUndo::LearnReview(review_id) => (
                 4,
@@ -1123,7 +1124,10 @@ impl SpamUndo {
             "type": 2,
             "style": style,
             "label": label,
-            "custom_id": format!("{SPAM_LEARNING_PREFIX}{target}"),
+            "custom_id": match verdict_id {
+                Some(verdict_id) => format!("{SPAM_LEARNING_PREFIX}{target}:{verdict_id}"),
+                None => format!("{SPAM_LEARNING_PREFIX}{target}"),
+            },
         })
     }
 }
@@ -1133,6 +1137,7 @@ struct CompletedSpamLearning {
     toward_spam: bool,
     button_label: &'static str,
     undo: Option<SpamUndo>,
+    verdict_id: Option<i64>,
 }
 
 pub struct SpamLearningHandler {
@@ -1263,6 +1268,22 @@ fn parse_spam_learning_custom_id(custom_id: &str) -> Option<SpamLearningAction<'
     Some(SpamLearningAction::Legacy)
 }
 
+fn split_verdict_suffix(custom_id: &str) -> Option<(&str, Option<i64>)> {
+    let Some(rest) = custom_id.strip_prefix(SPAM_LEARNING_PREFIX) else {
+        return Some((custom_id, None));
+    };
+    let parts_without_suffix = match rest.split(':').next() {
+        Some("learn-review" | "safe-review") => 2,
+        Some("correct") => 4,
+        _ => return Some((custom_id, None)),
+    };
+    if rest.split(':').count() != parts_without_suffix + 1 {
+        return Some((custom_id, None));
+    }
+    let (base, verdict_id) = custom_id.rsplit_once(':')?;
+    Some((base, Some(parse_positive_id(verdict_id)?)))
+}
+
 type CardClickKey = (Option<u64>, String);
 
 fn card_click_key(interaction: &BridgeInteraction) -> CardClickKey {
@@ -1276,10 +1297,24 @@ fn spam_card_key(interaction: &BridgeInteraction) -> CardClickKey {
     }
 }
 
+fn revoke_button(verdict_id: i64) -> Value {
+    json!({
+        "type": 2,
+        "style": 4,
+        "label": "Rückgängig",
+        "custom_id": format!("{SCAM_REVOKE_PREFIX}{verdict_id}"),
+    })
+}
+
 fn corrected_components(done: &CompletedSpamLearning) -> Value {
     let mut components = disabled_button_components(2, done.button_label, "spam-learning:done");
-    if let (Some(undo), Some(buttons)) = (done.undo, components[0]["components"].as_array_mut()) {
-        buttons.push(undo.button());
+    if let Some(buttons) = components[0]["components"].as_array_mut() {
+        if let Some(undo) = done.undo {
+            buttons.push(undo.button(done.verdict_id));
+        }
+        if let Some(verdict_id) = done.verdict_id {
+            buttons.insert(0, revoke_button(verdict_id));
+        }
     }
     components
 }
@@ -1306,7 +1341,10 @@ impl InteractionHandler for SpamLearningHandler {
             return BridgeReply::ephemeral_text(MSG_SPAM_DENIED);
         }
 
-        let Some(action) = parse_spam_learning_custom_id(&interaction.custom_id) else {
+        let parsed = split_verdict_suffix(&interaction.custom_id).and_then(|(base, verdict_id)| {
+            Some((parse_spam_learning_custom_id(base)?, verdict_id))
+        });
+        let Some((action, verdict_id)) = parsed else {
             tracing::warn!(
                 actor_id = interaction.user_id,
                 custom_id = %interaction.custom_id,
@@ -1415,6 +1453,7 @@ impl InteractionHandler for SpamLearningHandler {
                     toward_spam,
                     button_label,
                     undo,
+                    verdict_id,
                 };
                 let card_updated = disable_card_components(
                     &*self.card_editor,
@@ -2418,6 +2457,61 @@ mod tests {
     }
 
     #[test]
+    fn verdict_suffix_wird_nur_an_review_und_correct_ids_gelesen() {
+        for (custom_id, base, verdict_id) in [
+            ("learn-review:456:7", "learn-review:456", Some(7)),
+            ("safe-review:456:7", "safe-review:456", Some(7)),
+            ("correct:spam:1:456:7", "correct:spam:1:456", Some(7)),
+            ("learn-review:456", "learn-review:456", None),
+            ("correct:spam:1:456", "correct:spam:1:456", None),
+            ("learn:ab:cd:ef", "learn:ab:cd:ef", None),
+        ] {
+            let full = format!("spam-learning:{custom_id}");
+            let base = format!("spam-learning:{base}");
+            assert_eq!(
+                split_verdict_suffix(&full),
+                Some((base.as_str(), verdict_id))
+            );
+        }
+        for broken in ["0", "-1", "abc", ""] {
+            let custom_id = format!("spam-learning:learn-review:456:{broken}");
+            assert_eq!(split_verdict_suffix(&custom_id), None, "{custom_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lern_und_ruecknahme_klick_behalten_rueckgaengig() {
+        let client = ScriptedSpamClient::new([
+            SpamLearningApiOutcome::Learned {
+                pattern_id: Some(123),
+            },
+            SpamLearningApiOutcome::Done,
+        ]);
+        let editor = Arc::new(RecordingEditor::default());
+        let handler = SpamLearningHandler::new(Some(client), editor.clone());
+
+        handler
+            .handle(spam_mod_click("spam-learning:learn-review:456:1738"))
+            .await;
+        let first = editor.edits()[0].2.clone();
+        assert_eq!(first[0]["components"][0]["custom_id"], "scam-revoke:1738");
+        assert_eq!(first[0]["components"][1]["custom_id"], "spam-learning:done");
+        let follow_up = first[0]["components"][2]["custom_id"]
+            .as_str()
+            .expect("follow-up")
+            .to_string();
+        assert_eq!(follow_up, "spam-learning:correct:spam:123:456:1738");
+
+        handler.handle(spam_mod_click(&follow_up)).await;
+        let second = editor.edits()[1].2.clone();
+        assert_eq!(second[0]["components"][0]["custom_id"], "scam-revoke:1738");
+        assert_eq!(
+            second[0]["components"][2]["custom_id"],
+            "spam-learning:learn-review:456:1738"
+        );
+    }
+
+    #[test]
     fn review_custom_ids_nehmen_nur_positive_ids() {
         assert_eq!(
             parse_spam_learning_custom_id("spam-learning:safe-review:456"),
@@ -2861,7 +2955,7 @@ mod tests {
                         row[0]["components"]
                             .as_array_mut()
                             .expect("buttons")
-                            .push(SpamUndo::SafeReview(456).button());
+                            .push(SpamUndo::SafeReview(456).button(None));
                     }
                     row
                 })

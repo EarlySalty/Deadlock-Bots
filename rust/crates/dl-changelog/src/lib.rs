@@ -24,6 +24,9 @@ pub const MAX_FILE_BYTES: u64 = 24 * 1024 * 1024;
 /// Gold der Community-Marke (gleicher Ton wie Voice-Panel und Willkommens-Karten).
 const EMBED_COLOR: u32 = 0xC8A86B;
 const CHANGELOG_FOOTER: &str = "Deutsche Deadlock Community";
+pub const SCAM_REVOKE_PREFIX: &str = "scam-revoke:";
+pub const SPAM_LEARNING_PREFIX: &str = "spam-learning:";
+const EMBED_DESCRIPTION_LIMIT: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChangelogError {
@@ -48,6 +51,13 @@ pub trait ChangelogDiscord: Send + Sync {
         components: Option<&Value>,
     ) -> Result<u64, ChangelogError>;
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<(), ChangelogError>;
+    async fn edit_message(
+        &self,
+        channel_id: u64,
+        message_id: u64,
+        embeds: &[Value],
+        components: &Value,
+    ) -> Result<(), ChangelogError>;
     async fn send_file(
         &self,
         channel_id: u64,
@@ -307,6 +317,7 @@ fn spam_learning_components(data: &Map<String, Value>) -> Option<Value> {
 pub fn router(state: SharedChangelog) -> Router {
     Router::new()
         .route("/changelog", post(handle_changelog))
+        .route("/changelog/append", post(handle_append))
         .route("/changelog/rich", post(handle_rich))
         .route("/highlight-clips", post(handle_highlights))
         .route("/discord/messages", post(handle_fetch_messages))
@@ -539,9 +550,128 @@ async fn handle_changelog(
         .send(channel_id, None, &[embed], false, components.as_ref())
         .await
     {
-        Ok(_) => Json(json!({ "ok": true, "channel_id": channel_id })).into_response(),
+        Ok(message_id) => Json(json!({
+            "ok": true,
+            "channel_id": channel_id,
+            "message_id": message_id,
+        }))
+        .into_response(),
         Err(e) => {
             tracing::warn!(%e, channel_id, "Changelog-Post fehlgeschlagen");
+            err(500, &e.to_string())
+        }
+    }
+}
+
+struct CardAppend<'a> {
+    channel_id: u64,
+    message_id: u64,
+    title: &'a str,
+    content: &'a str,
+    scam_verdict_id: i64,
+    learn_review_id: Option<i64>,
+}
+
+fn parse_card_append(data: &Map<String, Value>) -> Option<CardAppend<'_>> {
+    let snowflake = |key: &str| data.get(key)?.as_u64().filter(|id| *id > 0);
+    Some(CardAppend {
+        channel_id: snowflake("channel_id")?,
+        message_id: snowflake("message_id")?,
+        title: Some(data.get("title")?.as_str()?.trim()).filter(|t| !t.is_empty())?,
+        content: data.get("content")?.as_str()?.trim(),
+        scam_verdict_id: data.get("scam_verdict_id")?.as_i64().filter(|id| *id > 0)?,
+        learn_review_id: parse_review_id(data.get("learn_review_id"))?,
+    })
+}
+
+fn append_section(existing: &str, title: &str, content: &str) -> String {
+    let section: String = format!("**{title}**\n{content}")
+        .chars()
+        .take(EMBED_DESCRIPTION_LIMIT)
+        .collect();
+    let room = EMBED_DESCRIPTION_LIMIT.saturating_sub(section.chars().count() + 2);
+    if existing.is_empty() || room == 0 {
+        return section;
+    }
+    if existing.chars().count() <= room {
+        return format!("{existing}\n\n{section}");
+    }
+    let kept: String = existing.chars().take(room - 1).collect();
+    format!("{kept}…\n\n{section}")
+}
+
+fn joined_card_components(scam_verdict_id: i64, learn_review_id: Option<i64>) -> Value {
+    let mut buttons = vec![json!({
+        "type": 2,
+        "style": 4,
+        "label": "Rückgängig",
+        "custom_id": format!("{SCAM_REVOKE_PREFIX}{scam_verdict_id}"),
+    })];
+    if let Some(review_id) = learn_review_id {
+        buttons.push(json!({
+            "type": 2,
+            "style": 4,
+            "label": "Als Spam korrigieren",
+            "custom_id": format!("{SPAM_LEARNING_PREFIX}learn-review:{review_id}:{scam_verdict_id}"),
+        }));
+    }
+    json!([{ "type": 1, "components": buttons }])
+}
+
+async fn append_to_card(
+    state: &ChangelogState,
+    card: &CardAppend<'_>,
+) -> Result<(), ChangelogError> {
+    let mut message = state
+        .discord
+        .fetch_message(card.channel_id, card.message_id)
+        .await?;
+    let no_embed = || ChangelogError::Discord("message has no embed".to_string());
+    let embeds = message
+        .get_mut("embeds")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(no_embed)?;
+    let first = embeds
+        .first_mut()
+        .and_then(Value::as_object_mut)
+        .ok_or_else(no_embed)?;
+    let existing = first
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = append_section(existing, card.title, card.content);
+    first.insert("description".into(), Value::String(description));
+    let components = joined_card_components(card.scam_verdict_id, card.learn_review_id);
+    state
+        .discord
+        .edit_message(card.channel_id, card.message_id, embeds, &components)
+        .await
+}
+
+async fn handle_append(
+    State(state): State<SharedChangelog>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let data = match parse_body(&state, body.as_ref()) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let Some(card) = parse_card_append(&data) else {
+        return err(
+            400,
+            "channel_id, message_id, title, content, scam_verdict_id required",
+        );
+    };
+    match append_to_card(&state, &card).await {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "channel_id": card.channel_id,
+            "message_id": card.message_id,
+        }))
+        .into_response(),
+        Err(e) => {
+            tracing::warn!(%e, channel_id = card.channel_id, message_id = card.message_id,
+                "Kartenergänzung fehlgeschlagen");
             err(500, &e.to_string())
         }
     }
@@ -833,8 +963,11 @@ mod tests {
     type SentMessage = (u64, Option<String>, Vec<Value>, Option<Value>);
 
     /// Mock: zeichnet Sends auf, simuliert unbekannte Kanäle.
+    type EditedMessage = (u64, u64, Vec<Value>, Value);
+
     struct MockDiscord {
         sent: Mutex<Vec<SentMessage>>,
+        edited: Mutex<Vec<EditedMessage>>,
     }
 
     #[async_trait::async_trait]
@@ -861,11 +994,34 @@ mod tests {
         async fn delete_message(&self, _c: u64, _m: u64) -> Result<(), ChangelogError> {
             Ok(())
         }
+        async fn edit_message(
+            &self,
+            channel_id: u64,
+            message_id: u64,
+            embeds: &[Value],
+            components: &Value,
+        ) -> Result<(), ChangelogError> {
+            if message_id == 500 {
+                return Err(ChangelogError::Discord("edit failed".to_string()));
+            }
+            self.edited.lock().expect("mock lock").push((
+                channel_id,
+                message_id,
+                embeds.to_vec(),
+                components.clone(),
+            ));
+            Ok(())
+        }
         async fn send_file(&self, _c: u64, _t: &str, _p: &Path) -> Result<(), ChangelogError> {
             Ok(())
         }
         async fn fetch_message(&self, _c: u64, m: u64) -> Result<Value, ChangelogError> {
-            Ok(json!({ "id": m }))
+            if m == 404 {
+                return Ok(json!({ "id": m, "embeds": [] }));
+            }
+            Ok(json!({ "id": m, "embeds": [
+                { "title": "Erste Karte", "description": "Alt", "footer": { "text": "F" } },
+            ] }))
         }
         async fn fetch_history(
             &self,
@@ -880,6 +1036,7 @@ mod tests {
     fn test_app() -> (Router, Arc<MockDiscord>) {
         let mock = Arc::new(MockDiscord {
             sent: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
         });
         let state = ChangelogState::new(mock.clone(), Some("test-token".to_string()));
         (router(state), mock)
@@ -888,11 +1045,70 @@ mod tests {
     fn test_state() -> (SharedChangelog, Arc<MockDiscord>) {
         let mock = Arc::new(MockDiscord {
             sent: Mutex::new(Vec::new()),
+            edited: Mutex::new(Vec::new()),
         });
         (
             ChangelogState::new(mock.clone(), Some("test-token".to_string())),
             mock,
         )
+    }
+
+    fn append_body(message_id: u64, learn_review_id: Option<i64>) -> Value {
+        json!({
+            "token": "test-token",
+            "channel_id": 7,
+            "message_id": message_id,
+            "title": "Scam-Wächter",
+            "content": "Gebannt",
+            "scam_verdict_id": 1738,
+            "learn_review_id": learn_review_id,
+        })
+    }
+
+    #[tokio::test]
+    async fn append_ergaenzt_die_karte_und_setzt_die_buttons() {
+        for (learn, ids) in [
+            (None, vec!["scam-revoke:1738"]),
+            (
+                Some(104),
+                vec!["scam-revoke:1738", "spam-learning:learn-review:104:1738"],
+            ),
+        ] {
+            let (app, mock) = test_app();
+            let (status, _) = post_json(app, "/changelog/append", append_body(3, learn)).await;
+            assert_eq!(status, 200);
+            let edited = mock.edited.lock().expect("mock lock");
+            let (channel_id, message_id, embeds, components) = &edited[0];
+            assert_eq!((*channel_id, *message_id), (7, 3));
+            assert_eq!(embeds[0]["title"], "Erste Karte");
+            assert_eq!(embeds[0]["footer"]["text"], "F");
+            assert_eq!(embeds[0]["description"], "Alt\n\n**Scam-Wächter**\nGebannt");
+            let got: Vec<&str> = components[0]["components"]
+                .as_array()
+                .expect("buttons")
+                .iter()
+                .filter_map(|button| button["custom_id"].as_str())
+                .collect();
+            assert_eq!(got, ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn append_meldet_fehlschlag_ohne_2xx() {
+        for message_id in [404, 500] {
+            let (app, mock) = test_app();
+            let (status, _) =
+                post_json(app, "/changelog/append", append_body(message_id, None)).await;
+            assert_eq!(status, 500);
+            assert!(mock.edited.lock().expect("mock lock").is_empty());
+        }
+    }
+
+    #[test]
+    fn langer_alttext_wird_gekuerzt_und_der_neue_abschnitt_bleibt() {
+        let joined = append_section(&"ä".repeat(4096), "Neu", "Inhalt");
+        assert_eq!(joined.chars().count(), EMBED_DESCRIPTION_LIMIT);
+        assert!(joined.ends_with("…\n\n**Neu**\nInhalt"));
     }
 
     async fn post_json(app: Router, path: &str, body: Value) -> (u16, Value) {
