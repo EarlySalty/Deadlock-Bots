@@ -723,10 +723,12 @@ fn project_bounded(
                         units_above(receipt, max_units),
                     ),
                     receipt: receipt.to_owned(),
-                });
+                }
+                .linked(response.actions.clone()));
             }
             Ok(bounded_answer(&response, &response.text, max_units)
-                .map_or(BrainOutcome::NoAnswer, BrainOutcome::Answer))
+                .map_or(BrainOutcome::NoAnswer, BrainOutcome::Answer)
+                .linked(response.actions.clone()))
         }
         AnswerStatus::Unverified | AnswerStatus::UnauthorizedEvidence => {
             tracing::warn!(status = ?response.status, "Brain hat keine verwendbare Antwort geliefert");
@@ -2308,6 +2310,21 @@ mod tests {
             artifacts: vec![],
             uncited: None,
         }
+    }
+
+    #[test]
+    fn answer_actions_survive_the_projection_only_on_a_shown_answer() {
+        let mut response = answered("Antwort", vec![]);
+        response.actions = vec![crate::AnswerAction::SteamLink];
+        assert_eq!(
+            project(response.clone()).expect("Projektion"),
+            BrainOutcome::Answer("Antwort".into()).linked(vec![crate::AnswerAction::SteamLink])
+        );
+        response.status = AnswerStatus::InsufficientEvidence;
+        assert_eq!(
+            project(response).expect("Projektion"),
+            BrainOutcome::NoAnswer
+        );
     }
 
     #[test]

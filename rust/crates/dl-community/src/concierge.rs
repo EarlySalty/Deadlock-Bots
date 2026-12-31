@@ -1395,22 +1395,10 @@ fn answer_body(
 ) -> Map<String, Value> {
     let body = if pate_request && allow_personal_actions {
         pate_offer_body(reply)
-    } else if allow_personal_actions {
-        v2_body(reply, action_buttons(actions))
     } else {
-        v2_body(reply, Vec::new())
+        v2_body(reply, community::link_buttons(actions))
     };
     with_response_components(body, response_components)
-}
-
-fn action_buttons(actions: &[dl_brain::AnswerAction]) -> Vec<Value> {
-    actions
-        .iter()
-        .map(|action| match action {
-            dl_brain::AnswerAction::TwitchLink => community::twitch_link_button(),
-            dl_brain::AnswerAction::SteamLink => community::steam_link_button(),
-        })
-        .collect()
 }
 
 fn button(label: &str, style: u8, custom_id: &str) -> Value {
@@ -10442,7 +10430,7 @@ mod tests {
                 .map(|button| button["custom_id"].clone())
                 .collect()
         };
-        let twitch = json!(community::TWITCH_LINK_CUSTOM_ID);
+        let twitch = json!(community::TWITCH_LINK_OPEN_CUSTOM_ID);
         let steam = json!(community::STEAM_LINK_CUSTOM_ID);
         let antwort = "Freier Brain-Text zu den Punkten.";
         let beide = [
@@ -10452,7 +10440,7 @@ mod tests {
         let ids = custom_ids(&answer_body(&beide, antwort, false, true, None));
         assert!(ids.contains(&twitch) && ids.contains(&steam));
         let ids = custom_ids(&answer_body(&beide, antwort, false, false, None));
-        assert!(!ids.contains(&twitch) && !ids.contains(&steam));
+        assert!(ids.contains(&twitch) && ids.contains(&steam));
         let ids = custom_ids(&answer_body(
             &[],
             "Verknüpf doch Twitch, dann gibt es Punkte.",

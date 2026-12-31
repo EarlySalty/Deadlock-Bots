@@ -274,13 +274,13 @@ impl PassiveHelpResponder {
             message: None,
         };
         let result = tokio::time::timeout_at(deadline, self.brain.converse(&request)).await;
-        let text = match result {
-            Ok(Ok(ConversationReply::Answered { text, .. }))
+        let (text, actions) = match result {
+            Ok(Ok(ConversationReply::Answered { text, actions }))
                 if !text.trim().is_empty()
                     && answer_body(&text).chars().count() <= 650
                     && !has_forbidden_pause(&text) =>
             {
-                text
+                (text, actions)
             }
             Ok(Ok(reply)) => {
                 let reason = match reply {
@@ -328,7 +328,12 @@ impl PassiveHelpResponder {
         };
         if let Err(error) = self
             .port
-            .reply_text(event.channel_id, event.message_id, &text)
+            .reply_text(
+                event.channel_id,
+                event.message_id,
+                &text,
+                crate::concierge_community::link_rows(&actions),
+            )
             .await
         {
             tracing::warn!(
@@ -468,7 +473,13 @@ mod tests {
     struct Port(StdMutex<Vec<String>>);
     #[async_trait::async_trait]
     impl VoiceHintReplyPort for Port {
-        async fn reply_text(&self, _: u64, _: u64, content: &str) -> Result<u64, String> {
+        async fn reply_text(
+            &self,
+            _: u64,
+            _: u64,
+            content: &str,
+            _: Option<serde_json::Value>,
+        ) -> Result<u64, String> {
             self.0
                 .lock()
                 .expect("Fixture-Mutex")
