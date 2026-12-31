@@ -210,7 +210,14 @@ async fn public_post(
             let Ok(access) = public::access(&st, user).await else {
                 return json_response(StatusCode::FORBIDDEN, json!({"error":"forbidden"}));
             };
-            match public::facts_for(&st, &req["params"]["arguments"], &access).await {
+            match public::facts_for(
+                &st,
+                &req["params"]["arguments"],
+                &access,
+                received + public::TOOL_BUDGET,
+            )
+            .await
+            {
                 Ok(facts) => {
                     json!({"content":[{"type":"text","text":serde_json::to_string(&facts).expect("Fakten sind serialisierbar")}],"isError":false})
                 }
@@ -254,12 +261,18 @@ async fn public_post(
                 req["params"]["name"].as_str().unwrap_or_default(),
                 &req["params"]["arguments"],
                 &access,
-                received,
+                received + public::TOOL_BUDGET,
             )
             .await
             {
                 Ok(value) => {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
+                }
+                Err(error) if error.is::<public::OutOfTime>() => {
+                    return json_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        json!({"error":"time_budget_exhausted"}),
+                    )
                 }
                 Err(_) => {
                     return json_response(StatusCode::FORBIDDEN, json!({"error":"forbidden"}))
@@ -1495,8 +1508,10 @@ mod tests {
             .await
             .expect("Testlistener");
         let addr = listener.local_addr().expect("Testadresse");
+        let shared = Arc::new(state);
+        let served = shared.clone();
         let task = tokio::spawn(async move {
-            axum::serve(listener, router(Arc::new(state)))
+            axum::serve(listener, router(served))
                 .await
                 .expect("Testserver");
         });
@@ -1675,7 +1690,7 @@ mod tests {
             assert_eq!(result["scanned"], scanned, "{arguments}");
             assert_eq!(result["truncated"], truncated, "{arguments}");
         }
-        for (channel, hits, scanned) in [(16, 33, 100), (17, 0, 0)] {
+        for (channel, hits, scanned) in [(16, 33, 100)] {
             let started = std::time::Instant::now();
             let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"channel_id":channel,"query":"Turnier","limit":50}}})).send().await.expect("HTTP-Antwort");
             let body: Value = response.json().await.expect("JSON-Antwort");
@@ -1694,6 +1709,24 @@ mod tests {
             assert_eq!(result["scanned"], scanned, "{channel}");
             assert_eq!(result["truncated"], true, "{channel}");
         }
+        for (tool, status) in [
+            ("search_messages", 504),
+            ("read_messages", 504),
+            ("public_server_facts", 503),
+        ] {
+            let started = std::time::Instant::now();
+            let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":tool,"arguments":{"channel_id":17}}})).send().await.expect("HTTP-Antwort");
+            assert_eq!(response.status().as_u16(), status, "{tool}");
+            assert!(started.elapsed() < Duration::from_secs(4), "{tool}");
+        }
+        let access = public::access(&shared, Some(42)).await.expect("Zugriff");
+        let mut read = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let cut = public::read_channels(&shared, &access, vec![16, 17], deadline, &mut read)
+            .await
+            .expect("Teilergebnis");
+        assert!(cut);
+        assert_eq!(read.len(), 1);
         let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"channel_id":14,"after":"2026-11-01T00:00:00"}}})).send().await.expect("HTTP-Antwort");
         assert_eq!(response.status(), StatusCode::OK);
         let response = client.post(format!("http://{addr}/mcp/public")).bearer_auth("brain-only").header("x-discord-user-id","42").header("x-discord-request-id","synthetic-request").json(&json!({"id":1,"method":"tools/call","params":{"name":"read_messages","arguments":{"channel_id":14,"limit":3,"order":"oldest"}}})).send().await.expect("HTTP-Antwort");
@@ -1754,7 +1787,7 @@ mod tests {
             }
         }
         if failing && before.is_some() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return StatusCode::FORBIDDEN.into_response();
         }
         let ids: Vec<u64> = match after {
             Some(after) => ((after + 1).max(1001)..=1120)
