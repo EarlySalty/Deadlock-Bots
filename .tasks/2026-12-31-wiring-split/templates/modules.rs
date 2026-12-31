@@ -87,17 +87,15 @@ pub(crate) fn build_scrim_lagebild() -> (bool, Option<Arc<dyn dl_ai::ChatProvide
     (scrim_lagebild_enabled, scrim_lagebild_ai)
 }
 
-pub(crate) async fn mount_broker_routes(
+pub(crate) fn mount_lagebild_routes(
     shared: &Shared,
     mut broker_app: axum::Router,
     scrim_lagebild_enabled: bool,
     scrim_lagebild_ai: &Option<Arc<dyn dl_ai::ChatProvider>>,
     lagebild_token: String,
-    broker_addr: &str,
-    broker_token: &str,
 ) -> axum::Router {
 //@bind Shared shared
-//@block module_routes
+//@block lagebild_routes
     broker_app
 }
 

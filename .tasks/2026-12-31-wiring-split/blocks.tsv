@@ -52,7 +52,8 @@ main_actions	let (master_action_tx, mut master_action_rx) =
 steam_listeners	// Listener: member_remove → Steam-Bot, !steam_*-Admin-Kommandos
 lagebild	let scrim_lagebild_enabled = dl_squads::lagebild::enabled(env);
 broker	let broker_token = broker_token_chain()
-module_routes	if scrim_lagebild_enabled {
+lagebild_routes	if scrim_lagebild_enabled {
+clip_studio	match clip_studio::start(
 main_broker_server	let broker_server = axum::serve(
 changelog_bind	// Changelog-Empfänger :8899
 main_changelog_server	let changelog_server = axum::serve(

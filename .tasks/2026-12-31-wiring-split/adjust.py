@@ -63,7 +63,6 @@ ITEM_EDITS = {
             'let sources = crate::wiring::tests::production_sources();\n        let source = sources.as_str()',
         )
     ],
-    "struct ReadinessReset": [("(Arc<", "(pub(crate) Arc<")],
 }
 
 IMPORT_ADD = {

@@ -7,7 +7,7 @@
 | File | Content |
 |---|---|
 | `main.rs` | process start, call order, servers, `select!`, shutdown |
-| `wiring/mod.rs` | shared parts: `Shared`, env helpers, database, broker, MCP, command sync, gateway clients |
+| `wiring/mod.rs` | shared parts: `Shared`, env helpers, database, broker, clip studio start, MCP, command sync, gateway clients |
 | `wiring/voice.rs` | voice, TempVoice, LFG panel, ranks, scrim recording |
 | `wiring/activity.rs` | statistics, LFG, journey, message archive |
 | `wiring/community.rs` | reaction roles, tags, FAQ, feedback, invite lounge, retention |
@@ -32,6 +32,7 @@ Run them in this folder with the toolchain's `rustfmt` on `PATH`. `REV` is any c
 | `port.py OLD NEW` | prints the change between two old states as a patch for the new layout |
 | `verify.py REV` | proof, writes `side-effects-before.txt` and `side-effects-after.txt`; last output in `proof.txt` |
 | `table.py REV` | prints the tables below |
+| `SWEEP.md` | review findings, searched as a class |
 | `tests.py BEFORE AFTER` | compares two test lists by name; `tests-before.txt` and `tests-after.txt` hold the 713 names |
 
 ### A branch that still edits main.rs or modglue.rs
@@ -56,6 +57,7 @@ Tried on 2026-12-31 against main: `fix/unclear-posts-3`, `earlysalty/brain-follo
 - `wiring/brain` is a folder because one file would have had 8000 lines.
 - `Shared` and the other structs only group values that `main()` already had. Their field names are the old variable names, so the proof can compare names.
 - `guild_scope_queries.rs` names the wave 2 owner for each area file. Before, both files belonged to P21.
+- The start of the clip studio sits in `wiring/mod.rs` (P21), not in `wiring/modules.rs` (P10), because the clip studio belongs to P22. P22 orders a change of the call from P21, as it did with `main.rs`.
 - `cargo fmt` is blocked by a hook on this host. The files are formatted with `rustfmt` and checked with `cargo fmt --check`.
 
 ## Lifetimes
@@ -132,51 +134,52 @@ Taken from main at 5a0c766d4.
 | 52 | steam_listeners | `// Listener: member_remove → Steam-Bot, !steam_*-Admin-Kommandos` | wiring/steam.rs | start_listeners() |
 | 53 | lagebild | `let scrim_lagebild_enabled = dl_squads::lagebild::enabled(env);` | wiring/modules.rs | build_scrim_lagebild() |
 | 54 | broker | `let broker_token = broker_token_chain()` | wiring/mod.rs | bind_broker() |
-| 55 | module_routes | `if scrim_lagebild_enabled {` | wiring/modules.rs | mount_broker_routes() |
-| 56 | main_broker_server | `let broker_server = axum::serve(` | main.rs | main() |
-| 57 | changelog_bind | `// Changelog-Empfänger :8899` | wiring/mod.rs | bind_changelog() |
-| 58 | main_changelog_server | `let changelog_server = axum::serve(` | main.rs | main() |
-| 59 | serversync_bind | `// Server-Sync-Orchestrator :8901 — loopback-only plus X-Internal-Token.` | wiring/mod.rs | bind_serversync() |
-| 60 | main_serversync_server | `let serversync_server = axum::serve(` | main.rs | main() |
-| 61 | mcp_bind | `// MCP-Connector :8890 — TOML-Betriebswerte, bestehender Infisical-Token,` | wiring/mod.rs | bind_mcp() |
-| 62 | main_mcp_server | `let mcp_server = axum::serve(mcp_listener, mcp::router(mcp_state));` | main.rs | main() |
-| 63 | scrim_matches | `let scrim_voice_config = scrimglue::ScrimVoiceConfig {` | wiring/modules.rs | start_scrim_matches() |
-| 64 | main_gateway_if | `// Gateway: user-gated — Python hält die Session bis zum Cutover` | main.rs | main() |
-| 65 | gateway_prepare | `let main_gateway_link = gateway_watchdog::GatewayLink::new("main");` | wiring/mod.rs | prepare_gateway() |
-| 66 | twitch_start | `// Aktive Twitch-Live-Ankündigungen rehydrieren (Klick-Routing)` | wiring/steam.rs | start_twitch() |
-| 67 | home_control | `supporter::SupporterSync::new(` | wiring/mod.rs | start_home_control() |
-| 68 | brain_start | `if let Some(brain_handler) = &brain_handler {` | wiring/brain/mod.rs | start_command() |
-| 69 | voice_start | `// Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste` | wiring/voice.rs | start_voice() |
-| 70 | tags_start | `// Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung` | wiring/community.rs | start_tags() |
-| 71 | ranks | `// Rank-Voice-Manager (4c): Anker + Rang-Rechte auf Comp-Lanes` | wiring/voice.rs | start_ranks_and_dms() |
-| 72 | finder | `// Player-Finder (5): portiert, aber per Flag deaktiviert (Redesign geplant)` | wiring/activity.rs | start_player_search() |
-| 73 | website_invites | `// Website-Invites (5): permanente Codes je Unterseite sicherstellen` | wiring/community.rs | start_website_invites() |
-| 74 | coaching_sync | `// Coaching-Plattform-Brücke (7): Rollen-Sync 10min + Notifications 60s` | wiring/modules.rs | start_coaching_sync() |
-| 75 | moderation_start | `// Moderation (6): Scan-Kanal-Subscriber` | wiring/moderation.rs | start() |
-| 76 | activity_start | `// Aktivitäts-Analyzer (5): Loops starten (Instanz oben gebaut)` | wiring/activity.rs | start_analyzer() |
-| 77 | twitch_invites | `let _qualified_invites = twitch_invites.clone().spawn();` | wiring/mod.rs | start_twitch_invites() |
-| 78 | members | `dl_activity::analyzer::spawn_member_events(central_pool.clone(), &dispatcher);` | wiring/activity.rs | start_member_tracking() |
-| 79 | retentions | `let _rollback_artifact_retention =` | wiring/community.rs | start_retentions() |
-| 80 | journey_events | `let _journey_role_events =` | wiring/activity.rs | start_journey_events() |
-| 81 | concierge_start | `let _concierge_tasks = dl_community::concierge::spawn(` | wiring/modules.rs | start_concierge() |
-| 82 | statistics | `let _journey_tag_events = journeyglue::spawn_tag_events(` | wiring/activity.rs | start_statistics() |
-| 83 | build_publisher | `// Build-Publisher (#23): DB-only Queue-Steuerlogik fuer BUILD_PUBLISH.` | wiring/modules.rs | start_build_publisher() |
-| 84 | community_start | `// Retention-Tracking (Daten-Layer): Voice-Join → user_retention_tracking` | wiring/community.rs | start_community() |
-| 85 | passive_help | `if let Some(responder) = passive_help_responder.clone() {` | wiring/brain/mod.rs | start_passive_help() |
-| 86 | invite_lounge | `let _invite_lounge_watcher = dl_community::invite_lounge::spawn(` | wiring/community.rs | start_invite_lounge() |
-| 87 | voice_hint | `let _voice_change_hint_responder =` | wiring/brain/mod.rs | start_voice_change_hint() |
-| 88 | coaching_requests | `// Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt` | wiring/modules.rs | start_coaching_requests() |
-| 89 | feedback_hub | `// !fhub-Panel-Listener (Admin postet/editiert das Feedback-Panel)` | wiring/community.rs | start_feedback_hub() |
-| 90 | lfg_responder | `// LFG-Lobby-Finder (5): Antworten im alten Suche-Kanal bis zum Forum-Cutover.` | wiring/activity.rs | start_lfg_responder() |
-| 91 | lanes | `// Lane-Router (4c-Rest): Join auf den Router-VC einsortieren` | wiring/voice.rs | start_lanes() |
-| 92 | commands | `// Slash-Commands syncen: Python-Default ist on + guild-scope.` | wiring/mod.rs | sync_commands() |
-| 93 | gateway_clients | `let mut client = dl_discord::gateway::build_client(` | wiring/mod.rs | build_gateway_clients() |
-| 94 | vanity | `let _vanity_snapshots = vanity::spawn_vanity_snapshots(` | wiring/mod.rs | start_vanity() |
-| 95 | panel_refresh | `let mut panel_cache_ready = dispatcher.subscribe_gateway();` | wiring/voice.rs | start_panel_refresh() |
-| 96 | steam_panel | `dl_bridges::steam::spawn_panel_restore(` | wiring/steam.rs | start_panel_restore() |
-| 97 | reaction_backfill | `let reaction_backfill = reaction_roles.clone();` | wiring/community.rs | start_reaction_backfill() |
-| 98 | gateway_run | `tracing::warn!(` | wiring/mod.rs | run_gateway_clients() |
-| 99 | main_end | `} else {` | main.rs | main() |
+| 55 | lagebild_routes | `if scrim_lagebild_enabled {` | wiring/modules.rs | mount_lagebild_routes() |
+| 56 | clip_studio | `match clip_studio::start(` | wiring/mod.rs | start_clip_studio() |
+| 57 | main_broker_server | `let broker_server = axum::serve(` | main.rs | main() |
+| 58 | changelog_bind | `// Changelog-Empfänger :8899` | wiring/mod.rs | bind_changelog() |
+| 59 | main_changelog_server | `let changelog_server = axum::serve(` | main.rs | main() |
+| 60 | serversync_bind | `// Server-Sync-Orchestrator :8901 — loopback-only plus X-Internal-Token.` | wiring/mod.rs | bind_serversync() |
+| 61 | main_serversync_server | `let serversync_server = axum::serve(` | main.rs | main() |
+| 62 | mcp_bind | `// MCP-Connector :8890 — TOML-Betriebswerte, bestehender Infisical-Token,` | wiring/mod.rs | bind_mcp() |
+| 63 | main_mcp_server | `let mcp_server = axum::serve(mcp_listener, mcp::router(mcp_state));` | main.rs | main() |
+| 64 | scrim_matches | `let scrim_voice_config = scrimglue::ScrimVoiceConfig {` | wiring/modules.rs | start_scrim_matches() |
+| 65 | main_gateway_if | `// Gateway: user-gated — Python hält die Session bis zum Cutover` | main.rs | main() |
+| 66 | gateway_prepare | `let main_gateway_link = gateway_watchdog::GatewayLink::new("main");` | wiring/mod.rs | prepare_gateway() |
+| 67 | twitch_start | `// Aktive Twitch-Live-Ankündigungen rehydrieren (Klick-Routing)` | wiring/steam.rs | start_twitch() |
+| 68 | home_control | `supporter::SupporterSync::new(` | wiring/mod.rs | start_home_control() |
+| 69 | brain_start | `if let Some(brain_handler) = &brain_handler {` | wiring/brain/mod.rs | start_command() |
+| 70 | voice_start | `// Rename-Queue (Port rename_manager): zentrale, rate-limit-bewusste` | wiring/voice.rs | start_voice() |
+| 71 | tags_start | `// Tag-Filter: Dienst anbinden + Ragebaiter-Sofort-Durchsetzung` | wiring/community.rs | start_tags() |
+| 72 | ranks | `// Rank-Voice-Manager (4c): Anker + Rang-Rechte auf Comp-Lanes` | wiring/voice.rs | start_ranks_and_dms() |
+| 73 | finder | `// Player-Finder (5): portiert, aber per Flag deaktiviert (Redesign geplant)` | wiring/activity.rs | start_player_search() |
+| 74 | website_invites | `// Website-Invites (5): permanente Codes je Unterseite sicherstellen` | wiring/community.rs | start_website_invites() |
+| 75 | coaching_sync | `// Coaching-Plattform-Brücke (7): Rollen-Sync 10min + Notifications 60s` | wiring/modules.rs | start_coaching_sync() |
+| 76 | moderation_start | `// Moderation (6): Scan-Kanal-Subscriber` | wiring/moderation.rs | start() |
+| 77 | activity_start | `// Aktivitäts-Analyzer (5): Loops starten (Instanz oben gebaut)` | wiring/activity.rs | start_analyzer() |
+| 78 | twitch_invites | `let _qualified_invites = twitch_invites.clone().spawn();` | wiring/mod.rs | start_twitch_invites() |
+| 79 | members | `dl_activity::analyzer::spawn_member_events(central_pool.clone(), &dispatcher);` | wiring/activity.rs | start_member_tracking() |
+| 80 | retentions | `let _rollback_artifact_retention =` | wiring/community.rs | start_retentions() |
+| 81 | journey_events | `let _journey_role_events =` | wiring/activity.rs | start_journey_events() |
+| 82 | concierge_start | `let _concierge_tasks = dl_community::concierge::spawn(` | wiring/modules.rs | start_concierge() |
+| 83 | statistics | `let _journey_tag_events = journeyglue::spawn_tag_events(` | wiring/activity.rs | start_statistics() |
+| 84 | build_publisher | `// Build-Publisher (#23): DB-only Queue-Steuerlogik fuer BUILD_PUBLISH.` | wiring/modules.rs | start_build_publisher() |
+| 85 | community_start | `// Retention-Tracking (Daten-Layer): Voice-Join → user_retention_tracking` | wiring/community.rs | start_community() |
+| 86 | passive_help | `if let Some(responder) = passive_help_responder.clone() {` | wiring/brain/mod.rs | start_passive_help() |
+| 87 | invite_lounge | `let _invite_lounge_watcher = dl_community::invite_lounge::spawn(` | wiring/community.rs | start_invite_lounge() |
+| 88 | voice_hint | `let _voice_change_hint_responder =` | wiring/brain/mod.rs | start_voice_change_hint() |
+| 89 | coaching_requests | `// Coaching-Survey: Poll + Voice-Ende-Listener. Der Discord-Intake bleibt` | wiring/modules.rs | start_coaching_requests() |
+| 90 | feedback_hub | `// !fhub-Panel-Listener (Admin postet/editiert das Feedback-Panel)` | wiring/community.rs | start_feedback_hub() |
+| 91 | lfg_responder | `// LFG-Lobby-Finder (5): Antworten im alten Suche-Kanal bis zum Forum-Cutover.` | wiring/activity.rs | start_lfg_responder() |
+| 92 | lanes | `// Lane-Router (4c-Rest): Join auf den Router-VC einsortieren` | wiring/voice.rs | start_lanes() |
+| 93 | commands | `// Slash-Commands syncen: Python-Default ist on + guild-scope.` | wiring/mod.rs | sync_commands() |
+| 94 | gateway_clients | `let mut client = dl_discord::gateway::build_client(` | wiring/mod.rs | build_gateway_clients() |
+| 95 | vanity | `let _vanity_snapshots = vanity::spawn_vanity_snapshots(` | wiring/mod.rs | start_vanity() |
+| 96 | panel_refresh | `let mut panel_cache_ready = dispatcher.subscribe_gateway();` | wiring/voice.rs | start_panel_refresh() |
+| 97 | steam_panel | `dl_bridges::steam::spawn_panel_restore(` | wiring/steam.rs | start_panel_restore() |
+| 98 | reaction_backfill | `let reaction_backfill = reaction_roles.clone();` | wiring/community.rs | start_reaction_backfill() |
+| 99 | gateway_run | `tracing::warn!(` | wiring/mod.rs | run_gateway_clients() |
+| 100 | main_end | `} else {` | main.rs | main() |
 
 ### main.rs, production items
 

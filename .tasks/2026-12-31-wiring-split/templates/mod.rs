@@ -143,6 +143,17 @@ pub(crate) async fn bind_broker(
     ))
 }
 
+pub(crate) async fn start_clip_studio(
+    shared: &Shared,
+    mut broker_app: axum::Router,
+    broker_addr: &str,
+    broker_token: &str,
+) -> axum::Router {
+//@bind Shared shared
+//@block clip_studio
+    broker_app
+}
+
 pub(crate) async fn bind_changelog(
     cfg: &dl_core::Config,
 ) -> anyhow::Result<tokio::net::TcpListener> {

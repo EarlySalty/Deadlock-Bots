@@ -6,6 +6,7 @@ pub(crate) mod modules;
 pub(crate) mod steam;
 pub(crate) mod voice;
 
+use crate::clip_studio;
 use crate::dev_access;
 use crate::gateway_watchdog;
 use crate::master;
@@ -327,6 +328,40 @@ pub(crate) async fn bind_broker(
         },
         broker_app,
     ))
+}
+
+pub(crate) async fn start_clip_studio(
+    shared: &Shared,
+    mut broker_app: axum::Router,
+    broker_addr: &str,
+    broker_token: &str,
+) -> axum::Router {
+    let Shared {
+        adapter,
+        central_pool,
+        dispatcher,
+        operating,
+        ..
+    } = shared;
+    let our_guild_id = shared.our_guild_id;
+    match clip_studio::start(
+        clip_studio::Deps {
+            pool: central_pool.clone(),
+            adapter: adapter.clone(),
+            options: operating.runtime.clip_studio.clone(),
+            default_guild: our_guild_id,
+            broker_base: format!("http://{broker_addr}"),
+            internal_token: broker_token.to_owned(),
+        },
+        dispatcher,
+    )
+    .await
+    {
+        Ok(Some(router)) => broker_app = broker_app.merge(router),
+        Ok(None) => {}
+        Err(error) => tracing::error!(error = %format!("{error:#}"), "Clip Studio nicht gestartet"),
+    }
+    broker_app
 }
 
 pub(crate) async fn bind_changelog(
@@ -671,7 +706,7 @@ fn validate_voice_worker_token<'a>(
     Ok(worker_token)
 }
 
-struct ReadinessReset(pub(crate) Arc<AtomicBool>);
+struct ReadinessReset(Arc<AtomicBool>);
 
 impl Drop for ReadinessReset {
     fn drop(&mut self) {

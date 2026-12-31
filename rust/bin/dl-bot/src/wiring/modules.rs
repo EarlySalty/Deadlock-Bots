@@ -16,7 +16,6 @@ use super::voice::TempVoiceServices;
 use super::Shared;
 use crate::aiglue;
 use crate::build_publisher;
-use crate::clip_studio;
 use crate::coaching_seam;
 use crate::pugglue;
 use crate::scrim_adapter;
@@ -267,23 +266,18 @@ pub(crate) fn build_scrim_lagebild() -> (bool, Option<Arc<dyn dl_ai::ChatProvide
     (scrim_lagebild_enabled, scrim_lagebild_ai)
 }
 
-pub(crate) async fn mount_broker_routes(
+pub(crate) fn mount_lagebild_routes(
     shared: &Shared,
     mut broker_app: axum::Router,
     scrim_lagebild_enabled: bool,
     scrim_lagebild_ai: &Option<Arc<dyn dl_ai::ChatProvider>>,
     lagebild_token: String,
-    broker_addr: &str,
-    broker_token: &str,
 ) -> axum::Router {
     let Shared {
         adapter,
         central_pool,
-        dispatcher,
-        operating,
         ..
     } = shared;
-    let our_guild_id = shared.our_guild_id;
     if scrim_lagebild_enabled {
         broker_app = broker_app.merge(scrim_adapter::lagebild_router(
             scrim_adapter::LagebildApiState {
@@ -295,23 +289,6 @@ pub(crate) async fn mount_broker_routes(
                 pool: central_pool.clone(),
             },
         ));
-    }
-    match clip_studio::start(
-        clip_studio::Deps {
-            pool: central_pool.clone(),
-            adapter: adapter.clone(),
-            options: operating.runtime.clip_studio.clone(),
-            default_guild: our_guild_id,
-            broker_base: format!("http://{broker_addr}"),
-            internal_token: broker_token.to_owned(),
-        },
-        dispatcher,
-    )
-    .await
-    {
-        Ok(Some(router)) => broker_app = broker_app.merge(router),
-        Ok(None) => {}
-        Err(error) => tracing::error!(error = %format!("{error:#}"), "Clip Studio nicht gestartet"),
     }
     broker_app
 }

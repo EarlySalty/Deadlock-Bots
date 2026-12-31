@@ -132,16 +132,15 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         broker_listener,
         lagebild_token,
     } = broker_binding;
-    let broker_app = modules::mount_broker_routes(
+    let broker_app = modules::mount_lagebild_routes(
         &shared,
         broker_app,
         scrim_lagebild_enabled,
         &scrim_lagebild_ai,
         lagebild_token,
-        &broker_addr,
-        &broker_token,
-    )
-    .await;
+    );
+    let broker_app =
+        wiring::start_clip_studio(&shared, broker_app, &broker_addr, &broker_token).await;
 //@block main_broker_server
     let changelog_listener = wiring::bind_changelog(&cfg).await?;
 //@block main_changelog_server

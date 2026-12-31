@@ -32,7 +32,7 @@ BLOCK_EDITS = {
     ],
     "serversync": [("discord_token.clone()", "discord_token.to_owned()")],
     "home_control": [("startup_text.clone()", "startup_text.to_owned()")],
-    "module_routes": [("broker_token.clone()", "broker_token.to_owned()")],
+    "clip_studio": [("broker_token.clone()", "broker_token.to_owned()")],
     "main_router": [("central_pool.clone()", "shared.central_pool.clone()")],
     "main_retired": [("central_pool.clone()", "shared.central_pool.clone()")],
     "main_serversync_server": [
