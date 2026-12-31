@@ -14,6 +14,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::db::{utc_from_unix, CommunityDbError, CommunityDbResult};
 
+mod foreign_fields;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnType {
     I64,
@@ -1837,6 +1839,7 @@ const KV_CONCIERGE_PATE_CLAIM_NS: &str = "concierge:pate_claim";
 const KV_CONCIERGE_STECKBRIEF_REVOKED_NS: &str = "concierge:steckbrief_revoked";
 const USER_PRIVACY_REL: &str = "core.user_privacy";
 const LAUNCH_STEPS_REL: &str = "coaching.launch_steps";
+const COACHING_ERASURE_QUEUE_REL: &str = "coaching.discord_erasure_queue";
 const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
 const SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL: &str = "scrim.audit_actor_pseudonyms";
 
@@ -2298,6 +2301,73 @@ async fn relation_exists(pool: &PgPool, relation: &str) -> Result<bool, sqlx::Er
     row.try_get("exists")
 }
 
+const COACHING_DISCORD_ERASURE_SOURCES: &[(&str, &str)] = &[
+    (
+        "coaching.requests",
+        "WITH player AS MATERIALIZED (
+             SELECT card_channel_id, card_message_id, channel_id, message_id, thread_id
+               FROM coaching.requests
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT 'message', card_channel_id::BIGINT, card_message_id::BIGINT
+           FROM player
+          WHERE card_channel_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+            AND card_message_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         UNION
+         SELECT 'message', channel_id, message_id
+           FROM player
+          WHERE channel_id > 0 AND message_id > 0
+         UNION
+         SELECT 'thread', thread_id::BIGINT, 0
+           FROM player
+          WHERE thread_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions",
+        "WITH player AS MATERIALIZED (
+             SELECT discord_thread_id
+               FROM coaching.sessions
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', discord_thread_id, 0
+           FROM player
+          WHERE discord_thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions_legacy",
+        "INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', thread_id, 0
+           FROM coaching.sessions_legacy
+          WHERE user_id = $1 AND thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+];
+
+async fn queue_coaching_discord_erasure(
+    tx: &mut Transaction<'_, Postgres>,
+    relations: &HashSet<&'static str>,
+    user_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let mut queued = 0i64;
+    for (relation, statement) in COACHING_DISCORD_ERASURE_SOURCES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let result = sqlx::query(statement)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        queued += rows_to_i64(result.rows_affected());
+    }
+    Ok(queued)
+}
+
 async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx::Error> {
     let mut set = HashSet::new();
     for relation in USER_TABLES
@@ -2339,6 +2409,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
             LAUNCH_STEPS_REL,
+            COACHING_ERASURE_QUEUE_REL,
         ])
     {
         if relation_exists(pool, relation).await? {
@@ -3959,8 +4030,17 @@ async fn select_rows_lookup(
     spec: TableSpec,
     value: LookupValue<'_>,
 ) -> Result<Vec<Value>, CommunityDbError> {
+    select_columns_lookup(pool, spec, "*", value).await
+}
+
+async fn select_columns_lookup(
+    pool: &PgPool,
+    spec: TableSpec,
+    columns: &str,
+    value: LookupValue<'_>,
+) -> Result<Vec<Value>, CommunityDbError> {
     let sql = format!(
-        "SELECT row_to_json(t)::text AS row_json FROM (SELECT * FROM {} WHERE {}) t",
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT {columns} FROM {} WHERE {}) t",
         spec.relation,
         spec.lookup_predicate()
     );
@@ -3990,6 +4070,80 @@ async fn select_rows_user(
         }
         ColumnType::Text => select_rows_lookup(pool, spec, LookupValue::Text(user_key)).await,
     }
+}
+
+fn actor_export_columns(spec: TableSpec) -> &'static [&'static str] {
+    match (spec.relation, spec.col) {
+        ("core.dev_access_requests", "requested_by") => &[
+            "id",
+            "action",
+            "status",
+            "created_at",
+            "confirmed_at",
+            "finished_at",
+        ],
+        ("turnier.pug_requests", "decided_by") => {
+            &["id", "state", "decided_at", "start_at", "decline_reason"]
+        }
+        ("turnier.captain_pick_pool", "picked_by") => &[
+            "tournament_id",
+            "picked_turn",
+            "picked_team_id",
+            "picked_at",
+        ],
+        ("community.team_applications", "reviewer_user_id") => &[
+            "id",
+            "kind",
+            "status",
+            "status_note",
+            "created_at",
+            "updated_at",
+        ],
+        ("coaching.requests", "assigned_coach_id") => &[
+            "bot_request_id",
+            "status",
+            "created_at",
+            "claimed_at",
+            "assigned_coach_username",
+        ],
+        ("coaching.requests", "preferred_coach_id") => &["bot_request_id", "status", "created_at"],
+        ("coaching.sessions", "coach_id") => &[
+            "id",
+            "bot_request_id",
+            "status",
+            "created_at",
+            "started_at",
+            "completed_at",
+        ],
+        ("scrim.teams", "coach_discord_id") => &["id", "name", "coach", "created_at"],
+        ("scrim.matches", "coach_spectator_discord_id") => {
+            &["id", "status", "scheduled_at", "created_at"]
+        }
+        _ => &[],
+    }
+}
+
+async fn select_actor_rows(
+    pool: &PgPool,
+    spec: TableSpec,
+    user_id: i64,
+    user_key: &str,
+) -> Result<Vec<Value>, CommunityDbError> {
+    let listed = actor_export_columns(spec);
+    if listed.is_empty() && export_privacy_for(spec.relation).is_some() {
+        return select_rows_user(pool, spec, user_id, user_key).await;
+    }
+    let columns = std::iter::once(spec.col)
+        .chain(listed.iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value = match spec.col_type {
+        ColumnType::I64 | ColumnType::TwitchUser | ColumnType::TwitchHash => {
+            LookupValue::I64(user_id)
+        }
+        ColumnType::Text => LookupValue::Text(user_key),
+    };
+    select_columns_lookup(pool, spec, &columns, value).await
 }
 
 async fn kv_value(pool: &PgPool, ns: &str, key: &str) -> CommunityDbResult<Option<Value>> {
@@ -4907,28 +5061,64 @@ async fn purge_expired_server_sync_rollback_exports_tx(
 
 const MODERATION_CONTENT_RETENTION_DAYS: i64 = 90;
 
+const PURGE_EXPIRED_MODERATION_CASES: &str = r#"
+    UPDATE moderation.ai_moderation_cases
+    SET original_content = NULL,
+        attachments = NULL,
+        user_tag = NULL,
+        ai_reason = NULL,
+        mod_deny_reason = NULL,
+        ai_raw = CASE WHEN ai_raw IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(
+            'purged', true,
+            'hash_match', jsonb_build_object('hash_id', COALESCE(
+                ai_raw #> '{hash_match,hash_id}',
+                CASE WHEN pg_input_is_valid(ai_raw #>> '{verification,raw}', 'jsonb')
+                     THEN (ai_raw #>> '{verification,raw}')::jsonb -> 'hash_id'
+                END
+            )),
+            'verification', jsonb_build_object('confirmed', ai_raw #> '{verification,confirmed}'),
+            'policy', jsonb_build_object('timeout_minutes', ai_raw #> '{policy,timeout_minutes}'),
+            'behavior', jsonb_build_object(
+                'messages', (
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'channel_id', message -> 'channel_id',
+                        'message_id', message -> 'message_id'
+                    ))
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(ai_raw #> '{behavior,messages}') = 'array'
+                             THEN ai_raw #> '{behavior,messages}'
+                             ELSE '[]'::jsonb
+                        END
+                    ) AS message
+                ),
+                'evidence', jsonb_build_object(
+                    'channel_ids', ai_raw #> '{behavior,evidence,channel_ids}',
+                    'message_ids', ai_raw #> '{behavior,evidence,message_ids}'
+                )
+            )
+        )) END
+    WHERE created_at < $1
+      AND (
+          original_content IS NOT NULL
+          OR attachments IS NOT NULL
+          OR user_tag IS NOT NULL
+          OR ai_reason IS NOT NULL
+          OR mod_deny_reason IS NOT NULL
+          OR (ai_raw IS NOT NULL AND ai_raw -> 'purged' IS NULL)
+      )
+"#;
+
 pub async fn anonymize_expired_moderation_content(
     pool: &PgPool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CommunityDbResult<u64> {
     let cutoff = now - chrono::Duration::days(MODERATION_CONTENT_RETENTION_DAYS);
     // ponytail: NULL created_at wird bewusst nicht erfasst; diese Altlast ist akzeptiert.
-    let cases = sqlx::query(
-        r#"
-        UPDATE moderation.ai_moderation_cases
-        SET original_content = NULL,
-            attachments = NULL,
-            user_tag = NULL,
-            ai_reason = NULL,
-            mod_deny_reason = NULL
-        WHERE created_at < $1
-          AND original_content IS NOT NULL
-        "#,
-    )
-    .bind(cutoff)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let cases = sqlx::query(PURGE_EXPIRED_MODERATION_CASES)
+        .bind(cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
     let ragebait_hits = sqlx::query(
         r#"
         UPDATE moderation.ai_moderation_ragebait_hits
@@ -5327,6 +5517,11 @@ pub async fn delete_user_data(
         );
     }
 
+    if relations.contains(COACHING_ERASURE_QUEUE_REL) {
+        let queued = queue_coaching_discord_erasure(&mut tx, &relations, user_id).await?;
+        counts.insert("coaching_discord_erasure_queued".to_string(), queued);
+    }
+
     // Twitch-IDs vor dem Entfernen ihrer Discord-Verknüpfung anonymisieren.
     for &spec in NULLABLE_USER_COLUMNS {
         if matches!(spec.col_type, ColumnType::TwitchUser) && relations.contains(spec.relation) {
@@ -5596,7 +5791,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         }
         tbl.insert(
             spec.count_key(),
-            Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
+            Value::Array(select_actor_rows(pool, spec, user_id, &user_key).await?),
         );
     }
 
@@ -5738,6 +5933,8 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     }
 
     apply_export_privacy(&mut tbl, &user_key, &target_refs);
+
+    foreign_fields::redact(&mut tbl, &target_refs);
 
     let mut kv_out = serde_json::Map::new();
     if relations.contains(KV_REL) {
@@ -6817,7 +7014,7 @@ mod tests {
         ),
         (
             "scrim.match_result_refs",
-            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id guild_id",
+            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id waiting_since wait_timed_out_at guild_id",
         ),
         (
             "scrim.match_result_selections",
@@ -6825,7 +7022,7 @@ mod tests {
         ),
         (
             "scrim.matches",
-            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids guild_id",
+            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids result_waiting_since result_wait_timed_out_at guild_id",
         ),
         (
             "scrim.participants",
@@ -7953,7 +8150,8 @@ mod tests {
         assert_eq!(set["reason"], "redacted");
         let own = &tables["guild_user_mod_tags.user_id"][0];
         assert_eq!(own["set_by"], "redacted");
-        assert_eq!(own["reason"], "Eigengrund");
+        assert_eq!(own["reason"], "redacted");
+        assert_eq!(own["mod_tag"], "b");
         assert_eq!(
             tables["guild_lane_bans.owner_id"][0]["banned_id"],
             "redacted"
@@ -8256,6 +8454,112 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn erasing_a_player_queues_the_coaching_posts_for_deletion() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (43)")
+            .execute(pool)
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, discord_user_id, rank, subrank,
+                card_channel_id, card_message_id, channel_id, message_id, thread_id
+            ) VALUES
+                ('erase-card', 71, 42, 'Phantom', 'III', '1576601921542688828', '501', 600, 601, '700'),
+                ('keep-card', 72, 43, 'Phantom', 'III', '1576601921542688828', '502', 600, 602, '701')
+            "#,
+        )
+        .execute(pool)
+        .await
+        .expect("requests");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, discord_user_id, discord_thread_id, status)
+             VALUES ('erase-session', 42, 702, 'completed'), ('keep-session', 43, 703, 'completed')",
+        )
+        .execute(pool)
+        .await
+        .expect("sessions");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let queued: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT kind, channel_id, message_id
+               FROM coaching.discord_erasure_queue
+              ORDER BY kind, channel_id, message_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("queue");
+        assert_eq!(
+            queued,
+            vec![
+                ("message".to_string(), 600, 601),
+                ("message".to_string(), 1576601921542688828, 501),
+                ("thread".to_string(), 700, 0),
+                ("thread".to_string(), 702, 0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn coach_export_leaves_the_players_data_out() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (990000111)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, ai_summary, status,
+                assigned_coach_id, assigned_coach_username, preferred_coach_id,
+                created_at, updated_at
+            ) VALUES (
+                'coach-export', 79, 'coach-export-web', 990000111,
+                'PlayerName', 'Phantom', 'III', 'private problem', 'private summary', 'matched',
+                '42', 'Coach', '42', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, request_uid, bot_request_id, coach_id, discord_user_id,
+                                           discord_username, status, created_at)
+             VALUES ('coach-export-session', 'coach-export', 79, '42', 990000111, 'PlayerName', 'active', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("session");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_requests.assigned_coach_id",
+            "coaching_requests.preferred_coach_id",
+            "coaching_sessions.coach_id",
+        ] {
+            let rows = exported["tables"][key].to_string();
+            assert!(rows.contains("42"), "{key}: {rows}");
+            for foreign in [
+                "990000111",
+                "PlayerName",
+                "private problem",
+                "private summary",
+            ] {
+                assert!(!rows.contains(foreign), "{key}: {rows}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -12931,6 +13235,71 @@ mod tests {
         assert!(old.0.is_none());
         assert_eq!(old.1.as_deref(), Some("spam"));
         assert_eq!(fresh.as_deref(), Some("frisch"));
+    }
+
+    #[tokio::test]
+    async fn moderation_retention_strips_ai_raw_but_keeps_the_hash_reference() {
+        let db = mk_db().await;
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO moderation.ai_moderation_cases(
+                case_id, guild_id, channel_id, message_id, user_id, action, created_at, ai_raw
+            )
+            VALUES
+              ('raw-old', 1, 2, 3, 4, 'proposed', $1, $2::jsonb),
+              ('raw-string', 1, 2, 5, 4, 'proposed', $1, to_jsonb('GEHEIM_TEXT'::text))
+            "#,
+        )
+        .bind(now - chrono::Duration::days(91))
+        .bind(
+            serde_json::json!({
+                "analysis": {"reason": "GEHEIM_ANALYSE", "raw": "GEHEIM_ROH"},
+                "verification": {
+                    "confirmed": true,
+                    "reason": "GEHEIM_GRUND",
+                    "raw": "{\"hash_id\": 42, \"note\": \"GEHEIM_NOTIZ\"}",
+                },
+                "policy": {"action": "proposed", "timeout_minutes": 60},
+                "behavior": {
+                    "messages": [{"channel_id": "20", "message_id": "30", "content": "GEHEIM_POST"}],
+                    "evidence": {"image_urls": ["https://example.invalid/GEHEIM.png"]},
+                },
+            })
+            .to_string(),
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert moderation cases");
+
+        let purged = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize");
+        assert_eq!(purged, 2);
+        let repeated = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize again");
+        assert_eq!(repeated, 0);
+
+        let stored: String = sqlx::query_scalar(
+            "SELECT string_agg(ai_raw::text, ' ') FROM moderation.ai_moderation_cases",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("ai_raw");
+        assert!(!stored.contains("GEHEIM"), "{stored}");
+
+        let case = dl_moderation::store::ModerationStore {
+            pool: db.pool().clone(),
+        }
+        .fetch_case("raw-old")
+        .await
+        .expect("fetch case")
+        .expect("case");
+        assert_eq!(case.matched_hash_id, Some(42));
+        assert_eq!(case.timeout_minutes, Some(60));
+        assert_eq!(case.wave_messages, vec![(20, 30), (2, 3)]);
+        assert!(case.image_urls.is_empty());
     }
 
     #[tokio::test]

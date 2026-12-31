@@ -3,11 +3,13 @@ use std::{collections::BTreeSet, time::Duration};
 use dl_central_db::testing::test_pool;
 use sqlx::{Connection, PgPool, Row};
 
-use crate::guild_rollbacks::{execute, migrate_all, migrate_to, rollbacks, upgrade_from};
+use crate::guild_rollbacks::{
+    execute, migrate_server_packages, rollbacks, upgrade_from, LAST_PACKAGE,
+};
 
 const BEFORE_MODULES: i64 = 20261230173600;
-const LAST_MODULE: i64 = 20261231090800;
 const MODULE_TABLES: usize = 99;
+const TABLES_SINCE_MODULES: usize = 1;
 const MODULE_EDGES: usize = 174;
 const CLIP_EDGES: usize = 2;
 const FOREIGN: i64 = 7;
@@ -129,7 +131,7 @@ async fn jede_modultabelle_traegt_den_server() {
     .await
     .expect("tables with server column");
     assert_eq!(with_server, module_tables(pool).await);
-    assert_eq!(with_server.len(), MODULE_TABLES);
+    assert_eq!(with_server.len(), MODULE_TABLES + TABLES_SINCE_MODULES);
 
     let indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
@@ -185,7 +187,7 @@ async fn bestandszeilen_bekommen_den_heimserver_ohne_update() {
             .await;
         }
         let before = row_states(&pool, &tables).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         let after = row_states(&pool, &tables).await;
         for ((table, before), after) in tables.iter().zip(&before).zip(&after) {
             assert_eq!(
@@ -225,7 +227,7 @@ async fn offene_verbindungen_mit_sternabfrage_brauchen_einen_neustart() {
                 .await
                 .expect("statement before the migration");
         }
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         sqlx::query(named)
             .fetch_all(&mut *open)
             .await
@@ -804,7 +806,7 @@ async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
             .into_iter()
             .map(|table| format!("column {table}.guild_id bigint t core.home_guild_id()"))
             .collect();
-        migrate_to(&pool, LAST_MODULE).await;
+        migrate_server_packages(&pool).await;
         let migrated = catalog(&pool).await;
         let registry_migrated = registry(&pool).await;
         let changed: Vec<String> = registry_migrated
@@ -818,7 +820,7 @@ async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
             MODULE_TABLES + MODULE_INDEXES.len() + MODULE_EDGES + 1
         );
         for _ in 0..2 {
-            for rollback in rollbacks(BEFORE_MODULES, LAST_MODULE) {
+            for rollback in rollbacks(BEFORE_MODULES, LAST_PACKAGE) {
                 execute(&pool, rollback).await;
             }
             let rolled_back = catalog(&pool).await;

@@ -9,10 +9,12 @@ mod admin;
 mod agent_rules;
 mod data;
 mod error;
+mod overview;
 mod refresh;
 mod settings;
 mod util;
 mod votes;
+mod week;
 
 use std::sync::Arc;
 
@@ -29,7 +31,7 @@ use sqlx::PgPool;
 pub use refresh::refresh_loop;
 pub use settings::SESSION_COOKIE;
 
-pub const DEADLOCK_API_BASE: &str = "https://api.deadlock-api.com/v1";
+pub const DEADLOCK_API_BASE: &str = "https://api.deadlock-api.com";
 
 pub struct TierlistApp {
     pub pool: PgPool,
@@ -39,6 +41,8 @@ pub struct TierlistApp {
     pub api_base: String,
     pub votes: std::sync::Mutex<votes::VoteRateLimiter>,
     pub refresh_lock: tokio::sync::Mutex<()>,
+    week_cache: week::WeekCache,
+    skipped_posts: tokio::sync::RwLock<Option<Vec<refresh::SkippedPost>>>,
 }
 
 pub use agent_rules::AGENT_RULES;
@@ -61,6 +65,8 @@ impl TierlistApp {
             api_base: api_base.into().trim_end_matches('/').to_string(),
             votes: std::sync::Mutex::new(votes::VoteRateLimiter::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            week_cache: week::WeekCache::default(),
+            skipped_posts: tokio::sync::RwLock::new(None),
         })
     }
 }
@@ -76,6 +82,7 @@ pub fn router(app: SharedApp) -> Router {
             post(votes::handle_build_vote),
         )
         .route("/api/admin/me", get(admin::handle_admin_me))
+        .route("/api/admin/overview", get(admin::handle_admin_overview))
         .route(
             "/api/admin/hero/{hero_id}",
             get(admin::handle_admin_hero_get).put(admin::handle_admin_hero_put),

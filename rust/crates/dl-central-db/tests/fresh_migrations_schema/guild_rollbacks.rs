@@ -4,6 +4,7 @@ use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
 
 const LAST_BEFORE: i64 = 20261230120000;
+pub(crate) const LAST_PACKAGE: i64 = 20261231090800;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 
@@ -372,6 +373,10 @@ pub(crate) async fn migrate_all(pool: &PgPool) {
     migrate_to(pool, i64::MAX).await;
 }
 
+pub(crate) async fn migrate_server_packages(pool: &PgPool) {
+    migrate_to(pool, LAST_PACKAGE).await;
+}
+
 pub(crate) async fn migrate_to(pool: &PgPool, version: i64) {
     migrations_up_to(version)
         .run(pool)
@@ -414,10 +419,10 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
     upgrade_from(BEFORE_OPTOUT, |pool| async move {
         let before = optout_objects(&pool).await;
         let indexes_before = index_definitions(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_ne!(optout_objects(&pool).await, before);
         let indexes_migrated = index_definitions(&pool).await;
-        for rollback in rollbacks(BEFORE_OPTOUT, i64::MAX) {
+        for rollback in rollbacks(BEFORE_OPTOUT, LAST_PACKAGE) {
             execute(&pool, rollback).await;
         }
         let indexes_rolled_back = index_definitions(&pool).await;
@@ -442,7 +447,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
 async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     upgrade_from(LAST_BEFORE, |pool| async move {
         seed_todays_rows(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_revision_counts_saves_once(&pool).await;
         assert_sender_rules(&pool).await;
         assert_home_rules(&pool).await;
@@ -540,7 +545,7 @@ async fn assert_enabled_at_rules(pool: &PgPool) {
 async fn zusatzspalten_lassen_bestandszeilen_stehen() {
     upgrade_from(BASE_SCHEMA, |pool| async move {
         seed_changed_tables(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         for table in CHANGED_TABLES {
             let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
                 .fetch_one(&pool)

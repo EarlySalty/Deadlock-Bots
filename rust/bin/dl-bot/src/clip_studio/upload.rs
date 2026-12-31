@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, Query, State};
@@ -113,7 +115,106 @@ fn extension(kind: UploadKind, name: &str) -> Option<String> {
     }
 }
 
-pub fn disk_has_room(studio: &Studio, needed: u64) -> bool {
+pub const RESERVATION_IDLE: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub struct Admission {
+    lock: tokio::sync::Mutex<()>,
+    imports: AtomicU64,
+}
+
+pub struct ImportReservation<'a> {
+    admission: &'a Admission,
+    bytes: u64,
+}
+
+impl Drop for ImportReservation<'_> {
+    fn drop(&mut self) {
+        self.admission
+            .imports
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+async fn reservation_is_live(studio: &Studio, id: &str) -> bool {
+    last_activity(&incoming(studio), &sidecar_path(studio, id))
+        .await
+        .is_some_and(|at| !at.elapsed().is_ok_and(|idle| idle >= RESERVATION_IDLE))
+}
+
+pub async fn admits(studio: &Studio, needed: u64) -> bool {
+    let reserved = pending_bytes(studio)
+        .await
+        .saturating_add(studio.admission.imports.load(Ordering::SeqCst));
+    disk_has_room(studio, reserved.saturating_add(needed))
+}
+
+pub async fn reserve_import(studio: &Studio) -> Option<ImportReservation<'_>> {
+    let _admission = studio.admission.lock.lock().await;
+    let bytes = studio.cfg.max_upload_bytes;
+    if !admits(studio, bytes).await {
+        return None;
+    }
+    studio.admission.imports.fetch_add(bytes, Ordering::SeqCst);
+    Some(ImportReservation {
+        admission: &studio.admission,
+        bytes,
+    })
+}
+
+pub async fn open_for_chunk(
+    studio: &Studio,
+    id: &str,
+    remaining: u64,
+    chunk: u64,
+) -> ApiResult<tokio::fs::File> {
+    let _admission = studio.admission.lock.lock().await;
+    let has_room = if reservation_is_live(studio, id).await {
+        disk_has_room(studio, chunk)
+    } else {
+        admits(studio, remaining).await
+    };
+    if !has_room {
+        return Err(disk_full());
+    }
+    let file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(data_path(studio, id))
+        .await
+        .map_err(|_| Fail::internal())?
+        .into_std()
+        .await;
+    file.set_modified(SystemTime::now())
+        .map_err(|_| Fail::internal())?;
+    Ok(tokio::fs::File::from_std(file))
+}
+
+pub async fn pending_bytes(studio: &Studio) -> u64 {
+    let dir = incoming(studio);
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return 0;
+    };
+    let mut pending = 0_u64;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(sidecar) = read_sidecar(studio, id).await else {
+            continue;
+        };
+        if !reservation_is_live(studio, id).await {
+            continue;
+        }
+        pending = pending.saturating_add(sidecar.size.saturating_sub(received(studio, id).await));
+    }
+    pending
+}
+
+fn disk_has_room(studio: &Studio, needed: u64) -> bool {
     fs2::available_space(&studio.cfg.storage_root)
         .map(|free| free >= needed.saturating_add(studio.cfg.disk_reserve_bytes))
         .unwrap_or(false)
@@ -156,6 +257,13 @@ fn size_limit(studio: &Studio, kind: UploadKind) -> u64 {
         UploadKind::Thumbnail => THUMBNAIL_MAX.min(studio.cfg.max_upload_bytes),
         UploadKind::Clip | UploadKind::Final => studio.cfg.max_upload_bytes,
     }
+}
+
+fn disk_full() -> Fail {
+    Fail::new(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "Der Speicher ist gerade voll. Bitte später erneut versuchen.",
+    )
 }
 
 pub async fn start(
@@ -202,11 +310,9 @@ pub async fn start(
             ),
         ));
     }
-    if !disk_has_room(&studio, request.size) {
-        return Err(Fail::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "Der Speicher ist gerade voll. Bitte später erneut versuchen.",
-        ));
+    let _admission = studio.admission.lock.lock().await;
+    if !admits(&studio, request.size).await {
+        return Err(disk_full());
     }
     let id = uuid::Uuid::new_v4().to_string();
     let sidecar = Sidecar {
@@ -307,11 +413,7 @@ pub async fn chunk(
     if have.saturating_add(body_len) > sidecar.size {
         return Err(Fail::bad_request("Mehr Daten als angekündigt."));
     }
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(data_path(&studio, &id))
-        .await
-        .map_err(|_| Fail::internal())?;
+    let mut file = open_for_chunk(&studio, &id, sidecar.size - have, body_len).await?;
     file.write_all(&body).await.map_err(|error| {
         tracing::error!(%error, "Clip Studio: Upload-Abschnitt nicht schreibbar");
         Fail::internal()
@@ -412,11 +514,11 @@ pub async fn sweep_stale(studio: &Studio, max_age_secs: i64) {
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return;
     };
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(
             u64::try_from(max_age_secs).unwrap_or(0),
         ))
-        .unwrap_or(std::time::UNIX_EPOCH);
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         if last_activity(&dir, &path)
@@ -428,11 +530,11 @@ pub async fn sweep_stale(studio: &Studio, max_age_secs: i64) {
     }
 }
 
-async fn modified(path: &Path) -> Option<std::time::SystemTime> {
+async fn modified(path: &Path) -> Option<SystemTime> {
     tokio::fs::metadata(path).await.ok()?.modified().ok()
 }
 
-async fn last_activity(dir: &Path, path: &Path) -> Option<std::time::SystemTime> {
+async fn last_activity(dir: &Path, path: &Path) -> Option<SystemTime> {
     let own = modified(path).await?;
     let stem = path.file_stem().and_then(|stem| stem.to_str())?;
     let sibling = match path.extension().and_then(|ext| ext.to_str()) {

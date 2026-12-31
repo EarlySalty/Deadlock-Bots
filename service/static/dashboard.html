@@ -5860,6 +5860,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         bench: 'Ersatzbank',
         waitlist: 'Warteliste',
         fetching: 'Wird abgerufen',
+        waiting: 'Wartet auf Ergebnis',
         user: 'Teammitglied',
         assistant: 'KI',
     };
@@ -6445,6 +6446,9 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
 
     function scrimResultRefLabel(ref) {
         const status = ref.fetch_status || 'pending';
+        if (status === 'waiting') {
+            return `#${ref.steam_match_id || '-'} · ${scrimStatusLabel(status)}`;
+        }
         const error = ref.last_error ? ' · Der letzte Abruf ist fehlgeschlagen' : '';
         return `#${ref.steam_match_id || '-'} · ${scrimStatusLabel(status)}${error}`;
     }
@@ -6625,7 +6629,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             winnerTd.textContent = scrimWinnerLabel(match.winner_team_id || (winnerRef && winnerRef.winner_team_id));
             tr.appendChild(winnerTd);
             const statusTd = document.createElement('td');
-            const unresolvedRefs = refs.some((ref) => ['pending', 'fetching', 'failed'].includes(ref.fetch_status));
+            const unresolvedRefs = refs.some((ref) => ['pending', 'fetching', 'waiting', 'failed'].includes(ref.fetch_status));
             statusTd.textContent = unresolvedRefs
                 ? 'Ergebnis teilweise abgerufen'
                 : (match.lobby_state === 'finished' || ['completed', 'finished'].includes(String(match.status || ''))

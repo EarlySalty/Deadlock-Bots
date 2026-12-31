@@ -84,6 +84,20 @@ pub async fn pause(pool: &PgPool, id: i64, reason: &str, retry_at: DateTime<Utc>
     Ok(())
 }
 
+pub async fn wait(pool: &PgPool, id: i64, reason: &str, retry_at: DateTime<Utc>) -> Result<()> {
+    sqlx::query(
+        "UPDATE clip_studio.outbox SET attempts = GREATEST(attempts - 1, 0), last_error = $2,
+             due_at = $3
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .bind(retry_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn complete(pool: &PgPool, id: i64) -> Result<()> {
     sqlx::query("UPDATE clip_studio.outbox SET done_at = now(), last_error = NULL WHERE id = $1")
         .bind(id)
