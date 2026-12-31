@@ -35,7 +35,7 @@ Changed outside that list because it was necessary:
 - `20261231120000`: `guild_config.coaching.thread_channel_id` (own commit).
 - `20261231120100`: `guild_id bigint NOT NULL DEFAULT core.home_guild_id()` on ten tables; `language`, `rights_holder`, `rights_contact`, `monetisation_allowed` on `license_versions`, all nullable.
 - `20261231120200`: seven per-server unique indexes beside the old ones.
-- `20261231120300`: nine foreign keys that contain the server, beside the old ones. `publications` uses `ON DELETE SET NULL (project_id)`, so `guild_id` stays.
+- `20261231120300`: nine foreign keys that contain the server, beside the old ones. `publications` uses `ON DELETE SET NULL (project_id)`, so `guild_id` stays. Every new key has the same delete action as its old twin, checked against the live catalog.
 - `20261231120400`: two insert triggers on `publication_items` for `clip_id` and `consent_id`. These two have no foreign key today, because the evidence outlives the clip and the consent.
 - `20261231120500`: tables `twitch_state` and `person_requests`, their registry and privacy rows, privacy rows for the two licence contact columns.
 - `20261231120600`: registry rows of the thirteen existing tables set to delete by `guild_id`, orders 10 to 130. The new tables have 140 and 150.
@@ -71,7 +71,8 @@ Own choices, not given by the task:
 ## Deploy
 
 - Run the migrations before a new `dl-guild-admin` or any program with the new `dl-guild-settings`: the coaching row is read with its new column.
-- No service has to restart for the clip studio tables. Open connections with the prepared `RETURNING *` on `settings` and the consent insert keep working. No other repository names the schema.
+- No service has to restart for the clip studio tables. No other repository names the schema, and no star query reads a table that gained a column. Search: `git grep -nPi '(SELECT|RETURNING|,)\s+(\w+\.)?\*|to_jsonb?\(|row_to_json\(|ROWTYPE' -- rust/crates/dl-clip-studio rust/bin/dl-bot/src/clip_studio rust/crates/dl-dashboard/src/clips.rs`. Its only query is `RETURNING *` on `settings` (`store/settings.rs:57`), a table without a new column. The star queries of `dl-community/src/privacy.rs` leave the schema to the export of `dl-clip-studio`, which names its columns. The live catalog has no view and no function that names the schema. The settings write and the consent insert were also run as prepared statements on a connection that stayed open across the migrations.
+- `guild_config.coaching` is read with named columns only (`dl-guild-settings/src/features.rs`), so an older binary keeps working.
 - Child rows take the server from the default. The server the bot is configured for must therefore equal `core.home_guild_id()`. Live, the one settings row does (checked read only).
 - Each file gives up after waiting five seconds for a lock, without changes, and can be started again.
 - Other branches hold unmerged migrations with lower numbers (`20261231100000`, `20261231100100`, `20261230173700`). The integrator has to settle the order before the live run.
