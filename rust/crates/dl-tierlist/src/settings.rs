@@ -12,12 +12,14 @@ use crate::error::Result;
 use crate::util::{coerce_float, coerce_int, now_utc, parse_unix_or_iso, py_round2};
 
 pub const REFRESH_DEFAULT_SECONDS: i64 = 8 * 60 * 60;
+pub const GAME_PATCH_WORDS: &[&str] = &["update", "hotfix"];
+pub const OTHER_MODE_WORDS: &[&str] = &["street brawl"];
 pub const SNAPSHOT_RETENTION_PER_BUCKET: i64 = 30;
 pub const SESSION_COOKIE: &str = "master_dash_session";
 pub const WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
 pub const WEEK_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const WEEK_FAILURE_CACHE_TTL: Duration = Duration::from_secs(30);
-pub const WEEK_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const WEEK_FETCH_DEFAULT_SECONDS: i64 = 5;
 
 /// (Bucket-Name, min_average_badge, max_average_badge) — Reihenfolge wie Python.
 pub const BUCKETS: &[(&str, i64, i64)] = &[
@@ -59,6 +61,7 @@ impl Default for Thresholds {
 pub struct Settings {
     pub thresholds: Thresholds,
     pub refresh_interval_seconds: i64,
+    pub week_fetch_limit: Duration,
     pub patch_override_unix: Option<i64>,
     pub description_text: String,
     pub min_matches: i64,
@@ -73,6 +76,10 @@ fn default_rows() -> Vec<(&'static str, String)> {
         (
             "refresh_interval_seconds",
             REFRESH_DEFAULT_SECONDS.to_string(),
+        ),
+        (
+            "week_fetch_limit_seconds",
+            WEEK_FETCH_DEFAULT_SECONDS.to_string(),
         ),
         ("patch_override_unix", String::new()),
         ("description_text", String::new()),
@@ -138,6 +145,12 @@ async fn load_settings(pool: &PgPool) -> Result<Settings> {
         .filter(|v| *v > 0)
         .unwrap_or(REFRESH_DEFAULT_SECONDS);
 
+    let week_fetch_seconds = raw
+        .get("week_fetch_limit_seconds")
+        .and_then(|s| coerce_int(Some(&Value::String(s.clone())), None))
+        .filter(|v| *v > 0)
+        .unwrap_or(WEEK_FETCH_DEFAULT_SECONDS);
+
     let min_matches = raw
         .get("min_matches")
         .and_then(|s| coerce_int(Some(&Value::String(s.clone())), None))
@@ -153,6 +166,7 @@ async fn load_settings(pool: &PgPool) -> Result<Settings> {
     Ok(Settings {
         thresholds,
         refresh_interval_seconds: refresh_interval,
+        week_fetch_limit: Duration::from_secs(week_fetch_seconds.unsigned_abs()),
         patch_override_unix,
         description_text: raw.get("description_text").cloned().unwrap_or_default(),
         min_matches,

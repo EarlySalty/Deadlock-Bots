@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::Result as TierlistResult;
-use crate::settings::{read_settings, BUCKETS, SNAPSHOT_RETENTION_PER_BUCKET};
+use crate::settings::{
+    read_settings, BUCKETS, GAME_PATCH_WORDS, OTHER_MODE_WORDS, SNAPSHOT_RETENTION_PER_BUCKET,
+};
 use crate::util::{coerce_float, coerce_int, now_ts, parse_unix_or_iso, py_round4, unix_to_utc};
 use crate::SharedApp;
 
@@ -66,43 +68,64 @@ async fn fetch_json(
         .map_err(|e| RefreshError::Retryable(format!("upstream request failed: {e}")))
 }
 
-/// Neuesten Patch per pub_date/pubDate bestimmen.
-async fn fetch_current_patch(app: &SharedApp) -> Result<(String, i64), RefreshError> {
-    let payload = fetch_json(app, &format!("{}/patches", app.api_base), &[]).await?;
-    let candidates = match &payload {
-        Value::Object(obj) => obj.get("patches").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
-    };
-    let Value::Array(items) = candidates else {
-        return Err(RefreshError::Fatal("unexpected patch payload".to_string()));
-    };
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SkippedPost {
+    title: String,
+    unix: i64,
+}
 
-    let mut latest_unix = -1i64;
-    let mut latest_item: Option<&serde_json::Map<String, Value>> = None;
-    let items_refs: Vec<&serde_json::Map<String, Value>> =
-        items.iter().filter_map(Value::as_object).collect();
-    for item in &items_refs {
-        let pub_date = item.get("pub_date").or_else(|| item.get("pubDate"));
-        let Some(patch_unix) = parse_unix_or_iso(pub_date) else {
-            continue;
-        };
-        if patch_unix > latest_unix {
-            latest_unix = patch_unix;
-            latest_item = Some(item);
+struct CurrentPatch {
+    id: String,
+    unix: i64,
+    skipped: Vec<SkippedPost>,
+}
+
+fn post_title(item: &Value) -> &str {
+    item["title"].as_str().unwrap_or_default().trim()
+}
+
+fn is_game_patch(item: &Value) -> bool {
+    match item["source"].as_str() {
+        Some("forum") => true,
+        Some("steam") => {
+            let title = post_title(item).to_lowercase();
+            GAME_PATCH_WORDS.iter().any(|word| title.contains(word))
+                && !OTHER_MODE_WORDS.iter().any(|word| title.contains(word))
         }
+        _ => false,
     }
-    let Some(item) = latest_item else {
-        return Err(RefreshError::Fatal(
-            "could not determine current patch".to_string(),
-        ));
-    };
-    let patch_id = ["pub_date", "pubDate", "patch_id", "id"]
+}
+
+fn select_patch(payload: &Value) -> Result<CurrentPatch, RefreshError> {
+    let items = payload
+        .as_array()
+        .ok_or_else(|| RefreshError::Fatal("unexpected patch payload".to_string()))?;
+    let mut posts: Vec<(i64, &Value)> = items
         .iter()
-        .find_map(|k| item.get(*k))
-        .map(value_to_display_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| latest_unix.to_string());
-    Ok((patch_id, latest_unix))
+        .filter_map(|item| Some((parse_unix_or_iso(item.get("pub_date"))?, item)))
+        .collect();
+    posts.sort_by_key(|(unix, _)| std::cmp::Reverse(*unix));
+    let position = posts
+        .iter()
+        .position(|(_, item)| is_game_patch(item))
+        .ok_or_else(|| RefreshError::Fatal("could not determine current patch".to_string()))?;
+    let (unix, item) = posts[position];
+    Ok(CurrentPatch {
+        id: value_to_display_string(&item["pub_date"]),
+        unix,
+        skipped: posts[..position]
+            .iter()
+            .map(|(unix, item)| SkippedPost {
+                title: post_title(item).to_string(),
+                unix: *unix,
+            })
+            .collect(),
+    })
+}
+
+async fn fetch_current_patch(app: &SharedApp) -> Result<CurrentPatch, RefreshError> {
+    let payload = fetch_json(app, &format!("{}/v2/patches", app.api_base), &[]).await?;
+    select_patch(&payload)
 }
 
 fn value_to_display_string(v: &Value) -> String {
@@ -216,7 +239,7 @@ pub(crate) async fn fetch_hero_stats(
     if let Some(max_unix) = max_unix {
         params.push(("max_unix_timestamp", max_unix.to_string()));
     }
-    let url = format!("{}/analytics/hero-stats", app.api_base);
+    let url = format!("{}/v1/analytics/hero-stats", app.api_base);
     let payload = fetch_json(app, &url, &params).await?;
     Ok(normalize_hero_stats(&payload))
 }
@@ -424,7 +447,12 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
         .await
         .map_err(|e| RefreshError::Fatal(e.to_string()))?;
 
-    let (patch_id, fetched_patch_unix) = fetch_current_patch(app).await?;
+    let CurrentPatch {
+        id: patch_id,
+        unix: fetched_patch_unix,
+        skipped,
+    } = fetch_current_patch(app).await?;
+    *app.skipped_posts.write().await = Some(skipped);
     // Python: int(settings["patch_override_unix"] or patch["patch_unix"]) — 0 ist falsy.
     let patch_unix = settings
         .patch_override_unix
@@ -491,6 +519,57 @@ pub async fn refresh_loop(app: SharedApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post(source: &str, title: &str, pub_date: &str) -> Value {
+        json!({"source": source, "title": title, "pub_date": pub_date})
+    }
+
+    #[test]
+    fn newest_game_patch_wins_over_events_and_other_modes() {
+        let feed = json!([
+            post("forum", "09-29-2026", "2026-10-15T03:12:00Z"),
+            post(
+                "steam",
+                "Halloween 2026 + Gameplay Update",
+                "2026-10-30T20:51:49Z"
+            ),
+            post(
+                "steam",
+                " Minor Update - 11-30-2026",
+                "2026-11-30T15:23:43Z"
+            ),
+            post(
+                "steam",
+                "Holiday Greetings from NYC",
+                "2026-12-10T20:23:21Z"
+            ),
+            post(
+                "steam",
+                "Street Brawl Hotfix - 12-19-2026",
+                "2026-12-20T04:47:53Z"
+            ),
+        ]);
+        let Ok(patch) = select_patch(&feed) else {
+            panic!("patch expected");
+        };
+        assert_eq!(patch.id, "2026-11-30T15:23:43Z");
+        let titles: Vec<&str> = patch.skipped.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Street Brawl Hotfix - 12-19-2026",
+                "Holiday Greetings from NYC"
+            ]
+        );
+    }
+
+    #[test]
+    fn feed_without_a_game_patch_is_an_error() {
+        let feed = json!([post("steam", "Holiday Greetings", "2026-12-10T20:23:21Z")]);
+        assert!(select_patch(&feed).is_err());
+        assert!(select_patch(&json!([])).is_err());
+        assert!(select_patch(&json!({"error": "x"})).is_err());
+    }
 
     #[test]
     fn stats_normalisierung_mit_aliassen_und_ableitungen() {

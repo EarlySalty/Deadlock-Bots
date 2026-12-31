@@ -7,6 +7,7 @@ use crate::data::{
     snapshot_hero_rows, HeroEntry, SnapshotMeta,
 };
 use crate::error::Result;
+use crate::refresh::SkippedPost;
 use crate::settings::{ranked_tier, read_settings, Settings, WEEK_SECONDS};
 use crate::util::{now_ts, py_round2};
 use crate::week::{week_for, HeroWindow};
@@ -103,7 +104,11 @@ async fn patch_figures(app: &SharedApp, snapshot_id: i64) -> Result<HashMap<i64,
         .collect())
 }
 
-fn patch_json(latest: Option<&SnapshotMeta>, settings: &Settings) -> Value {
+fn patch_json(
+    latest: Option<&SnapshotMeta>,
+    settings: &Settings,
+    skipped: Option<&[SkippedPost]>,
+) -> Value {
     let manual = latest.is_some_and(|s| {
         settings
             .patch_override_unix
@@ -113,6 +118,7 @@ fn patch_json(latest: Option<&SnapshotMeta>, settings: &Settings) -> Value {
         "id": latest.map(|s| &s.patch_id),
         "unix": latest.map(|s| s.patch_unix),
         "manual": manual,
+        "skipped": skipped,
     })
 }
 
@@ -139,7 +145,7 @@ pub(crate) async fn overview_payload(app: &SharedApp, bucket: &str) -> Result<Va
         streamers: load_streamers_by_hero(&app.pool).await?,
     };
 
-    let week = week_for(app, bucket).await;
+    let week = week_for(app, bucket, settings.week_fetch_limit).await;
     let now = now_ts();
     let generated_at = week.as_ref().map_or(now, |w| w.to);
     let current = week.as_ref().map(|w| &w.current);
@@ -157,11 +163,12 @@ pub(crate) async fn overview_payload(app: &SharedApp, bucket: &str) -> Result<Va
         })
         .collect::<Vec<_>>();
 
+    let skipped = app.skipped_posts.read().await.clone();
     let week_start = generated_at - WEEK_SECONDS;
     Ok(json!({
         "bucket": bucket,
         "generated_at": generated_at,
-        "patch": patch_json(latest.as_ref(), &settings),
+        "patch": patch_json(latest.as_ref(), &settings, skipped.as_deref()),
         "refresh": refresh_json(latest.as_ref(), settings.refresh_interval_seconds, now),
         "thresholds": settings.thresholds,
         "min_matches": settings.min_matches,
@@ -181,6 +188,7 @@ mod tests {
         Settings {
             thresholds: Thresholds::default(),
             refresh_interval_seconds: 100,
+            week_fetch_limit: std::time::Duration::from_secs(1),
             patch_override_unix: None,
             description_text: String::new(),
             min_matches: 500,
