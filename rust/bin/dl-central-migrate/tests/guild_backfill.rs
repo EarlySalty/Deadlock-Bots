@@ -704,7 +704,8 @@ async fn nicht_uebertragbare_zeilen_werden_alle_benannt_und_halten_den_lauf_an()
     let db = seeded().await;
     exec(
         &db,
-        "INSERT INTO core.user_tags(user_id, tag_key, tag_value, set_at) VALUES (2, 'ton', 'x', NULL);
+        "ALTER TABLE core.guild_user_tags ALTER COLUMN set_at SET NOT NULL;
+         INSERT INTO core.user_tags(user_id, tag_key, tag_value, set_at) VALUES (2, 'ton', 'x', NULL);
          INSERT INTO voice.deadlock_voice_watch(steam_id, guild_id, updated_at) VALUES ('5', NULL, now());
          INSERT INTO steam.beta_invite_tickets(discord_id, guild_id, channel_id, status, created_at, updated_at)
            VALUES (9, 0, 1, 'open', now(), now());
