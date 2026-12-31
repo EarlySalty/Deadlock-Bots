@@ -9,7 +9,8 @@ Branch `feat/multi-server-scope`. Nothing here is deployed. `foreign_enabled` st
 - `dl-discord/src/interactions.rs` and `dispatch.rs`: every `on_*` takes a `Scope`. Commands, components and forms are checked after the route is found and before any defer. A denied one gets one ephemeral message in the language of the server.
 - `dl-discord/src/gateway.rs`: the event handler asks the gate. Table in `SCOPES.md`.
 - `dl-bot`: one `GuildGate` is created, passed to the dispatcher and the router, and started by the gateway wiring. One log line per scope lists the registrations at start. Denials are counted per scope and reason and logged at most once a minute when they changed; a denial for home is logged as a warning.
-- `SCOPES.md` lists all 197 registrations; `check_scopes.py` fails when a call is missing or its scope differs.
+- `SCOPES.md` lists all 197 registrations and the 213 ids they resolve to; `check_scopes.py` fails when a call or id is missing, its scope differs, an id cannot be resolved or prefixes of two scopes overlap.
+- Review findings and their sweep by class: `SWEEP.md`.
 
 ## Decisions made while building
 
@@ -24,7 +25,7 @@ All of these are choices of this package, not instructions.
 - Refusal texts for reasons without an own text: not installed or removed gives "Dieser Knopf ist nicht mehr aktiv." on components and the setup text on commands; paused, not entitled and budget reached give "Die KI-Antworten pausieren gerade."; outage, stopped, schema not ready, store unavailable and foreign disabled give "Diese Funktion ist gerade nicht verfügbar.".
 - `AlwaysOn` still needs a registered server; without a row the gate answers `NotInstalled`.
 - A `Dispatcher` or router without a gate (tests, loopback gateway) serves home only.
-- After a deploy, installed other servers get answers where they got silence before: refusals, and the `AlwaysOn` handlers (privacy commands, private message opt-out and opt-in). These act on the person. One exception is visible in `privacy_ui.rs`: a confirmed deletion also writes the count only opt-out aggregate under the id of the server where it was clicked.
+- After a deploy, installed other servers get answers where they got silence before: refusals, and the `AlwaysOn` handlers (privacy commands, private message opt-out and opt-in). These act on the person. The count only opt-out aggregate is written only for a deletion confirmed at home.
 
 ## Entry points without a scope of their own
 
@@ -62,19 +63,26 @@ Live, the allowed set holds home only (`main.rs` passes no extra server). None o
 | `Denials::counts`, `changed` | saturating count; `changed` emptied on each report | `report_denials`, 60 second tick |
 | `GuildGate::is_active` | home true; else active, not stopped and foreign enabled | `Dispatcher::serves` |
 | `GuildGate::language` | German without a row or snapshot | refusal |
-| `Shared::gate` | the single instance | router, gateway wiring |
+| `Shared::gate` | the single instance | router, gateway wiring, privacy home id |
+| `PrivacyHandler::home` | the opt-out count is written only when the interaction comes from this id; 0 (private message) never matches | `Action::Confirm` |
+| `InviteHealthState::all_invalidated_at`, `guild_invalidated_at` | absent counts as 0; a snapshot started before either mark is refused | `mark_current` |
+| `ShardCache::reloaded` | absent counts as 0; the higher of shard and server generation wins | voice snapshot |
 
 ## Proof and its limits
 
-Run on commit `dab366559`, which already contains `origin/main`. The last code commit `ee9dd44a9` only adds a private message assertion to one dl-discord test; after it, `cargo fmt --check --all`, the workspace clippy and `cargo-slot test -p dl-discord -- --include-ignored` were repeated, all exit 0. Everything compiled off this host.
+Run on commit `f74d02e8e`, the last code commit after the review fixes. `origin/main` had not moved. Everything compiled off this host.
 
 | Command (in `rust/`) | Result |
 |---|---|
 | `cargo fmt --check --all` | exit 0 |
 | `cargo-slot clippy --workspace --all-targets -- -D warnings` | exit 0 |
-| `cargo-slot test -p dl-discord -p dl-activity -p dl-bridges -p dl-community -p dl-moderation -p dl-voice -p dl-bot -- --include-ignored` (under `test-db-run`) | exit 0, 19 targets, 2175 passed, 0 failed, 0 ignored |
-| `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries` | exit 0, baseline unchanged |
-| `python3 .tasks/2026-12-31-mandatory-scope/check_scopes.py` | 197 calls, 197 matched, 0 failures |
+| `cargo-slot test -p dl-discord -p dl-community -p dl-bot -p dl-activity -p dl-bridges -p dl-moderation -p dl-voice -- --include-ignored` (under `test-db-run`) | exit 0, 18 targets, 2175 passed, 0 failed, 0 ignored |
+| the same with `--features <crate>/testing` for the six library crates | exit 0, 18 targets, 2800 passed, 0 failed, 0 ignored |
+| `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries` | exit 0, 3 passed, baseline unchanged |
+| `python3 .tasks/2026-12-31-mandatory-scope/check_scopes.py` | 197 calls, 197 matched, 213 ids, 0 failures |
+| `cargo-slot clippy --workspace --all-targets` with the `testing` features | one `type_complexity` hit in test code that is already on `main` (`coaching_requests.rs`); exit 0 with that one lint allowed |
+
+The run without the `testing` features leaves out the database tests behind them, among them the privacy opt out count. Use the run with the features as proof for those.
 
 Checker output:
 
@@ -111,7 +119,8 @@ Feature(Tournaments): 2
 Feature(VoiceLanes): 14
 Feature(VoiceStatus): 3
 HomeOnly: 69
+resolved ids: 213, overlaps between scopes: 0
 calls: 197, matched: 197, failures: 0
 ```
 
-No test sends gateway events through the event handler; the handler checks are verified by reading only. Nothing ran against Discord or the live database.
+The removal of a server is tested through the event handler. No test sends events over a gateway connection, so the other handler checks are verified by reading only. Nothing ran against Discord or the live database.
