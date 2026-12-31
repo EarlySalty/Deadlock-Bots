@@ -8502,8 +8502,7 @@ pub(crate) mod tests {
         generation: i32,
         occurrence: &ResultPostOccurrence,
         text: &str,
-        state: &str,
-        last_error_code: Option<&str>,
+        (state, last_error_code): (&str, Option<&str>),
     ) -> anyhow::Result<i64> {
         let body = message_body(text);
         let payload = result_post_payload(channel_id, &body, occurrence);
@@ -8552,8 +8551,16 @@ pub(crate) mod tests {
             steam_match_id: Some(4101),
             winner_team_id: Some(1),
         };
-        insert_result_outbox_row(pool, 41, 100, 0, &occ, "Sieger: Team 1", "delivered", None)
-            .await?;
+        insert_result_outbox_row(
+            pool,
+            41,
+            100,
+            0,
+            &occ,
+            "Sieger: Team 1",
+            ("delivered", None),
+        )
+        .await?;
 
         let state = Arc::new(FakeDiscord::default());
         let working = working_adapter(&state).await;
@@ -8588,8 +8595,7 @@ pub(crate) mod tests {
             0,
             &occ,
             "Sieger: Team 1",
-            "uncertain",
-            Some("err_discord_effect_uncertain"),
+            ("uncertain", Some("err_discord_effect_uncertain")),
         )
         .await?;
 
@@ -8619,7 +8625,8 @@ pub(crate) mod tests {
             steam_match_id: Some(4301),
             winner_team_id: Some(1),
         };
-        insert_result_outbox_row(pool, 43, 100, 0, &occ, "Sieger: Team 1", "leased", None).await?;
+        insert_result_outbox_row(pool, 43, 100, 0, &occ, "Sieger: Team 1", ("leased", None))
+            .await?;
 
         let state = Arc::new(FakeDiscord::default());
         let working = working_adapter(&state).await;
@@ -8647,7 +8654,8 @@ pub(crate) mod tests {
             steam_match_id: Some(4401),
             winner_team_id: Some(1),
         };
-        insert_result_outbox_row(pool, 44, 100, 0, &occ, "Sieger: Team 1", "pending", None).await?;
+        insert_result_outbox_row(pool, 44, 100, 0, &occ, "Sieger: Team 1", ("pending", None))
+            .await?;
         insert_result_outbox_row(
             pool,
             44,
@@ -8655,8 +8663,7 @@ pub(crate) mod tests {
             0,
             &occ,
             "Sieger: Team 1",
-            "retry",
-            Some(DISCORD_EFFECT_ERR_NOT_CONNECTED),
+            ("retry", Some(DISCORD_EFFECT_ERR_NOT_CONNECTED)),
         )
         .await?;
 
@@ -8702,8 +8709,7 @@ pub(crate) mod tests {
             0,
             &occ,
             "Sieger: Team 1",
-            "dead",
-            Some(DISCORD_EFFECT_ERR_NOT_CONNECTED),
+            ("dead", Some(DISCORD_EFFECT_ERR_NOT_CONNECTED)),
         )
         .await?;
         insert_result_outbox_row(
@@ -8713,8 +8719,7 @@ pub(crate) mod tests {
             0,
             &occ,
             "Sieger: Team 1",
-            "dead",
-            Some(DISCORD_EFFECT_ERR_INVALID_PAYLOAD),
+            ("dead", Some(DISCORD_EFFECT_ERR_INVALID_PAYLOAD)),
         )
         .await?;
 
@@ -8762,7 +8767,7 @@ pub(crate) mod tests {
             steam_match_id: Some(4601),
             winner_team_id: Some(1),
         };
-        insert_result_outbox_row(pool, 46, 100, 0, &occ, "Sieger: Team 1", "dead", None).await?;
+        insert_result_outbox_row(pool, 46, 100, 0, &occ, "Sieger: Team 1", ("dead", None)).await?;
         insert_result_outbox_row(
             pool,
             46,
@@ -8770,8 +8775,7 @@ pub(crate) mod tests {
             0,
             &occ,
             "Sieger: Team 1",
-            "dead",
-            Some("err_discord_post_uncertain"),
+            ("dead", Some("err_discord_post_uncertain")),
         )
         .await?;
 
@@ -8802,8 +8806,16 @@ pub(crate) mod tests {
             steam_match_id: Some(4701),
             winner_team_id: Some(1),
         };
-        insert_result_outbox_row(pool, 47, 100, 0, &occ, "Sieger: Team 1", "cancelled", None)
-            .await?;
+        insert_result_outbox_row(
+            pool,
+            47,
+            100,
+            0,
+            &occ,
+            "Sieger: Team 1",
+            ("cancelled", None),
+        )
+        .await?;
 
         let state = Arc::new(FakeDiscord::default());
         let working = working_adapter(&state).await;
@@ -8880,8 +8892,7 @@ pub(crate) mod tests {
             99,
             &game2_a,
             "Spiel 2 Sieger: Team 1",
-            "retry",
-            Some(DISCORD_EFFECT_ERR_NOT_CONNECTED),
+            ("retry", Some(DISCORD_EFFECT_ERR_NOT_CONNECTED)),
         )
         .await?;
         let late = post_result_to_targets_or_log(
@@ -8914,7 +8925,7 @@ pub(crate) mod tests {
             winner_team_id: Some(2),
         };
         let leased_id =
-            insert_result_outbox_row(pool, 49, 100, 0, &occ_a, "Sieger: Team 1", "leased", None)
+            insert_result_outbox_row(pool, 49, 100, 0, &occ_a, "Sieger: Team 1", ("leased", None))
                 .await?;
 
         let state = Arc::new(FakeDiscord::default());
