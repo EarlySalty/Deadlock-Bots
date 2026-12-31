@@ -295,6 +295,127 @@ async fn patch_notes_and_clip_studio_follow_their_own_tables() {
 }
 
 #[tokio::test]
+async fn switches_without_a_notice_are_provisional_until_read_again() {
+    let (db, _installs, gate) = active_server().await;
+    let patches = Scope::Feature(FeatureKey::PatchNotes);
+    let clips = Scope::Feature(FeatureKey::ClipStudio);
+    run(
+        &db,
+        "INSERT INTO patchnotes.guild_settings (guild_id, enabled, sender, channel_id) \
+         VALUES (111, TRUE, 'master_bot', 9)",
+    )
+    .await;
+    run(
+        &db,
+        "INSERT INTO clip_studio.settings (guild_id, enabled) VALUES (111, TRUE)",
+    )
+    .await;
+    gate.refresh().await.expect("refresh");
+    let provisional = |guild, scope| gate.check(guild, scope).map(|context| context.provisional);
+    for scope in [patches, clips] {
+        assert_eq!(provisional(SERVER, scope), Ok(true));
+        assert_eq!(provisional(HOME, scope), Ok(false));
+        let current = gate.check_current(SERVER, scope).await;
+        assert_eq!(current.map(|context| context.provisional), Ok(false));
+    }
+    assert_eq!(provisional(SERVER, TICKETS), Ok(false));
+    assert_eq!(
+        gate.check_cleanup(SERVER, FeatureKey::PatchNotes)
+            .map(|context| context.provisional),
+        Ok(true)
+    );
+    assert!(gate
+        .guilds_with(FeatureKey::PatchNotes)
+        .iter()
+        .any(|context| context.guild_id == SERVER && context.provisional));
+
+    run(&db, "UPDATE patchnotes.guild_settings SET enabled = FALSE").await;
+    run(&db, "UPDATE clip_studio.settings SET enabled = FALSE").await;
+    for scope in [patches, clips] {
+        assert_eq!(provisional(SERVER, scope), Ok(true));
+        assert_eq!(
+            gate.check_current(SERVER, scope).await,
+            Err(Denied::SwitchedOff)
+        );
+    }
+    run(&db, "UPDATE patchnotes.guild_settings SET enabled = TRUE").await;
+    assert!(gate.check_current(SERVER, patches).await.is_ok());
+    run(
+        &db,
+        "UPDATE patchnotes.guild_settings SET sender = 'patchnotes_bot'",
+    )
+    .await;
+    assert_eq!(
+        gate.check_current(SERVER, patches).await,
+        Err(Denied::SwitchedOff)
+    );
+    assert_eq!(
+        gate.check_current(OTHER, patches).await,
+        Err(Denied::NotInstalled)
+    );
+    assert_eq!(
+        gate.check_current(SERVER, Scope::HomeOnly).await,
+        Err(Denied::HomeOnly)
+    );
+    let elsewhere = GuildGate::new(db.clone(), OTHER, None);
+    assert_eq!(
+        elsewhere.check_current(SERVER, patches).await,
+        Err(Denied::StoreUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn a_lost_store_refuses_a_current_check_abroad_and_keeps_home() {
+    let (db, _installs, _) = active_server().await;
+    let pool = PgPool::connect_with((*db.connect_options()).clone())
+        .await
+        .expect("second pool");
+    let gate = GuildGate::new(pool.clone(), HOME, None);
+    gate.refresh().await.expect("refresh");
+    assert!(gate.check_current(SERVER, TICKETS).await.is_ok());
+    pool.close().await;
+    assert_eq!(
+        gate.check_current(SERVER, TICKETS).await,
+        Err(Denied::StoreUnavailable)
+    );
+    for &feature in FeatureKey::ALL {
+        let home = gate.check_current(HOME, Scope::Feature(feature)).await;
+        assert!(home.is_ok(), "{feature}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_returns_has_the_features_it_had() {
+    let (db, installs, gate) = active_server().await;
+    let patches = Scope::Feature(FeatureKey::PatchNotes);
+    run(
+        &db,
+        "INSERT INTO patchnotes.guild_settings (guild_id, enabled, sender, channel_id) \
+         VALUES (111, TRUE, 'master_bot', 9)",
+    )
+    .await;
+    for scope in [TICKETS, patches] {
+        assert_eq!(refreshed(&gate, scope).await, Ok(GuildState::Active));
+    }
+    installs.observe_removed(SERVER_ID).await.expect("removal");
+    for scope in [TICKETS, patches] {
+        assert_eq!(refreshed(&gate, scope).await, Err(Denied::Removed));
+        assert_eq!(
+            gate.check_current(SERVER, scope).await,
+            Err(Denied::Removed)
+        );
+    }
+    assert_eq!(gate.guilds_with(FeatureKey::PatchNotes).len(), 1);
+    installs
+        .observe_present(SERVER_ID, None)
+        .await
+        .expect("rejoin");
+    for scope in [TICKETS, patches] {
+        assert_eq!(refreshed(&gate, scope).await, Ok(GuildState::Active));
+    }
+}
+
+#[tokio::test]
 async fn a_database_with_another_home_closes_foreign_servers_only() {
     let (db, _installs, _) = active_server().await;
     let gate = GuildGate::new(db.clone(), OTHER, None);

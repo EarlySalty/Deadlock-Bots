@@ -58,6 +58,7 @@ pub struct GuildContext {
     pub state: GuildState,
     pub language: Language,
     pub revision: i64,
+    pub provisional: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +89,7 @@ impl Server {
             state,
             language: self.language,
             revision,
+            provisional: false,
         }
     }
 }
@@ -140,7 +142,10 @@ impl Snapshot {
             return Err(Denied::SwitchedOff);
         }
         match server.switches.get(&feature) {
-            Some(&(true, revision)) => Ok(server.context(guild_id, state, revision)),
+            Some(&(true, revision)) => Ok(GuildContext {
+                provisional: !feature.has_feature_row(),
+                ..server.context(guild_id, state, revision)
+            }),
             _ => Err(Denied::SwitchedOff),
         }
     }
@@ -162,7 +167,10 @@ impl Snapshot {
             .switches
             .get(&feature)
             .map_or(server.revision, |&(_, revision)| revision);
-        Ok(server.context(guild_id, state, revision))
+        Ok(GuildContext {
+            provisional: !feature.has_feature_row(),
+            ..server.context(guild_id, state, revision)
+        })
     }
 }
 
@@ -172,6 +180,7 @@ fn home_context(home: u64) -> GuildContext {
         state: GuildState::Active,
         language: Language::De,
         revision: 0,
+        provisional: false,
     }
 }
 
@@ -216,6 +225,14 @@ fn servers_from(state: &GateState) -> HashMap<u64, Server> {
         }
     }
     servers
+}
+
+fn foreign_from(state: &GateState, mut servers: HashMap<u64, Server>) -> Foreign {
+    servers.extend(servers_from(state));
+    Foreign {
+        multi_server: state.multi_server.clone().unwrap_or(MultiServer::off()),
+        servers,
+    }
 }
 
 fn home_accepted(
@@ -271,6 +288,30 @@ impl GuildGate {
 
     pub fn check(&self, guild_id: u64, scope: Scope) -> Result<GuildContext, Denied> {
         self.snapshot().check(self.inner.home, guild_id, scope)
+    }
+
+    pub async fn check_current(&self, guild_id: u64, scope: Scope) -> Result<GuildContext, Denied> {
+        let home = self.inner.home;
+        if guild_id == home || matches!(scope, Scope::HomeOnly | Scope::BotOwner) {
+            return self.check(guild_id, scope);
+        }
+        let id = i64::try_from(guild_id).map_err(|_| Denied::NotInstalled)?;
+        let state = self.load(Some(id)).await.map_err(|error| {
+            tracing::debug!(%error, guild_id, "guild gate current check failed");
+            Denied::StoreUnavailable
+        })?;
+        if !self.accepts(&state) {
+            return Err(Denied::StoreUnavailable);
+        }
+        let current = Snapshot {
+            foreign: Some(foreign_from(&state, HashMap::new())),
+        };
+        current
+            .check(home, guild_id, scope)
+            .map(|context| GuildContext {
+                provisional: false,
+                ..context
+            })
     }
 
     pub fn check_cleanup(&self, guild_id: u64, key: FeatureKey) -> Result<GuildContext, Denied> {
@@ -377,13 +418,17 @@ impl GuildGate {
             .map_err(GateError::from)
     }
 
-    fn apply(&self, reported: &mut Reported, state: &GateState, mut servers: HashMap<u64, Server>) {
-        if !home_accepted(
+    fn accepts(&self, state: &GateState) -> bool {
+        home_accepted(
             self.inner.application_id,
             self.inner.home,
             state.home_guild_id,
             &state.home_rows,
-        ) {
+        )
+    }
+
+    fn apply(&self, reported: &mut Reported, state: &GateState, servers: HashMap<u64, Server>) {
+        if !self.accepts(state) {
             if reported.closed != Some(Closed::HomeMismatch) {
                 tracing::error!(
                     program_home = self.inner.home,
@@ -411,12 +456,8 @@ impl GuildGate {
                 .unknown_features
                 .extend(state.unknown_features.iter().cloned());
         }
-        servers.extend(servers_from(state));
         self.publish(Snapshot {
-            foreign: Some(Foreign {
-                multi_server: state.multi_server.clone().unwrap_or(MultiServer::off()),
-                servers,
-            }),
+            foreign: Some(foreign_from(state, servers)),
         });
     }
 
