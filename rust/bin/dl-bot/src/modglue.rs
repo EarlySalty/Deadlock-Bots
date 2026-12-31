@@ -1220,7 +1220,7 @@ fn direct_brain_reply_body(event: &dl_discord::MessageEvent, text: &str) -> Map<
 fn direct_brain_text(answer: &str, receipt: &str, emoji_index: &BrainEmojiIndex) -> String {
     let gap = if receipt.is_empty() { 0 } else { 2 };
     let limit = BRAIN_V2_TEXT_LIMIT.saturating_sub(gap);
-    let [receipt, answer] = emoji_index.annotate_parts([receipt, answer], limit);
+    let [receipt, answer] = emoji_index.annotate_reply(receipt, answer, limit);
     let answer = truncate_above_graphics(
         &answer,
         limit.saturating_sub(receipt.encode_utf16().count()),
@@ -2421,8 +2421,9 @@ fn brain_action_embed_body(
         .iter()
         .map(|block| block.encode_utf16().count())
         .sum();
-    let [receipt, answer] = emoji_index.annotate_parts(
-        [receipt, &clean_brain_markdown(raw_answer)],
+    let [receipt, answer] = emoji_index.annotate_reply(
+        receipt,
+        &clean_brain_markdown(raw_answer),
         BRAIN_V2_TEXT_LIMIT.saturating_sub(framing),
     );
     let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(framing + receipt.encode_utf16().count());
@@ -8601,6 +8602,18 @@ mod tests {
             let (mut handler, _) = direct_test_handler();
             handler.all_guild_channels = true;
             handler.answerer = real_brain(&endpoint);
+            handler.emoji_index.replace(&[
+                crate::brain_names::BrainName {
+                    english: "Alley".into(),
+                    german: Some("Lane".into()),
+                    markup: Some("<:dli_alley:7>".into()),
+                },
+                crate::brain_names::BrainName {
+                    english: "Tournament".into(),
+                    german: Some("Turnier".into()),
+                    markup: Some("<:dli_tournament:8>".into()),
+                },
+            ]);
             let replies = RecordingBrainReplies::default();
             let mut bodies = Vec::new();
             for event in [
@@ -11821,6 +11834,24 @@ mod tests {
         );
         assert!(text.ends_with("\n\nExtended Magazine, Build-ID 4711"));
         assert!(text.encode_utf16().count() <= BRAIN_V2_TEXT_LIMIT);
+    }
+
+    #[test]
+    fn a_name_inside_a_quote_stays_and_outside_it_is_annotated_on_both_routes() {
+        let receipt = "Build „Erweitertes Ma\u{ad}gazin“ mit Erweitertes Magazin";
+        let shown = "Build „Erweitertes Ma\u{ad}gazin“ mit <:dli_em:2> Extended Magazine";
+        let body = brain_action_embed_body("Build?", receipt, receipt, &magazine_index());
+        let blocks = v2_blocks(&body);
+        assert_eq!(blocks[1], shown);
+        assert_eq!(blocks[2], shown);
+        assert_eq!(
+            direct_brain_text(receipt, receipt, &magazine_index()),
+            format!("{shown}\n\n{shown}")
+        );
+        assert_eq!(
+            direct_brain_text("Nimm „Erweitertes Magazin“.", "", &magazine_index()),
+            "Nimm „<:dli_em:2> Extended Magazine“."
+        );
     }
 
     #[tokio::test]

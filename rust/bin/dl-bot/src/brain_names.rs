@@ -47,6 +47,22 @@ static PROTECTED: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
+const QUOTE_PATTERNS: [&str; 6] = [
+    r"(?m)^[^\S\n]*>(?:>> (?s:.*)|[^\n]*)",
+    r"„[^\n]*[“”]|„[^\n]*",
+    r"“[^\n]*”",
+    r#""[^\n]*""#,
+    r"«[^\n]*»",
+    r"»[^\n]*«",
+];
+
+static QUOTED: LazyLock<Option<Vec<Regex>>> = LazyLock::new(|| {
+    QUOTE_PATTERNS
+        .iter()
+        .map(|pattern| Regex::new(pattern).ok())
+        .collect()
+});
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrainName {
     pub english: String,
@@ -90,31 +106,79 @@ impl BrainEmojiIndex {
     }
 
     pub fn annotate(&self, text: &str, max_units: usize) -> String {
-        self.annotate_parts([text], max_units).into_iter().collect()
+        self.annotate_parts([text], max_units, false)
+            .into_iter()
+            .collect()
     }
 
-    pub fn annotate_parts<const N: usize>(
+    pub fn annotate_reply(&self, receipt: &str, answer: &str, max_units: usize) -> [String; 2] {
+        self.annotate_parts([receipt, answer], max_units, !receipt.is_empty())
+    }
+
+    fn annotate_parts<const N: usize>(
         &self,
         parts: [&str; N],
         max_units: usize,
+        keep_quotes: bool,
     ) -> [String; N] {
         let table = Arc::clone(&self.table.read().unwrap_or_else(PoisonError::into_inner));
-        let parts = parts.map(|part| part.replace(SOFT_HYPHEN, ""));
-        let found = parts.each_ref().map(|part| table.find(part));
+        let parts = parts.map(|part| unhyphenate(part, &protected_spans(part, keep_quotes)));
+        let found = parts
+            .each_ref()
+            .map(|(part, protected)| table.find(part, protected));
         let translated: usize = parts
             .iter()
             .zip(&found)
-            .map(|(part, found)| translated_units(part, found))
+            .map(|((part, _), found)| translated_units(part, found))
             .sum();
         let mut spare = max_units.saturating_sub(translated);
         let mut rendered = parts.iter().zip(&found);
         std::array::from_fn(|_| {
             rendered
                 .next()
-                .map(|(part, found)| render(part, found, &mut spare))
+                .map(|((part, _), found)| render(part, found, &mut spare))
                 .unwrap_or_default()
         })
     }
+}
+
+fn protected_spans(text: &str, keep_quotes: bool) -> Vec<Range<usize>> {
+    let quoted: Option<&[Regex]> = if keep_quotes {
+        QUOTED.as_deref()
+    } else {
+        Some(&[])
+    };
+    let (Some(markup), Some(quoted)) = (PROTECTED.as_ref(), quoted) else {
+        return std::iter::once(0..text.len()).collect();
+    };
+    let mut spans: Vec<Range<usize>> = std::iter::once(markup)
+        .chain(quoted)
+        .flat_map(|pattern| pattern.find_iter(text).map(|span| span.range()))
+        .collect();
+    spans.sort_by_key(|span| span.start);
+    spans.dedup_by(|next, kept| {
+        let overlaps = next.start < kept.end;
+        if overlaps {
+            kept.end = kept.end.max(next.end);
+        }
+        overlaps
+    });
+    spans
+}
+
+fn unhyphenate(text: &str, protected: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    let mut out = String::with_capacity(text.len());
+    let mut moved = Vec::with_capacity(protected.len());
+    let mut last = 0;
+    for span in protected {
+        out.extend(text[last..span.start].chars().filter(|c| *c != SOFT_HYPHEN));
+        let start = out.len();
+        out.push_str(&text[span.clone()]);
+        moved.push(start..out.len());
+        last = span.end;
+    }
+    out.extend(text[last..].chars().filter(|c| *c != SOFT_HYPHEN));
+    (out, moved)
 }
 
 fn units(value: &str) -> usize {
@@ -215,14 +279,10 @@ impl NameTable {
         Self { pattern, terms }
     }
 
-    fn find(&self, text: &str) -> Vec<Found<'_>> {
+    fn find(&self, text: &str, protected: &[Range<usize>]) -> Vec<Found<'_>> {
         let Some(pattern) = &self.pattern else {
             return Vec::new();
         };
-        let protected: Vec<Range<usize>> = PROTECTED
-            .as_ref()
-            .map(|spans| spans.find_iter(text).map(|span| span.range()).collect())
-            .unwrap_or_else(|| std::iter::once(0..text.len()).collect());
         let mut found = Vec::new();
         let mut at = 0;
         while let Some(hit) = pattern.find_at(text, at) {
@@ -308,6 +368,61 @@ mod tests {
         ] {
             assert_eq!(index().annotate(text, 4000), text, "{text}");
         }
+    }
+
+    #[test]
+    fn a_confirmation_keeps_quoted_text_and_still_names_the_rest() {
+        for (open, close) in [
+            ("„", "“"),
+            ("„", "”"),
+            ("“", "”"),
+            ("\"", "\""),
+            ("«", "»"),
+            ("»", "«"),
+        ] {
+            let quoted = format!("{open}Koloss {open}Haze{close} Ko\u{ad}loss{close}");
+            let [receipt, answer] = index().annotate_reply(
+                &format!("Build {quoted} für Koloss"),
+                &format!("Gespeichert: {quoted}"),
+                4000,
+            );
+            assert_eq!(
+                receipt,
+                format!("Build {quoted} für <:dli_colossus:4> Colossus")
+            );
+            assert_eq!(answer, format!("Gespeichert: {quoted}"));
+        }
+    }
+
+    #[test]
+    fn an_unclosed_german_quote_protects_the_rest_of_its_line() {
+        for (receipt, expected) in [
+            ("„Koloss\nHaze", "„Koloss\n<:dlh_haze:1> Haze"),
+            ("„Haze“ und „Koloss", "„Haze“ und „Koloss"),
+        ] {
+            assert_eq!(index().annotate_reply(receipt, "", 4000)[0], expected);
+        }
+    }
+
+    #[test]
+    fn a_confirmation_keeps_blockquotes_and_a_plain_answer_names_them() {
+        for text in [
+            "> Ko\u{ad}loss",
+            "  > Haze\n> Koloss",
+            ">>> Ankündigung\nKoloss\n\nHaze",
+        ] {
+            assert_eq!(index().annotate_reply(text, "", 4000)[0], text, "{text}");
+        }
+        assert_eq!(
+            index().annotate("> Ko\u{ad}loss und „Haze“", 4000),
+            "> <:dli_colossus:4> Colossus und „<:dlh_haze:1> Haze“"
+        );
+    }
+
+    #[test]
+    fn protected_spans_keep_their_bytes() {
+        let text = "`Ko\u{ad}loss` und https://a.test/Ha\u{ad}ze";
+        assert_eq!(index().annotate(text, 4000), text);
     }
 
     #[test]

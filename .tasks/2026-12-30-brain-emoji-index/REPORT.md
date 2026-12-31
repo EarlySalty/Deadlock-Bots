@@ -34,6 +34,10 @@
 - Constants: 1 s upload pause, stop after 5 failures in a row, retry after 10 minutes, refresh every 24 hours.
 - The 59 patch note thumbnails (`dlt_`) are not copied.
 - Headings and the repeated question are not annotated.
+- On action confirmations (receipt non-empty) quoted spans and blockquotes in receipt and answer stay byte-identical: no translation, no icon. This narrows "items in English" for quoted names on confirmations; the orchestrator accepted this reading. Plain answers translate names inside quotes and blockquotes.
+- Receipt text outside quotes gets English names and icons, which narrows the old "receipts unchanged" contract.
+- Quote pairs „…“ (also closing ”), “…”, "…", «…», »…«, greedy from first opening to last closing on the same line; an unclosed „ protects to the end of the line, so text between two quoted spans is protected too. Single quotes ‚…‘ are not protected.
+- The two attachments of the user messages of 2026-12-30 20:35 and 20:38 were not forwarded to this worker.
 
 ## Open points
 
