@@ -6,6 +6,7 @@ use sqlx::PgPool;
 const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
+const AFTER_OPTOUT: i64 = 20261230173600;
 
 const ROLLBACKS: [&str; 14] = [
     include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
@@ -324,6 +325,22 @@ where
     }
 }
 
+async fn migrate_up_to(pool: &PgPool, version: i64) {
+    let mut slice = sqlx::migrate!("./migrations");
+    slice.migrations = Cow::Owned(
+        slice
+            .migrations
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect(),
+    );
+    slice
+        .run(pool)
+        .await
+        .expect("migrations up to version on existing data");
+}
+
 pub(crate) async fn migrate_all(pool: &PgPool) {
     sqlx::migrate!("./migrations")
         .run(pool)
@@ -365,7 +382,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
     upgrade_from(BEFORE_OPTOUT, |pool| async move {
         let before = optout_objects(&pool).await;
         let indexes_before = index_definitions(&pool).await;
-        migrate_all(&pool).await;
+        migrate_up_to(&pool, AFTER_OPTOUT).await;
         assert_ne!(optout_objects(&pool).await, before);
         let indexes_migrated = index_definitions(&pool).await;
         let (since_optout, older) = ROLLBACKS.split_at(3);
