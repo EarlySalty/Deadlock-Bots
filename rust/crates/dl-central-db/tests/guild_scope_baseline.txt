@@ -198,6 +198,7 @@ crates/dl-clip-studio/src/store/clips.rs	b9ce14ac567cc11a	P22
 crates/dl-clip-studio/src/store/clips.rs	dc49214de142c932	P22
 crates/dl-clip-studio/src/store/mod.rs	3113db8a88bc44ad	P22
 crates/dl-clip-studio/src/store/outbox.rs	07ca54a64d7d8490	P22
+crates/dl-clip-studio/src/store/outbox.rs	4f843a09ee45c58d	P22
 crates/dl-clip-studio/src/store/outbox.rs	5b5e4fc334b00f9b	P22
 crates/dl-clip-studio/src/store/outbox.rs	91c77db3142a3f48	P22
 crates/dl-clip-studio/src/store/outbox.rs	d23eab06822180db	P22
