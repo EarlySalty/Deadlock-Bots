@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::Result as TierlistResult;
+use crate::heroes::take_over_new_heroes;
 use crate::settings::{
     read_settings, BUCKETS, GAME_PATCH_WORDS, OTHER_MODE_WORDS, SNAPSHOT_RETENTION_PER_BUCKET,
 };
@@ -33,7 +34,7 @@ pub(crate) struct HeroStats {
     pub(crate) winrate: f64,
 }
 
-async fn fetch_json(
+pub(crate) async fn fetch_json(
     app: &SharedApp,
     url: &str,
     params: &[(&str, String)],
@@ -466,18 +467,32 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
     let patch = apply_override(patch_id, fetched_patch_unix, settings.patch_override_unix);
     let fetched_at = now_ts();
 
+    let untracked = take_over_new_heroes(app).await;
     let known: std::collections::HashSet<i64> = load_active_hero_ids(&app.pool)
         .await
         .map_err(|e| RefreshError::Fatal(e.to_string()))?;
 
     let mut bucket_results: Vec<(&str, Vec<HeroStats>)> = Vec::new();
+    let mut dropped_ids = std::collections::BTreeSet::new();
     for (bucket, min_badge, max_badge) in BUCKETS {
-        let stats: Vec<HeroStats> = fetch_hero_stats(app, *min_badge, *max_badge, patch.unix, None)
-            .await?
+        let fetched = fetch_hero_stats(app, *min_badge, *max_badge, patch.unix, None).await?;
+        dropped_ids.extend(
+            fetched
+                .iter()
+                .map(|s| s.hero_id)
+                .filter(|id| untracked.contains(id)),
+        );
+        let stats: Vec<HeroStats> = fetched
             .into_iter()
             .filter(|s| known.contains(&s.hero_id))
             .collect();
         bucket_results.push((bucket, stats));
+    }
+    if !dropped_ids.is_empty() {
+        tracing::warn!(
+            ?dropped_ids,
+            "Tierlist: Statistiken spielbarer Helden ohne Eintrag verworfen"
+        );
     }
 
     let inserted = insert_refresh_results(&app.pool, &patch, fetched_at, &bucket_results)

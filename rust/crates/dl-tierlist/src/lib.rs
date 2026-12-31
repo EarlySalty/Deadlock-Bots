@@ -9,6 +9,7 @@ mod admin;
 mod agent_rules;
 mod data;
 mod error;
+mod heroes;
 mod overview;
 mod refresh;
 mod settings;
