@@ -57,6 +57,16 @@ Reading paths that were not found in use (for example `/users/{id}`, `/gateway`,
 | `Cleared.path`, `Cleared.query` | rebuilt path; server list gets `after` and `limit` | both `api_call` tools |
 | `Cleared.only_server` | set for the server list only | `Cleared::answer` |
 | `Refusal` | `Method`, `Path`, `ForeignServer`, `ForeignTarget`, `Unresolved`, `NoServer`, `Recipient`, `Value` | tool error text |
+| `Call.method` | exactly `GET`, `POST`, `PUT`, `PATCH`, `DELETE` in capitals; callers upper case it first | `classify` |
+| `Call.path` | with or without leading slash; anything outside the grammar is refused | `parse_path` |
+| `Call.query` | may be empty; only keys naming a server or a channel are checked | `reference` |
+| `Call.body` | missing, object or array; any other JSON value is refused | `body_references` |
+| `Check::PathChannel` | channel from the path; server channel must be ours, a private one needs members of ours only | `verify` |
+| `Check::ServerChannel` | channel named in query or body; a private channel is refused | `verify` |
+| `Check::Webhook`, `Check::Invite` | unknown or without server is refused | `verify` |
+| `Check::Member` | recipient of a new private channel; not a member or lookup failure is refused | `verify` |
+| `Plan.parts`, `Plan.checks` | checked path segments; checks are deduplicated and may be empty | `authorize` |
+| `Plan.server_list` | true only for reading `/users/@me/guilds` | `authorize` |
 
 ## Notes
 
