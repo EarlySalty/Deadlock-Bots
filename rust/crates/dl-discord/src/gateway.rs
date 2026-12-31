@@ -1,5 +1,10 @@
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
+use std::time::Duration;
+
+use dl_guild_settings::gate_state;
+use dl_guild_settings::installs::InstallService;
 
 use serenity::all::{
     Attachment, Cache, ChannelId, CommandDataOption, CommandDataOptionValue, Context, EventHandler,
@@ -10,6 +15,7 @@ use serenity::all::{
 };
 use serenity::async_trait;
 use serenity::gateway::ActivityData;
+use serenity::http::{GuildPagination, HttpError};
 use songbird::{SerenityInit, Songbird};
 
 use crate::adapter::DiscordAdapter;
@@ -23,6 +29,11 @@ use crate::dispatcher::{
 };
 use crate::interactions::InteractionRouter;
 use crate::invite_tracker::InviteTracker;
+
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const GUILD_PAGE_SIZE: u16 = 200;
+const UNKNOWN_GUILD_CODE: isize = 10004;
+const MISSING_ACCESS_CODE: isize = 50001;
 
 const IMAGE_ATTACHMENT_EXTENSIONS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".tif", ".tiff", ".heic", ".heif",
@@ -216,7 +227,200 @@ fn voice_worker_intents() -> GatewayIntents {
     GatewayIntents::GUILDS | GatewayIntents::GUILD_VOICE_STATES
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    Member,
+    Gone,
+    Uncertain,
+}
+
+struct Installs {
+    adapter: Arc<DiscordAdapter>,
+    service: InstallService,
+    pool: sqlx::PgPool,
+    reconciling: tokio::sync::Mutex<()>,
+    periodic: Once,
+}
+
+impl Installs {
+    fn new(adapter: Arc<DiscordAdapter>, pool: sqlx::PgPool) -> Arc<Self> {
+        Arc::new(Self {
+            adapter,
+            service: InstallService::new(pool.clone()),
+            pool,
+            reconciling: tokio::sync::Mutex::new(()),
+            periodic: Once::new(),
+        })
+    }
+
+    fn foreign(&self, guild_id: u64) -> Option<i64> {
+        if guild_id == self.adapter.guild_scope().home() {
+            return None;
+        }
+        i64::try_from(guild_id).ok().filter(|id| *id > 0)
+    }
+
+    async fn present(&self, guild_id: u64, owner_id: Option<u64>) {
+        let Some(id) = self.foreign(guild_id) else {
+            return;
+        };
+        let owner_id = owner_id.and_then(|owner| i64::try_from(owner).ok());
+        if let Err(error) = self.service.observe_present(id, owner_id).await {
+            tracing::warn!(guild_id, %error, "server arrival not stored");
+        }
+    }
+
+    async fn unavailable(&self, guild_id: u64) {
+        let Some(id) = self.foreign(guild_id) else {
+            return;
+        };
+        if let Err(error) = self.service.mark_unavailable(id).await {
+            tracing::warn!(guild_id, %error, "server outage not stored");
+        }
+    }
+
+    async fn left(&self, guild_id: u64) {
+        let Some(id) = self.foreign(guild_id) else {
+            return;
+        };
+        match self.membership(guild_id).await {
+            Membership::Member => {}
+            Membership::Gone => {
+                if let Err(error) = self.service.observe_removed(id).await {
+                    tracing::warn!(guild_id, %error, "server removal not stored");
+                }
+            }
+            Membership::Uncertain => self.unavailable(guild_id).await,
+        }
+    }
+
+    async fn membership(&self, guild_id: u64) -> Membership {
+        match self
+            .adapter
+            .rest(|http| http.get_guild(GuildId::new(guild_id)))
+            .await
+        {
+            Ok(_) => Membership::Member,
+            Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(response)))
+                if matches!(response.status_code.as_u16(), 403 | 404)
+                    && matches!(
+                        response.error.code,
+                        UNKNOWN_GUILD_CODE | MISSING_ACCESS_CODE
+                    ) =>
+            {
+                Membership::Gone
+            }
+            Err(error) => {
+                tracing::warn!(guild_id, %error, "server membership unclear");
+                Membership::Uncertain
+            }
+        }
+    }
+
+    async fn listed(&self) -> Option<BTreeSet<u64>> {
+        let mut found = BTreeSet::new();
+        let mut after: Option<u64> = None;
+        loop {
+            let target = after.map(|id| GuildPagination::After(GuildId::new(id)));
+            let page = self
+                .adapter
+                .rest(|http| http.get_guilds(target, Some(u64::from(GUILD_PAGE_SIZE))))
+                .await
+                .map_err(|error| tracing::warn!(%error, "server list not readable"))
+                .ok()?;
+            let full = page.len() >= usize::from(GUILD_PAGE_SIZE);
+            let last = page.iter().map(|guild| guild.id.get()).max();
+            found.extend(page.iter().map(|guild| guild.id.get()));
+            if !full {
+                return Some(found);
+            }
+            if last <= after {
+                return None;
+            }
+            after = last;
+        }
+    }
+
+    async fn reconcile(&self) {
+        let _running = self.reconciling.lock().await;
+        let listed = self.listed().await.filter(|listed| !listed.is_empty());
+        let state = match gate_state::load(&self.pool, None).await {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(%error, "server reconcile skipped, registry not readable");
+                return;
+            }
+        };
+        let known: HashMap<i64, &gate_state::Server> = state
+            .servers
+            .iter()
+            .map(|server| (server.guild_id, server))
+            .collect();
+        let unavailable: BTreeSet<u64> = self
+            .adapter
+            .cache()
+            .unavailable_guilds()
+            .iter()
+            .map(|guild| guild.key().get())
+            .collect();
+        let seen: BTreeSet<u64> = self
+            .adapter
+            .cache()
+            .guilds()
+            .iter()
+            .map(|guild| guild.get())
+            .collect();
+        let confirmed = listed.clone().unwrap_or_default();
+        for &guild_id in seen.union(&confirmed) {
+            let Some(id) = self.foreign(guild_id) else {
+                continue;
+            };
+            let due = known.get(&id).is_none_or(|server| {
+                confirmed.contains(&guild_id)
+                    && (server.status == "removed"
+                        || (server.unavailable && !unavailable.contains(&guild_id)))
+            });
+            if due {
+                let owner_id = self
+                    .adapter
+                    .cache()
+                    .guild(GuildId::new(guild_id))
+                    .map(|guild| guild.owner_id.get());
+                self.present(guild_id, owner_id).await;
+            }
+        }
+        let Some(listed) = listed else {
+            tracing::warn!("server removals not checked, no complete server list");
+            return;
+        };
+        let absent = state
+            .servers
+            .iter()
+            .filter(|server| matches!(server.status.as_str(), "pending_setup" | "active"))
+            .filter_map(|server| u64::try_from(server.guild_id).ok())
+            .filter(|guild_id| !listed.contains(guild_id));
+        for guild_id in absent {
+            self.left(guild_id).await;
+        }
+    }
+
+    fn start_reconcile(self: &Arc<Self>) {
+        let installs = self.clone();
+        tokio::spawn(async move { installs.reconcile().await });
+        self.periodic.call_once(|| {
+            let installs = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(RECONCILE_INTERVAL).await;
+                    installs.reconcile().await;
+                }
+            });
+        });
+    }
+}
+
 struct Handler {
+    installs: Arc<Installs>,
     adapter: Arc<DiscordAdapter>,
     dispatcher: Arc<Dispatcher>,
     router: Arc<InteractionRouter>,
@@ -515,6 +719,7 @@ impl EventHandler for Handler {
             });
         }
         tracing::info!(user = %ready.user.name, guilds = ready.guilds.len(), "Gateway READY");
+        self.installs.start_reconcile();
     }
 
     async fn resume(&self, ctx: Context, _event: serenity::all::ResumedEvent) {
@@ -526,6 +731,7 @@ impl EventHandler for Handler {
         }
         self.dispatcher
             .publish_gateway(GatewayEvent::CacheReady { guild_ids });
+        self.installs.start_reconcile();
     }
 
     async fn shard_stage_update(
@@ -552,6 +758,13 @@ impl EventHandler for Handler {
                 guild_id = guild.id.get(),
                 "Fremder Server verbunden: seine Ereignisse werden ignoriert"
             );
+            if guild.unavailable {
+                self.installs.unavailable(guild.id.get()).await;
+            } else {
+                self.installs
+                    .present(guild.id.get(), Some(guild.owner_id.get()))
+                    .await;
+            }
             return;
         }
         if !guild.unavailable {
@@ -589,7 +802,15 @@ impl EventHandler for Handler {
         _full: Option<serenity::all::Guild>,
     ) {
         if !self.allows(guild.id.get()) {
+            if guild.unavailable {
+                self.installs.unavailable(guild.id.get()).await;
+            } else {
+                self.installs.left(guild.id.get()).await;
+            }
             return;
+        }
+        if !guild.unavailable {
+            tracing::error!(path = "guild_delete", "home_deletion_blocked");
         }
         self.adapter.member_chunks.forget(guild.id.get());
         self.adapter.invite_snapshot_health().invalidate_all().await;
@@ -1071,6 +1292,7 @@ pub async fn build_client(
     )
     .register_songbird_with(songbird_manager)
     .event_handler(Handler {
+        installs: Installs::new(adapter.clone(), options.pool.clone()),
         adapter,
         dispatcher,
         router,
@@ -1108,6 +1330,7 @@ pub async fn build_loopback_gateway(
     )
     .application_id(serenity::all::ApplicationId::new(7))
     .event_handler(Handler {
+        installs: Installs::new(adapter.clone(), pool.clone()),
         adapter: adapter.clone(),
         dispatcher: Arc::new(Dispatcher::new(adapter.guild_scope().clone())),
         router,
@@ -1142,6 +1365,10 @@ pub async fn build_voice_worker_client(
     .await
     .map_err(Box::new)
 }
+
+#[cfg(test)]
+#[path = "gateway_install_tests.rs"]
+mod install_tests;
 
 #[cfg(test)]
 mod tests {
