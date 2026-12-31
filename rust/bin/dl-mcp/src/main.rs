@@ -69,9 +69,6 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let home = home_server(|name| std::env::var(name).ok());
-    if std::env::var("DL_MCP_GUILD_ID").is_ok_and(|id| id.trim() != home.to_string()) {
-        tracing::warn!("DL_MCP_GUILD_ID wird ignoriert: MCP gilt nur für unseren Server");
-    }
     let export_dir = std::env::var("DL_MCP_EXPORT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data/mcp_exports"));
@@ -1072,17 +1069,6 @@ async fn tool_search_members(st: &AppState, args: &Value) -> Result<Value> {
         .collect::<Vec<_>>()))
 }
 
-fn is_destructive(method: &str, path: &str) -> bool {
-    if method.eq_ignore_ascii_case("DELETE") {
-        return true;
-    }
-    let p = path.to_lowercase();
-    p.contains("/bans/")
-        || p.ends_with("/bans")
-        || p.contains("/prune")
-        || p.contains("bulk-delete")
-}
-
 async fn tool_api_call(st: &AppState, args: &Value) -> Result<Value> {
     let method = args["method"]
         .as_str()
@@ -1115,7 +1101,7 @@ async fn tool_api_call(st: &AppState, args: &Value) -> Result<Value> {
     };
     let cleared = mcp_guard::authorize(st.home, st, call).await?;
     let path = cleared.path.as_str();
-    if is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
+    if mcp_guard::is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
         bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
     }
 

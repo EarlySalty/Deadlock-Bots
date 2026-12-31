@@ -78,6 +78,30 @@ fn production_source(source: &str) -> String {
         .collect()
 }
 
+fn test_module_paths(path: &Path, source: &str) -> Vec<PathBuf> {
+    let file = syn::parse_file(source).expect("parseable Rust source");
+    let is_root = path
+        .file_stem()
+        .is_some_and(|stem| stem == "mod" || stem == "lib" || stem == "main");
+    let dir = if is_root {
+        path.parent().expect("source directory").to_path_buf()
+    } else {
+        path.with_extension("")
+    };
+    file.items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Mod(node) if node.content.is_none() => Some(node),
+            _ => None,
+        })
+        .filter(|node| TestItems(Vec::new()).mark(&node.attrs, node))
+        .flat_map(|node| {
+            let module = dir.join(node.ident.to_string());
+            [module.with_extension("rs"), module]
+        })
+        .collect()
+}
+
 fn lacks_connect_limit(source: &str) -> usize {
     let unbounded_builders = [
         "Client::builder()",
@@ -123,11 +147,22 @@ fn every_production_http_client_sets_a_connect_limit() {
         }
     }
     assert!(files.len() > 100, "scan found only {} files", files.len());
-    let offenders: Vec<String> = files
+    let sources: Vec<(PathBuf, String)> = files
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path).expect("readable source file");
+            (path, source)
+        })
+        .collect();
+    let test_modules: Vec<PathBuf> = sources
         .iter()
-        .filter_map(|path| {
-            let source = fs::read_to_string(path).expect("readable source file");
-            let count = lacks_connect_limit(&production_source(&source));
+        .flat_map(|(path, source)| test_module_paths(path, source))
+        .collect();
+    let offenders: Vec<String> = sources
+        .iter()
+        .filter(|(path, _)| !test_modules.iter().any(|module| path.starts_with(module)))
+        .filter_map(|(path, source)| {
+            let count = lacks_connect_limit(&production_source(source));
             (count > 0).then(|| format!("{}: {count}", path.display()))
         })
         .collect();
@@ -155,4 +190,20 @@ fn client() {
 }
 "##;
     assert_eq!(lacks_connect_limit(&production_source(source)), 1);
+}
+
+#[test]
+fn only_test_modules_in_their_own_file_are_left_out() {
+    let source = "#[cfg(test)]\nmod tests;\nmod voice;\n";
+    assert_eq!(
+        test_module_paths(Path::new("src/wiring/mod.rs"), source),
+        [
+            PathBuf::from("src/wiring/tests.rs"),
+            PathBuf::from("src/wiring/tests")
+        ]
+    );
+    assert_eq!(
+        test_module_paths(Path::new("src/hybrid.rs"), source)[0],
+        PathBuf::from("src/hybrid/tests.rs")
+    );
 }

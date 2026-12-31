@@ -6,7 +6,7 @@ The bot can sit on more than one server. The MCP tools (`dl-bot` MCP module and 
 
 ## Rules the guard enforces
 
-- The default server is our own. It no longer comes from the gateway cache, from `MCP_DEFAULT_GUILD_ID` or from `DL_MCP_GUILD_ID`. Both settings are ignored with a warning when they name something else. A given `guild_id` that is not ours is refused, not replaced.
+- The default server is our own. It no longer comes from the gateway cache, from `MCP_DEFAULT_GUILD_ID` or from `DL_MCP_GUILD_ID`. The setting `runtime.start.mcp_guild_id` is removed, also from the settings page, and `DL_MCP_GUILD_ID` is no longer read. A given `guild_id` that is not ours is refused, not replaced.
 - Typed tools resolve a given channel before they act on it.
 - `api_call` accepts a closed path grammar only: canonical ids, lowercase words, the route words `oauth2`, `widget.json` and `widget.png`, `@me`, `@original`, webhook tokens, invite codes, server template codes and one reaction emoji. Percent encoding (except the emoji), dot and empty segments, query strings in the path, absolute URLs, version prefixes and capital letters are refused. The path sent to Discord is rebuilt from the checked segments.
 - Every server id after `guilds` must be ours. Channel, webhook and invite targets are resolved first. A lookup that fails refuses the call.
@@ -54,7 +54,6 @@ Reading paths that were not found in use (for example `/users/{id}`, `/gateway`,
 | `AppState.discord_api` | Discord v10 URL; a test points it at a mock | `discord_call` |
 | argument `guild_id` | missing, null, empty: ours; our id as text or number: ours; anything else: refused | `tools_call` |
 | argument `channel_id` | canonical id text only | `channel_call` |
-| `mcp_guild_id` setting | only compared, never used as server | warning in `with_public_source` |
 | `Cleared.path`, `Cleared.query` | rebuilt path; server list gets `after` and `limit` | both `api_call` tools |
 | `Cleared.only_server` | set for the server list only | `Cleared::answer` |
 | `Refusal` | `Method`, `Path`, `ForeignServer`, `ForeignTarget`, `Unresolved`, `NoServer`, `Recipient`, `Value` | tool error text |
@@ -85,3 +84,7 @@ Reading paths that were not found in use (for example `/users/{id}`, `/gateway`,
 - `cargo-slot clippy --workspace --all-targets -- -D warnings`: passed.
 - Tests of `dl-discord`, `dl-mcp` and `dl-bot` with `--include-ignored`: 844 passed, 0 failed.
 - `dl-central-db` `guild_scope_queries` with feature `testing`: 3 passed. No query added or moved, baseline unchanged.
+
+## Found on the way
+
+`http_client_limits` was red on main since the P3 split: the scan only knew inline test modules and flagged `wiring/tests.rs`. It now follows `#[cfg(test)] mod name;` into its own file. The P3 and P4a runs did not include dl-core tests; package checks run the source scans of dl-core from now on.

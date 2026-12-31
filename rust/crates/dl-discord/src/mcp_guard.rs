@@ -487,6 +487,18 @@ async fn member(home: u64, discord: &impl Lookup, user: u64) -> Result<(), Refus
     }
 }
 
+pub fn is_destructive(method: &str, path: &str) -> bool {
+    if method.eq_ignore_ascii_case("DELETE") {
+        return true;
+    }
+    let p = path.to_lowercase();
+    p.contains("/bans/")
+        || p.ends_with("/bans")
+        || p.contains("/prune")
+        || p.contains("bulk-delete")
+        || p.contains("bulk-ban")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -940,5 +952,19 @@ mod tests {
                 "{requested}"
             );
         }
+    }
+
+    #[test]
+    fn banning_and_deleting_need_a_confirmation() {
+        for (method, path) in [
+            ("DELETE", "/channels/20"),
+            ("PUT", "/guilds/10/bans/30"),
+            ("POST", "/guilds/10/bulk-ban"),
+            ("POST", "/guilds/10/prune"),
+            ("POST", "/channels/20/messages/bulk-delete"),
+        ] {
+            assert!(is_destructive(method, path), "{method} {path}");
+        }
+        assert!(!is_destructive("POST", "/channels/20/messages"));
     }
 }

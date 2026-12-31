@@ -2,7 +2,7 @@
 //!
 //! Claude (Desktop/Cowork) verbindet sich als MCP-Client auf
 //! http://127.0.0.1:8890/mcp und arbeitet mit der Identität des laufenden Bots:
-//! volle Discord-REST-Abdeckung im Rahmen der Bot-Berechtigungen plus
+//! Discord-REST für unseren Server im Rahmen der Bot-Berechtigungen plus
 //! Export-Tools für Analysen (z.B. komplette Kategorien als JSON dumpen).
 //!
 //! Muster wie Broker/Changelog/Server-Sync: eigener axum-Router, loopback-only,
@@ -95,13 +95,6 @@ impl McpState {
         guild_id: u64,
     ) -> Self {
         self.home = guild_id;
-        if self
-            .public_policy
-            .mcp_guild_id
-            .is_some_and(|configured| configured != guild_id)
-        {
-            tracing::warn!("MCP_DEFAULT_GUILD_ID wird ignoriert: MCP gilt nur für unseren Server");
-        }
         self.public_source = Some((adapter, pool, guild_id));
         self
     }
@@ -1351,17 +1344,6 @@ async fn tool_search_members(st: &McpState, args: &Value) -> Result<Value> {
         .collect::<Vec<_>>()))
 }
 
-fn is_destructive(method: &str, path: &str) -> bool {
-    if method.eq_ignore_ascii_case("DELETE") {
-        return true;
-    }
-    let p = path.to_lowercase();
-    p.contains("/bans/")
-        || p.ends_with("/bans")
-        || p.contains("/prune")
-        || p.contains("bulk-delete")
-}
-
 async fn tool_api_call(st: &McpState, args: &Value) -> Result<Value> {
     let method = args["method"]
         .as_str()
@@ -1393,7 +1375,7 @@ async fn tool_api_call(st: &McpState, args: &Value) -> Result<Value> {
     };
     let cleared = mcp_guard::authorize(st.home, st, call).await?;
     let path = cleared.path.as_str();
-    if is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
+    if mcp_guard::is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
         bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
     }
 
@@ -2116,7 +2098,6 @@ mod tests {
         let config = StartOptions {
             mcp_host: Some("0.0.0.0".parse().expect("gültige Test-IP")),
             mcp_port: Some(8891),
-            mcp_guild_id: Some(12345),
             mcp_export_dir: Some(PathBuf::from("data/test-exports")),
             ..Default::default()
         };

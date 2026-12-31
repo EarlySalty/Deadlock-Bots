@@ -89,7 +89,6 @@ const fn i64_bounds(range: &std::ops::RangeInclusive<i64>) -> Bounds {
 const DISCORD_ID_PATHS: &[&str] = &[
     "twitch_invites.excluded_voice_channel_ids",
     "runtime.start.command_guild_id",
-    "runtime.start.mcp_guild_id",
     "runtime.bridges.matcher_guild_id",
     "runtime.bridges.matcher_notify_channel_id",
     "runtime.bridges.matcher_role_id",

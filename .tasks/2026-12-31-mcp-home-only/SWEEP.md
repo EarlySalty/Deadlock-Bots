@@ -41,3 +41,15 @@ Pattern: text returned by `tools/list`, `initialize` or a refusal that does not 
 | repository docs, skills and scripts | searched, no `api_call` promise outside the two sources |
 
 Accepts and refuses nothing new.
+
+## Class 3: a setting the change stopped reading but still offers
+
+Pattern: a config field or environment variable whose only reader was removed or reduced to a warning in this branch.
+
+| Member | State |
+| --- | --- |
+| `runtime.start.mcp_guild_id` (`MCP_DEFAULT_GUILD_ID`) | removed from the config, the settings catalog and the home catalog; the live config does not set it |
+| `DL_MCP_GUILD_ID` | no longer read, warning removed |
+| `mcp_host`, `mcp_port`, `mcp_export_dir`, `mcp_verified_role_id`, `OUR_GUILD_ID` | not changed by this branch |
+
+A config file that still sets `mcp_guild_id` is refused at start, like every unknown key.
