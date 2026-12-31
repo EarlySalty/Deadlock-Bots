@@ -57,7 +57,7 @@ starten mit 6 Plätzen.
 
 Das Einsortieren in offene Lanes hängt am Schalter
 `runtime.community.router_lobby_fill` (`DL_ROUTER_LOBBY_FILL_ENABLED`). Standard
-ist aus (`rust/bin/dl-bot/src/main.rs:994`), Wirkung nach Neustart. Ist er an,
+ist aus (`router_lobby_fill_enabled` in `rust/bin/dl-bot/src/main.rs`), Wirkung nach Neustart. Ist er an,
 setzt der Router dich in eine passende offene Lane, und du bekommst eine eigene,
 wenn keine passt, wenn du direkt aus einem anderen Sprachkanal kommst oder
 innerhalb des Breakout-Fensters (fünf Minuten) erneut beitrittst
