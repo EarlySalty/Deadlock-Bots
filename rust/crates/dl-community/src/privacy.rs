@@ -1263,6 +1263,13 @@ const USER_TABLES: &[TableSpec] = &[
         ColumnType::I64,
     ),
     TableSpec::new(
+        "portal_member_sessions",
+        "user_id",
+        "portal.member_sessions",
+        "user_id",
+        ColumnType::I64,
+    ),
+    TableSpec::new(
         "portal_guild_visits",
         "user_id",
         "portal.guild_visits",
@@ -7881,6 +7888,14 @@ mod tests {
             (
                 "portal.sessions",
                 json!({"user_id": THEM, "session_hash": "\\x02", "display_name": "Fremd-sitzung"}),
+            ),
+            (
+                "portal.member_sessions",
+                json!({"user_id": ME, "session_hash": "\\x01"}),
+            ),
+            (
+                "portal.member_sessions",
+                json!({"user_id": THEM, "session_hash": "\\x02"}),
             ),
             (
                 "steam.beta_invite_pending_payments",
