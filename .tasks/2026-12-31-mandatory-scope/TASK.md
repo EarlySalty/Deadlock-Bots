@@ -66,7 +66,7 @@ Live, the allowed set holds home only (`main.rs` passes no extra server). None o
 
 ## Proof and its limits
 
-Run on commit `dab366559`, which already contains `origin/main`. Everything compiled off this host.
+Run on commit `dab366559`, which already contains `origin/main`. The last code commit `ee9dd44a9` only adds a private message assertion to one dl-discord test; after it, `cargo fmt --check --all`, the workspace clippy and `cargo-slot test -p dl-discord -- --include-ignored` were repeated, all exit 0. Everything compiled off this host.
 
 | Command (in `rust/`) | Result |
 |---|---|
