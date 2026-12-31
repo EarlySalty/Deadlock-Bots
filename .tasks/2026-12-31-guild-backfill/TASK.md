@@ -47,19 +47,25 @@ If it is run earlier, every further `--apply` removes what has disappeared in th
 | own `guild_id` empty, zero or negative in router feedback, tickets, poll | stops the run |
 | undeclared, missing or differently typed column, unknown trigger on a target | stops the run |
 
+- **Time columns.** `timestamptz` with the same precision on both sides, copied inside the server and named in every insert, so no `now()` default applies. No trigger touches them. `updated_at` keeps the old value.
+- **Foreign keys and checks.** The 20 new tables have no foreign key. Their checks equal those of the old tables, plus `guild_id > 0`, which the run tests beforehand. Any other violation rolls the run back and names only code, table and rule, never the row.
+
 All obstacles are collected before the first write and reported together. Column names, types and required values come from the catalog at run time.
 
 ## Decisions
 
 - **Snapshot.** One `REPEATABLE READ` transaction for checks, copy, fill and proof. Writers of the old tables are not blocked. If a row of the filled tables changes in between, the transaction is repeated with a fresh snapshot, three attempts at most.
-- **Erasure.** A second connection holds the lock that `delete_user_data` and `forget_user` take first (`lock_raw_event_retention_erasure`), taken before the snapshot. An erasure before the run is finished first; one during the run waits and then deletes the copies too. The live release already erases from the new tables.
+- **Erasure.** A second connection holds the lock that `delete_user_data` and `forget_user` take first (`lock_raw_event_retention_erasure`), taken before the snapshot. An erasure before the run is finished first; one during the run waits and then deletes the copies too. The tests here prove the order of the locks with a hand-written deletion; that `delete_user_data` covers the new tables is proven in package P1b, whose code is live.
 - **Lock order.** All three holders of that lock (`privacy.rs`, `concierge.rs`, `journey.rs`) take it as the first statement, so no cycle with the row locks here. `lock_timeout` 5 s, `statement_timeout` 120 s.
 - **Router feedback.** The privacy gate on `voice.guild_router_feedback` silently skips people without DMs (3 of 18 live rows). The row is the proof that the person was asked once, so it must be copied. Only for this one statement `session_replication_role` is `replica`. The run stops if an old row belongs to a person blocked in `core.user_privacy` (0 live), and it stops if the table has any other trigger, so nothing else is skipped.
 - **Opt-out tables.** `guild_retention_tracking`, `guild_concierge_profiles`, `guild_nudge_state` follow in S4 and are named in the output.
 - **Own server.** Router feedback, both beta tables and the voice watch keep the row's server; the voice watch has the column and its writer always sets it. All other tables: home.
 - **Foreign rows.** Never deleted by a run. Foreign rows without an old source are counted.
 - **Review channel.** Set on all home cases with `review_post` empty, from the same resolver and default as the bot. Cases with `review_post` set belong to the new writer. A second run with another configured channel changes nothing.
-- **Way back.** Until S4 nobody else writes home rows into the new tables, so all of them go, also copies whose source is gone or changed. Foreign rows go only if equal to an old row. A fill value is reset where it equals the parent's server; if the parent is gone it stays and is counted. A review channel is reset where it equals the configured one.
+- **Voice watch (own choice).** The task names the tables that keep the row's server without this one. Live every row is home, so both readings give the same result.
+- **Parents (own choice).** For channel rows only `voice.tempvoice_lanes` counts as parent. `voice.voice_channel_anchors` would match 124 more rename requests but is not the row that caused them, so they stay empty.
+- **New dependency.** The crate now depends on `dl-moderation`, so the default review channel exists in one place only.
+- **Way back (own choice).** Until S4 nobody else writes home rows into the new tables, so all of them go, also copies whose source is gone or changed. Foreign rows go only if equal to an old row. A fill value is reset where it equals the parent's server; if the parent is gone it stays and is counted. A review channel is reset where it equals the configured one.
 - **Limit.** From S9 on neither `--apply` nor `--undo` may run: the old tables are stale then.
 
 ## Edge values
@@ -89,7 +95,9 @@ The database role needs the right to set `session_replication_role`; the live ro
 - `cargo-slot clippy -p dl-central-migrate --all-targets -- -D warnings`: exit 0.
 - `test-db-run ... cargo-slot test -p dl-central-migrate -- --include-ignored`: 6 + 5 + 16 passed, 0 failed.
 - `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries`: 3 passed (scans the SQL of this crate).
-- `cargo-slot test -p dl-discord --test dm_gate_contract`: exit 0 (scans sources).
+- `cargo-slot test -p dl-discord --test dm_gate_contract`: 3 passed (scans sources).
+- `cargo-slot test -p dl-guild-settings -- --include-ignored`: exit 0, 36 passed (scans sources for ids).
+- `cargo-slot test -p dl-core -- --include-ignored`: FAILED. `http_client_limits` reports an HTTP client without a connect limit in `bin/dl-bot/src/brain_emoji_sync.rs`. That file is unchanged from `origin/main` and outside this package. Cargo stopped there, so the test binaries after it did not run.
 - Duration on 51,000 co-player rows, 18,800 rename requests and 2,200 cases in the throwaway database: dry run and first run 1.6 s, second run 1.2 s with 0 changed rows, check 0.3 s, way back 0.2 s.
 
 Both orders of a concurrent erasure, a writer colliding with the run and an expired lock wait are tested with separate connections. The binary was started through the private file descriptor against a throwaway database. It was not run against the live database.
@@ -98,3 +106,5 @@ Both orders of a concurrent erasure, a writer colliding with the run and an expi
 
 1. `set_at` migration above, before the first live dry run can pass.
 2. S4 adds the three opt-out tables and the binary to the release list.
+3. Live, one row in `activity.text_stats` and one in `bot.onboarding_pending_verify` belong to a person who opted out in `core.user_privacy`. The text row was updated after the opt-out entry, the other one before it. The run copies them as they are. They should be removed and their cause found before the real run.
+4. The red `http_client_limits` test on `main`.

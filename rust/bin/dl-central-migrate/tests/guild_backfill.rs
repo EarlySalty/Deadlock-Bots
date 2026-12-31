@@ -698,7 +698,10 @@ async fn programm_startet_ueber_fd3_und_meldet_den_ausgang_als_exit_code() {
         .expect("Datenbankname")
         .to_string();
     let dsn = base.replacen(&format!("/{base_name}"), &format!("/{name}"), 1);
-    assert_ne!(dsn, base);
+    assert!(
+        dsn != base,
+        "Testzugang zeigt nicht auf die eigene Datenbank"
+    );
 
     let (ok, text) = start_binary(&dsn, &["--check", "--config", "config/bot.toml"]);
     assert!(!ok, "{text}");
