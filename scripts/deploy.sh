@@ -105,7 +105,11 @@ restart_and_check() {
   local since binary pending
   [ "$#" -gt 0 ] || return 0
   since=$(date +%s)
-  /usr/local/bin/bot-restart "$@" || return 1
+  local -a units=()
+  for binary in "$@"; do
+    units+=("${binary/#dl-web/web}")
+  done
+  /usr/local/bin/bot-restart "${units[@]}" || return 1
   sleep 20
   for _ in $(seq 1 60); do
     pending=0
@@ -208,7 +212,10 @@ install_release() {
   switch_current "$name"
   if ! restart_and_check "${units[@]}"; then
     echo "deploy: restoring release $previous_name" >&2
-    [ -z "$saved" ] || install -m 0600 "$saved" "$GATEWAY_CONFIG"
+    if [ -n "$saved" ]; then
+      install -m 0600 "$saved" "$GATEWAY_CONFIG"
+      rm -f "$saved"
+    fi
     switch_current "$previous_name"
     restart_and_check "${units[@]}" || echo "deploy: the previous release is not healthy either" >&2
     fail "release $name is not healthy"
