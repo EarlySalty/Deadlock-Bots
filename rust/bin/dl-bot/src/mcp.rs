@@ -527,7 +527,7 @@ fn tool_definitions() -> Value {
             "name": "list_channels",
             "description": "Alle Channels der Guild, gruppiert nach Kategorie (inkl. IDs, Typen, Topics).",
             "inputSchema": { "type": "object", "properties": {
-                "guild_id": {"type": "string"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -552,7 +552,7 @@ fn tool_definitions() -> Value {
             "description": "Aktive + archivierte Threads eines Channels (auch Forum-Channels).",
             "inputSchema": { "type": "object", "required": ["channel_id"], "properties": {
                 "channel_id": {"type": "string"},
-                "guild_id": {"type": "string"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -562,7 +562,7 @@ fn tool_definitions() -> Value {
                 Liefert Zusammenfassung mit Pfaden und Zählern. Für große Analysen der richtige Weg.",
             "inputSchema": { "type": "object", "required": ["category"], "properties": {
                 "category": {"type": "string", "description": "Kategorie-Name (case-insensitiv) oder ID"},
-                "guild_id": {"type": "string"},
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"},
                 "include_threads": {"type": "boolean", "description": "default true"},
                 "after": {"type": "string", "description": "Nur Nachrichten nach diesem ISO-Datum"}
             }}
@@ -581,7 +581,7 @@ fn tool_definitions() -> Value {
             "description": "Mitglieder per Namens-Prefix suchen (Username/Nickname).",
             "inputSchema": { "type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
-                "guild_id": {"type": "string"},
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"},
                 "limit": {"type": "integer", "description": "default 10, max 1000"}
             }}
         },
