@@ -4364,7 +4364,14 @@ mod tests {
             assert_eq!(way, tierlist);
         }
 
-        let accepted = finish_login(&app, &state, "&code=abc", Some(&cookie)).await;
+        let accepted = app
+            .clone()
+            .oneshot(with_cookie(
+                &format!("/callback/discord?state={state}&code=abc"),
+                Some(&cookie),
+            ))
+            .await
+            .expect("callback");
         assert_eq!(accepted.status(), StatusCode::FOUND);
         assert_eq!(accepted.headers()[header::LOCATION], TIERLIST_ADMIN_URL);
     }
