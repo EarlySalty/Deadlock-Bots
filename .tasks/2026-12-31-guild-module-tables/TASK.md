@@ -56,8 +56,30 @@ Two sessions running today's statement at once would raise a unique violation on
 
 `coaching.coaches`, `coaching.coachees`, `coaching.coach_onboarding`, `coaching.effect_attempts`, `coaching.launch_steps`, `scrim.match_result_refs`, `turnier.tournament_dm_optout`, `turnier.pug_requests`.
 
+## Second unique indexes kept
+
+The race test covers `command_receipts`, `inbox_events` and `audit_actor_pseudonyms`: two sessions get the same result with and without the new indexes. The other nine tables have no `ON CONFLICT` writer. Searched for inserts in this repository, Turniere, the website, the Steam bot and the Twitch bot:
+
+| Table | Writers today |
+|---|---|
+| `coaching.bans` | tests only |
+| `coaching.coach_rotation`, `coaching.sessions_legacy` | none |
+| `turnier.player_points` | Turniere, plain insert after a full delete under an advisory lock |
+| `turnier.tournament_presets` | Turniere, plain insert without `preset_key`, so outside the index |
+| `scrim.runtime_control_history` | database function under an advisory lock |
+| `scrim.ai_runs` | `dl-squads`, plain insert |
+| `scrim.announcement_drafts` | Turniere, plain insert |
+| `scrim.outbox_effects` | the bot and Turniere, plain inserts |
+
+A plain insert that collides fails today as well, and still on the old index name.
+
+## Stored data that changes
+
+`record_match_result_selection_event` and `audit_runtime_control_history_insert` store whole rows as JSON. Their before and after values contain the key `guild_id` from now on; older entries do not.
+
 ## Deploy
 
+- Each column migration holds every table of its schema exclusively until it commits. If another transaction holds one of them, that schema is blocked for up to five seconds, then the migration fails without changes and has to be started again.
 - Restart `deadlock-turniere.service` and `deadlock-website-backend.service` after the migration: a prepared `SELECT *` on an open connection fails with `cached plan must not change result type`.
 - Coaching answers of the website backend that are built from whole rows gain the field `guild_id`.
 - The bot, the web service, the draft tool, the Steam bot and the Twitch bot do not need a restart for these columns.
@@ -75,9 +97,13 @@ Two sessions running today's statement at once would raise a unique violation on
 ## Checks
 
 - `cargo fmt --check` for `dl-central-db` and `dl-community`: clean.
-- DB tests through `test-db-run`, `--include-ignored`: `dl-central-db` 133 passed, `dl-community` 867 passed, `dl-bot` 692 passed in its main target, `dl-squads`, `dl-dashboard`, `dl-discord`, `dl-server-as-code`, `dl-clip-studio` green, 0 failed everywhere.
+- `cargo-slot clippy --workspace --all-targets -- -D warnings`: exit 0. `cargo-slot clippy -p dl-central-db --features testing --all-targets -- -D warnings`: exit 0.
+- Red: clippy with `dl-community/testing` and all targets fails in one place, `dl-community/src/coaching_requests.rs:5873` (`type_complexity`, clippy 1.100.0). The file is identical to the main branch and outside this package; the task before this one notes the same failure.
+- DB tests through `test-db-run`, `--include-ignored`: `dl-central-db` 133 passed, `dl-community` 867 passed, `dl-bot` 692 passed in its main target, `dl-squads`, `dl-dashboard`, `dl-discord`, `dl-server-as-code`, `dl-clip-studio` green, 0 failed.
 - The two race tests failed in their first run because of errors in the test helper, not in the migrations; green after the fix.
-- `cargo-slot clippy` on both crates with `dl-community/testing` and `-D warnings` fails in one place, `dl-community/src/coaching_requests.rs:5873` (`type_complexity`). This branch does not change that file; the same failure is noted in the task before this one.
+- Unchanged Turniere program (76c9e95) against this schema: 801 passed, 2 failed. Unchanged website backend (6bc27a5): 253 passed, 1 failed. No failure comes from the new column, an index, a trigger or a cached plan. Two are the ignored contract tests for a prepared database: the website one found no migration table in the empty base database, the Turniere one could not open its connection setup (file not found). The third, `child_fifo_contract` in `turnier-config`, is a child process that another test starts; run directly it finds no secrets pipe. Both ran from an export with include paths of two data files adjusted.
+- The start check of the website backend only requires certain older migrations, so newer ones do not stop it.
+- Every new index, function and trigger name searched over all older migrations: none used before.
 - The guild scope baseline is unchanged: the 99 tables already counted as server tables in the registry, so their queries were listed before.
 
 ## Measured
