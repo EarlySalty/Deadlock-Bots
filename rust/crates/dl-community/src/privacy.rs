@@ -8149,7 +8149,8 @@ mod tests {
         assert_eq!(set["reason"], "redacted");
         let own = &tables["guild_user_mod_tags.user_id"][0];
         assert_eq!(own["set_by"], "redacted");
-        assert_eq!(own["reason"], "Eigengrund");
+        assert_eq!(own["reason"], "redacted");
+        assert_eq!(own["mod_tag"], "b");
         assert_eq!(
             tables["guild_lane_bans.owner_id"][0]["banned_id"],
             "redacted"

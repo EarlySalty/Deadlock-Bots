@@ -739,6 +739,8 @@ mod flow_tests {
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Method, Request};
+    use dl_clip_studio::model::Lane;
+    use dl_clip_studio::store::outbox;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -952,13 +954,39 @@ mod flow_tests {
             .await
             .expect("link clip");
         assert!(matches!(
-            media::process(&studio, link, 3).await,
-            Ok(media::Outcome::Retry(_))
-        ));
-        assert!(matches!(
             media::process(&studio, link, media::MAX_TRANSIENT_ATTEMPTS).await,
-            Ok(media::Outcome::Done)
+            Ok(media::Outcome::Wait(_))
         ));
+        let waiting = clips::get(db.pool(), link).await.expect("link clip");
+        assert_eq!(waiting.state, ClipState::Processing.as_str());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn waiting_for_disk_space_keeps_the_download_attempts_and_the_age_limit() {
+        let db = seeded().await.0;
+        let pool = db.pool();
+        let now = Utc::now();
+        let lease = chrono::Duration::minutes(1);
+        let kind = outbox_kind::MEDIA_PROCESS;
+        outbox::enqueue(pool, Lane::Media, kind, i64::MAX, now)
+            .await
+            .expect("enqueue");
+        let claim = |at| async move {
+            outbox::claim(pool, Lane::Media, at, 100, lease)
+                .await
+                .expect("claim")
+                .into_iter()
+                .find(|job| job.ref_id == i64::MAX)
+                .expect("job")
+        };
+        let first = claim(now + lease).await;
+        outbox::wait(pool, first.id, "Speicher voll", now)
+            .await
+            .expect("wait");
+        let second = claim(now + lease).await;
+        assert_eq!(second.attempts, first.attempts);
+        assert_eq!(second.first_due_at, first.first_due_at);
     }
 
     async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {

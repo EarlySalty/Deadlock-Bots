@@ -68,6 +68,16 @@ pub(super) const FOREIGN_FIELDS: &[(&str, &[Foreign])] = &[
     ("concierge_pate_requests_pate.pate_id", &[Id("user_id")]),
     ("concierge_pate_requests_user.user_id", &[Id("pate_id")]),
     ("dev_access_requests.target_user_id", &[Id("requested_by")]),
+    (
+        "guild_user_mod_tags.user_id",
+        &[
+            TextUnlessOwner {
+                text: "reason",
+                owner: "set_by",
+            },
+            Id("set_by"),
+        ],
+    ),
     ("journey_events.user_id", &[Nested("metadata")]),
     ("journey_user_state.user_id", &[Nested("metadata")]),
     ("member_events.user_id", &[Nested("metadata")]),
@@ -88,7 +98,16 @@ pub(super) const FOREIGN_FIELDS: &[(&str, &[Foreign])] = &[
         "turnier_tournament_casters.discord_id",
         &[Id("assigned_by")],
     ),
-    ("user_mod_tags.user_id", &[Id("set_by"), Text("reason")]),
+    (
+        "user_mod_tags.user_id",
+        &[
+            TextUnlessOwner {
+                text: "reason",
+                owner: "set_by",
+            },
+            Id("set_by"),
+        ],
+    ),
     (
         "voice_feedback_requests.user_id",
         &[Text("co_player_names")],
@@ -308,6 +327,7 @@ mod tests {
         "INSERT INTO core.users(discord_id) VALUES ({own}), ({foreign})",
         "INSERT INTO core.steam_links(discord_id, steam_id, steam_id64) VALUES ({own}, '{steam}', {steam})",
         "INSERT INTO core.user_mod_tags(user_id, mod_tag, set_by, reason) VALUES ({own}, 'eigenes-tag', {foreign}, '{secret}')",
+        "INSERT INTO core.guild_user_mod_tags(guild_id, user_id, mod_tag, set_by, reason) VALUES (1, {own}, 'eigenes-tag', {foreign}, '{secret}')",
         "INSERT INTO core.dev_access_requests(action, guild_id, channel_id, source_message_id, requested_by, target_user_id, status, expires_at)
          VALUES ('grant', 1, 2, 3, {foreign}, {own}, 'done', now())",
         "INSERT INTO activity.voice_feedback_requests(id, user_id, sent_at, co_player_names) VALUES (1, {own}, now(), '{secret}')",

@@ -17,11 +17,13 @@ const VT_BASE: &str = "https://www.virustotal.com/api/v3/files";
 const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_TRANSIENT_ATTEMPTS: i32 = 12;
 const DISK_FULL: &str = "Speicher voll";
+const MAX_DOWNLOAD_ATTEMPTS: i32 = 3;
 
 #[derive(Debug)]
 pub enum Outcome {
     Done,
     Retry(String),
+    Wait(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,12 +537,10 @@ pub async fn process(studio: &Studio, clip_id: i64, attempts: i32) -> Result<Out
             }
             Err(error) => {
                 tracing::warn!(clip_id, %error, "Clip Studio: Import fehlgeschlagen");
-                let limit = if error == DISK_FULL {
-                    MAX_TRANSIENT_ATTEMPTS
-                } else {
-                    3
-                };
-                if attempts >= limit {
+                if error == DISK_FULL {
+                    return Ok(Outcome::Wait(error));
+                }
+                if attempts >= MAX_DOWNLOAD_ATTEMPTS {
                     return reject(studio, &clip, "download_failed").await;
                 }
                 return Ok(Outcome::Retry(error));
