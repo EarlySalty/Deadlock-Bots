@@ -1760,6 +1760,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dl-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "dl-discord",
+ "rand 0.8.6",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "dl-moderation"
 version = "0.1.0"
 dependencies = [

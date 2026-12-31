@@ -12,7 +12,7 @@
 //!   DL_MCP_HOST                 default 127.0.0.1
 //!   DL_MCP_PORT                 default 8890
 //!   DL_MCP_AUTH_TOKEN           optional; wenn gesetzt: Bearer-Header ODER ?token=… nötig
-//!   DL_MCP_GUILD_ID             optional; Default-Guild (sonst: einzige Guild des Bots)
+//!   OUR_GUILD_ID                optional; ID unseres Servers, nur er ist erreichbar
 //!   DL_MCP_EXPORT_DIR           default ./data/mcp_exports
 
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -26,6 +26,7 @@ use axum::{
     Router,
 };
 use chrono::{DateTime, Utc};
+use dl_discord::mcp_guard::{self, Call, Lookup};
 use serde_json::{json, Value};
 
 const DISCORD_API: &str = "https://discord.com/api/v10";
@@ -40,7 +41,8 @@ struct AppState {
     http: reqwest::Client,
     bot_token: String,
     auth_token: Option<String>,
-    default_guild: Option<String>,
+    discord_api: String,
+    home: u64,
     export_dir: PathBuf,
 }
 
@@ -66,9 +68,10 @@ async fn main() -> Result<()> {
     let auth_token = std::env::var("DL_MCP_AUTH_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let default_guild = std::env::var("DL_MCP_GUILD_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let home = home_server(|name| std::env::var(name).ok());
+    if std::env::var("DL_MCP_GUILD_ID").is_ok_and(|id| id.trim() != home.to_string()) {
+        tracing::warn!("DL_MCP_GUILD_ID wird ignoriert: MCP gilt nur für unseren Server");
+    }
     let export_dir = std::env::var("DL_MCP_EXPORT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data/mcp_exports"));
@@ -83,7 +86,8 @@ async fn main() -> Result<()> {
         http,
         bot_token,
         auth_token,
-        default_guild,
+        discord_api: DISCORD_API.into(),
+        home,
         export_dir,
     });
 
@@ -127,6 +131,13 @@ fn auth_ok(st: &AppState, headers: &HeaderMap, query: &HashMap<String, String>) 
         }
     }
     query.get("token").map(|t| t == expected).unwrap_or(false)
+}
+
+fn home_server(env: impl Fn(&str) -> Option<String>) -> u64 {
+    env("OUR_GUILD_ID")
+        .or_else(|| env("MAIN_GUILD_ID"))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| dl_discord::GuildScope::default().home())
 }
 
 async fn mcp_get() -> Response {
@@ -255,16 +266,9 @@ async fn tools_call(st: &Arc<AppState>, params: &Value) -> Result<Value> {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let outcome = match name {
-        "server_overview" => tool_server_overview(st, &args).await,
-        "list_channels" => tool_list_channels(st, &args).await,
-        "read_messages" => tool_read_messages(st, &args).await,
-        "list_threads" => tool_list_threads(st, &args).await,
-        "export_category" => tool_export_category(st, &args).await,
-        "send_message" => tool_send_message(st, &args).await,
-        "search_members" => tool_search_members(st, &args).await,
-        "api_call" => tool_api_call(st, &args).await,
-        other => Err(anyhow!("Unbekanntes Tool: {other}")),
+    let outcome = match mcp_guard::requested_server(st.home, args.get("guild_id")) {
+        Ok(_) => run_tool(st, name, &args).await,
+        Err(refusal) => Err(refusal.into()),
     };
 
     Ok(match outcome {
@@ -288,13 +292,27 @@ async fn tools_call(st: &Arc<AppState>, params: &Value) -> Result<Value> {
     })
 }
 
+async fn run_tool(st: &AppState, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "server_overview" => tool_server_overview(st).await,
+        "list_channels" => tool_list_channels(st).await,
+        "read_messages" => tool_read_messages(st, args).await,
+        "list_threads" => tool_list_threads(st, args).await,
+        "export_category" => tool_export_category(st, args).await,
+        "send_message" => tool_send_message(st, args).await,
+        "search_members" => tool_search_members(st, args).await,
+        "api_call" => tool_api_call(st, args).await,
+        other => Err(anyhow!("Unbekanntes Tool: {other}")),
+    }
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
             "name": "server_overview",
             "description": "Überblick über den Server: Guild-Infos, Rollen, Kategorien mit Channels, Member-Zahl.",
             "inputSchema": { "type": "object", "properties": {
-                "guild_id": {"type": "string", "description": "Optional; sonst Default-Guild"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -318,7 +336,7 @@ fn tool_definitions() -> Value {
                 "before": {"type": "string", "description": "ISO-Datum/Zeit oder Snowflake"},
                 "include_threads": {"type": "boolean", "description": "Threads des Channels mitlesen"},
                 "save_to_file": {"type": "boolean"},
-                "guild_id": {"type": "string", "description": "Nur nötig für include_threads (aktive Threads)"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -384,7 +402,7 @@ async fn discord_call(
     query: &[(String, String)],
     body: Option<&Value>,
 ) -> Result<Value> {
-    let url = format!("{DISCORD_API}{path}");
+    let url = format!("{}{path}", st.discord_api);
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
@@ -443,38 +461,33 @@ async fn discord_call(
 
 fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..s.floor_char_boundary(n)])
+        return s.to_string();
+    }
+    let mut end = n;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+impl Lookup for AppState {
+    async fn lookup(&self, path: String) -> Option<Value> {
+        discord_call(self, "GET", &path, &[], None).await.ok()
     }
 }
 
-async fn resolve_guild(st: &AppState, args: &Value) -> Result<String> {
-    if let Some(g) = args.get("guild_id").and_then(|v| v.as_str()) {
-        if !g.trim().is_empty() {
-            return Ok(g.to_string());
-        }
-    }
-    if let Some(g) = &st.default_guild {
-        return Ok(g.clone());
-    }
-    let guilds = discord_call(st, "GET", "/users/@me/guilds", &[], None).await?;
-    let arr = guilds.as_array().cloned().unwrap_or_default();
-    match arr.len() {
-        1 => Ok(arr[0]["id"].as_str().unwrap_or_default().to_string()),
-        0 => bail!("Bot ist in keiner Guild"),
-        n => bail!(
-            "Bot ist in {n} Guilds — guild_id angeben oder DL_MCP_GUILD_ID setzen. Guilds: {}",
-            arr.iter()
-                .map(|g| format!(
-                    "{} ({})",
-                    g["name"].as_str().unwrap_or("?"),
-                    g["id"].as_str().unwrap_or("?")
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+async fn home_channel<'a>(
+    st: &AppState,
+    args: &'a Value,
+    method: &str,
+    suffix: &str,
+    body: Option<&Value>,
+) -> Result<&'a str> {
+    let channel_id = args["channel_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
+    mcp_guard::channel_call(st.home, st, method, channel_id, suffix, body).await?;
+    Ok(channel_id)
 }
 
 /// ISO-Datum/Zeit oder rohe Snowflake → Snowflake-ID (u64).
@@ -720,8 +733,8 @@ fn spill_to_file(st: &AppState, prefix: &str, v: &Value) -> Result<PathBuf> {
 
 // ───────────────────────────── Tools ─────────────────────────────
 
-async fn tool_server_overview(st: &AppState, args: &Value) -> Result<Value> {
-    let guild_id = resolve_guild(st, args).await?;
+async fn tool_server_overview(st: &AppState) -> Result<Value> {
+    let guild_id = st.home;
     let guild = discord_call(
         st,
         "GET",
@@ -786,8 +799,8 @@ fn group_channels(channels: &Value) -> Value {
     Value::Array(out)
 }
 
-async fn tool_list_channels(st: &AppState, args: &Value) -> Result<Value> {
-    let guild_id = resolve_guild(st, args).await?;
+async fn tool_list_channels(st: &AppState) -> Result<Value> {
+    let guild_id = st.home;
     let channels = discord_call(
         st,
         "GET",
@@ -800,9 +813,7 @@ async fn tool_list_channels(st: &AppState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_read_messages(st: &AppState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
+    let channel_id = home_channel(st, args, "GET", "/messages", None).await?;
     let full = args["full"].as_bool().unwrap_or(false);
     let max = args["max"]
         .as_u64()
@@ -821,8 +832,7 @@ async fn tool_read_messages(st: &AppState, args: &Value) -> Result<Value> {
     let mut simplified: Vec<Value> = msgs.iter().map(simplify_message).collect();
 
     if args["include_threads"].as_bool().unwrap_or(false) {
-        let guild_id = resolve_guild(st, args).await?;
-        for t in fetch_threads(st, &guild_id, channel_id).await? {
+        for t in fetch_threads(st, &st.home.to_string(), channel_id).await? {
             let tid = t["id"].as_str().unwrap_or_default().to_string();
             let tmsgs = fetch_messages(st, &tid, after, None, 0).await?;
             simplified.push(json!({
@@ -853,11 +863,8 @@ async fn tool_read_messages(st: &AppState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_list_threads(st: &AppState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
-    let threads = fetch_threads(st, &guild_id, channel_id).await?;
+    let channel_id = home_channel(st, args, "GET", "", None).await?;
+    let threads = fetch_threads(st, &st.home.to_string(), channel_id).await?;
     Ok(json!(threads
         .iter()
         .map(|t| json!({
@@ -873,7 +880,7 @@ async fn tool_export_category(st: &AppState, args: &Value) -> Result<Value> {
     let category_arg = args["category"]
         .as_str()
         .ok_or_else(|| anyhow!("category fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
+    let guild_id = st.home.to_string();
     let include_threads = args["include_threads"].as_bool().unwrap_or(true);
     let after = match args["after"].as_str() {
         Some(s) => Some(to_snowflake(s)?),
@@ -1009,9 +1016,6 @@ async fn tool_export_category(st: &AppState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_send_message(st: &AppState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
     let content = args["content"]
         .as_str()
         .ok_or_else(|| anyhow!("content fehlt"))?;
@@ -1019,6 +1023,7 @@ async fn tool_send_message(st: &AppState, args: &Value) -> Result<Value> {
     if let Some(reply) = args["reply_to"].as_str() {
         body["message_reference"] = json!({ "message_id": reply });
     }
+    let channel_id = home_channel(st, args, "POST", "/messages", Some(&body)).await?;
     let msg = discord_call(
         st,
         "POST",
@@ -1034,7 +1039,7 @@ async fn tool_search_members(st: &AppState, args: &Value) -> Result<Value> {
     let q = args["query"]
         .as_str()
         .ok_or_else(|| anyhow!("query fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
+    let guild_id = st.home;
     let limit = args["limit"].as_u64().unwrap_or(10).min(1000);
     let res = discord_call(
         st,
@@ -1079,19 +1084,7 @@ async fn tool_api_call(st: &AppState, args: &Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| anyhow!("method fehlt"))?
         .to_uppercase();
-    let path_raw = args["path"].as_str().ok_or_else(|| anyhow!("path fehlt"))?;
-    let path = if path_raw.starts_with('/') {
-        path_raw.to_string()
-    } else {
-        format!("/{path_raw}")
-    };
-
-    if path.contains("..") || path.starts_with("//") {
-        bail!("Pfad unzulässig");
-    }
-    if is_destructive(&method, &path) && !args["confirm"].as_bool().unwrap_or(false) {
-        bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
-    }
+    let path = args["path"].as_str().ok_or_else(|| anyhow!("path fehlt"))?;
 
     let query: Vec<(String, String)> = args["query"]
         .as_object()
@@ -1110,10 +1103,104 @@ async fn tool_api_call(st: &AppState, args: &Value) -> Result<Value> {
         .unwrap_or_default();
     let body = args.get("body").filter(|b| !b.is_null());
 
-    let res = discord_call(st, &method, &path, &query, body).await?;
+    let call = Call {
+        method: &method,
+        path,
+        query: &query,
+        body,
+    };
+    let cleared = mcp_guard::authorize(st.home, st, call).await?;
+    let path = cleared.path.as_str();
+    if is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
+        bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
+    }
+
+    let res = discord_call(st, &method, path, &cleared.query, body).await?;
     Ok(if res.is_null() {
         json!({"ok": true, "note": "204 No Content"})
     } else {
-        res
+        cleared.answer(res)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn auf_zwei_servern_erreichen_die_werkzeuge_nur_unseren() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let mock = Router::new().fallback(move |request: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                seen.lock()
+                    .expect("Protokoll")
+                    .push(format!("{method} {path}"));
+                let answer = match (method.as_str(), path.as_str()) {
+                    ("GET", "/guilds/20/channels") => json!([{"id":"200","type":0,"name":"chat"}]),
+                    ("GET", "/channels/200") => json!({"id":"200","guild_id":"20","type":0}),
+                    ("GET", "/channels/100") => json!({"id":"100","guild_id":"10","type":0}),
+                    ("POST", "/channels/200/messages") => json!({"id":"900"}),
+                    ("GET", "/users/@me/guilds") => json!([{"id":"10"},{"id":"20"}]),
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                axum::Json(answer).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Testlistener");
+        let addr = listener.local_addr().expect("Testadresse");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("Testserver");
+        });
+        let st = Arc::new(AppState {
+            http: reqwest::Client::new(),
+            bot_token: "synthetic-bot".into(),
+            auth_token: None,
+            discord_api: format!("http://{addr}"),
+            home: home_server(|name| (name == "OUR_GUILD_ID").then(|| "20".into())),
+            export_dir: std::env::temp_dir(),
+        });
+        for (name, arguments, allowed) in [
+            ("list_channels", json!({}), true),
+            (
+                "send_message",
+                json!({"channel_id":"200","content":"Test"}),
+                true,
+            ),
+            (
+                "api_call",
+                json!({"method":"GET","path":"/users/@me/guilds"}),
+                true,
+            ),
+            ("list_channels", json!({"guild_id":"10"}), false),
+            ("read_messages", json!({"channel_id":"100"}), false),
+            (
+                "send_message",
+                json!({"channel_id":"100","content":"Test"}),
+                false,
+            ),
+            (
+                "api_call",
+                json!({"method":"GET","path":"/guilds/10/members"}),
+                false,
+            ),
+        ] {
+            let result = tools_call(&st, &json!({"name":name,"arguments":arguments}))
+                .await
+                .expect("Werkzeugantwort");
+            assert_eq!(result["isError"] == false, allowed, "{name} {result}");
+            assert!(!result.to_string().contains("\\\"10\\\""), "{result}");
+        }
+        let requests = requests.lock().expect("Protokoll").clone();
+        assert!(requests
+            .iter()
+            .all(|request| !request.contains("/guilds/10")
+                && (!request.contains("/channels/100") || request == "GET /channels/100")));
+        task.abort();
+    }
 }

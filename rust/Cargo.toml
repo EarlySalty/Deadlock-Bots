@@ -39,6 +39,7 @@ members = [
     "bin/dl-unit-failure-notify",
     "bin/dl-ai-gateway",
     "bin/dl-guild-admin",
+    "bin/dl-mcp",
 ]
 exclude = ["vendor/uplink-infisical-transport", "vendor/fireworks-model-selection"]
 

@@ -114,6 +114,16 @@ pub struct DmDelivery {
     pub message_id: u64,
 }
 
+pub fn dm_channel_body(user_id: u64) -> Value {
+    json!({ "recipient_id": user_id.to_string() })
+}
+
+pub fn dm_channel_recipient(body: &Value) -> Option<&Value> {
+    body.as_object()
+        .filter(|body| body.len() == 1)
+        .and_then(|body| body.get("recipient_id"))
+}
+
 pub fn optout_button_row() -> Value {
     json!({
         "type": 1,
@@ -255,7 +265,7 @@ impl DiscordAdapter {
         intent: DmIntent,
     ) -> Result<ChannelId, DmError> {
         check_dm_allowed(self.dm_gate.get(), user_id, intent).await?;
-        let body = json!({ "recipient_id": user_id.to_string() });
+        let body = dm_channel_body(user_id);
         let channel = self
             .rest(|http| http.create_private_channel(&body))
             .await
