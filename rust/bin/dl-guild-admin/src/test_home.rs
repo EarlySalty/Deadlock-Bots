@@ -21,6 +21,8 @@ async fn move_home(conn: &mut PgConnection, guild_id: i64) -> anyhow::Result<i64
         .await?;
     let columns = server_columns(&mut *conn).await?;
     refuse_other_servers(&mut *conn, &columns, previous).await?;
+    let keys = server_foreign_keys(&mut *conn).await?;
+    defer_checks(&mut *conn, &columns, &keys).await?;
     sqlx::query(&format!(
         "CREATE OR REPLACE FUNCTION core.home_guild_id() RETURNS bigint \
          LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT {guild_id}::bigint $$"
@@ -36,6 +38,7 @@ async fn move_home(conn: &mut PgConnection, guild_id: i64) -> anyhow::Result<i64
             .rows_affected();
     ensure!(moved == 1, "home install row is missing");
     move_home_rows(&mut *conn, &columns, previous, guild_id).await?;
+    restore_checks(&mut *conn, &columns, &keys).await?;
     Ok(previous)
 }
 
@@ -102,26 +105,33 @@ fn for_each(entries: &[(String, String)], statement: &str) -> String {
         .collect()
 }
 
-async fn move_home_rows(
+async fn defer_checks(
     conn: &mut PgConnection,
     columns: &[(String, String)],
-    previous: i64,
-    home: i64,
+    keys: &[(String, String)],
 ) -> anyhow::Result<()> {
-    let keys = server_foreign_keys(&mut *conn).await?;
-    let before = [
+    let statements = [
         for_each(
-            &keys,
+            keys,
             "ALTER TABLE {table} ALTER CONSTRAINT {name} DEFERRABLE; ",
         ),
         for_each(columns, "ALTER TABLE {table} DISABLE TRIGGER USER; "),
         "SET CONSTRAINTS ALL DEFERRED".to_string(),
     ]
     .concat();
-    sqlx::raw_sql(&before)
-        .execute(&mut *conn)
+    sqlx::raw_sql(&statements)
+        .execute(conn)
         .await
         .context("preparing the server tables")?;
+    Ok(())
+}
+
+async fn move_home_rows(
+    conn: &mut PgConnection,
+    columns: &[(String, String)],
+    previous: i64,
+    home: i64,
+) -> anyhow::Result<()> {
     for (table, column) in columns {
         sqlx::raw_sql(&format!(
             "UPDATE {table} SET {column} = '{home}' WHERE {column}::text = '{previous}'"
@@ -130,17 +140,25 @@ async fn move_home_rows(
         .await
         .with_context(|| format!("moving {table}.{column}"))?;
     }
-    let after = [
+    Ok(())
+}
+
+async fn restore_checks(
+    conn: &mut PgConnection,
+    columns: &[(String, String)],
+    keys: &[(String, String)],
+) -> anyhow::Result<()> {
+    let statements = [
         "SET CONSTRAINTS ALL IMMEDIATE; ".to_string(),
         for_each(
-            &keys,
+            keys,
             "ALTER TABLE {table} ALTER CONSTRAINT {name} NOT DEFERRABLE; ",
         ),
         for_each(columns, "ALTER TABLE {table} ENABLE TRIGGER USER; "),
     ]
     .concat();
-    sqlx::raw_sql(&after)
-        .execute(&mut *conn)
+    sqlx::raw_sql(&statements)
+        .execute(conn)
         .await
         .context("restoring the server tables")?;
     Ok(())
@@ -325,6 +343,38 @@ mod tests {
             .execute(&*db)
             .await
             .expect_err("the keys must check at once again");
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|db| db.code())
+                .as_deref(),
+            Some("23503")
+        );
+    }
+
+    #[tokio::test]
+    async fn takes_the_features_of_the_home_server_along() {
+        let db = test_pool().await.expect("test database");
+        sqlx::query(
+            "INSERT INTO guild_config.feature (guild_id, feature, enabled) \
+             VALUES (core.home_guild_id(), 'coaching', true)",
+        )
+        .execute(&*db)
+        .await
+        .expect("feature");
+        for next in [4242, 4343] {
+            run(&db, next).await.expect("test home");
+            let features: Vec<(i64, String, bool)> =
+                sqlx::query_as("SELECT guild_id, feature, enabled FROM guild_config.feature")
+                    .fetch_all(&*db)
+                    .await
+                    .expect("features");
+            assert_eq!(features, [(next, "coaching".to_string(), true)]);
+        }
+        let error = sqlx::query("UPDATE guild_config.feature SET guild_id = 5")
+            .execute(&*db)
+            .await
+            .expect_err("a feature must need an installed server again");
         assert_eq!(
             error
                 .as_database_error()

@@ -400,7 +400,7 @@ async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
           WHERE schemaname <> 'pg_catalog'
-            AND schemaname NOT IN ('clip_studio', 'coaching', 'scrim', 'turnier')
+            AND schemaname NOT IN ('coaching', 'scrim', 'turnier')
             AND (schemaname, tablename) <> ('portal', 'member_sessions')",
     )
     .fetch_all(pool)

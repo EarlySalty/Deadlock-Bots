@@ -13,7 +13,8 @@ CREATE TABLE clip_studio.person_requests (
     scope text NOT NULL CHECK (scope IN ('guild', 'all')),
     guild_id bigint CHECK (guild_id > 0),
     discord_id bigint CHECK (discord_id > 0),
-    twitch_ids text[] NOT NULL DEFAULT '{}' CHECK (array_position(twitch_ids, NULL) IS NULL),
+    twitch_ids text[] NOT NULL DEFAULT '{}'
+        CHECK (array_position(twitch_ids, NULL) IS NULL AND array_position(twitch_ids, '') IS NULL),
     requested_at timestamptz NOT NULL DEFAULT now(),
     last_attempt_at timestamptz,
     attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),

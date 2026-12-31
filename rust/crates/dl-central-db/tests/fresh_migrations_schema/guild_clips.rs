@@ -97,7 +97,7 @@ const NEW_TABLES: [&str; 31] = [
     "constraint clip_studio.person_requests person_requests_guild_id_check CHECK ((guild_id > 0))",
     "constraint clip_studio.person_requests person_requests_pkey PRIMARY KEY (id)",
     "constraint clip_studio.person_requests person_requests_scope_check CHECK ((scope = ANY (ARRAY['guild'::text, 'all'::text])))",
-    "constraint clip_studio.person_requests person_requests_twitch_ids_check CHECK ((array_position(twitch_ids, NULL::text) IS NULL))",
+    "constraint clip_studio.person_requests person_requests_twitch_ids_check CHECK (((array_position(twitch_ids, NULL::text) IS NULL) AND (array_position(twitch_ids, ''::text) IS NULL)))",
     "constraint clip_studio.twitch_state twitch_state_channel_name_check CHECK ((channel_name <> ''::text))",
     "constraint clip_studio.twitch_state twitch_state_guild_id_check CHECK ((guild_id > 0))",
     "constraint clip_studio.twitch_state twitch_state_pkey PRIMARY KEY (guild_id)",
@@ -515,6 +515,9 @@ async fn personenanfragen_halten_die_person_bis_zur_bestaetigung() {
         ("scope, discord_id, confirmed_at", "'all', 9, now()"),
         ("scope, twitch_ids, confirmed_at", "'all', '{5}', now()"),
         ("scope, twitch_ids", "'all', '{NULL}'"),
+        ("scope, twitch_ids", "'all', '{\"\"}'"),
+        ("scope, twitch_ids", "'all', '{5,\"\"}'"),
+        ("scope, discord_id, twitch_ids", "'all', 9, '{\"\"}'"),
     ] {
         let statement = insert(columns, values);
         let error = sqlx::query(&statement)
