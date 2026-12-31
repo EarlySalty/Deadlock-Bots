@@ -89,9 +89,43 @@ const IMPERATIVES: &[&str] = &[
     "kannst du mir",
     "can you tell me",
 ];
-const NOT_A_REQUEST_WORDS: &[&str] = &["nicht", "nichts", "not", "nothing"];
+const NOT_A_REQUEST_WORDS: &[&str] = &[
+    "nicht", "nichts", "nix", "kein", "keine", "keinen", "not", "nothing",
+];
 const NOT_A_REQUEST_PHRASES: &[&str] = &["tell me about it"];
 const SELF_WORDS: &[&str] = &["ich", "wir", "i", "we"];
+const GAME_TOPICS: &[&str] = &[
+    "meta",
+    "item",
+    "items",
+    "build",
+    "builds",
+    "held",
+    "helden",
+    "hero",
+    "heroes",
+    "patch",
+    "patches",
+    "patchnotes",
+    "event",
+    "events",
+    "counter",
+    "kontern",
+    "kontere",
+    "kontert",
+    "rang",
+    "ränge",
+    "rank",
+    "ranks",
+    "lane",
+    "lanes",
+    "ability",
+    "abilities",
+    "fähigkeit",
+    "fähigkeiten",
+];
+const RHETORICAL_PARTICLES: &[&str] =
+    &["denn", "doch", "nur", "mal", "halt", "bloß", "bloss", "so"];
 const REQUEST_STARTS: &[&str] = &[
     "erklär",
     "erkläre",
@@ -228,12 +262,10 @@ fn asks_without_question_mark(rest: &[String]) -> bool {
                     && QUESTION_WORDS.contains(first)
                     && QUESTION_VERBS.contains(verb)
         );
-    which
-        || how_to
-        || interrogative
-        || (starts_with_phrase(rest, IMPERATIVES)
-            && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
-            && !has(NOT_A_REQUEST_WORDS))
+    let request = starts_with_phrase(rest, IMPERATIVES)
+        && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
+        && !has(NOT_A_REQUEST_WORDS);
+    (which || how_to || interrogative || request) && has(GAME_TOPICS) && !has(RHETORICAL_PARTICLES)
 }
 
 fn starts_like_question(words: &[String], question_mark: bool) -> bool {
@@ -714,15 +746,16 @@ mod tests {
             "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
             "Und ab Minute 10?",
             "und gegen Haze?",
-            "Danke, und was ist mit Mirage",
-            "thx was ist mit Mirage",
+            "Danke, und was ist mit dem Build",
+            "thx was ist mit dem Patch",
             "Welche Items passen dazu?",
             "Kannst du mir das Build erklären?",
             "Ist Ivy gerade stark?",
             "Ist Ivy stark? Danke!",
             "Ist Ivy stark ? 😂",
             "Und warum?",
-            "Danke, erzähl mir mehr über Haze",
+            "Danke, erzähl mir mehr über das Item",
+            "Wie kontere ich Haze",
             "Welche Items passen dazu",
             "welche items soll ich kaufen",
             "Wie counter ich Haze",
@@ -787,6 +820,27 @@ mod tests {
             "was?",
             "?",
             "Mirage",
+            "Danke, und was ist mit Mirage",
+            "thx was ist mit Mirage",
+            "Danke, erzähl mir mehr über Haze",
+            "wie kann man nur so schlecht sein",
+            "was ist das denn für ein Müll",
+            "Sag mir Bescheid",
+            "zeig mir mal",
+            "kannst du mir glauben",
+            "welche Idioten spielen sowas",
+            "was ist das denn für ein Build",
+            "sag mir mal was zur Meta",
+            "wie kann man nur solche Items bauen",
+            "welche Items sind so teuer",
+            "was ist bloß mit dem Patch los",
+            "was ist doch gleich beim Event passiert",
+            "zeig mir halt dein Build",
+            "sag mir nix zu Items",
+            "erzähl mir keine Patch Geschichten",
+            "tell me about it, that item is broken",
+            "which is why the meta sucks",
+            "was kann ich sagen, der Patch ist Müll",
         ] {
             assert_eq!(rule_for(text), Rule::Unclear, "{text}");
         }

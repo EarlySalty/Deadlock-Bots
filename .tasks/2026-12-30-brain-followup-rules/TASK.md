@@ -21,7 +21,9 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 - Question (answered without the classifier only if the newest human or own-bot message before it is the latest Brain reply of this conversation, nothing addresses the room and the text is not quoted):
   - ending in `?` (trailing thanks, laughter and emoji ignored): question word, question-position verb first, request start, imperative, or `und`/`and` plus preposition.
-  - without `?`, strict: `welche/r/s/n/m` with at least two more words; `wie counter/baue` followed by `ich` or `man`; question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can` (not `which`, not when the message speaks about oneself); or an imperative to the bot (`sag mir`, `erklär mir`, `erzähl mir`, `zeig mir`, `nenn mir`, `kannst du mir`, `tell me`, `show me`, `can you tell me`) without a negation.
+  - without `?`: two independent conditions, both required.
+    - Shape: `welche/r/s/n/m` with at least two more words; `wie counter/baue` followed by `ich` or `man`; question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can` (not `which`, not when the message speaks about oneself); or an imperative to the bot (`sag mir`, `erklär mir`, `erzähl mir`, `zeig mir`, `nenn mir`, `kannst du mir`, `tell me`, `show me`, `can you tell me`) without a negation (`nicht`, `nichts`, `nix`, `kein`, `keine`, `keinen`, `not`, `nothing`, `tell me about it`).
+    - Content: the message names a game topic (`GAME_TOPICS`: meta, item, build, held/hero, patch and patchnotes, event, counter and its verb forms, rang/rank, lane, ability/fähigkeit, whole words only) and carries no rhetorical particle (`denn`, `doch`, `nur`, `mal`, `halt`, `bloß`, `bloss`, `so`).
 - Not for Brain by rule: no `?` anywhere and every word is thanks, laughter or a pure exclamation (emoji and punctuation aside; thumbs, check and cross emoji count as a possible answer). Reply to or mention of another member and the acknowledgment list are unchanged from main.
 - Everything else goes to the classifier, including yes/no answers.
 - Public channel, reply permission and requester opt-out run before every rule.
@@ -30,14 +32,34 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 ## Limits
 
 - Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
-- An adjacent question meant for a friend without any room word is answered by the rules.
-- Without `?`, short follow-ups such as "Und ab Minute 10" depend on the classifier and stay silent while the provider is down.
-- Also classifier-only without `?`: most questions about oneself ("Was soll ich bauen") and question words with no listed verb right after them.
-- Still answered by rule without `?` although they can be rhetorical or meant for a friend: "wie kann man nur so schlecht sein", "was ist das denn für ein Müll", "Sag mir Bescheid", "zeig mir mal".
+- An adjacent question ending in `?`, meant for a friend and without any room word, is answered by the rules.
+- Without `?`, everything that misses one of the two conditions depends on the classifier and stays silent while the provider is down. That includes short follow-ups ("Und ab Minute 10"), questions that name only a hero ("was ist mit Mirage"; the repo has no hero name list), questions with a particle ("sag mir mal die besten Items"), compounds such as "Itembuild", most questions about oneself ("Was soll ich bauen") and question words with no listed verb right after them.
+- Open: the rules read word shape and topic, not intent. A message without `?` that has a listed shape, names a game topic and carries no listed particle or negation is answered even when it is meant as a remark or as a request to another member. Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
+- The topic and particle lists have not been shown to the user.
+
+## Twin sweep, gate round 3
+
+Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs shape, topic and no particle.
+
+Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_with|asks_without|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded).
+
+| Path | Result | State |
+|---|---|---|
+| no `?`: `welche` shape | Question | fixed: topic and no particle |
+| no `?`: `wie counter/baue ich/man` shape | Question | fixed: same condition |
+| no `?`: interrogative plus verb shape | Question | fixed: same condition |
+| no `?`: imperative to the bot | Question | fixed: same condition, more negation words |
+| `?`: question word, verb first, request start, imperative, `und`/`and` plus preposition (five members) | Question | exempt: the `?` is the second independent signal; the finding is limited to messages without it |
+| `is_chatter` | NotForBrain | exempt: no `?`, no answer emoji and every word is thanks, laughter or a pure exclamation |
+| `rule == NotForBrain` in `evaluate_followup_for_brain` | NotForBrain | exempt: only consumes `is_chatter` |
+| `rule == Question` in `evaluate_followup_for_brain` | ForBrain | exempt: only consumes `rule_for`, and needs the Brain reply directly before it |
+| not public, no reply permission, requester opt-out | NotForBrain | exempt: access gates, not wording |
+| classifier `for_brain` true or false | ForBrain, NotForBrain | exempt: the classifier decided |
+| `owner == Some(Mention)` in `handle_direct_message_event` | ForBrain | exempt: explicit mention, not a rule |
 
 ## Proof
 
-- After gate round 1: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot test -p dl-bot brain`: 44 passed. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
+- After the round 3 fix: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot test -p dl-bot brain`: 44 passed. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
 - Symptom case, `activity.message_archive` metadata only: no other member wrote between the Brain answer (21:32:22 CET) and the follow-up (21:33:25 CET).
 - An unavailable verdict is kept per message id, so the classifier still runs once per message. It is never stored as "no". Like every unanswered follow-up it releases the bare-mention suppression.
 
