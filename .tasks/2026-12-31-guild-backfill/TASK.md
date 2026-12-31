@@ -116,14 +116,14 @@ The database role needs the right to set `session_replication_role`; the live ro
 
 ## Checks
 
-Run on 31 December 2026, branch based on `origin/main` 1def4485f.
+Run on 31 December 2026. After main `5a0c766d4` with the P1d migrations was merged in: fmt and clippy clean, all tests of `dl-central-migrate` pass (6 + 5 + 36).
 
 - `cargo fmt --check -p dl-central-migrate`: clean.
 - `cargo-slot clippy -p dl-central-migrate --all-targets -- -D warnings`: exit 0.
 - `test-db-run ... cargo-slot test -p dl-central-migrate -- --include-ignored`: 6 + 5 + 36 passed, 0 failed, three runs in a row. An earlier run had one red test: the cluster test guessed the next transaction id, which parallel tests also use up. It now reads the id from the written row.
 - The tests against the two reviewed states: `SWEEP.md` classes 9 and 18.
 - Five deliberate defects in the code of 0565e6a05, each caught by at least one test: `SWEEP.md` class 5. Not repeated for the current code.
-- `cargo-slot test -p dl-central-db --features testing`: `migrationsversionen_eindeutig` and `migration_grants_guarded` pass. `guild_scope_queries`: 2 passed, 1 FAILED with one line, a query in `bin/dl-bot/src/scrimglue.rs`. The same test failed with the same single line on a clean checkout of `origin/main` 1def4485f; no statement of this package is reported. The scan sees only literals with a table name, here the two statements in `cases_step`. The other statements get their table names from `tables.rs` and are covered only by the tests here.
+- `cargo-slot test -p dl-central-db --features testing`: `migrationsversionen_eindeutig`, `migration_grants_guarded` and `guild_scope_queries` pass after main `5a0c766d4` was merged in (3 passed each). Before that, `guild_scope_queries` was red on main as well, because of one query in `bin/dl-bot/src/scrimglue.rs`.
 - `cargo-slot test -p dl-discord --test dm_gate_contract -- --include-ignored`: 3 passed (scans sources).
 - `test-db-run ... cargo-slot test -p dl-guild-settings -- --include-ignored`: exit 0 (scans sources for ids).
 - `cargo-slot test -p dl-core -- --include-ignored`: exit 0.
@@ -133,9 +133,9 @@ Both orders of a concurrent erasure, a writer colliding with the run and an expi
 
 ## Open points
 
-1. The `set_at` migration from package P1d has to be live before the first live dry run can pass.
+1. Done: the `set_at` migration (`20261231120700`, package P1d) is live since 31 December 2026, so the two rows with an empty time no longer stop the run.
 2. S4 adds the three opt-out tables. The binary has to be placed for the real run, see "Deploy notes".
-3. Live, one row in `activity.text_stats` and one in `bot.onboarding_pending_verify` belong to a person who opted out in `core.user_privacy`. The text row was updated after the opt-out entry, the other one before it. The run copies them as they are. They should be removed and their cause found before the real run. The dry run shows them under `gesperrte_personen` and in the final warning.
+3. Settled: the two live rows of an opted-out person (`activity.text_stats`, `bot.onboarding_pending_verify`) are copied as they are. The person asked for no contact (`concierge_opt_out`) and did not request a deletion. The text row was written after the opt-out because an open session was saved without a second check; fixed on main with `9d3a236bb`.
 4. `--replace-home` must not be used from S9 on. This is written down here and in the README; the tool does not enforce it.
 5. The red `guild_scope_queries` test on `main`, outside this package.
 
