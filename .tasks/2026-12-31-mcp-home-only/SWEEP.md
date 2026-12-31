@@ -52,4 +52,8 @@ Pattern: a config field or environment variable whose only reader was removed or
 | `DL_MCP_GUILD_ID` | no longer read, warning removed |
 | `mcp_host`, `mcp_port`, `mcp_export_dir`, `mcp_verified_role_id`, `OUR_GUILD_ID` | not changed by this branch |
 
-A config file that still sets `mcp_guild_id` is refused at start, like every unknown key.
+A config file that still sets `mcp_guild_id` starts: the key is in `RETIRED_KEYS` and the settings page removes it on the next save.
+
+## Class 4: a config key removed from a strict struct
+
+Pattern: `git diff origin/main` lines removed from a `section!` struct. One member, `runtime.start.mcp_guild_id`, now retired. No other key was removed.
