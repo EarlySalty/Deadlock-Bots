@@ -1,6 +1,7 @@
 [package]
 name = "dl-central-migrate"
 version = "0.1.0"
+default-run = "dl-central-migrate"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -10,9 +11,11 @@ repository.workspace = true
 anyhow.workspace = true
 dl-central-db.workspace = true
 dl-core.workspace = true
+dl-moderation.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 dl-central-db = { workspace = true, features = ["testing"] }
+dl-community.workspace = true
 tempfile.workspace = true
