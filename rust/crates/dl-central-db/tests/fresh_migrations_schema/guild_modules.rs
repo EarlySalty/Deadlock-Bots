@@ -3,12 +3,12 @@ use std::{collections::BTreeSet, time::Duration};
 use dl_central_db::testing::test_pool;
 use sqlx::{Connection, PgPool, Row};
 
-use crate::guild_rollbacks::{execute, migrate_all, upgrade_from, ROLLBACKS};
+use crate::guild_rollbacks::{execute, migrate_server_packages, upgrade_from, ROLLBACKS};
 
-const BEFORE_MODULES: i64 = 20261231060000;
+const BEFORE_MODULES: i64 = 20261230173600;
 const MODULE_ROLLBACKS: usize = 9;
-const MODULE_TABLES: usize = 100;
-const BORN_WITH_SERVER: &str = "coaching.discord_erasure_queue";
+const MODULE_TABLES: usize = 99;
+const TABLES_SINCE_MODULES: usize = 1;
 const MODULE_EDGES: usize = 174;
 const FOREIGN: i64 = 7;
 
@@ -128,7 +128,7 @@ async fn jede_modultabelle_traegt_den_server() {
     .await
     .expect("tables with server column");
     assert_eq!(with_server, module_tables(pool).await);
-    assert_eq!(with_server.len(), MODULE_TABLES);
+    assert_eq!(with_server.len(), MODULE_TABLES + TABLES_SINCE_MODULES);
 
     let indexes: Vec<String> = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
@@ -184,7 +184,7 @@ async fn bestandszeilen_bekommen_den_heimserver_ohne_update() {
             .await;
         }
         let before = row_states(&pool, &tables).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         let after = row_states(&pool, &tables).await;
         for ((table, before), after) in tables.iter().zip(&before).zip(&after) {
             assert_eq!(
@@ -224,7 +224,7 @@ async fn offene_verbindungen_mit_sternabfrage_brauchen_einen_neustart() {
                 .await
                 .expect("statement before the migration");
         }
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         sqlx::query(named)
             .fetch_all(&mut *open)
             .await
@@ -801,23 +801,20 @@ async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
         let columns: BTreeSet<String> = module_tables(&pool)
             .await
             .into_iter()
-            .filter(|table| table != BORN_WITH_SERVER)
             .map(|table| format!("column {table}.guild_id bigint t core.home_guild_id()"))
             .collect();
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         let migrated = catalog(&pool).await;
         let registry_migrated = registry(&pool).await;
         let changed: Vec<String> = registry_migrated
             .difference(&registry_before)
             .map(|(table, _)| table.clone())
             .collect();
-        let mut upgraded = module_tables(&pool).await;
-        upgraded.retain(|table| table != BORN_WITH_SERVER);
-        assert_eq!(changed, upgraded);
+        assert_eq!(changed, module_tables(&pool).await);
         assert_eq!(registry_migrated.len(), registry_before.len());
         assert_eq!(
             migrated.difference(&before).count(),
-            upgraded.len() + MODULE_INDEXES.len() + MODULE_EDGES + 1
+            MODULE_TABLES + MODULE_INDEXES.len() + MODULE_EDGES + 1
         );
         for _ in 0..2 {
             for rollback in &ROLLBACKS[..MODULE_ROLLBACKS] {
