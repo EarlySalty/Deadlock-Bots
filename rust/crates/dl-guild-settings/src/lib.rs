@@ -12,6 +12,7 @@ mod home_state;
 pub mod installs;
 pub mod multi_server;
 pub mod notice;
+mod person;
 pub mod purge;
 mod redact;
 pub mod rows;

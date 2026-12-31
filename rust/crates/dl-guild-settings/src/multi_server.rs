@@ -4,7 +4,7 @@ use dl_core::feature_key::FeatureKey;
 use serde_json::Value;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 
-use crate::{Notice, StoreError};
+use crate::{person, Notice, StoreError};
 
 const CLIP_STUDIO_PUBLISH: &str = "clip_studio_publish";
 
@@ -136,6 +136,7 @@ pub async fn update(
     source: OwnerSource,
 ) -> Result<Row, StoreError> {
     let mut tx = pool.begin().await?;
+    let actor_id = person::storable(&mut tx, actor_id).await?;
     sqlx::query(
         "INSERT INTO guild_config.multi_server (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
     )

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use dl_core::feature_key::FeatureKey;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
-use crate::{Notice, StoreError};
+use crate::{person, Notice, StoreError};
 
 const SELECT_LOCKED: &str =
     "SELECT guild_id, is_home, status, previous_status, name, owner_id, installed_by, \
@@ -83,13 +83,16 @@ impl InstallService {
         present: bool,
     ) -> Result<Option<Install>, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let owner = person::storable(&mut tx, owner_id).await?;
+        let owner_hidden = owner_id.is_some() && owner.is_none();
+        let installer = person::storable(&mut tx, installer).await?;
         let created = sqlx::query(
             "INSERT INTO core.guild_installs (guild_id, owner_id, installed_by, last_joined_at) \
              SELECT $1, $2, $3, now() WHERE $1 <> core.home_guild_id() \
              ON CONFLICT (guild_id) DO NOTHING",
         )
         .bind(guild_id)
-        .bind(owner_id)
+        .bind(owner)
         .bind(installer)
         .execute(&mut *tx)
         .await?
@@ -120,15 +123,17 @@ impl InstallService {
         .rows_affected()
             == 1;
         sqlx::query(
-            "UPDATE core.guild_installs SET owner_id = COALESCE($2, owner_id), \
+            "UPDATE core.guild_installs SET \
+             owner_id = CASE WHEN $5 THEN NULL ELSE COALESCE($2, owner_id) END, \
              installed_by = COALESCE(installed_by, $3), \
              unavailable_since = CASE WHEN $4 THEN NULL ELSE unavailable_since END \
              WHERE guild_id = $1 AND status IN ('pending_setup', 'active')",
         )
         .bind(guild_id)
-        .bind(owner_id)
+        .bind(owner)
         .bind(installer)
         .bind(present)
+        .bind(owner_hidden)
         .execute(&mut *tx)
         .await?;
         let install = finish(tx, guild_id).await?;
@@ -146,6 +151,7 @@ impl InstallService {
 
     pub async fn setup_complete(&self, guild_id: i64, user_id: i64) -> Result<Install, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let editor = person::storable(&mut tx, Some(user_id)).await?;
         let activated = sqlx::query(
             "UPDATE core.guild_installs SET status = 'active' \
              WHERE guild_id = $1 AND status = 'pending_setup'",
@@ -164,7 +170,7 @@ impl InstallService {
                  revision = core.guild_settings.revision + 1",
             )
             .bind(guild_id)
-            .bind(user_id)
+            .bind(editor)
             .execute(&mut *tx)
             .await?;
         }
@@ -188,6 +194,7 @@ impl InstallService {
     ) -> Result<Install, StoreError> {
         let mut tx = self.pool.begin().await?;
         refuse_home(&mut tx, guild_id, "request_deletion").await?;
+        let requester = person::storable(&mut tx, Some(user_id)).await?;
         sqlx::query(
             "UPDATE core.guild_installs SET \
              deletion_requested_by = COALESCE(deletion_requested_by, $2), \
@@ -195,7 +202,7 @@ impl InstallService {
              WHERE guild_id = $1 AND NOT is_home",
         )
         .bind(guild_id)
-        .bind(user_id)
+        .bind(requester)
         .execute(&mut *tx)
         .await?;
         finish(tx, guild_id).await?.ok_or(StoreError::NotFound)
@@ -278,7 +285,7 @@ impl InstallService {
         .fetch_optional(&mut *tx)
         .await?;
         if from.is_some() {
-            close_server_work(&mut tx, guild_id).await?;
+            close_waiting_jobs(&mut tx, guild_id).await?;
         }
         let install = finish(tx, guild_id).await?;
         if let Some(from) = from {
@@ -313,14 +320,7 @@ async fn refuse_home(
     Ok(())
 }
 
-async fn close_server_work(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
-    sqlx::query(
-        "UPDATE patchnotes.guild_settings SET enabled = FALSE \
-         WHERE guild_id = $1 AND sender = 'master_bot' AND enabled",
-    )
-    .bind(guild_id)
-    .execute(&mut *conn)
-    .await?;
+async fn close_waiting_jobs(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
     sqlx::query(
         "UPDATE bot.action_outbox SET status = 'suppressed', suppress_reason = 'guild_removed' \
          WHERE guild_id = $1 AND status = 'pending'",
