@@ -21,9 +21,16 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 - Question (answered without the classifier only if the newest human or own-bot message before it is the latest Brain reply of this conversation, nothing addresses the room and the text is not quoted):
   - ending in `?` (trailing thanks, laughter and emoji ignored): question word, question-position verb first, request start, imperative, or `und`/`and` plus preposition.
-  - without `?`: shape and content, both required.
-    - Shape: `welche/r/s/n/m` with at least two more words; `wie counter/baue` followed by `ich` or `man`; question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can` (not `which`, not when the message speaks about oneself); or an imperative to the bot (`sag mir`, `erklär mir`, `erzähl mir`, `zeig mir`, `nenn mir`, `kannst du mir`, `tell me`, `show me`, `can you tell me`) without a negation (`nicht`, `nichts`, `nix`, `kein`, `keine`, `keinen`, `not`, `nothing`, `tell me about it`).
-    - Content: the message names a game topic (`GAME_TOPICS`: meta, item, build, held/hero, patch and patchnotes, event, counter and its verb forms, rang/rank, lane, ability/fähigkeit, whole words only) and carries no rhetorical particle (`denn`, `doch`, `nur`, `mal`, `halt`, `bloß`, `bloss`, `so`) and no word that points at a member (`dein`, `deine`, `deinen`, `deinem`, `deiner`, `dir`, `dich`, `euer`, `eure`, `your`).
+  - without `?`: one of four shapes and the content conditions. Leading fillers (`und`, `also`, `ok`, ...), thanks and laughter are skipped first. Word lists are named by their constants in `brain_followup.rs`.
+    - `welche/r/s/n/m` with at least three words and a game topic as second or third word. The word after the topic must not open a clause (`CLAUSE_STARTS`: pronouns, `der/die/das`, `dieser`, `man`, `alle`, `auch`, `hab`, ...).
+    - `wie counter/kontere/kontert/baue/baut` followed by `ich` or `man`.
+    - Question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can`. Not with `warum/wieso/weshalb/why/which`, not when the message speaks about oneself (`SELF_WORDS`), and not in these forms:
+      - pointing: `dieser/diese/dieses/diesen/sein/this/that/these/those` right after the verb, or `der/die/das` after the verb followed by a word that makes it a pronoun (`AFTER_A_PRONOUN`: `für`, `ein`, `wieder`, `hier`, ...). "Was ist das für ein Patch" is unclear, "Wie ist das Build für Haze" is a question.
+      - verdict: exactly question word, `ist/sind/wird/werden/is/are`, article, topic and one last word that is not a time word ("Was ist der Held stark").
+      - disbelief: `wie kann ein/eine`, `how can a/an`, or `wie ... noch`.
+    - Request to the bot: `sag/zeig/zeige/erklär/erkläre/erzähl/nenn/nenne mir`, `tell me`, `show me`, `can you tell me`, or `kannst du mir` together with `erklären`, `sagen`, `zeigen`, `nennen` or `erzählen`. Not with a negation or `dass` (`NOT_A_REQUEST_WORDS`), a word for later (`DEFERRED_WORDS`), the phrases `tell me about it` and `erzähl mir was neues`, a pointing form as above, a claim ("sag mir der Patch ist gut"), or when it only asks to see one thing ("zeig mir das Build").
+    - The `welche` and question-word shapes also need a neutral tone: no final `!`, no laughter at the end, no laughing or crying emoji, no `bitte/los/geil/krass/wrong`, no third person (`THIRD_PERSON_WORDS`: `er`, `sie`, `seine`, `he`, `their`, ...).
+    - Content, for every shape: a whole-word game topic (`GAME_TOPICS`), no rhetorical particle and no `solche`, `sowas` or `such` (`RHETORICAL_PARTICLES`), no word of contempt or indifference (`JUDGEMENT_WORDS`: `müll`, `egal`, `ahnung`, `trash`, ...), and no word for the other person, the group or a buddy (`WORDS_AT_A_MEMBER`: `du`, `dein`, `wir`, `hast`, `you`, `digga`, ...). The `du/you` inside the request phrase itself does not count.
 - Not for Brain by rule: no `?` anywhere and every word is thanks, laughter or a pure exclamation (emoji and punctuation aside; thumbs, check and cross emoji count as a possible answer). Reply to or mention of another member and the acknowledgment list are unchanged from main.
 - Everything else goes to the classifier, including yes/no answers.
 - Public channel, reply permission and requester opt-out run before every rule.
@@ -33,22 +40,24 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 - Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
 - An adjacent question ending in `?`, meant for a friend and without any room word, is answered by the rules.
-- Without `?`, everything that misses the shape or a content condition depends on the classifier and stays silent while the provider is down. That includes short follow-ups ("Und ab Minute 10"), questions that name only a hero ("was ist mit Mirage"; the repo has no hero name list), questions with a particle ("sag mir mal die besten Items") or a second-person word ("welche Items passen zu deinem Build"), compounds such as "Itembuild", most questions about oneself ("Was soll ich bauen") and question words with no listed verb right after them.
-- Open, not fixed: the rules read words, not intent. A message without `?` that meets shape and content is answered even when it is a remark or meant for another member, for example "welche Items der wieder baut", "wie kann man solche Items bauen" or "kannst du mir das Item geben". Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
-- The topic, particle and second-person lists have not been shown to the user.
+- Without `?`, everything that misses a shape or a condition depends on the classifier and stays silent while the provider is down. That includes real questions: "Und ab Minute 10", "was ist mit Mirage" (the repo has no hero name list), "Warum ist Haze in der Meta", "sag mir mal die besten Items", "welche Items passen zu deinem Build", "Was soll ich bauen", "welche Items braucht er" about a hero, "zeig mir das Build", and compounds such as "Itembuild".
+- Open, not fixed: word lists cannot read intent. These remarks are still answered, but only directly after Brain answered the same member: "Was gibt der Patch her", "wie kann man das Item kaufen", "What is the point of the item", "How is Haze meta", "welches Item ist broken", "Was gibt es Schlimmeres als die Meta", "sag mir einen Held der schlechter ist", "zeig mir das Build von gestern", "Was ist mit dem Build" when meant for a friend. Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
+- The word lists have not been shown to the user.
+
+Open product decision: every narrowing sends more questions without `?` back to the AI provider, against the wish that the provider should not decide what the bot does.
 
 ## Twin sweep, gate round 3
 
-Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs shape, topic, no particle and no second-person word.
+Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs a shape and every condition listed under Rules.
 
 Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_with|asks_without|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded). Sixteen paths in twelve rows.
 
 | Path | Result | State |
 |---|---|---|
-| no `?`: `welche` shape | Question | fixed: topic, no particle, no second-person word |
-| no `?`: `wie counter/baue ich/man` shape | Question | fixed: same condition |
-| no `?`: interrogative plus verb shape | Question | fixed: same condition |
-| no `?`: imperative to the bot | Question | fixed: same condition, more negation words |
+| no `?`: `welche` shape | Question | narrowed: clause check, neutral tone, content conditions |
+| no `?`: `wie counter/baue ich/man` shape | Question | narrowed: content conditions |
+| no `?`: question word plus verb shape | Question | narrowed: no why-words, no pointing, verdict or disbelief form, neutral tone, content conditions |
+| no `?`: request to the bot | Question | narrowed: information verb after `kannst du mir`, no claim, no bare object to show, content conditions |
 | `?`: question word, verb first, request start, imperative, `und`/`and` plus preposition (five members) | Question | exempt: the `?` is the second independent signal; the finding is limited to messages without it |
 | `is_chatter` | NotForBrain | exempt: no `?`, no answer emoji and every word is thanks, laughter or a pure exclamation |
 | `rule == NotForBrain` in `evaluate_followup_for_brain` | NotForBrain | exempt: only consumes `is_chatter` |
@@ -60,7 +69,7 @@ Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(R
 
 ## Proof
 
-- After the round 3 fix: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot test -p dl-bot brain`: 44 passed. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
+- After the round 3 fix: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
 - Symptom case, `activity.message_archive` metadata only: no other member wrote between the Brain answer (21:32:22 CET) and the follow-up (21:33:25 CET).
 - An unavailable verdict is kept per message id, so the classifier still runs once per message. It is never stored as "no". Like every unanswered follow-up it releases the bare-mention suppression.
 
@@ -80,18 +89,10 @@ No new send site. The existing Brain reply gets a new trigger.
 |---|---|---|---|
 | `BrainHandler::answer_discord_event` (generated answer) | untagged follow-up accepted by rule or classifier | the asking member, public channel | public channel, reply permission, requester opt-out, `brain_command_enabled` |
 
-The trigger itself is the user's request to answer without @. The word lists have not been shown to the user.
+The trigger itself is the user's request to answer without @.
 
 Classifier decisions are logged with ids and verdict only, never with message text.
 
 WIRKUNGSPRUEFUNG[WP-1]: 1 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 2/2 geprüft | Außenwirkung: 1 Sendestellen, 1 im Inventar, 1 fail-closed, 0/0 Jobs mit Launch-Anker
 
 Finding 1 (F6, fixed): a classifier "yes" was not logged.
-
-## Adversary pass after the round 2 fix
-
-A read-only agent produced 12 statement lines without `?` that the rule accepted. Added on top: a `welche` message needs the game topic as second or third word and no subject pronoun third; requests with `wenn/when/bescheid/nachher/später/later` and questions with `mir/mein/meine/my`, `even` or `derart` go to the classifier. These conditions override the wider wording above.
-
-Accepted limit: word lists cannot read intent. A complaint shaped like a question about a game topic ("Was ist das für ein Patch") is still answered, but only directly after the Brain answered the same member.
-
-Open product decision: every narrowing sends more questions without `?` back to the AI provider, against the wish that the provider should not decide what the bot does.
