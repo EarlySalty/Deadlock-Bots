@@ -8,7 +8,7 @@ use crate::guild_rollbacks::{execute, migrate_all, upgrade_from, ROLLBACKS};
 const BEFORE_MODULES: i64 = 20261230173600;
 const MODULE_ROLLBACKS: usize = 9;
 const MODULE_TABLES: usize = 99;
-const MODULE_EDGES: usize = 168;
+const MODULE_EDGES: usize = 174;
 const FOREIGN: i64 = 7;
 
 const PERSON_TABLES: [&str; 4] = [
@@ -46,7 +46,7 @@ const MODULE_INDEXES: [&str; 18] = [
     "CREATE UNIQUE INDEX tournament_presets_guild_preset_key_uidx ON turnier.tournament_presets USING btree (guild_id, preset_key) WHERE (preset_key IS NOT NULL)",
 ];
 
-const ROW_GENERATOR: &str = r#"
+pub(crate) const ROW_GENERATOR: &str = r#"
 CREATE SEQUENCE public.seed_number START 1000;
 CREATE FUNCTION public.seed_row(target regclass, given jsonb) RETURNS void
 LANGUAGE plpgsql AS $$
@@ -350,6 +350,68 @@ async fn elternliste_passt_zu_katalog_und_loeschreihenfolge() {
             "Kind muss vor dem Eltern-Datensatz gelöscht werden: {edge:?}"
         );
     }
+}
+
+const WRITERS_WITHOUT_PARENT: &str = r"
+    SELECT DISTINCT r.rolname || ' ' || a.parent
+      FROM pg_trigger t
+      CROSS JOIN LATERAL (
+            SELECT string_to_array(encode(t.tgargs, 'escape'), '\000') AS args
+      ) raw
+      CROSS JOIN LATERAL (
+            SELECT raw.args[1] AS schema, raw.args[1] || '.' || raw.args[2] AS parent,
+                   raw.args[3] AS key
+      ) a
+      CROSS JOIN pg_roles r
+     WHERE t.tgfoid = 'core.refuse_foreign_guild_parent()'::regprocedure
+       AND NOT r.rolsuper AND r.rolname !~ '^pg_'
+       AND has_any_column_privilege(r.oid, t.tgrelid, 'INSERT')
+       AND NOT (has_schema_privilege(r.oid, a.schema, 'USAGE')
+                AND has_column_privilege(r.oid, a.parent, a.key, 'SELECT')
+                AND has_column_privilege(r.oid, a.parent, 'guild_id', 'SELECT'))
+     ORDER BY 1";
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn wer_kinder_schreibt_darf_die_eltern_lesen() {
+    let db = test_pool().await.expect("Wegwerf-DB");
+    let mut tx = db.pool().begin().await.expect("transaction");
+    let steps: [(&str, &[&str]); 3] = [
+        ("SELECT 1", &[]),
+        (
+            "CREATE ROLE guild_parent_probe;
+             GRANT USAGE ON SCHEMA turnier TO guild_parent_probe;
+             GRANT INSERT ON turnier.pug_requests TO guild_parent_probe",
+            &[
+                "guild_parent_probe turnier.tournament_presets",
+                "guild_parent_probe turnier.tournaments",
+            ],
+        ),
+        (
+            "GRANT SELECT (id, guild_id) ON turnier.tournament_presets, turnier.tournaments
+                TO guild_parent_probe",
+            &[],
+        ),
+    ];
+    for (step, expected) in steps {
+        sqlx::raw_sql(step).execute(&mut *tx).await.expect(step);
+        let hits: Vec<String> = sqlx::query_scalar(WRITERS_WITHOUT_PARENT)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("writers without parent");
+        assert_eq!(hits, expected, "{step}");
+    }
+    sqlx::raw_sql(
+        "INSERT INTO turnier.pug_requests (preset_id, requested_by, start_at)
+         VALUES ((SELECT min(id) FROM turnier.tournament_presets), 9, now());
+         SET LOCAL ROLE guild_parent_probe;
+         INSERT INTO turnier.pug_requests (preset_id, requested_by, start_at)
+         VALUES ((SELECT min(id) FROM turnier.tournament_presets), 10, now())",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("column rights on the parents are enough");
+    tx.rollback().await.expect("rollback");
 }
 
 async fn insert_pair(
@@ -717,11 +779,24 @@ async fn catalog(pool: &PgPool) -> BTreeSet<String> {
         .collect()
 }
 
+async fn registry(pool: &PgPool) -> BTreeSet<(String, String)> {
+    sqlx::query_as(
+        "SELECT schema_name || '.' || table_name, to_jsonb(r)::text
+           FROM core.guild_table_registry r",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("registry")
+    .into_iter()
+    .collect()
+}
+
 #[tokio::test]
 #[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
-async fn rueckweg_laesst_nur_die_serverspalten_stehen() {
+async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
     upgrade_from(BEFORE_MODULES, |pool| async move {
         let before = catalog(&pool).await;
+        let registry_before = registry(&pool).await;
         let columns: BTreeSet<String> = module_tables(&pool)
             .await
             .into_iter()
@@ -729,6 +804,13 @@ async fn rueckweg_laesst_nur_die_serverspalten_stehen() {
             .collect();
         migrate_all(&pool).await;
         let migrated = catalog(&pool).await;
+        let registry_migrated = registry(&pool).await;
+        let changed: Vec<String> = registry_migrated
+            .difference(&registry_before)
+            .map(|(table, _)| table.clone())
+            .collect();
+        assert_eq!(changed, module_tables(&pool).await);
+        assert_eq!(registry_migrated.len(), registry_before.len());
         assert_eq!(
             migrated.difference(&before).count(),
             MODULE_TABLES + MODULE_INDEXES.len() + MODULE_EDGES + 1
@@ -742,6 +824,7 @@ async fn rueckweg_laesst_nur_die_serverspalten_stehen() {
             let lost: Vec<&String> = before.difference(&rolled_back).collect();
             assert_eq!(left, columns);
             assert!(lost.is_empty(), "{lost:#?}");
+            assert_eq!(registry(&pool).await, registry_migrated);
         }
     })
     .await;

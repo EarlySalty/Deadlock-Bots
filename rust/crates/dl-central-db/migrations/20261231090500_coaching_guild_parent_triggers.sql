@@ -74,3 +74,33 @@ CREATE TRIGGER guild_parent_goal_id
     AFTER INSERT ON coaching.milestones
     FOR EACH ROW WHEN (NEW.goal_id IS NOT NULL)
     EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'goals', 'id', 'goal_id');
+
+CREATE TRIGGER guild_parent_coach_id
+    AFTER INSERT ON coaching.appointments
+    FOR EACH ROW WHEN (NEW.coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'coach_id');
+
+CREATE TRIGGER guild_parent_coach_id
+    AFTER INSERT ON coaching.coach_reviews
+    FOR EACH ROW WHEN (NEW.coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'coach_id');
+
+CREATE TRIGGER guild_parent_coach_id
+    AFTER INSERT ON coaching.goals
+    FOR EACH ROW WHEN (NEW.coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'coach_id');
+
+CREATE TRIGGER guild_parent_preferred_coach_id
+    AFTER INSERT ON coaching.requests
+    FOR EACH ROW WHEN (NEW.preferred_coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'preferred_coach_id');
+
+CREATE TRIGGER guild_parent_coach_id
+    AFTER INSERT ON coaching.session_notes
+    FOR EACH ROW WHEN (NEW.coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'coach_id');
+
+CREATE TRIGGER guild_parent_coach_id
+    AFTER INSERT ON coaching.sessions
+    FOR EACH ROW WHEN (NEW.coach_id IS NOT NULL)
+    EXECUTE FUNCTION core.refuse_foreign_guild_parent('coaching', 'coaches', 'id', 'coach_id');

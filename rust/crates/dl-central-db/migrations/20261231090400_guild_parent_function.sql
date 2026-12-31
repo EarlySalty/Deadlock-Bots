@@ -21,3 +21,6 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+COMMENT ON FUNCTION core.refuse_foreign_guild_parent() IS
+    'Runs with the rights of the inserting role. A role that may insert into a child table also needs USAGE on the schema of each checked parent and SELECT on its key and guild_id.';
