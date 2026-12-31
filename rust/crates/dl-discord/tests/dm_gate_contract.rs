@@ -271,6 +271,9 @@ mod db {
         for user_id in [survey_only, untouched, second_source] {
             exec(pool, kv_on, user_id).await;
         }
+        dl_central_db::dm_optout::set_dm_opted_out(pool, survey_only, "dm_optout_button")
+            .await
+            .unwrap();
         let generation = dl_central_db::dm_optout::consent_generation(pool, survey_only)
             .await
             .unwrap()

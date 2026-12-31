@@ -14,4 +14,4 @@ Acceptance: no message that carries user text in `content` or a text display may
 - Mechanism: rows in the retired namespaces count as a live source in `core.dm_optout_active_source`, so `dm_suppression_consent_generation` returns NULL (no button) and `dm_suppression_confirm` returns false.
 - Why possible: the features were removed on 2026-11-27, their rows stayed as a global block.
 - Why unnoticed: blocked people get no message, the missing button raises no error.
-- Same pattern: the other sources (retention, concierge, nudge, tournament) are written by live code and stay as they are; see report.
+- Same pattern: the other sources stay as they are. Retention and concierge have live writers; for tournament, `user_profiles` and nudge no writer or re-enable path was found in this repo. See report.
