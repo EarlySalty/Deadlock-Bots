@@ -99,7 +99,10 @@ pub async fn load(pool: &PgPool, guild_id: i64) -> Result<Option<Basics>, StoreE
     .await?)
 }
 
-async fn require_install(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+pub(crate) async fn require_install(
+    conn: &mut PgConnection,
+    guild_id: i64,
+) -> Result<(), StoreError> {
     let installed: Option<i64> = sqlx::query_scalar(
         "SELECT guild_id FROM core.guild_installs \
          WHERE guild_id = $1 AND status <> 'deleting' FOR SHARE",

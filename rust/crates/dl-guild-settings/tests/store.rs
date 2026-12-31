@@ -569,3 +569,22 @@ async fn multi_server_changes_are_logged_once_per_changed_value() {
         ]
     );
 }
+
+#[tokio::test]
+async fn nothing_is_written_for_a_server_that_is_being_deleted() {
+    let db = server().await;
+    let service = InstallService::new(db.clone());
+    service.observe_removed(GUILD).await.expect("removed");
+    save(&db, FeatureKey::Tickets, json!({}))
+        .await
+        .expect("removed servers can still be edited");
+    sqlx::query("UPDATE core.guild_installs SET status = 'deleting' WHERE guild_id = $1")
+        .bind(GUILD)
+        .execute(&*db)
+        .await
+        .expect("deleting");
+    assert!(matches!(
+        save(&db, FeatureKey::Tickets, json!({})).await,
+        Err(StoreError::NotFound)
+    ));
+}

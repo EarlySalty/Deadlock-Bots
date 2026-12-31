@@ -5,6 +5,7 @@ use dl_core::runtime_config::BRAIN_DAILY_DEFAULT_USER_LIMIT;
 use serde_json::{Map, Value};
 use sqlx::{PgConnection, PgPool};
 
+use crate::basics::require_install;
 use crate::change_log::{self, Change};
 use crate::error::{invalid_field, invalid_list};
 use crate::features::{self, FeatureSettings};
@@ -375,6 +376,7 @@ async fn write(
 ) -> Result<Stored, StoreError> {
     require_feature_row(feature)?;
     let mut tx = pool.begin().await?;
+    require_install(&mut tx, guild_id).await?;
     let mut created = false;
     if expected_revision.is_none() {
         let inserted = sqlx::query(

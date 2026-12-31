@@ -284,3 +284,65 @@ async fn owner_switches_keep_the_first_time() {
         Err(StoreError::NotFound)
     ));
 }
+
+async fn pending_work(db: &TestDb, guild: i64, sender: &str, key: &str) {
+    sqlx::query(
+        "INSERT INTO patchnotes.guild_settings (guild_id, enabled, sender, channel_id) \
+         VALUES ($1, TRUE, $2, 9)",
+    )
+    .bind(guild)
+    .bind(sender)
+    .execute(&**db)
+    .await
+    .expect("patch notes row");
+    sqlx::query(
+        "INSERT INTO bot.action_outbox \
+         (action_type, user_id, guild_id, anchor, idempotency_key, status) \
+         VALUES ('nudge', 1, $1, 'a', $2 || '-pending', 'pending'), \
+                ('nudge', 1, $1, 'a', $2 || '-sent', 'sent')",
+    )
+    .bind(guild)
+    .bind(key)
+    .execute(&**db)
+    .await
+    .expect("outbox rows");
+}
+
+async fn work(db: &TestDb, guild: i64) -> (bool, Vec<(String, Option<String>)>) {
+    let patches: bool =
+        sqlx::query_scalar("SELECT enabled FROM patchnotes.guild_settings WHERE guild_id = $1")
+            .bind(guild)
+            .fetch_one(&**db)
+            .await
+            .expect("patch notes row");
+    let outbox = sqlx::query_as(
+        "SELECT status, suppress_reason FROM bot.action_outbox WHERE guild_id = $1 ORDER BY id",
+    )
+    .bind(guild)
+    .fetch_all(&**db)
+    .await
+    .expect("outbox rows");
+    (patches, outbox)
+}
+
+#[tokio::test]
+async fn a_removal_closes_the_waiting_work_of_that_server_only() {
+    let (db, service) = service().await;
+    for guild in [GUILD, 222, 333] {
+        service.observe_present(guild, None).await.expect("join");
+    }
+    pending_work(&db, GUILD, "master_bot", "first").await;
+    pending_work(&db, 222, "master_bot", "second").await;
+    pending_work(&db, 333, "patchnotes_bot", "third").await;
+    service.observe_removed(GUILD).await.expect("removed");
+    service.observe_removed(333).await.expect("removed");
+    let sent = ("sent".to_owned(), None);
+    let pending = ("pending".to_owned(), None);
+    let closed = ("suppressed".to_owned(), Some("guild_removed".to_owned()));
+    assert_eq!(
+        work(&db, GUILD).await,
+        (false, vec![closed.clone(), sent.clone()])
+    );
+    assert_eq!(work(&db, 222).await, (true, vec![pending, sent.clone()]));
+    assert_eq!(work(&db, 333).await, (true, vec![closed, sent]));
+}

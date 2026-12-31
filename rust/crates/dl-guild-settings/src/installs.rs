@@ -277,6 +277,9 @@ impl InstallService {
         .bind(guild_id)
         .fetch_optional(&mut *tx)
         .await?;
+        if from.is_some() {
+            close_server_work(&mut tx, guild_id).await?;
+        }
         let install = finish(tx, guild_id).await?;
         if let Some(from) = from {
             tracing::info!(
@@ -307,6 +310,24 @@ async fn refuse_home(
         tracing::error!(path, "home_deletion_blocked");
         return Err(StoreError::HomeProtected);
     }
+    Ok(())
+}
+
+async fn close_server_work(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE patchnotes.guild_settings SET enabled = FALSE \
+         WHERE guild_id = $1 AND sender = 'master_bot' AND enabled",
+    )
+    .bind(guild_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE bot.action_outbox SET status = 'suppressed', suppress_reason = 'guild_removed' \
+         WHERE guild_id = $1 AND status = 'pending'",
+    )
+    .bind(guild_id)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
