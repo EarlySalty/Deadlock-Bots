@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, patch_id, patch_at, fetched_at\n          FROM tierlist.tierlist_snapshots\n         WHERE bucket = $1\n         ORDER BY fetched_at DESC, id DESC\n         LIMIT 1\n        ",
+  "query": "\n        SELECT id, patch_id, patch_at, patch_manual, fetched_at\n          FROM tierlist.tierlist_snapshots\n         WHERE bucket = $1\n         ORDER BY fetched_at DESC, id DESC\n         LIMIT 1\n        ",
   "describe": {
     "columns": [
       {
@@ -20,6 +20,11 @@
       },
       {
         "ordinal": 3,
+        "name": "patch_manual",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
         "name": "fetched_at",
         "type_info": "Timestamptz"
       }
@@ -33,8 +38,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "dbb1efa053ac9888f76b205280fdaa92f5b5b7477eb50abf927d99ea9399af19"
+  "hash": "53f95b7dfe6868a1dc531690f2c978cb493e87bc0ce34b3e1ae3ea530902b5ba"
 }

@@ -106,12 +106,13 @@ fn by_hero(stats: Vec<HeroStats>) -> HeroWindow {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use axum::extract::Query;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     use axum::routing::get;
     use axum::{Json, Router};
     use dl_webcore::DashboardClient;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sqlx::postgres::PgPoolOptions;
 
     use super::*;
@@ -119,17 +120,30 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(1);
 
+    fn echo_window(query: &HashMap<String, String>) -> Option<Value> {
+        let number = |key: &str| query.get(key)?.parse::<i64>().ok();
+        let badges = number("min_average_badge")? * 1000 + number("max_average_badge")?;
+        (query.get("game_mode")? == "normal").then_some(())?;
+        Some(json!([
+            {"hero_id": 1, "matches": number("min_unix_timestamp")?, "wins": 0},
+            {"hero_id": 2, "matches": number("max_unix_timestamp")?, "wins": 0},
+            {"hero_id": 3, "matches": badges, "wins": 0},
+        ]))
+    }
+
     async fn upstream(status: StatusCode, delay: Duration) -> (SharedApp, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let router = Router::new().route(
             "/v1/analytics/hero-stats",
-            get(move || {
+            get(move |Query(query): Query<HashMap<String, String>>| {
                 seen.fetch_add(1, Ordering::SeqCst);
                 async move {
                     tokio::time::sleep(delay).await;
-                    let body = json!([{"hero_id": 1, "wins": 3, "losses": 1}]);
-                    (status, Json(body)).into_response()
+                    match echo_window(&query) {
+                        Some(body) => (status, Json(body)).into_response(),
+                        None => StatusCode::BAD_REQUEST.into_response(),
+                    }
                 }
             }),
         );
@@ -165,6 +179,21 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(week_for(&app, "eternus", LIMIT).await.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn current_and_previous_week_ask_for_their_own_windows() {
+        let (app, _) = upstream(StatusCode::OK, Duration::ZERO).await;
+
+        let week = week_for(&app, "phantom_plus", LIMIT).await.expect("week");
+
+        let asked = |window: &HeroWindow| [1, 2, 3].map(|hero| window[&hero].matches);
+        let middle = week.to - WEEK_SECONDS;
+        assert_eq!(asked(&week.current), [middle, week.to, 80_116]);
+        assert_eq!(
+            asked(&week.previous),
+            [middle - WEEK_SECONDS, middle, 80_116]
+        );
     }
 
     #[tokio::test]

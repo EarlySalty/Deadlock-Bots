@@ -123,6 +123,21 @@ fn select_patch(payload: &Value) -> Result<CurrentPatch, RefreshError> {
     })
 }
 
+struct AppliedPatch {
+    id: String,
+    unix: i64,
+    manual: bool,
+}
+
+fn apply_override(id: String, fetched_unix: i64, override_unix: Option<i64>) -> AppliedPatch {
+    let by_hand = override_unix.filter(|unix| *unix != 0);
+    AppliedPatch {
+        id,
+        unix: by_hand.unwrap_or(fetched_unix),
+        manual: by_hand.is_some(),
+    }
+}
+
 async fn fetch_current_patch(app: &SharedApp) -> Result<CurrentPatch, RefreshError> {
     let payload = fetch_json(app, &format!("{}/v2/patches", app.api_base), &[]).await?;
     select_patch(&payload)
@@ -321,25 +336,25 @@ async fn insert_snapshot_heroes(
 async fn insert_snapshot_bundle(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     stats: &[HeroStats],
 ) -> TierlistResult<Value> {
     let snapshot_ts = allocate_fetched_at(tx, bucket, fetched_at).await?;
-    let patch_at = unix_to_utc(patch_unix)?;
+    let patch_at = unix_to_utc(patch.unix)?;
     let snapshot_at = unix_to_utc(snapshot_ts)?;
     let row = sqlx::query!(
         r#"
         INSERT INTO tierlist.tierlist_snapshots
-            (bucket, patch_id, patch_at, fetched_at)
-        VALUES ($1, $2, $3, $4)
+            (bucket, patch_id, patch_at, fetched_at, patch_manual)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
         bucket,
-        patch_id,
+        patch.id,
         patch_at,
         snapshot_at,
+        patch.manual,
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -358,25 +373,25 @@ async fn insert_snapshot_bundle(
 async fn insert_snapshot_bundle_per_row(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     stats: &[HeroStats],
 ) -> TierlistResult<Value> {
     let snapshot_ts = allocate_fetched_at(tx, bucket, fetched_at).await?;
-    let patch_at = unix_to_utc(patch_unix)?;
+    let patch_at = unix_to_utc(patch.unix)?;
     let snapshot_at = unix_to_utc(snapshot_ts)?;
     let row = sqlx::query!(
         r#"
         INSERT INTO tierlist.tierlist_snapshots
-            (bucket, patch_id, patch_at, fetched_at)
-        VALUES ($1, $2, $3, $4)
+            (bucket, patch_id, patch_at, fetched_at, patch_manual)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
         bucket,
-        patch_id,
+        patch.id,
         patch_at,
         snapshot_at,
+        patch.manual,
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -423,18 +438,14 @@ async fn load_active_hero_ids(pool: &PgPool) -> TierlistResult<std::collections:
 
 async fn insert_refresh_results(
     pool: &PgPool,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     bucket_results: &[(&str, Vec<HeroStats>)],
 ) -> TierlistResult<Vec<Value>> {
     let mut tx = pool.begin().await?;
     let mut inserted = Vec::new();
     for (bucket, stats) in bucket_results {
-        inserted.push(
-            insert_snapshot_bundle(&mut tx, bucket, patch_id, patch_unix, fetched_at, stats)
-                .await?,
-        );
+        inserted.push(insert_snapshot_bundle(&mut tx, bucket, patch, fetched_at, stats).await?);
     }
     tx.commit().await?;
     Ok(inserted)
@@ -452,12 +463,7 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
         unix: fetched_patch_unix,
         skipped,
     } = fetch_current_patch(app).await?;
-    *app.skipped_posts.write().await = Some(skipped);
-    // Python: int(settings["patch_override_unix"] or patch["patch_unix"]) — 0 ist falsy.
-    let patch_unix = settings
-        .patch_override_unix
-        .filter(|v| *v != 0)
-        .unwrap_or(fetched_patch_unix);
+    let patch = apply_override(patch_id, fetched_patch_unix, settings.patch_override_unix);
     let fetched_at = now_ts();
 
     let known: std::collections::HashSet<i64> = load_active_hero_ids(&app.pool)
@@ -466,7 +472,7 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
 
     let mut bucket_results: Vec<(&str, Vec<HeroStats>)> = Vec::new();
     for (bucket, min_badge, max_badge) in BUCKETS {
-        let stats: Vec<HeroStats> = fetch_hero_stats(app, *min_badge, *max_badge, patch_unix, None)
+        let stats: Vec<HeroStats> = fetch_hero_stats(app, *min_badge, *max_badge, patch.unix, None)
             .await?
             .into_iter()
             .filter(|s| known.contains(&s.hero_id))
@@ -474,17 +480,16 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
         bucket_results.push((bucket, stats));
     }
 
-    let patch_id_for_db = patch_id.clone();
-    let inserted = insert_refresh_results(
-        &app.pool,
-        &patch_id_for_db,
-        patch_unix,
-        fetched_at,
-        &bucket_results,
-    )
-    .await
-    .map_err(|e| RefreshError::Fatal(e.to_string()))?;
+    let inserted = insert_refresh_results(&app.pool, &patch, fetched_at, &bucket_results)
+        .await
+        .map_err(|e| RefreshError::Fatal(e.to_string()))?;
+    *app.skipped_posts.write().await = Some(skipped);
 
+    let AppliedPatch {
+        id: patch_id,
+        unix: patch_unix,
+        ..
+    } = patch;
     tracing::info!(%patch_id, patch_unix, buckets = inserted.len(), "Tierlist-Refresh abgeschlossen");
     Ok(json!({
         "ok": true,
@@ -572,6 +577,18 @@ mod tests {
     }
 
     #[test]
+    fn override_sets_date_and_manual_flag_together() {
+        for unset in [None, Some(0)] {
+            let patch = apply_override("p".to_string(), 100, unset);
+            assert_eq!((patch.unix, patch.manual), (100, false), "{unset:?}");
+        }
+        for by_hand in [50, 100] {
+            let patch = apply_override("p".to_string(), 100, Some(by_hand));
+            assert_eq!((patch.unix, patch.manual), (by_hand, true));
+        }
+    }
+
+    #[test]
     fn stats_normalisierung_mit_aliassen_und_ableitungen() {
         let payload = json!({
             "data": [
@@ -628,33 +645,20 @@ mod pg_tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let batched_db = dl_central_db::testing::test_pool().await?;
         let per_row_db = dl_central_db::testing::test_pool().await?;
-        let patch_unix = 1_767_225_600;
-        let fetched_at = patch_unix + 60;
+        let patch = apply_override("patch".to_string(), 1_767_225_600, None);
+        let fetched_at = patch.unix + 60;
 
         for count in [501, 500, 0, 501] {
             let stats = hero_stats(count);
             let mut batched_tx = batched_db.pool().begin().await?;
-            let batched = insert_snapshot_bundle(
-                &mut batched_tx,
-                "all",
-                "patch",
-                patch_unix,
-                fetched_at,
-                &stats,
-            )
-            .await?;
+            let batched =
+                insert_snapshot_bundle(&mut batched_tx, "all", &patch, fetched_at, &stats).await?;
             batched_tx.commit().await?;
 
             let mut per_row_tx = per_row_db.pool().begin().await?;
-            let per_row = insert_snapshot_bundle_per_row(
-                &mut per_row_tx,
-                "all",
-                "patch",
-                patch_unix,
-                fetched_at,
-                &stats,
-            )
-            .await?;
+            let per_row =
+                insert_snapshot_bundle_per_row(&mut per_row_tx, "all", &patch, fetched_at, &stats)
+                    .await?;
             per_row_tx.commit().await?;
 
             assert_eq!(serde_json::to_vec(&batched)?, serde_json::to_vec(&per_row)?);

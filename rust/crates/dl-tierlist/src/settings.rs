@@ -61,6 +61,7 @@ impl Default for Thresholds {
 pub struct Settings {
     pub thresholds: Thresholds,
     pub refresh_interval_seconds: i64,
+    #[serde(skip)]
     pub week_fetch_limit: Duration,
     pub patch_override_unix: Option<i64>,
     pub description_text: String,
@@ -324,15 +325,12 @@ mod pg_tests {
         let pool = db.pool();
         let ensured = OnceCell::const_new();
 
-        let without_rows = serde_json::to_vec(&load_settings(pool).await?)?;
+        let without_rows = load_settings(pool).await?;
         assert!(stored_keys(pool).await?.is_empty());
 
         ensure_defaults_once(&ensured, pool).await?;
         assert_eq!(stored_keys(pool).await?.len(), default_rows().len());
-        assert_eq!(
-            serde_json::to_vec(&load_settings(pool).await?)?,
-            without_rows
-        );
+        assert_eq!(load_settings(pool).await?, without_rows);
 
         sqlx::query("DELETE FROM tierlist.tierlist_settings WHERE k = 'min_matches'")
             .execute(pool)
@@ -341,10 +339,7 @@ mod pg_tests {
         assert!(!stored_keys(pool)
             .await?
             .contains(&"min_matches".to_string()));
-        assert_eq!(
-            serde_json::to_vec(&load_settings(pool).await?)?,
-            without_rows
-        );
+        assert_eq!(load_settings(pool).await?, without_rows);
         Ok(())
     }
 }

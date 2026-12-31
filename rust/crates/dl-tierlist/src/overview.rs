@@ -104,20 +104,11 @@ async fn patch_figures(app: &SharedApp, snapshot_id: i64) -> Result<HashMap<i64,
         .collect())
 }
 
-fn patch_json(
-    latest: Option<&SnapshotMeta>,
-    settings: &Settings,
-    skipped: Option<&[SkippedPost]>,
-) -> Value {
-    let manual = latest.is_some_and(|s| {
-        settings
-            .patch_override_unix
-            .is_some_and(|unix| unix != 0 && unix == s.patch_unix)
-    });
+fn patch_json(latest: Option<&SnapshotMeta>, skipped: Option<&[SkippedPost]>) -> Value {
     json!({
         "id": latest.map(|s| &s.patch_id),
         "unix": latest.map(|s| s.patch_unix),
-        "manual": manual,
+        "manual": latest.is_some_and(|s| s.patch_manual),
         "skipped": skipped,
     })
 }
@@ -134,6 +125,7 @@ fn refresh_json(latest: Option<&SnapshotMeta>, interval: i64, now: i64) -> Value
 pub(crate) async fn overview_payload(app: &SharedApp, bucket: &str) -> Result<Value> {
     let settings = read_settings(&app.pool).await?;
     let latest = latest_snapshot(&app.pool, bucket).await?;
+    let skipped = app.skipped_posts.read().await.clone();
     let patch = match &latest {
         Some(snapshot) => patch_figures(app, snapshot.id).await?,
         None => HashMap::new(),
@@ -163,12 +155,11 @@ pub(crate) async fn overview_payload(app: &SharedApp, bucket: &str) -> Result<Va
         })
         .collect::<Vec<_>>();
 
-    let skipped = app.skipped_posts.read().await.clone();
     let week_start = generated_at - WEEK_SECONDS;
     Ok(json!({
         "bucket": bucket,
         "generated_at": generated_at,
-        "patch": patch_json(latest.as_ref(), &settings, skipped.as_deref()),
+        "patch": patch_json(latest.as_ref(), skipped.as_deref()),
         "refresh": refresh_json(latest.as_ref(), settings.refresh_interval_seconds, now),
         "thresholds": settings.thresholds,
         "min_matches": settings.min_matches,
@@ -256,6 +247,7 @@ mod tests {
             id: 1,
             patch_id: "p".to_string(),
             patch_unix: 0,
+            patch_manual: false,
             fetched_at: 1_000,
         };
         assert_eq!(
@@ -272,9 +264,85 @@ mod tests {
 
 #[cfg(all(test, feature = "testing"))]
 mod pg_tests {
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use sqlx::PgPool;
+
     use super::*;
     use crate::data::tierlist_payload;
+    use crate::refresh::refresh_once;
+    use crate::settings::set_setting;
     use crate::TierlistApp;
+
+    const FEED_PATCH_UNIX: i64 = 1_764_516_223;
+
+    async fn app_with_upstream(pool: &PgPool) -> std::result::Result<SharedApp, std::io::Error> {
+        let router = Router::new()
+            .route(
+                "/v2/patches",
+                get(|| async {
+                    Json(json!([{
+                        "source": "steam",
+                        "title": "Minor Update",
+                        "pub_date": "2025-11-30T15:23:43Z"
+                    }]))
+                }),
+            )
+            .route(
+                "/v1/analytics/hero-stats",
+                get(|| async { Json(json!([{"hero_id": 1, "wins": 3, "losses": 1}])) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let dashboard = dl_webcore::DashboardClient::new(
+            "http://127.0.0.1:1".to_string(),
+            None,
+            None,
+            std::time::Duration::from_secs(1),
+        );
+        Ok(TierlistApp::new(pool.clone(), dashboard, base))
+    }
+
+    async fn shown_patch(app: &SharedApp) -> Result<(Value, Value)> {
+        let patch = overview_payload(app, "all").await?["patch"].take();
+        Ok((patch["unix"].clone(), patch["manual"].clone()))
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn manual_flag_describes_the_snapshot_not_the_current_override(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        let app = app_with_upstream(pool).await?;
+        let by_hand = 1_760_000_000_i64;
+
+        set_setting(pool, "patch_override_unix", &by_hand.to_string()).await?;
+        refresh_once(&app).await?;
+        for later in [by_hand.to_string(), "1761000000".to_string(), String::new()] {
+            set_setting(pool, "patch_override_unix", &later).await?;
+            assert_eq!(
+                shown_patch(&app).await?,
+                (json!(by_hand), json!(true)),
+                "{later}"
+            );
+        }
+
+        for unset in ["", "0"] {
+            set_setting(pool, "patch_override_unix", unset).await?;
+            refresh_once(&app).await?;
+            for later in [by_hand, FEED_PATCH_UNIX] {
+                set_setting(pool, "patch_override_unix", &later.to_string()).await?;
+                assert_eq!(
+                    shown_patch(&app).await?,
+                    (json!(FEED_PATCH_UNIX), json!(false)),
+                    "{unset} then {later}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]

@@ -209,13 +209,14 @@ pub(crate) struct SnapshotMeta {
     pub(crate) id: i64,
     pub(crate) patch_id: String,
     pub(crate) patch_unix: i64,
+    pub(crate) patch_manual: bool,
     pub(crate) fetched_at: i64,
 }
 
 pub(crate) async fn latest_snapshot(pool: &PgPool, bucket: &str) -> Result<Option<SnapshotMeta>> {
     let row = sqlx::query!(
         r#"
-        SELECT id, patch_id, patch_at, fetched_at
+        SELECT id, patch_id, patch_at, patch_manual, fetched_at
           FROM tierlist.tierlist_snapshots
          WHERE bucket = $1
          ORDER BY fetched_at DESC, id DESC
@@ -230,6 +231,7 @@ pub(crate) async fn latest_snapshot(pool: &PgPool, bucket: &str) -> Result<Optio
         id: row.id,
         patch_id: row.patch_id,
         patch_unix: row.patch_at.timestamp(),
+        patch_manual: row.patch_manual,
         fetched_at: row.fetched_at.timestamp(),
     }))
 }
