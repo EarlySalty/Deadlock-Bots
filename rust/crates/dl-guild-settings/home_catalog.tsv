@@ -194,6 +194,7 @@ product:crates/dl-community/src/coaching_rework/suggestion_log.rs	code:crates/dl
 product:crates/dl-community/src/invite_lounge.rs	code:crates/dl-community/src/invite_lounge.rs#STEAM_ID64_BASE*1	product	-
 product:crates/dl-community/src/privacy.rs	code:crates/dl-community/src/privacy.rs#STEAM_ID64_ACCOUNT_ID_OFFSET*1	product	-
 product:crates/dl-community/src/team_applications.rs	code:crates/dl-community/src/team_applications.rs#PATE_PANEL_EMOJI*1	product	-
+product:crates/dl-discord/src/guild_gate.rs	code:crates/dl-discord/src/guild_gate.rs#LIVE_APPLICATION_ID*1	product	-
 product:crates/dl-voice/src/lfg_panel.rs	code:crates/dl-voice/src/lfg_panel.rs#LFG_EMOJI_SEARCH*1	product	-
 product:crates/dl-voice/src/router.rs	code:crates/dl-voice/src/router.rs#ROUTER_EMOJI_BAN*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_BRAWL*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_CASUAL*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_CROWN*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_KICK*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_LIMIT*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_MODE*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_RANKED*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_RENAME*1+crates/dl-voice/src/router.rs#ROUTER_EMOJI_UNBAN*1	product	-
 product:crates/dl-voice/src/tempvoice/interface.rs	code:crates/dl-voice/src/tempvoice/interface.rs#prefs_components*4	product	-

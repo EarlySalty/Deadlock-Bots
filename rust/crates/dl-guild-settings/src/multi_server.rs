@@ -2,9 +2,9 @@ use std::str::FromStr;
 
 use dl_core::feature_key::FeatureKey;
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
-use crate::{Notice, StoreError};
+use crate::{person, Notice, StoreError};
 
 const CLIP_STUDIO_PUBLISH: &str = "clip_studio_publish";
 
@@ -101,11 +101,11 @@ pub struct Change {
     pub resume: Vec<String>,
 }
 
-pub async fn row(pool: &PgPool) -> Result<Option<Row>, StoreError> {
+pub async fn row<'e>(executor: impl PgExecutor<'e>) -> Result<Option<Row>, StoreError> {
     let row: Option<(bool, Vec<String>, i64)> = sqlx::query_as(
         "SELECT foreign_enabled, stopped_features, revision FROM guild_config.multi_server WHERE id = 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     Ok(
         row.map(|(foreign_enabled, stopped_features, revision)| Row {
@@ -136,6 +136,7 @@ pub async fn update(
     source: OwnerSource,
 ) -> Result<Row, StoreError> {
     let mut tx = pool.begin().await?;
+    let actor_id = person::storable(&mut tx, actor_id).await?;
     sqlx::query(
         "INSERT INTO guild_config.multi_server (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
     )

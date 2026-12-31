@@ -589,6 +589,15 @@ pub(crate) async fn build_gateway_clients(
         ..
     } = gateway_setup;
     let presence_intent_enabled = gateway_setup.presence_intent_enabled;
+    dl_discord::guild_gate::GuildGate::new(
+        central_pool.clone(),
+        adapter.guild_scope().home(),
+        adapter.application_id(),
+    )
+    .start(dl_guild_settings::cache::SettingsCache::new(
+        central_pool.clone(),
+    ))
+    .await;
     let client = dl_discord::gateway::build_client(
         discord_token,
         adapter.clone(),

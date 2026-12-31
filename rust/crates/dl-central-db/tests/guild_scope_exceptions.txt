@@ -52,3 +52,6 @@ crates/dl-dashboard/src/analytics.rs	14b11b9e96139ead	Mit gew채hltem Mitglied z�
 crates/dl-dashboard/src/analytics.rs	b6e494a8f0afeefd	Mit gew채hltem Mitglied z채hlen alle Server, ohne Mitglied nur der gew채hlte
 crates/dl-dashboard/src/analytics.rs	d65d206e7186ce7c	Mit gew채hltem Mitglied z채hlen alle Server, ohne Mitglied nur der gew채hlte
 crates/dl-dashboard/src/analytics.rs	e8c52a421b050318	Bindungs-Reiter z채hlt alle Server, die Startseite filtert im Aufsatz auf den gew채hlten
+crates/dl-guild-settings/src/gate_state.rs	11a5c9cb33dda26c	Das Gate-Abbild liest gewollt jeden Server, beim Nachladen nur den genannten
+crates/dl-guild-settings/src/gate_state.rs	64eed1f5d89e94b2	Das Gate-Abbild liest gewollt jeden Server, beim Nachladen nur den genannten
+crates/dl-guild-settings/src/gate_state.rs	fcd71dba40e456d8	Das Gate-Abbild liest gewollt jeden Server, beim Nachladen nur den genannten
