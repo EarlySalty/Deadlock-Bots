@@ -16,15 +16,25 @@ Rounds 1 to 3 BLOCK, Gate-Manager permitted one rebuild, rebuild BLOCK, manager 
 - The last review did not object to the `?` rule.
 
 ## State on main (checked 2026-12-31)
-Main routes the follow-up classifier through dl-ai-gateway with a provider fallback (`.tasks/2026-12-30-brain-followup-gateway/`). Bot and gateway restarted 02:45 CET. No real follow-up was observed since, so the live behaviour is unverified.
+Main routes the follow-up classifier through dl-ai-gateway with a provider fallback (`.tasks/2026-12-30-brain-followup-gateway/`). `deadlock-bot-rust.service` restarted 02:45 CET and its startup log shows `brain_followup_addressee=dl_ai_gateway`, budget 12000 ms. The journal shows no follow-up decision and no 412 since then, so a real follow-up is still unverified.
 
 ## Open
-1. Product decision for the rule part. The symptom message has no `?`.
-   - A: rule only for messages ending in `?`. No outage-only guessing; the symptom message stays silent during an outage.
-   - B: A plus the outage-only fallback of `b1329758`. Answers the symptom during an outage, also answers some remarks then ("Was ist der Held stark") and uses the member's quota.
-   - Recommendation: A, because the provider fallback on main makes a full outage much less likely.
+1. One product decision (question below, German because it is for the user). The recommendation is the worker's, not the user's wish.
+   > Darf der Bot, wenn der Prüfdienst ausfällt, auch Nachrichten ohne Fragezeichen selbst als Frage erkennen und beantworten?
+   > Im jetzigen Merge-Kandidaten bleibt er bei einem Ausfall bei jeder Folgefrage still.
+   > Ja: deine Meta-Frage wird auch bei einem Ausfall beantwortet. Dafür bekommt ab und zu eine bloße Bemerkung wie „Was ist der Held stark“ eine öffentliche Antwort und zählt auf das Tageskontingent des Mitglieds.
+   > Nein: nur Nachrichten mit „?“ beantwortet er ohne Prüfdienst, deine Frage ohne „?“ bleibt bei einem Ausfall still.
+   > Empfehlung: Ja, weil nur das deinen Fall abdeckt und die Ersatz-Anbieter einen Ausfall selten machen.
+
+   Neither rule is in the merge candidate. "Ja" is what the gate blocked at `b1329758`, so it needs the user's explicit acceptance of some false public answers.
 2. `OFFENE-URSACHEN.md` line: ready in `.tasks/2026-12-30-brain-followup-outage/TASK.md` on the merge candidate.
 3. Nothing alerts on the new warning.
+4. Gate backlog entry: `rust/bin/dl-bot/src/dev_access/adapters.rs:675`.
+
+## Notes on the merge candidate
+- One assertion of a `365aab4f` test changed type, classifier queues unchanged.
+- The old timeout and invalid-JSON warnings are now the one new warning with a `reason` field.
+- That timeout, bad JSON and history failure count as unavailable rests on code reading; the new test covers a `None` response and a missing classifier.
 
 ## Process deviations
 - Some early fixes were made in the main worker session, not by a fresh fixer.
