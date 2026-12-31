@@ -2,7 +2,7 @@
 //!
 //! Spricht die Discord REST API v10 direkt (kein Gateway → kein Konflikt mit dem
 //! laufenden Python-Bot). Bietet typisierte Tools für die häufigen Fälle plus
-//! `api_call` als generischen Vollzugriff im Rahmen der Bot-Berechtigungen.
+//! `api_call`.
 //!
 //! Secrets: DISCORD_TOKEN kommt aus der Umgebung — injiziert über
 //! scripts/run_mcp_with_infisical.sh (gleicher Mechanismus wie der Bot).
@@ -245,8 +245,9 @@ fn initialize_result(params: &Value) -> Value {
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "dl-mcp", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Discord-Zugriff mit der Identität des Deadlock-Bots (REST v10). \
-            Typisierte Tools für Übersicht/History/Export/Senden; `api_call` deckt die \
-            restliche Discord-API generisch ab (Pfad relativ zu /api/v10). Große \
+            Typisierte Tools für Übersicht/History/Export/Senden; `api_call` deckt weitere \
+            REST-Pfade ab (relativ zu /api/v10). Erreichbar ist nur unser eigener Server, die \
+            Grenzen stehen in der Beschreibung von api_call. Große \
             Nachrichtenmengen mit export_category oder read_messages(save_to_file=true) \
             als JSON-Datei exportieren statt inline zurückgeben."
     })
@@ -379,9 +380,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "api_call",
-            "description": "Generischer Discord-REST-Call (v10) mit Bot-Token — voller API-Zugriff im Rahmen \
-                der Bot-Berechtigungen. path relativ, z.B. '/guilds/{id}/roles'. Destruktive Aufrufe \
-                (DELETE, Bans, Kicks, Prune) verlangen confirm=true.",
+            "description": format!(
+                "Discord-REST-Call (v10) mit Bot-Token im Rahmen der Bot-Berechtigungen. {} \
+                path relativ, z.B. '/guilds/{{id}}/roles'. \
+                Destruktive Aufrufe (DELETE, Bans, Kicks, Prune) verlangen confirm=true.",
+                mcp_guard::api_call_rules()
+            ),
             "inputSchema": { "type": "object", "required": ["method", "path"], "properties": {
                 "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
                 "path": {"type": "string"},

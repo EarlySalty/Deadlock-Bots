@@ -445,7 +445,8 @@ fn initialize_result(params: &Value) -> Value {
         "serverInfo": { "name": "deadlock-mcp-connector", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Discord-Zugriff über den laufenden Deadlock-Bot (REST v10, Bot-Identität). \
             Typisierte Tools für Überblick/History/Threads/Export/Senden/Member; `api_call` deckt \
-            die restliche Discord-API generisch ab (Pfad relativ zu /api/v10). Große \
+            weitere REST-Pfade ab (relativ zu /api/v10). Erreichbar ist nur unser eigener \
+            Server, die Grenzen stehen in der Beschreibung von api_call. Große \
             Nachrichtenmengen mit export_category oder read_messages(save_to_file=true) als \
             JSON-Datei exportieren statt inline zurückgeben."
     })
@@ -586,9 +587,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "api_call",
-            "description": "Generischer Discord-REST-Call (v10) mit Bot-Token — voller API-Zugriff im Rahmen \
-                der Bot-Berechtigungen. path relativ, z.B. '/guilds/{id}/roles'. Destruktive Aufrufe \
-                (DELETE, Bans, Prune, Bulk-Delete) verlangen confirm=true. Optional reason für Audit-Log.",
+            "description": format!(
+                "Discord-REST-Call (v10) mit Bot-Token im Rahmen der Bot-Berechtigungen. {} \
+                path relativ, z.B. '/guilds/{{id}}/roles'. \
+                Destruktive Aufrufe (DELETE, Bans, Prune, Bulk-Delete) verlangen confirm=true. \
+                Optional reason für Audit-Log.",
+                mcp_guard::api_call_rules()
+            ),
             "inputSchema": { "type": "object", "required": ["method", "path"], "properties": {
                 "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
                 "path": {"type": "string"},

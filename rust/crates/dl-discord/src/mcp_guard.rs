@@ -34,7 +34,7 @@ impl fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let reason = match self {
             Self::Method => "Methode nicht erlaubt.",
-            Self::Path => "Pfad unzulässig. Erlaubt sind nur einfache Discord-Pfade ohne Kodierung, Versionspräfix, Großschreibung, Punkt- oder Leersegmente; Query-Parameter gehören ins Feld query.",
+            Self::Path => "Pfad unzulässig. Erlaubt sind nur bekannte Discord-Pfadformen: Wörter in Kleinbuchstaben, IDs, @me und @original, ohne Kodierung, Versionspräfix, Punkt- oder Leersegmente; Query-Parameter gehören ins Feld query.",
             Self::ForeignServer => "Dieser Zugang gilt nur für unseren eigenen Server.",
             Self::ForeignTarget => "Das Ziel gehört nicht zu unserem Server.",
             Self::Unresolved => {
@@ -80,7 +80,24 @@ const FIXED_READ_PATHS: &[&str] = &[
     "applications/@me",
     "applications/{id}/commands",
     "applications/{id}/emojis",
+    "oauth2/applications/@me",
 ];
+
+const IRREGULAR_ROUTE_WORDS: &[&str] = &["oauth2", "widget.json", "widget.png"];
+
+pub fn api_call_rules() -> String {
+    let fixed: Vec<String> = FIXED_READ_PATHS
+        .iter()
+        .map(|path| format!("/{path}"))
+        .collect();
+    format!(
+        "Erreichbar ist nur unser eigener Server: Server, Kanäle, Webhooks und Einladungen in \
+         Pfad, query und body müssen zu ihm gehören. path ohne Versionspräfix, Query-Parameter \
+         gehören ins Feld query. Ohne Server gehen nur GET /users/@me/guilds (zeigt nur unseren \
+         Server) und GET auf {}. Private Nachrichten gehen nur an Mitglieder unseres Servers.",
+        fixed.join(", ")
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Check {
@@ -246,6 +263,7 @@ fn is_token(parts: &[&str], index: usize) -> bool {
     match parts.first() {
         Some(&"webhooks") => index == 2,
         Some(&"invites") => index == 1,
+        Some(&"guilds") => index == 3 && parts.get(2) == Some(&"templates"),
         _ => false,
     }
 }
@@ -255,7 +273,11 @@ fn word(part: &str) -> Result<String, Refusal> {
         && part
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte == b'-');
-    if literal || matches!(part, "@me" | "@original") || canonical_id(part).is_some() {
+    if literal
+        || IRREGULAR_ROUTE_WORDS.contains(&part)
+        || matches!(part, "@me" | "@original")
+        || canonical_id(part).is_some()
+    {
         Ok(part.to_owned())
     } else {
         Err(Refusal::Path)
@@ -591,6 +613,18 @@ mod tests {
             ("GET", "/applications/@me", Value::Null),
             ("GET", "/applications/7/commands", Value::Null),
             ("GET", "/applications/7/emojis", Value::Null),
+            ("GET", "/oauth2/applications/@me", Value::Null),
+            ("GET", "/applications/7/guilds/20/commands", Value::Null),
+            ("GET", "/channels/200", Value::Null),
+            ("GET", "/channels/200/threads/archived/public", Value::Null),
+            ("GET", "/channels/200/threads/archived/private", Value::Null),
+            ("GET", "/guilds/20/emojis", Value::Null),
+            ("GET", "/guilds/20/members/@me", Value::Null),
+            ("GET", "/guilds/20/roles", Value::Null),
+            ("GET", "/users/@me/guilds", Value::Null),
+            ("GET", "/guilds/20/widget.json", Value::Null),
+            ("GET", "/guilds/20/widget.png", Value::Null),
+            ("PUT", "/guilds/20/templates/Ab3_x-9Z", Value::Null),
         ] {
             let cleared = decide(method, path, body.clone()).await;
             assert!(cleared.is_ok(), "{method} {path} {body} {cleared:?}");
@@ -794,6 +828,29 @@ mod tests {
                 json!({"channel_id":"200"}),
                 NoServer,
             ),
+            ("GET", "/oauth2/@me", Value::Null, NoServer),
+            ("POST", "/oauth2/token", json!({}), NoServer),
+            (
+                "PATCH",
+                "/oauth2/applications/@me",
+                json!({"description":"x"}),
+                NoServer,
+            ),
+            ("GET", "/oauth2/guilds/10", Value::Null, ForeignServer),
+            ("GET", "/OAuth2/applications/@me", Value::Null, Path),
+            ("GET", "/oauth3/applications/@me", Value::Null, Path),
+            ("GET", "/oauth2/applications/%40me", Value::Null, Path),
+            ("GET", "/widget.json", Value::Null, NoServer),
+            ("GET", "/guilds/10/widget.json", Value::Null, ForeignServer),
+            ("GET", "/guilds/20/widget.jsonx", Value::Null, Path),
+            (
+                "PUT",
+                "/guilds/10/templates/Ab3",
+                Value::Null,
+                ForeignServer,
+            ),
+            ("PUT", "/guilds/20/templates/A%2e", Value::Null, Path),
+            ("GET", "/guilds/20/channels/Ab3", Value::Null, Path),
         ] {
             assert_eq!(
                 decide(method, path, body.clone()).await,
