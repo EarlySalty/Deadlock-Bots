@@ -706,6 +706,16 @@ fn unavailable_line(coaches: &[u64]) -> Option<String> {
     Some(format!("⏸️ **Keine Zeit** {mentions}"))
 }
 
+fn card_mentions(requester: u64, view: &RequestView) -> Value {
+    let users: std::collections::BTreeSet<u64> = std::iter::once(requester)
+        .chain(view.reserved.map(|(coach, _)| coach))
+        .chain(view.unavailable.iter().copied())
+        .filter(|user_id| *user_id > 0)
+        .collect();
+    let users: Vec<String> = users.iter().map(u64::to_string).collect();
+    json!({ "parse": [], "users": users })
+}
+
 fn rank_line(request: &RequestData) -> String {
     let rank = normalize_inline(&request.rank, "N/A", 256);
     match rank_emoji(&request.rank) {
@@ -794,7 +804,10 @@ pub fn request_body_v2(request: &RequestData, view: &RequestView) -> Map<String,
 
     let mut body = Map::new();
     body.insert("flags".into(), json!(COACHING_COMPONENTS_V2_FLAG));
-    body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
+    body.insert(
+        "allowed_mentions".into(),
+        card_mentions(request.user_id, view),
+    );
     body.insert(
         "components".into(),
         json!([{
@@ -5490,6 +5503,27 @@ mod tests {
         assert!(text.contains("⏸️ **Keine Zeit** <@111>, <@222>"), "{text}");
         assert!(text.contains("🟢 offen für alle Coaches"), "{text}");
         assert_eq!(body["components"][0]["accent_color"], COACHING_ACCENT_OPEN);
+    }
+
+    #[test]
+    fn karte_pingt_nur_die_gemeinten_ids() {
+        let coaches = [333_u64, 222, 333];
+        let body = request_body_v2(
+            &demo_request(),
+            &RequestView {
+                headline: "🎮 Neue Coaching-Anfrage",
+                status_line: "🟢 offen für alle Coaches".to_string(),
+                accent: COACHING_ACCENT_OPEN,
+                include_ai: false,
+                reserved: Some((111, 0)),
+                unavailable: &coaches,
+                components: json!([]),
+            },
+        );
+        assert_eq!(
+            body["allowed_mentions"],
+            json!({ "parse": [], "users": ["111", "222", "333", "4242"] })
+        );
     }
 
     /// Beim Editieren gilt die umgekehrte Regel: nur wenn content und embeds
