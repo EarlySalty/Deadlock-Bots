@@ -4742,6 +4742,12 @@ async fn post_result_to_targets_or_log(
 
     if let Err(err) = mark_expired_discord_effect_leases_uncertain(pool, adapter).await {
         tracing::error!(%err, match_id, "Abgelaufene Scrim-Outbox-Leases konnten nicht geprüft werden");
+        post_log(
+            adapter,
+            result_not_recorded_message(match_id, &err.to_string()),
+            match_id,
+        )
+        .await;
         return;
     }
 
@@ -4762,6 +4768,18 @@ async fn post_result_to_targets_or_log(
             Ok(attempt) => attempt,
             Err(err) => {
                 tracing::error!(%err, match_id, channel_id, "Scrim-Ergebnis-Post konnte nicht vor dem Senden vorgemerkt werden");
+                post_log(
+                    adapter,
+                    target_post_failure_message(
+                        match_id,
+                        message_kind,
+                        channel_id,
+                        &err.to_string(),
+                        line!(),
+                    ),
+                    match_id,
+                )
+                .await;
                 continue;
             }
         };
@@ -4863,6 +4881,30 @@ fn same_result_post_occurrence(
     }
 }
 
+fn same_result_post_game(existing_payload: &Value, current: &ResultPostOccurrence) -> bool {
+    existing_payload["occurrence"]["steam_match_id"].as_i64() == current.steam_match_id
+}
+
+async fn cancel_result_posts_by_id(
+    conn: &mut sqlx::PgConnection,
+    outbox_ids: &[i64],
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE scrim.outbox_effects
+           SET state = 'cancelled',
+               next_attempt_at = NULL,
+               updated_at = now()
+         WHERE id = ANY($1)
+           AND state IN ('pending', 'retry')
+        "#,
+    )
+    .bind(outbox_ids)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 async fn begin_result_post_attempt(
     pool: &PgPool,
     match_id: i64,
@@ -4894,26 +4936,40 @@ async fn begin_result_post_attempt(
 
     let mut matching_retry_id: Option<i64> = None;
     let mut other_leased = false;
+    let mut superseded = false;
+    let mut outdated_queued = Vec::new();
     for row in &existing {
         let id: i64 = row.get("id");
         let state: String = row.get("state");
+        if state == "cancelled" {
+            continue;
+        }
         let row_payload: Value = row.get("payload");
         let row_hash: Vec<u8> = row.get("payload_hash");
         let matches =
             same_result_post_occurrence(&row_payload, &row_hash, occurrence, payload_hash);
-        if matches {
+        let queued = matches!(state.as_str(), "pending" | "retry");
+        if matches && !superseded {
             if matches!(
                 state.as_str(),
                 "delivered" | "uncertain" | "leased" | "dead"
             ) {
+                cancel_result_posts_by_id(&mut tx, &outdated_queued).await?;
                 tx.commit().await?;
                 return Ok(ResultPostAttempt::Skip);
             }
-            if matches!(state.as_str(), "pending" | "retry") && matching_retry_id.is_none() {
+            if queued && matching_retry_id.is_none() {
                 matching_retry_id = Some(id);
             }
-        } else if state == "leased" {
-            other_leased = true;
+            continue;
+        }
+        other_leased |= state == "leased";
+        if same_result_post_game(&row_payload, occurrence) {
+            if queued {
+                outdated_queued.push(id);
+            } else {
+                superseded = true;
+            }
         }
     }
 
@@ -6972,6 +7028,13 @@ fn result_success_log_message(
     )
 }
 
+fn result_not_recorded_message(match_id: i64, reason: &str) -> String {
+    format!(
+        "Scrim-Ergebnis wurde nicht in die Teamkanäle gepostet (Match {match_id}): {}.",
+        short_error(reason)
+    )
+}
+
 fn target_post_failure_message(
     match_id: i64,
     message_kind: &str,
@@ -7993,6 +8056,21 @@ pub(crate) mod tests {
         .await;
         assert_eq!(state.posts_in(100), 3);
         assert_eq!(state.posts_in(200), 3);
+
+        for occurrence in [&new_ref, &new_ref, &first] {
+            post_result_to_targets_or_log(
+                pool,
+                &working,
+                &[100, 200],
+                "Scrim beendet. Das Ergebnis ist eingetragen. Sieger: team-1.".to_string(),
+                "result_success",
+                30,
+                occurrence,
+            )
+            .await;
+            assert_eq!(state.posts_in(100), 4);
+            assert_eq!(state.posts_in(200), 4);
+        }
 
         let crashed_occ = ResultPostOccurrence {
             steam_match_id: Some(3003),
