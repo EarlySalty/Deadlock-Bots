@@ -91,7 +91,7 @@ Two error messages were removed because nothing can trigger them any more:
 
 ## 6. Regelwerk, Wegweiser
 
-Publisher: `POST /serversync/regelwerk-apply`.
+Publisher: `POST /serversync/regelwerk-apply`. The same apply also publishes the privacy paragraph that `main` has changed in the meantime (commit 0836f31d, not part of this branch).
 
 | Alt | Neu |
 |---|---|
@@ -155,9 +155,9 @@ Live with the bot deploy (the bot updates its own panel).
 
 The last paragraph is also the private reply to the old coaching button (same change).
 
-## 10. Coaching threads (from the stacked PR #500, shown for completeness)
+## 10. Coaching threads (PR #500, already on main, nothing to approve here)
 
-Live with the bot deploy. Thread messages become cards with the coaching banner and the headline „## Euer Coaching“; the server logo on the request card is gone.
+Reported live with release 49c05d59. Thread messages are now cards with the coaching banner and the headline „## Euer Coaching“; the server logo on the request card is gone.
 
 | Where | Alt | Neu |
 |---|---|---|
