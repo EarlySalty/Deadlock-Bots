@@ -1,0 +1,60 @@
+production items before 247, after 348, identical 247
+OK    production: nothing lost []
+OK    production: changed only what adjust.py lists: []
+OK    production: names of the added items are unique
+OK    production: added 84 functions and 17 structs
+test items before 220, after 222, identical 213
+OK    test: nothing lost []
+      layout only, equal after rustfmt at the same indent: fn community_answers_use_brain_for_every_switch_value
+      layout only, equal after rustfmt at the same indent: impl BrainDirectReplyPort for RecordingBrainReplies
+      layout only, equal after rustfmt at the same indent: impl dl_brain::AiAnswerer for CountingBrainAnswerer
+OK    test: changed only what adjust.py lists: ['fn direkte_discord_antworten_nutzen_den_eigenen_brain_consumer', 'fn dl_bot_baut_keine_llm_clients_mehr_selbst', 'fn optout_hinweise_laufen_ueber_den_antwort_dm_und_nicht_proaktiv', 'fn start_registriert_die_transparenz_senke_und_das_inventar']
+      fn direkte_discord_antworten_nutzen_den_eigenen_brain_consumer
+        insert: '' to 'sources = production_sources ( ) ; let'
+        replace: 'include_str !' to 'sources . as_str'
+        delete: '"main.rs"' to ''
+      fn dl_bot_baut_keine_llm_clients_mehr_selbst
+        replace: 'std :: fs :: read_dir' to 'rust_sources'
+        delete: ') . expect ( "dl-bot-Quellverzeichnis"' to ''
+        replace: 'entry' to 'path'
+        delete: 'let path = entry . expect ( "Verzeichniseintrag" ) . path ( ) ; if path . extension ( ) . and_then ( | ext | ext . to_str ( ) ) != Some ( "rs" ) { continue ; }' to ''
+        replace: 'include_str !' to 'production_sources'
+        delete: '"main.rs"' to ''
+      fn optout_hinweise_laufen_ueber_den_antwort_dm_und_nicht_proaktiv
+        insert: '' to 'sources = crate :: wiring :: tests :: production_sources ( ) ; let'
+        replace: 'include_str !' to 'sources . as_str'
+        delete: '"modglue.rs"' to ''
+      fn start_registriert_die_transparenz_senke_und_das_inventar
+        replace: 'include_str !' to 'production_sources'
+        delete: '"main.rs"' to ''
+OK    test: added only ['fn production_sources', 'fn rust_sources']
+OK    comment lines are the same (177) [] []
+OK    no name defined twice []
+import that the old headers did not have: wiring/brain/direct.rs: super::brain_followup
+import that the old headers did not have: wiring/brain/handler.rs: super::brain_followup
+import that the old headers did not have: wiring/brain/tests.rs#tests: super::brain_followup
+import that the old headers did not have: wiring/mod.rs: dl_core::bot_config::BotConfig
+names with two meanings in the old headers: {'Mutex': {'std::sync::Mutex', 'tokio::sync::Mutex'}}
+      wiring/brain/handler.rs: tokio::sync::Mutex
+      wiring/brain/tests.rs#tests: tokio::sync::Mutex
+      wiring/moderation.rs: tokio::sync::Mutex
+      wiring/tests.rs#tests: std::sync::Mutex
+OK    each cut function is called exactly once (84)
+      222 arguments have the name of their parameter, 141 struct bindings taken out
+      struct fields whose name main() binds more than once: ['matcher', 'tempvoice', 'twitch_client', 'voice_worker_token']
+main() tokens before 10835, after inlining 10698
+OK    main() is token for token the old one apart from these (braces around a lone match arm are layout):
+      64 x & dropped before a name that is a reference now
+      39 x & mut dropped before a name that is a reference now
+      1 x broker_token.clone() is broker_token.to_owned(), String became &str
+      1 x discord_token.clone() is discord_token.to_owned(), String became &str
+      1 x mut dropped: broker_app
+      1 x mut dropped: client
+      1 x mut dropped: voice_worker_client
+      1 x scrim_recording.scrim_recorder instead of scrim_recorder
+      1 x serversync_services.serversync_service instead of serversync_service
+      2 x shared.central_pool instead of central_pool
+      1 x startup_text.clone() is startup_text.to_owned(), String became &str
+OK    side effects of main() in order: 417 before, 417 after
+      {'early return': 5, 'await': 56, 'lookup': 70, 'early return ?': 39, 'call': 209, 'lookup passed on': 36, 'select': 2}
+RESULT EQUAL

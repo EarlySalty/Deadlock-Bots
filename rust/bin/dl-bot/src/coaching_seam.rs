@@ -213,7 +213,7 @@ pub fn coaching_glue(
     options: &dl_core::runtime_config::CommunityOptions,
     website: Option<Arc<dl_community::coaching::WebsiteClient>>,
     future_only: bool,
-) -> Result<crate::modglue::CoachingReqGlue, reqwest::Error> {
+) -> Result<crate::wiring::modules::CoachingReqGlue, reqwest::Error> {
     let upload = upload_client(Duration::from_millis(
         options
             .coaching_upload_timeout_ms
@@ -232,7 +232,7 @@ pub fn coaching_glue(
             "aus"
         }
     );
-    Ok(crate::modglue::CoachingReqGlue {
+    Ok(crate::wiring::modules::CoachingReqGlue {
         uploader: CardUploader {
             client: upload,
             token: adapter.http.token().to_string(),

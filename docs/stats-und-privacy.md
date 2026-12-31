@@ -50,6 +50,6 @@ Außerdem speichert der Bot deine Nachrichten auf dem Server dauerhaft: Text, Be
 ## Für Devs (knapp)
 - Rust live: Public-Stats-Service `dl-stats` (Web-API inkl. `/api/public/me/*` + Discord-OAuth), Prefix-Stats in `dl-activity/src/stats_cmd.rs` + `text_stats.rs`, Privacy in `dl-community/src/privacy_ui.rs` + `privacy.rs` (Export mit Schwärzung, Erasure inkl. Turnier-Scope, Opt-out-Tombstone `core.user_privacy`), Retention in `dl-community/src/retention.rs` (Antworten von `/retention-optin`: `retention.rs:1540-1695`, Limit: `retention.rs:41`)
 - Voice- und Steam-Systeme respektieren das Privacy-Opt-out beim Schreiben (`dl-voice/src/tracker.rs`, Steam-Leave-Cleanup)
-- Nachrichtenarchiv: `dl-activity/src/message_archive` (Opt-out-Prüfung `store.rs:179`, `:331`, `:479`). Aktiv nur mit Schlüssel `MESSAGE_ARCHIVE_KEY_V<n>` (`rust/bin/dl-bot/src/main.rs:58-83`), Default nicht gesetzt, Live-Stand 2026-12-11 aktiv (`.tasks/2026-12-10-discord-message-history/PROOF.md:8`)
+- Nachrichtenarchiv: `dl-activity/src/message_archive` (Opt-out-Prüfung `store.rs:179`, `:331`, `:479`). Aktiv nur mit Schlüssel `MESSAGE_ARCHIVE_KEY_V<n>` (`rust/bin/dl-bot/src/wiring/activity.rs`, `spawn_message_archive`), Default nicht gesetzt, Live-Stand 2026-12-11 aktiv (`.tasks/2026-12-10-discord-message-history/PROOF.md:8`)
 - Export als ZIP in Teilen: `dl-community/src/privacy_ui.rs:161-237`, Archiv in Export und Löschung: `privacy.rs:4460` und `:353`
-- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/modglue.rs:1483-1506`
+- Brain-Sperre bei Opt-out: `dl-community/src/brain_privacy.rs:109-126`, Hinweis per DM `rust/bin/dl-bot/src/wiring/brain/handler.rs`, `send_privacy_notice`

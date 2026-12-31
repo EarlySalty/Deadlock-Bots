@@ -1,0 +1,417 @@
+   1 early return: preview :: requested ( ) { return clip_studio :: preview
+   2 await: preview :: run ( ) . await . map (
+   3 lookup: cfg = dl_core :: Config :: from_env ( ) .
+   4 early return ?: ) . context ( "Konfiguration laden" ) ? ; let repository_root
+   5 early return ?: = runtime_assets :: validated_release_root ( ) ? ; let operating
+   6 early return ?: :: config :: process_bot_config ( ) ? . snapshot (
+   7 lookup: :: process_bot_config ( ) ? . snapshot ( ) ;
+   8 call: ) ; dl_core :: token_snapshot :: load ( dl_core ::
+   9 early return ?: :: config :: process_bot_config ( ) ? . source (
+  10 early return ?: anyhow :: Error :: msg ) ? ; dl_core ::
+  11 call: ? ; dl_core :: observability :: init_tracing ( operating .
+  12 early return ?: :: config :: process_bot_config ( ) ? . fingerprint (
+  13 early return: skip ( 1 ) ) { return coaching_launch :: run
+  14 await: . runtime . community ) . await ; } if
+  15 early return: skip ( 1 ) ) { return gateway_watchdog :: send_test_mail
+  16 await: ( operating . gateway_watchdog ) . await ; } let
+  17 call: _pid_lock = master :: PidLock :: acquire_default ( ) .
+  18 early return ?: ) . context ( "Single-Instance-PID-Lock" ) ? ; let startup_text
+  19 call: ; let startup_text = master :: startup_text_now ( ) ;
+  20 lookup: ; let _web_cfg = WebConfig :: from_env ( ) ;
+  21 lookup: central_dsn = dl_core :: token_snapshot :: value ( "DEADLOCK_CENTRAL_DSN" )
+  22 early return ?: ) . context ( "Zentraler DB-Zugang fehlt im privaten Infisical-Snapshot." ) ? ; let central_pool
+  23 call: ; let central_pool = dl_central_db :: connect_pool_profile ( central_dsn ,
+  24 await: :: PoolProfile :: BOT ) . await . map_err (
+  25 early return ?: anyhow ! ( "Zentrale Datenbankverbindung fehlgeschlagen." ) ) ? ; dl_ai ::
+  26 call: ? ; dl_ai :: usage :: initialize ( central_pool .
+  27 early return ?: anyhow :: Error :: msg ) ? ; tracing ::
+  28 lookup: let Some ( discord_token ) = env ( "DISCORD_TOKEN" )
+  29 early return: "DISCORD_TOKEN" ) else { anyhow :: bail ! ( "DISCORD_TOKEN fehlt — dl-bot kann ohne Bot-Token nichts ausrichten"
+  30 lookup: ; } ; let our_guild_id = env ( "OUR_GUILD_ID" )
+  31 lookup: "OUR_GUILD_ID" ) . or_else ( || env ( "MAIN_GUILD_ID" )
+  32 lookup: ; match dl_core :: token_snapshot :: value ( "CCS_DM_SUPPRESSION_KEYS" )
+  33 call: ) = dl_central_db :: dm_optout :: start_suppression_authority ( central_pool ,
+  34 await: ( central_pool , value ) . await { tracing ::
+  35 call: clone ( ) ; tokio :: spawn ( async move
+  36 call: 60 ) ) ; timer . set_missed_tick_behavior ( tokio ::
+  37 await: timer . tick ( ) . await ; if dl_central_db
+  38 call: ; if dl_central_db :: dm_optout :: register_suppression_policy ( privacy_backfill_pool )
+  39 await: :: register_suppression_policy ( privacy_backfill_pool ) . await . is_err (
+  40 call: } if dl_central_db :: dm_optout :: backfill_batch ( privacy_backfill_pool ,
+  41 await: ( privacy_backfill_pool , 100 ) . await . is_err (
+  42 call: } } ) ; adapter . link_dm_gate ( central_pool .
+  43 call: ( err ) = adapter . init_application_id ( ) .
+  44 await: adapter . init_application_id ( ) . await { tracing ::
+  45 call: _audit_log_poller = dl_discord :: audit_log :: spawn ( central_pool .
+  46 lookup: transparency_config = dl_ai :: TransparencyConfig :: from_env ( operating_value )
+  47 lookup passed on: dl_ai :: TransparencyConfig :: from_env ( operating_value ) ; let
+  48 call: log = dl_ai :: TransparencyLog :: spawn ( Arc ::
+  49 call: ( ) ) ; dl_ai :: set_transparency_sink ( log .
+  50 lookup: adapter . clone ( ) , env ( "CHANGELOG_API_TOKEN" )
+  51 lookup: ; let owner_id = master :: owner_id_from_lookup ( operating_value )
+  52 lookup passed on: owner_id = master :: owner_id_from_lookup ( operating_value ) ; if
+  53 lookup passed on: operating . services . steam_api_url , operating_value ) ; supporter_config
+  54 early return ?: ) . context ( "HTTP-Client für die Unterstützer-Knöpfe" ) ? ; let voice_lane_panel_enabled
+  55 early return ?: ) . context ( "HTTP-Client für Discord-Aufrufe der Serversync" ) ? ; let serversync_service
+  56 call: ) ; dl_discord :: dm_gate :: register ( router ,
+  57 lookup: ) ) ; let turnier_model = model_from_lookup ( env ,
+  58 lookup passed on: ; let turnier_model = model_from_lookup ( env , "TURNIER_AI_MODEL" ,
+  59 lookup: new ( turnierglue :: TurnierProposalService :: from_env ( adapter .
+  60 lookup passed on: ) , turnier_generator , turnier_model , operating_value ) ) ;
+  61 call: operating_value ) ) ; turnierglue :: register ( router ,
+  62 call: ( ) ) ; turnierlobby :: register ( router ,
+  63 lookup: new ( turnierlobby :: TurnierLobbyHandler :: from_env ( operating_value )
+  64 lookup passed on: turnierlobby :: TurnierLobbyHandler :: from_env ( operating_value ) ) )
+  65 lookup: ; match pugglue :: PugService :: from_env ( operating_value )
+  66 lookup passed on: pugglue :: PugService :: from_env ( operating_value ) { Ok
+  67 call: pug ) => { pug . register ( router )
+  68 call: ( router ) ; pug . spawn_sync ( adapter .
+  69 lookup: dl_bridges :: steam :: SteamBotClient :: from_env ( operating_value )
+  70 lookup passed on: steam :: SteamBotClient :: from_env ( operating_value ) ; dl_bridges
+  71 call: ) ; dl_bridges :: steam :: register_with_db ( router ,
+  72 call: ( ) ) ; router . on_command_with_defer ( "changelog post" ,
+  73 call: } ) ) ; serversync :: register_commands ( router ,
+  74 call: , owner_id ) ; serversync :: register_regelwerk_components ( router )
+  75 call: ( router ) ; serversync :: register_faq_components ( router )
+  76 call: ( router ) ; serversync :: register_welcome_components ( router ,
+  77 call: ( ) ) ; supporter :: register ( router ,
+  78 call: ; let concierge_twitch_link = serversync :: register_twitch_link_components ( router ,
+  79 lookup: . ports . dashboard ) , broker_token_chain ( ) )
+  80 call: ) ; dl_community :: scrim_signup :: register ( router ,
+  81 lookup passed on: central_pool . clone ( ) , operating_value ) ; tracing
+  82 call: ( "Scrim-Ownership wird ueber scrim.runtime_control entschieden" ) ; scrimglue :: register ( router ,
+  83 lookup: dl_bridges :: twitch :: TwitchApiClient :: from_env ( operating_value )
+  84 lookup passed on: twitch :: TwitchApiClient :: from_env ( operating_value ) ; dl_bridges
+  85 call: ) ; dl_bridges :: scam_revoke :: register ( router ,
+  86 call: ) ; dl_bridges :: twitch :: register_spam_learning ( router ,
+  87 call: ) ; dl_bridges :: twitch :: register_crew_ban ( router ,
+  88 call: ) ; dl_bridges :: twitch :: register ( router ,
+  89 call: ( err ) = streamer_intents . ensure_schema ( ) .
+  90 await: streamer_intents . ensure_schema ( ) . await { tracing ::
+  91 call: ; } dl_bridges :: streamer_intent :: register ( router ,
+  92 lookup: dl_bridges :: matcher :: MatcherConfig :: from_env ( operating_value )
+  93 lookup passed on: matcher :: MatcherConfig :: from_env ( operating_value ) ; let
+  94 lookup: AiScorer > = match matcher_provider_choice ( operating_value ( "STREAMER_LINK_AI_PROVIDER" )
+  95 lookup: ( provider ) ) => { operating_value ( key )
+  96 lookup: ) ) ) } _ => operating_value ( key )
+  97 call: ) ) ) ; matcher . log_loaded_state ( ) .
+  98 await: matcher . log_loaded_state ( ) . await ; Some (
+  99 call: } ; dl_bridges :: matcher :: register ( router ,
+ 100 lookup: ) ) ; let router_lobby_fill_enabled = env_bool_default ( "DL_ROUTER_LOBBY_FILL_ENABLED" ,
+ 101 lookup: dl_community :: concierge :: ConciergeConfig :: from_env ( operating_value )
+ 102 lookup passed on: concierge :: ConciergeConfig :: from_env ( operating_value ) ; concierge_config
+ 103 call: ) ) ) ; aiglue :: log_ai_startup_inventory ( dl_ai ::
+ 104 lookup: log_ai_startup_inventory ( dl_ai :: LlmProviderConfig :: from_env ( operating_value )
+ 105 lookup passed on: dl_ai :: LlmProviderConfig :: from_env ( operating_value ) , operating_value
+ 106 lookup passed on: :: from_env ( operating_value ) , operating_value , transparency_config ,
+ 107 lookup: concierge_config ) ; let steam_voice_nudge_enabled = env_bool_default ( "DL_STEAM_VOICE_NUDGE_ENABLED" ,
+ 108 lookup: dl_bridges :: steam :: SteamBotClient :: from_env ( operating_value )
+ 109 lookup passed on: steam :: SteamBotClient :: from_env ( operating_value ) , log_channel_id
+ 110 call: ) ; dl_voice :: nudge :: register ( router ,
+ 111 lookup: dl_bridges :: matcher :: MatcherConfig :: from_env ( operating_value )
+ 112 lookup passed on: matcher :: MatcherConfig :: from_env ( operating_value ) . role_id
+ 113 early return ?: ) . context ( "Scrim-Record-Backend bauen" ) ? ) ; let
+ 114 early return ?: ) . context ( "XDG_STATE_HOME und HOME fehlen fuer Scrim-Record" ) ? ; let recording_base_dir
+ 115 await: :: create_dir_all ( recording_base_dir ) . await . context (
+ 116 early return ?: await . context ( "Scrim-Record-Basisverzeichnis erstellen" ) ? ; tokio ::
+ 117 call: ? ; tokio :: fs :: set_permissions ( recording_base_dir ,
+ 118 await: from_mode ( 0o700 ) ) . await . context (
+ 119 early return ?: await . context ( "Scrim-Record-Basisverzeichnis absichern" ) ? ; let recording_temp_dir
+ 120 call: ) ; dl_voice :: scrim_record :: prepare_recording_temp_dir ( recording_temp_dir )
+ 121 await: :: prepare_recording_temp_dir ( recording_temp_dir ) . await . map_err (
+ 122 early return ?: ) . context ( "Scrim-Record-Temp-Verzeichnis erstellen" ) ? ; let rclone_path
+ 123 lookup: ) ? ; let rclone_path = operating_value ( "SCRIM_RECORD_RCLONE_PATH" )
+ 124 lookup: ) ) ; let archive_base = operating_value ( "SCRIM_RECORD_ARCHIVE_BASE" )
+ 125 call: ) ; dl_voice :: scrim_record :: register ( router ,
+ 126 lookup: ) ) ; let lfg_forum_cutover_enabled = env_bool_default ( "DL_LFG_FORUM_CUTOVER" ,
+ 127 lookup: ( lfg_panel_channel_id , lfg_panel_channel_reason ) = lfg_panel_channel_id_from_env ( ) ;
+ 128 lookup: ( lfg_forum_channel_id , lfg_forum_channel_reason ) = lfg_forum_channel_id_from_env ( ) ;
+ 129 call: tempvoice :: lane_panel :: my_lane :: register ( router ,
+ 130 lookup: router :: RouterAutoMoveConfig { enabled : env_bool_default ( "DL_ROUTER_AUTO_MOVE_ENABLED" ,
+ 131 lookup: time :: Duration :: from_secs ( env_u64_default ( "DL_ROUTER_AUTO_MOVE_DELAY_SECONDS" ,
+ 132 call: ) ; dl_voice :: router :: register ( router ,
+ 133 call: , voice_lane_panel_enabled ) ; retired_buttons :: register ( router ,
+ 134 call: , voice_lane_panel_enabled ) ; router_interface . ensure_panel ( ) .
+ 135 await: router_interface . ensure_panel ( ) . await ; if lfg_forum_cutover_enabled
+ 136 call: , lfg_cutover_active ) ; lfg_panel_interface . set_lane_spawner ( dl_voice ::
+ 137 await: clone ( ) ) ) . await ; if lfg_cutover_active
+ 138 call: ; if lfg_cutover_active { tempvoice . set_lfg_panel ( lfg_panel_interface .
+ 139 await: . clone ( ) ) . await ; } serversync_concrete
+ 140 call: . await ; } serversync_concrete . set_lfg_panel_interface ( lfg_panel_interface .
+ 141 await: . clone ( ) ) . await ; dl_voice ::
+ 142 call: dl_voice :: tempvoice :: interface :: register ( router ,
+ 143 call: ) ; dl_voice :: lfg_panel :: register ( router ,
+ 144 call: ) ; dl_voice :: feedback :: register ( router ,
+ 145 lookup: dl_activity :: survey_pulse :: SurveyPulseConfig :: from_lookup ( env )
+ 146 lookup passed on: survey_pulse :: SurveyPulseConfig :: from_lookup ( env ) ; let
+ 147 call: ) ; dl_activity :: survey_pulse :: register ( router ,
+ 148 call: _outbox_dispatcher = dl_activity :: outbox :: spawn ( dl_activity ::
+ 149 call: . clone ( ) ) . register ( dl_activity ::
+ 150 early return ?: ) . context ( "SURVEY_PULSE: Guild-ID außerhalb des BIGINT-Bereichs" ) ? ; tracing ::
+ 151 call: Some ( dl_activity :: survey_pulse :: spawn_scheduler ( central_pool .
+ 152 call: ) ; dl_community :: tags_ui :: register ( router ,
+ 153 lookup: moderation_channel_id = dl_moderation :: moderation_channel :: moderation_channel_id_from_lookup ( | k
+ 154 lookup: moderation_channel_id_from_lookup ( | k | { operating_value ( k )
+ 155 lookup: moderation_scan_channel_ids = dl_moderation :: moderation_channel :: scan_channel_ids_from_lookup ( operating_value )
+ 156 lookup passed on: dl_moderation :: moderation_channel :: scan_channel_ids_from_lookup ( operating_value ) ; let
+ 157 call: ; let moderation_image_analyze_client = Some ( moderation_vision_client ( env ,
+ 158 lookup passed on: moderation_image_analyze_client = Some ( moderation_vision_client ( env , dl_ai ::
+ 159 call: ; let moderation_verify_vision_client = Some ( moderation_vision_client ( env ,
+ 160 lookup passed on: moderation_verify_vision_client = Some ( moderation_vision_client ( env , dl_ai ::
+ 161 lookup: "Moderation Bildprüfung konfiguriert" ) ; let fallback_invites = env ( "INVITE_ALLOWLIST_FALLBACK" )
+ 162 call: fallback_invites ) ) ; behavior_glue . refresh_invite_allowlist ( ) .
+ 163 await: behavior_glue . refresh_invite_allowlist ( ) . await ; let moderation_enforce
+ 164 lookup: || { dl_core :: runtime_config :: secret_value ( "DISCORD_BRAIN_CLIENT_TOKEN" )
+ 165 call: ) ) ; let dev_access = build_dev_access ( repository_root ,
+ 166 call: brain_privacy_budget } ) ; dev_access :: register ( router ,
+ 167 lookup: options , dl_core :: runtime_config :: secret_value ( "DISCORD_BRAIN_CLIENT_TOKEN" )
+ 168 early return ?: :: secret_value ( "DISCORD_BRAIN_CLIENT_TOKEN" ) ) ? , brain_privacy_gate .
+ 169 call: ( ) ) ; brain_emoji_sync :: spawn ( emoji_index .
+ 170 lookup passed on: ( followup_budget ( options ) , operating_value ) , channel_allowlist
+ 171 call: ) = brain_handler { router . on_command_with_defer ( "brain" ,
+ 172 lookup: dl_community :: coaching :: WebsiteClient :: from_env ( operating_value )
+ 173 lookup passed on: coaching :: WebsiteClient :: from_env ( operating_value ) ; let
+ 174 await: :: future_only_active ( central_pool ) . await . map_err (
+ 175 early return ?: anyhow :: Error :: msg ) ? ; let coaching_requests
+ 176 early return ?: ) . context ( "HTTP-Client für Coaching-Karten" ) ? ) , chat_text_generator
+ 177 call: ) ; dl_community :: coaching_requests :: register ( router ,
+ 178 call: ( ) ) ; coaching_seam :: spawn_coach_role_hook ( coaching_requests .
+ 179 call: , dispatcher ) ; coaching_requests . ensure_panel ( ) .
+ 180 await: coaching_requests . ensure_panel ( ) . await ; let team_applications
+ 181 call: ) ; dl_community :: team_applications :: register ( router ,
+ 182 call: ( ) ) ; team_applications . ensure_panel ( ) .
+ 183 await: team_applications . ensure_panel ( ) . await ; tokio ::
+ 184 call: ) . await ; tokio :: spawn ( team_applications .
+ 185 call: ) ; dl_community :: faq :: register ( router ,
+ 186 call: ( ) ) ; concierge . install_twitch_link_source ( Arc ::
+ 187 call: concierge_twitch_link ) ) ; concierge . install_daily_limit ( brain_daily_limit .
+ 188 call: ( ) ) ; concierge . install_privacy_notices ( brain_privacy_notices .
+ 189 call: ) ; dl_community :: concierge :: register ( router ,
+ 190 lookup: ) ) ; let passive_help_responder = operating_value ( "DL_BRAIN_HELP_CHANNEL_ID" )
+ 191 lookup: PassiveHelpResponder :: new ( channel_id , operating_value ( "COMMAND_PREFIX" )
+ 192 lookup: new ( dl_community :: voice_change_hint :: enabled_from_lookup ( operating_value )
+ 193 lookup passed on: dl_community :: voice_change_hint :: enabled_from_lookup ( operating_value ) , community_brain
+ 194 call: ) ) ) ; brain_reply_owners . install ( owners )
+ 195 early return ?: ) . context ( "Brain-Antwortzuständigkeit festlegen" ) ? ; } if
+ 196 await: concierge . import_legacy_pate_requests ( ) . await . map_err (
+ 197 early return ?: ) . context ( "Alte Patenanfragen vor dem Bot-Start importieren" ) ? ; concierge .
+ 198 call: "Alte Patenanfragen vor dem Bot-Start importieren" ) ? ; concierge . ensure_pate_leitfaden ( repository_root )
+ 199 await: . ensure_pate_leitfaden ( repository_root ) . await ; concierge .
+ 200 call: ) . await ; concierge . ensure_pate_panel ( repository_root )
+ 201 await: . ensure_pate_panel ( repository_root ) . await ; let paten_inventar
+ 202 await: . paten_inventar ( our_guild_id ) . await ; tracing ::
+ 203 lookup: scout_receipt_keys = dl_core :: token_snapshot :: value ( "CCS_SCOUT_ACK_KEYS" )
+ 204 call: ; } dl_community :: privacy_ui :: register_with_scout_receipts ( router ,
+ 205 call: ) ; dl_community :: feedback_hub :: register ( router ,
+ 206 call: ) ; dl_community :: streamer_suggest :: register ( router ,
+ 207 call: ) ; dl_community :: leave_survey :: register ( router ,
+ 208 call: ) ; dl_community :: retention :: register ( router ,
+ 209 call: ( ) ) ; onboardglue :: register ( router ,
+ 210 lookup: dl_bridges :: steam :: SteamBotClient :: from_env ( operating_value )
+ 211 lookup passed on: steam :: SteamBotClient :: from_env ( operating_value ) ) ;
+ 212 lookup: action_policy :: ActionPolicyConfig { auto_execute_verified_confidence : env_f64_default ( "MOD_AUTO_VERIFY_THRESHOLD" ,
+ 213 lookup: , 0.85 ) , proposal_verified_confidence : env_f64_default ( "MOD_PROPOSE_VERIFY_THRESHOLD" ,
+ 214 lookup: , 0.60 ) , timeout_minutes : env_i64_default ( "MOD_TIMEOUT_MINUTES" ,
+ 215 lookup: , 1440 ) , behavior_proposal_timeout_minutes : env_i64_default ( "MOD_BEHAVIOR_PROPOSAL_TIMEOUT_MINUTES" ,
+ 216 call: } _ => None } ; register_aimod ( router ,
+ 217 lookup: command_sync_config = master :: CommandSyncStartupConfig :: from_lookup ( operating_value )
+ 218 lookup passed on: master :: CommandSyncStartupConfig :: from_lookup ( operating_value ) ; let
+ 219 call: _member_listener = dl_bridges :: steam :: spawn_member_remove_listener ( dispatcher ,
+ 220 call: _admin_listener = dl_bridges :: steam :: spawn_admin_command_listener ( dispatcher ,
+ 221 lookup passed on: dl_squads :: lagebild :: enabled ( env ) ; if
+ 222 lookup: = match dl_ai :: LlmProviderConfig :: from_env ( operating_value )
+ 223 lookup passed on: dl_ai :: LlmProviderConfig :: from_env ( operating_value ) { _
+ 224 call: cfg ) => match cfg . build_provider_for_env ( dl_ai ::
+ 225 lookup passed on: dl_ai :: LlmUseCase :: ScrimLagebild , operating_value ) { Ok
+ 226 lookup: } } ; let broker_token = broker_token_chain ( ) .
+ 227 early return ?: join ( "/" ) ) ) ? ; let twitch_invites
+ 228 early return ?: :: config :: process_bot_config ( ) ? . snapshot (
+ 229 lookup: :: process_bot_config ( ) ? . snapshot ( ) )
+ 230 call: ( ) ) ; twitch_invites . reset_voice_clock ( ) .
+ 231 await: twitch_invites . reset_voice_clock ( ) . await ? ; let
+ 232 early return ?: . reset_voice_clock ( ) . await ? ; let broker
+ 233 lookup passed on: broker_token . clone ( ) , operating_value ) . map_err
+ 234 early return ?: anyhow ! ( e ) ) ? ; let coaching_wake
+ 235 lookup: ( ) ; let broker_host = operating_value ( "MASTER_BROKER_HOST" )
+ 236 call: tokio :: net :: TcpListener :: bind ( broker_addr )
+ 237 await: :: bind ( broker_addr ) . await . with_context (
+ 238 early return ?: format ! ( "Broker-Port binden: {broker_addr}" ) ) ? ; tracing ::
+ 239 lookup: "Master-Broker gebunden" ) ; let lagebild_token = env ( "TURNIER_INTERNAL_API_TOKEN" )
+ 240 call: . clone ( ) ) . merge ( dl_broker ::
+ 241 call: clone ( ) ) ) . merge ( dl_broker ::
+ 242 call: ) . merge ( dl_broker :: twitch_links_router ( Arc ::
+ 243 call: ) } ) ) ) . merge ( turnierglue ::
+ 244 call: ) . merge ( turnierglue :: publisher_router ( turnier_proposals ,
+ 245 call: scrim_lagebild_enabled { broker_app = broker_app . merge ( scrim_adapter ::
+ 246 call: ) ; } match clip_studio :: start ( clip_studio ::
+ 247 await: ) } , dispatcher ) . await { Ok (
+ 248 call: ) => broker_app = broker_app . merge ( router )
+ 249 call: } let broker_server = axum :: serve ( broker_listener ,
+ 250 call: tokio :: net :: TcpListener :: bind ( changelog_addr )
+ 251 await: :: bind ( changelog_addr ) . await . with_context (
+ 252 early return ?: format ! ( "Changelog-Port binden: {changelog_addr}" ) ) ? ; tracing ::
+ 253 call: ; let changelog_server = axum :: serve ( changelog_listener ,
+ 254 lookup: ) ) ; let serversync_token = env ( "SERVERSYNC_INTERNAL_TOKEN" )
+ 255 lookup passed on: ( "SERVERSYNC_INTERNAL_TOKEN" ) . or_else ( broker_token_chain ) ; if
+ 256 call: tokio :: net :: TcpListener :: bind ( serversync_addr )
+ 257 await: :: bind ( serversync_addr ) . await . with_context (
+ 258 early return ?: format ! ( "Server-Sync-Port binden: {serversync_addr}" ) ) ? ; tracing ::
+ 259 call: ; let serversync_server = axum :: serve ( serversync_listener ,
+ 260 lookup: mcp_token = dl_core :: runtime_config :: secret_value ( TWITCH_TOKEN_NAME )
+ 261 early return ?: ) . context ( "MCP-Connector-State" ) ? . with_public_source (
+ 262 lookup: with_public_access ( dl_core :: runtime_config :: secret_value ( "DISCORD_PUBLIC_FACTS_TOKEN" )
+ 263 early return ?: clone ( ) , voice_lane_panel_enabled ) ? ) ; let
+ 264 call: mcp_addr = mcp :: McpState :: bind_addr ( operating .
+ 265 call: tokio :: net :: TcpListener :: bind ( mcp_addr )
+ 266 await: :: bind ( mcp_addr ) . await . with_context (
+ 267 early return ?: format ! ( "MCP-Connector-Port binden: {mcp_addr}" ) ) ? ; tracing ::
+ 268 call: ; let mcp_server = axum :: serve ( mcp_listener ,
+ 269 lookup: scrimglue :: ScrimVoiceConfig { enabled : env_bool_default ( "DL_SCRIM_VISIBLE_VCS_ENABLED" ,
+ 270 lookup: category_id : NonZeroU64 :: new ( env_u64_default ( "DL_SCRIM_VISIBLE_VCS_CATEGORY_ID" ,
+ 271 call: ; let scrim_match_driver = scrimglue :: spawn ( central_pool .
+ 272 lookup passed on: } , scrimglue :: scrim_lobby_timeouts ( operating_value ) ) ;
+ 273 lookup: ) ) ; let gateway_enabled = operating_value ( "DL_BOT_GATEWAY" )
+ 274 call: ( "voice_worker" ) ; gateway_watchdog :: spawn ( operating .
+ 275 lookup: ) ) ; let voice_worker_token = env ( "DISCORD_TOKEN_RANKED" )
+ 276 early return ?: anyhow :: Error :: msg ) ? ; let presence_intent_enabled
+ 277 call: twitch_client { dl_bridges :: twitch :: spawn_restore ( twitch_client .
+ 278 call: matcher { dl_bridges :: matcher :: spawn_scan_loop ( matcher .
+ 279 call: ) ; dl_bridges :: matcher :: spawn_command_listener ( dispatcher ,
+ 280 call: ) ; dl_bridges :: streamer_intent :: spawn_watcher ( streamer_intents .
+ 281 call: . clone ( ) ) . spawn ( ) ;
+ 282 call: spawn ( ) ; master :: spawn_control ( dispatcher ,
+ 283 call: ( brain_handler ) = brain_handler { spawn_brain_command ( brain_handler .
+ 284 lookup passed on: LiveDotConfig :: new ( our_guild_id , operating_value ) ) ;
+ 285 call: ) ; dl_voice :: rename_queue :: spawn_worker ( central_pool .
+ 286 call: ) ; dl_voice :: live_dot :: spawn ( live_dot ,
+ 287 call: ( ) ) ; voice_tracker . set_feedback ( voice_feedback .
+ 288 await: . clone ( ) ) . await ; voice_tracker .
+ 289 call: ) . await ; voice_tracker . set_activity_observer ( twitch_invites .
+ 290 await: . clone ( ) ) . await ; tempvoice .
+ 291 call: ) . await ; tempvoice . set_voice_tracker ( voice_tracker )
+ 292 await: . set_voice_tracker ( voice_tracker ) . await ; let voice_stats
+ 293 call: ) ; dl_voice :: stats :: spawn_command ( voice_stats ,
+ 294 call: ) ; dl_voice :: tracker :: spawn ( voice_tracker ,
+ 295 call: _scrim_record_tasks = dl_voice :: scrim_record :: spawn ( scrim_recorder .
+ 296 call: ) ; dl_voice :: voice_pair_guard :: spawn ( voice_pair_guard .
+ 297 call: dl_voice :: tempvoice :: interface :: spawn_command ( tempvoice_interface .
+ 298 call: dl_voice :: tempvoice :: engine :: spawn ( tempvoice .
+ 299 await: tag_service . rehydrate ( ) . await { tracing ::
+ 300 call: , "Tags nicht lesbar, neuer Versuch folgt" ) ; tokio :: spawn ( { let
+ 301 call: ; async move { tags . load_until_ready ( ) .
+ 302 await: tags . load_until_ready ( ) . await ; tempvoice .
+ 303 call: ) . await ; tempvoice . set_tag_service ( tags )
+ 304 await: . set_tag_service ( tags ) . await ; tempvoice .
+ 305 await: tempvoice . recheck_tag_filters ( ) . await ; } }
+ 306 call: ; } else { tempvoice . set_tag_service ( tag_service .
+ 307 await: . clone ( ) ) . await ; } dl_community
+ 308 call: ; } dl_community :: tags :: spawn_cleanup ( tag_service .
+ 309 call: dl_voice :: tempvoice :: engine :: spawn_tag_listener ( tempvoice .
+ 310 call: ) ; dl_voice :: rank :: spawn ( rank_manager ,
+ 311 call: ) ; dl_voice :: rank :: spawn_command ( rank_commands ,
+ 312 call: steam_voice_nudge_enabled { dl_voice :: nudge :: spawn_restore ( nudge .
+ 313 call: ) ; dl_voice :: nudge :: spawn ( nudge .
+ 314 call: ) ; dl_voice :: nudge :: spawn_command ( nudge .
+ 315 call: ; } dl_voice :: feedback :: spawn_dm_responses ( voice_feedback .
+ 316 lookup passed on: dl_activity :: player_finder :: enabled ( operating_value ) { let
+ 317 lookup: } match dl_activity :: lfg_freetext :: config_from_lookup ( env )
+ 318 lookup passed on: dl_activity :: lfg_freetext :: config_from_lookup ( env ) { Ok
+ 319 lookup: => match dl_ai :: LlmProviderConfig :: from_env ( env )
+ 320 lookup passed on: dl_ai :: LlmProviderConfig :: from_env ( env ) { Err
+ 321 call: provider_config ) => match provider_config . build_provider_for_env ( dl_ai ::
+ 322 lookup passed on: dl_ai :: LlmUseCase :: LfgFreitext , env ) { Err
+ 323 call: _lfg_freetext = dl_activity :: lfg_freetext :: spawn ( handler ,
+ 324 call: :: DEFAULT_WELCOME_CHANNEL_ID } ; tokio :: spawn ( async move
+ 325 await: from_secs ( 20 ) ) . await ; website_invites .
+ 326 call: ) . await ; website_invites . ensure_invites ( ) .
+ 327 await: website_invites . ensure_invites ( ) . await ; } )
+ 328 call: ) ; dl_community :: coaching :: spawn ( sync ,
+ 329 call: ) = moderator . store . ensure_schema ( ) .
+ 330 await: store . ensure_schema ( ) . await { tracing ::
+ 331 lookup: , "Moderation: Schema-Anlage fehlgeschlagen" ) ; } if env_bool_default ( "AI_MODERATOR_ENABLE" ,
+ 332 call: ) { dl_moderation :: moderation_system :: spawn ( moderator .
+ 333 call: ; } dl_activity :: analyzer :: spawn ( activity .
+ 334 call: twitch_invites . clone ( ) . spawn ( ) ;
+ 335 call: ; let _twitch_invite_sync = twitch_invite_sync :: spawn ( central_pool .
+ 336 early return ?: :: config :: process_bot_config ( ) ? . snapshot (
+ 337 lookup: :: process_bot_config ( ) ? . snapshot ( ) )
+ 338 call: ) ; dl_activity :: analyzer :: spawn_member_events ( central_pool .
+ 339 call: ) ; dl_activity :: analyzer :: spawn_member_backfill ( central_pool .
+ 340 call: ) ; dl_activity :: analyzer :: spawn_message_activity ( central_pool .
+ 341 call: _journey_ingestion = dl_activity :: journey :: spawn_ingestion ( central_pool .
+ 342 call: _journey_retention = dl_activity :: journey :: spawn_retention ( central_pool .
+ 343 call: . clone ( ) ) ; spawn_message_archive ( central_pool .
+ 344 call: _rollback_artifact_retention = dl_community :: privacy :: spawn_rollback_artifact_retention ( central_pool .
+ 345 call: _build_receipt_retention = dl_community :: privacy :: spawn_build_receipt_retention ( central_pool .
+ 346 call: _moderation_content_retention = dl_community :: privacy :: spawn_moderation_content_retention ( central_pool .
+ 347 call: ; let _journey_role_events = journeyglue :: spawn_role_events ( central_pool .
+ 348 call: ; let _journey_native_onboarding_completed = journeyglue :: spawn_native_onboarding_completed ( central_pool .
+ 349 call: _concierge_tasks = dl_community :: concierge :: spawn ( concierge .
+ 350 call: ; let _journey_tag_events = journeyglue :: spawn_tag_events ( central_pool .
+ 351 call: ( err ) = text_sessions . ensure_schema ( ) .
+ 352 await: text_sessions . ensure_schema ( ) . await { tracing ::
+ 353 call: ; } dl_activity :: text_stats :: spawn_text_stats ( text_sessions ,
+ 354 call: ) ; dl_activity :: stats_cmd :: spawn_command ( activity_stats ,
+ 355 call: ; let _build_publisher_tasks = build_publisher :: spawn ( central_pool .
+ 356 call: ) ; dl_community :: retention :: spawn ( dl_community ::
+ 357 call: ) ; dl_community :: leave_survey :: spawn ( leave_survey .
+ 358 call: _streamer_suggest_retry = dl_community :: streamer_suggest :: spawn_with_privacy_receipts ( streamer_suggestions .
+ 359 call: ) ; dl_community :: faq :: spawn ( faq .
+ 360 call: _passive_help = dl_community :: passive_help :: spawn ( responder ,
+ 361 call: _invite_lounge_watcher = dl_community :: invite_lounge :: spawn ( central_pool .
+ 362 call: _voice_change_hint_responder = dl_community :: voice_change_hint :: spawn ( voice_hint_responder .
+ 363 call: _coaching_request_tasks = dl_community :: coaching_requests :: spawn ( coaching_requests .
+ 364 call: ) ; dl_community :: feedback_hub :: spawn ( feedback_hub .
+ 365 call: ) ; dl_activity :: lfg :: spawn_responder ( lfg_responder ,
+ 366 call: ; } dl_voice :: router :: spawn ( lane_router .
+ 367 call: lfg_cutover_active { dl_voice :: lfg_panel :: spawn ( lfg_panel_interface .
+ 368 call: ( ) ) ; adaptive . set_tempvoice ( tempvoice .
+ 369 await: . clone ( ) ) . await ; tempvoice .
+ 370 call: ) . await ; tempvoice . set_adaptive ( adaptive .
+ 371 await: . clone ( ) ) . await ; dl_voice ::
+ 372 call: await ; dl_voice :: adaptive :: spawn ( adaptive ,
+ 373 call: ) ; dl_voice :: status :: spawn ( status_worker .
+ 374 call: ) ; dl_voice :: status :: spawn_routing ( status_worker .
+ 375 call: ) ; dl_voice :: status :: spawn_command ( status_commands ,
+ 376 call: { let summary = command_sync . sync_scope ( command_sync_config .
+ 377 await: ( command_sync_config . scope ) . await ; match summary
+ 378 call: command_sync_config . scope ; tokio :: spawn ( async move
+ 379 call: ( async move { missing_sync . register_missing ( scope )
+ 380 await: . register_missing ( scope ) . await } ) ;
+ 381 call: client = dl_discord :: gateway :: build_client ( discord_token ,
+ 382 lookup: clone ( ) , presence_status : operating_value ( "DL_BOT_PRESENCE_STATUS" )
+ 383 await: . clone ( ) ) . await . context (
+ 384 early return ?: await . context ( "Gateway-Client bauen" ) ? ; main_gateway_link .
+ 385 call: "Gateway-Client bauen" ) ? ; main_gateway_link . connect ( client .
+ 386 call: ( ) ) ; adapter . link_cache ( client .
+ 387 call: voice_worker_client = dl_discord :: gateway :: build_voice_worker_client ( voice_worker_token ,
+ 388 await: , dl_server_as_code :: DEFAULT_GUILD_ID ) . await . context (
+ 389 early return ?: await . context ( "Scrim-Record-Voice-Worker bauen" ) ? ; worker_gateway_link .
+ 390 call: "Scrim-Record-Voice-Worker bauen" ) ? ; worker_gateway_link . connect ( voice_worker_client .
+ 391 call: ; let _vanity_snapshots = vanity :: spawn_vanity_snapshots ( central_pool .
+ 392 call: ; let _member_directory_sweep = vanity :: spawn_member_directory_sweep ( central_pool .
+ 393 call: ; let panel_cache_ready = dispatcher . subscribe_gateway ( ) ;
+ 394 call: clone ( ) ; tokio :: spawn ( async move
+ 395 await: , 1289721245281292288 , "voice_panels" ) . await ; tempvoice_interface_ready .
+ 396 call: ) . await ; tempvoice_interface_ready . refresh_all_interfaces ( ) .
+ 397 await: tempvoice_interface_ready . refresh_all_interfaces ( ) . await ; } )
+ 398 call: ; let _router_outage_recovery = lane_router . spawn_outage_recovery ( dispatcher ,
+ 399 call: ) ; dl_bridges :: steam :: spawn_panel_restore ( steam_client .
+ 400 call: clone ( ) ; tokio :: spawn ( async move
+ 401 call: ( err ) = reaction_backfill . run_pending_backfills ( ) .
+ 402 await: reaction_backfill . run_pending_backfills ( ) . await { tracing ::
+ 403 call: ) ; Some ( tokio :: spawn ( async move
+ 404 select: ( recording_worker_readiness ) ; tokio :: select ! { result
+ 405 call: ! { result = client . start ( ) =>
+ 406 call: result , result = voice_worker_client . start ( ) =>
+ 407 early return ?: ) . context ( "SIGTERM-Handler fuer kontrollierten Shutdown registrieren" ) ? ; let run_result
+ 408 select: ( ) > = tokio :: select ! { result
+ 409 await: ( task ) => task . await , None =>
+ 410 await: > , > ( ) . await } } =>
+ 411 call: ) } } ; scrim_recorder . shutdown ( ) .
+ 412 await: scrim_recorder . shutdown ( ) . await ; scrim_match_driver .
+ 413 call: ) . await ; scrim_match_driver . abort ( ) ;
+ 414 call: ) = gateway_task { task . abort ( ) ;
+ 415 early return ?: abort ( ) ; } run_result ? ; if restart_requested
+ 416 early return: run_result ? ; if restart_requested { return Ok ( master
+ 417 call: { return Ok ( master :: restart_exit_code ( ) )

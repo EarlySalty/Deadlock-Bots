@@ -1,3 +1,7 @@
+# Verdrahtung von dl-bot (2026-12-31)
+
+`rust/bin/dl-bot/src/modglue.rs` gibt es nicht mehr, und `main.rs` enthält nur noch den Ablauf des Starts. Die Verdrahtung liegt je Bereich in `rust/bin/dl-bot/src/wiring/`. Ältere Einträge unten nennen die alten Dateien und Zeilen; welcher Teil heute wo steht, zeigt die Tabelle in `.tasks/2026-12-31-wiring-split/TASK.md`.
+
 # TempVoice Ein-Kategorie-Umbau (2026-07-07)
 
 ## Fortschritt
