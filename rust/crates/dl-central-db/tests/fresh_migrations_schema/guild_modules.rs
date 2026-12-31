@@ -9,6 +9,7 @@ const BEFORE_MODULES: i64 = 20261230173600;
 const LAST_MODULE: i64 = 20261231090800;
 const MODULE_TABLES: usize = 99;
 const MODULE_EDGES: usize = 174;
+const CLIP_EDGES: usize = 2;
 const FOREIGN: i64 = 7;
 
 const PERSON_TABLES: [&str; 4] = [
@@ -83,7 +84,8 @@ BEGIN
     FOR rule IN
         SELECT conrelid::regclass AS target, conname FROM pg_constraint
          WHERE contype = 'c'
-           AND connamespace::regnamespace::text IN ('coaching', 'scrim', 'turnier')
+           AND connamespace::regnamespace::text
+               IN ('clip_studio', 'coaching', 'scrim', 'turnier')
     LOOP
         EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', rule.target, rule.conname);
     END LOOP;
@@ -140,14 +142,14 @@ async fn jede_modultabelle_traegt_den_server() {
     assert_eq!(indexes, MODULE_INDEXES);
 }
 
-#[derive(sqlx::FromRow, Debug)]
-struct RowState {
+#[derive(sqlx::FromRow, Debug, PartialEq)]
+pub(crate) struct RowState {
     file: i64,
     version: String,
     position: String,
 }
 
-async fn row_states(pool: &PgPool, tables: &[String]) -> Vec<RowState> {
+pub(crate) async fn row_states(pool: &PgPool, tables: &[String]) -> Vec<RowState> {
     let mut states = Vec::new();
     for table in tables {
         states.push(
@@ -280,7 +282,7 @@ async fn edges(pool: &PgPool) -> Vec<Edge> {
         .fetch_all(pool)
         .await
         .expect("parent edges");
-    assert_eq!(edges.len(), MODULE_EDGES);
+    assert_eq!(edges.len(), MODULE_EDGES + CLIP_EDGES);
     edges
 }
 
@@ -516,7 +518,7 @@ async fn kind_eines_anderen_servers_wird_abgelehnt() {
     }
 }
 
-const SLOW_PROBE: &str = "
+pub(crate) const SLOW_PROBE: &str = "
     CREATE FUNCTION public.slow_probe(bigint) RETURNS bigint
     LANGUAGE plpgsql IMMUTABLE AS $$
     BEGIN
@@ -526,7 +528,7 @@ const SLOW_PROBE: &str = "
         RETURN $1;
     END $$";
 
-const SLOW_INDEX_FIRST: &str = "
+pub(crate) const SLOW_INDEX_FIRST: &str = "
     DO $$
     DECLARE
         old record;
@@ -571,7 +573,7 @@ async fn delayed(pool: PgPool, statement: String, delay: u64) -> Result<(), sqlx
     tx.commit().await
 }
 
-async fn two_sessions(pool: &PgPool, table: &str, statement: &str) -> Vec<String> {
+pub(crate) async fn two_sessions(pool: &PgPool, table: &str, statement: &str) -> Vec<String> {
     execute(
         pool,
         &format!(
@@ -769,7 +771,7 @@ const CATALOG: &str = "
     SELECT format('view %s %s', c.oid::regclass, pg_get_viewdef(c.oid))
       FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.relnamespace IN (SELECT oid FROM own)";
 
-async fn catalog(pool: &PgPool) -> BTreeSet<String> {
+pub(crate) async fn catalog(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query(CATALOG)
         .fetch_all(pool)
         .await
@@ -779,7 +781,7 @@ async fn catalog(pool: &PgPool) -> BTreeSet<String> {
         .collect()
 }
 
-async fn registry(pool: &PgPool) -> BTreeSet<(String, String)> {
+pub(crate) async fn registry(pool: &PgPool) -> BTreeSet<(String, String)> {
     sqlx::query_as(
         "SELECT schema_name || '.' || table_name, to_jsonb(r)::text
            FROM core.guild_table_registry r",

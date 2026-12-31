@@ -38,6 +38,10 @@ pub const PERSONAL_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.audit", "detail"),
     ("clip_studio.erasures", "subject_tag"),
     ("clip_studio.import_blocks", "subject_tag"),
+    ("clip_studio.license_versions", "rights_holder"),
+    ("clip_studio.license_versions", "rights_contact"),
+    ("clip_studio.person_requests", "discord_id"),
+    ("clip_studio.person_requests", "twitch_ids"),
 ];
 
 pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
@@ -145,6 +149,30 @@ pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.audit", "action"),
     ("clip_studio.audit", "target"),
     ("clip_studio.audit", "at"),
+    ("clip_studio.license_versions", "guild_id"),
+    ("clip_studio.consents", "guild_id"),
+    ("clip_studio.publications", "guild_id"),
+    ("clip_studio.publication_items", "guild_id"),
+    ("clip_studio.project_items", "guild_id"),
+    ("clip_studio.ballots", "guild_id"),
+    ("clip_studio.outbox", "guild_id"),
+    ("clip_studio.erasures", "guild_id"),
+    ("clip_studio.import_blocks", "guild_id"),
+    ("clip_studio.audit", "guild_id"),
+    ("clip_studio.license_versions", "language"),
+    ("clip_studio.license_versions", "monetisation_allowed"),
+    ("clip_studio.twitch_state", "guild_id"),
+    ("clip_studio.twitch_state", "presence"),
+    ("clip_studio.twitch_state", "channel_name"),
+    ("clip_studio.twitch_state", "youtube_state"),
+    ("clip_studio.twitch_state", "checked_at"),
+    ("clip_studio.person_requests", "id"),
+    ("clip_studio.person_requests", "scope"),
+    ("clip_studio.person_requests", "guild_id"),
+    ("clip_studio.person_requests", "requested_at"),
+    ("clip_studio.person_requests", "last_attempt_at"),
+    ("clip_studio.person_requests", "attempts"),
+    ("clip_studio.person_requests", "confirmed_at"),
 ];
 
 struct Subjects {

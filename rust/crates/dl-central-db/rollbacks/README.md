@@ -131,3 +131,16 @@ Trigger, die Funktion und die Indizes wieder anlegen.
 
 `guild_config.coaching.thread_channel_id` ist eine neue leere Spalte. Der Rückweg
 lässt sie stehen, das alte Binary nennt sie nicht.
+
+## 20261231120100 bis 20261231120600: Serverspalte im Clip-Studio
+
+Der Rückweg entfernt die beiden Trigger `guild_parent_*` auf
+`clip_studio.publication_items`, die neun zusammengesetzten Fremdschlüssel
+`*_guild_*_fkey` und die sieben zweiten eindeutigen Indizes `*_guild_*_uidx`. Die
+alten Schlüssel und Indizes sind nie weg gewesen. Stehen bleiben die Spalten, die
+leeren Tabellen `twitch_state` und `person_requests` und ihre Registereinträge:
+das alte Binary nennt sie nicht, und jede neue Zeile bekommt über den Standardwert
+weiter den eigenen Server.
+
+Vor einem erneuten Vorwärtsrollen muss eine neue Migration Indizes, Schlüssel und
+Trigger wieder anlegen.

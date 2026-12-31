@@ -22,7 +22,13 @@ macro_rules! rollback {
     };
 }
 
-const ROLLBACKS: [(i64, &str); 24] = [
+const ROLLBACKS: [(i64, &str); 30] = [
+    rollback!(20261231120600, "clip_guild_registry"),
+    rollback!(20261231120500, "clip_guild_tables"),
+    rollback!(20261231120400, "clip_guild_parent_triggers"),
+    rollback!(20261231120300, "clip_guild_foreign_keys"),
+    rollback!(20261231120200, "clip_guild_unique_indexes"),
+    rollback!(20261231120100, "clip_guild_columns"),
     rollback!(20261231120000, "coaching_thread_channel"),
     rollback!(20261231090800, "guild_module_registry"),
     rollback!(20261231090700, "turnier_guild_parent_triggers"),
@@ -388,7 +394,7 @@ async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
           WHERE schemaname <> 'pg_catalog'
-            AND schemaname NOT IN ('coaching', 'scrim', 'turnier')
+            AND schemaname NOT IN ('clip_studio', 'coaching', 'scrim', 'turnier')
             AND (schemaname, tablename) <> ('portal', 'member_sessions')",
     )
     .fetch_all(pool)

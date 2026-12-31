@@ -5938,6 +5938,7 @@ mod privacy_contract_tests {
         );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
+        out.insert(("clip_studio.person_requests".into(), "discord_id".into()));
         out
     }
 

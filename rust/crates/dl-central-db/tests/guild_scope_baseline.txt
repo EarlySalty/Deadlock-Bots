@@ -254,6 +254,9 @@ crates/dl-clip-studio/src/store/retention.rs	c357b47dad8e3a91	P22
 crates/dl-clip-studio/src/store/retention.rs	dba4aa9f8948ece7	P22
 crates/dl-clip-studio/src/store/retention.rs	e16e782cf12e587d	P22
 crates/dl-clip-studio/src/store/retention.rs	ee653a727be93ba2	P22
+crates/dl-clip-studio/src/store/settings.rs	8fcc6b9b41a05132	P22
+crates/dl-clip-studio/src/store/settings.rs	a2c1f202388b1541	P22
+crates/dl-clip-studio/src/store/settings.rs	c8ec033ce3510358	P22
 crates/dl-clip-studio/src/voting.rs	04ca4c6fb39925f5	P22
 crates/dl-clip-studio/src/voting.rs	248022914c8a5aac	P22
 crates/dl-clip-studio/src/voting.rs	26706976f843c676	P22

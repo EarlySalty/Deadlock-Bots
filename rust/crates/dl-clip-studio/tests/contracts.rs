@@ -1,13 +1,14 @@
 use chrono::{DateTime, Duration, Utc};
 use dl_central_db::testing::{test_pool, TestDb};
 use dl_clip_studio::model::{ClipState, MediaFacts, NewClip, Rejection, SettingsPatch, SourceKind};
+use dl_clip_studio::retention::Plan;
 use dl_clip_studio::store::clips::Decision;
 use dl_clip_studio::store::{audit, clips, projects, publications, retention, settings};
 use dl_clip_studio::{consent, export, privacy, voting, Error};
 use sqlx::PgPool;
 use std::io::Read;
 
-const GUILD: i64 = 4242;
+const GUILD: i64 = 1289721245281292288;
 const OWNER: i64 = 1;
 
 fn init_keys() {
@@ -1059,4 +1060,50 @@ async fn a_clip_deleted_under_a_private_video_requires_a_recut_after_reopening_c
         projects::complete(pool, project, row.revision, OWNER).await,
         Err(Error::RecutNeeded)
     ));
+}
+
+async fn server_and_project(pool: &PgPool, publication: i64) -> Option<(i64, Option<i64>)> {
+    sqlx::query_as("SELECT guild_id, project_id FROM clip_studio.publications WHERE id = $1")
+        .bind(publication)
+        .fetch_optional(pool)
+        .await
+        .expect("publication row")
+}
+
+#[tokio::test]
+#[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+async fn cleanup_keeps_the_server_of_a_publication_without_a_project_contract() {
+    let db = db().await;
+    let pool = db.pool();
+    let clip = ready_clip(pool, 171, "anna", "1.mp4").await;
+    let (project, publication, revision) = private_publication(pool, "alt", &[clip]).await;
+    clips::withdraw(pool, clip, 171).await.expect("withdraw");
+    publications::discard(pool, publication, revision, OWNER)
+        .await
+        .expect("discard");
+    for statement in [
+        "UPDATE clip_studio.projects SET completed_at = now() - interval '10 years'",
+        "UPDATE clip_studio.publications
+            SET created_at = now() - interval '10 years', final_path = NULL",
+    ] {
+        sqlx::query(statement).execute(pool).await.expect("age");
+    }
+    let clean = |projects: Vec<i64>, publications: Vec<i64>| Plan {
+        projects,
+        publications,
+        ..Plan::default()
+    };
+    let applied = retention::apply_rows(pool, &clean(vec![project], vec![]), Utc::now())
+        .await
+        .expect("projects");
+    assert_eq!(applied.projects, 1);
+    assert_eq!(
+        server_and_project(pool, publication).await,
+        Some((GUILD, None))
+    );
+    let applied = retention::apply_rows(pool, &clean(vec![], vec![publication]), Utc::now())
+        .await
+        .expect("publications");
+    assert_eq!(applied.publications, 1);
+    assert_eq!(server_and_project(pool, publication).await, None);
 }

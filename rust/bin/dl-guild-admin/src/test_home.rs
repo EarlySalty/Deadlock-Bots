@@ -80,22 +80,69 @@ async fn refuse_other_servers(
     Ok(())
 }
 
+async fn server_foreign_keys(conn: &mut PgConnection) -> sqlx::Result<Vec<(String, String)>> {
+    sqlx::query_as(
+        "SELECT format('%I.%I', n.nspname, c.relname), quote_ident(f.conname) \
+         FROM pg_constraint f \
+         JOIN pg_class c ON c.oid = f.conrelid \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE f.contype = 'f' AND NOT f.condeferrable AND f.conparentid = 0 \
+         AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = f.conrelid \
+                     AND a.attnum = ANY (f.conkey) AND a.attname LIKE '%guild\\_id') \
+         ORDER BY 1, 2",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+fn for_each(entries: &[(String, String)], statement: &str) -> String {
+    entries
+        .iter()
+        .map(|(table, name)| statement.replace("{table}", table).replace("{name}", name))
+        .collect()
+}
+
 async fn move_home_rows(
     conn: &mut PgConnection,
     columns: &[(String, String)],
     previous: i64,
     home: i64,
 ) -> anyhow::Result<()> {
+    let keys = server_foreign_keys(&mut *conn).await?;
+    let before = [
+        for_each(
+            &keys,
+            "ALTER TABLE {table} ALTER CONSTRAINT {name} DEFERRABLE; ",
+        ),
+        for_each(columns, "ALTER TABLE {table} DISABLE TRIGGER USER; "),
+        "SET CONSTRAINTS ALL DEFERRED".to_string(),
+    ]
+    .concat();
+    sqlx::raw_sql(&before)
+        .execute(&mut *conn)
+        .await
+        .context("preparing the server tables")?;
     for (table, column) in columns {
         sqlx::raw_sql(&format!(
-            "ALTER TABLE {table} DISABLE TRIGGER USER; \
-             UPDATE {table} SET {column} = '{home}' WHERE {column}::text = '{previous}'; \
-             ALTER TABLE {table} ENABLE TRIGGER USER"
+            "UPDATE {table} SET {column} = '{home}' WHERE {column}::text = '{previous}'"
         ))
         .execute(&mut *conn)
         .await
         .with_context(|| format!("moving {table}.{column}"))?;
     }
+    let after = [
+        "SET CONSTRAINTS ALL IMMEDIATE; ".to_string(),
+        for_each(
+            &keys,
+            "ALTER TABLE {table} ALTER CONSTRAINT {name} NOT DEFERRABLE; ",
+        ),
+        for_each(columns, "ALTER TABLE {table} ENABLE TRIGGER USER; "),
+    ]
+    .concat();
+    sqlx::raw_sql(&after)
+        .execute(&mut *conn)
+        .await
+        .context("restoring the server tables")?;
     Ok(())
 }
 
@@ -236,6 +283,55 @@ mod tests {
                 .expect("history");
         assert_eq!(history, [4242]);
         assert_eq!(trigger_states(&mut tx).await, before);
+    }
+
+    #[tokio::test]
+    async fn takes_a_filled_clip_studio_along() {
+        let db = test_pool().await.expect("test database");
+        sqlx::raw_sql(
+            "INSERT INTO clip_studio.license_versions (version, text, checkbox, text_hash) \
+             VALUES ('x', 't', 'c', decode(repeat('00', 32), 'hex')); \
+             INSERT INTO clip_studio.settings (guild_id, license_version) \
+             VALUES (core.home_guild_id(), 'x'); \
+             INSERT INTO clip_studio.consents (subject_kind, subject_id, mode, license_version) \
+             VALUES ('discord', '9', 'manual', 'x'); \
+             INSERT INTO clip_studio.clips (guild_id, source_kind, credit_name, consent_id, state) \
+             SELECT core.home_guild_id(), 'file', 'x', id, 'ready' FROM clip_studio.consents; \
+             INSERT INTO clip_studio.projects (guild_id, title) \
+             VALUES (core.home_guild_id(), 'x'); \
+             INSERT INTO clip_studio.project_items (project_id, clip_id, position) \
+             SELECT p.id, c.id, 1 FROM clip_studio.projects p, clip_studio.clips c; \
+             INSERT INTO clip_studio.publications (project_id, content_hash) \
+             SELECT id, decode(repeat('00', 32), 'hex') FROM clip_studio.projects",
+        )
+        .execute(&*db)
+        .await
+        .expect("filled clip studio");
+        let constraints = "SELECT conrelid::regclass::text || '.' || conname, \
+                                  pg_get_constraintdef(oid) \
+                           FROM pg_constraint ORDER BY 1, 2";
+        let before: Vec<(String, String)> = sqlx::query_as(constraints)
+            .fetch_all(&*db)
+            .await
+            .expect("constraints before");
+        run(&db, 4242).await.expect("test home");
+        assert_eq!(rows_on_another_server(&db).await, []);
+        let after: Vec<(String, String)> = sqlx::query_as(constraints)
+            .fetch_all(&*db)
+            .await
+            .expect("constraints after");
+        assert_eq!(after, before);
+        let error = sqlx::query("UPDATE clip_studio.clips SET guild_id = 5")
+            .execute(&*db)
+            .await
+            .expect_err("the keys must check at once again");
+        assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|db| db.code())
+                .as_deref(),
+            Some("23503")
+        );
     }
 
     #[tokio::test]
