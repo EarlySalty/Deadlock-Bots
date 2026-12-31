@@ -78,7 +78,7 @@ pub const STEAM_LINK_RANKCHECK_CUSTOM_ID: &str = "steam_link_panel:rankcheck";
 pub const STEAM_LINK_UNLINK_CUSTOM_ID: &str = "steam_link_panel:unlink";
 /// Button "Twitch verknüpfen" (Handler: `serversync::twitch_link`). Eigenes
 /// Präfix, damit die Steam-Bridge den Klick nicht an den Steam-Bot reicht.
-pub const TWITCH_LINK_OPEN_CUSTOM_ID: &str = "twitch_link_panel:open";
+pub use dl_community::concierge_community::TWITCH_LINK_OPEN_CUSTOM_ID;
 pub const LINKED_ROLE_LOGIN_URL_DEFAULT: &str =
     "https://deutsche-deadlock-community.de/coaching/api/auth/discord/linked-role/login";
 

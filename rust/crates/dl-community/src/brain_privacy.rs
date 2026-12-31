@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use dl_brain::{
-    AiAnswerer, BrainError, BrainOutcome, ConversationReply, DiscordAnswerTask,
+    AiAnswerer, AnswerAction, BrainError, BrainOutcome, ConversationReply, DiscordAnswerTask,
     DiscordConversationRequest, DiscordQueryContext, UserDialog,
 };
 use dl_core::runtime_config::{self, AiOptions};
@@ -66,6 +66,10 @@ impl PrivacyNotices {
 #[async_trait]
 pub trait BrainPrivacyGate: Send + Sync {
     async fn withheld(&self, user_id: u64) -> Result<bool, String>;
+
+    async fn linked(&self, _user_id: u64, _action: AnswerAction) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub struct PgBrainPrivacyGate {
@@ -84,6 +88,25 @@ impl BrainPrivacyGate for PgBrainPrivacyGate {
         dl_central_db::brain_usage::brain_withheld(&self.pool, user_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn linked(&self, user_id: u64, action: AnswerAction) -> Result<bool, String> {
+        let discord_id = i64::try_from(user_id).map_err(|error| error.to_string())?;
+        match action {
+            AnswerAction::SteamLink => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM core.steam_links WHERE discord_id = $1 AND verified)",
+            )
+            .bind(discord_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|error| error.to_string()),
+            AnswerAction::TwitchLink => {
+                dl_central_db::platform_connections::twitch_link_for_discord(&self.pool, discord_id)
+                    .await
+                    .map(|link| link.is_some())
+                    .map_err(|error| error.to_string())
+            }
+        }
     }
 }
 
@@ -124,6 +147,34 @@ impl PrivacyGatedAnswerer {
             }
         }
     }
+
+    async fn offered(&self, user_id: u64, actions: Vec<AnswerAction>) -> Vec<AnswerAction> {
+        let mut offered = Vec::with_capacity(actions.len());
+        for action in actions {
+            let linked =
+                tokio::time::timeout(self.check_budget, self.gate.linked(user_id, action)).await;
+            match linked {
+                Ok(Ok(true)) => continue,
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(user_id, %error, "brain_link_status_unreadable");
+                }
+                Err(_) => tracing::warn!(user_id, "brain_link_status_timeout"),
+            }
+            offered.push(action);
+        }
+        offered
+    }
+
+    async fn filtered(
+        &self,
+        user_id: u64,
+        outcome: Result<BrainOutcome, BrainError>,
+    ) -> Result<BrainOutcome, BrainError> {
+        let (outcome, actions) = outcome?.split_links();
+        let actions = self.offered(user_id, actions).await;
+        Ok(outcome.linked(actions))
+    }
 }
 
 #[async_trait]
@@ -137,7 +188,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         request: &DiscordConversationRequest,
     ) -> Result<ConversationReply, BrainError> {
         self.admit(request.user_id).await?;
-        self.inner.converse(request).await
+        let mut reply = self.inner.converse(request).await?;
+        if let ConversationReply::Answered { actions, .. } = &mut reply {
+            *actions = self.offered(request.user_id, std::mem::take(actions)).await;
+        }
+        Ok(reply)
     }
 
     fn forget_user(&self, user_id: u64) {
@@ -152,9 +207,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         dialog: &UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_discord_task_with_history(question, user_id, task, dialog)
-            .await
+            .await;
+        self.filtered(user_id, outcome).await
     }
 
     async fn answer_discord_task(
@@ -164,9 +221,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         task: &DiscordAnswerTask,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_discord_task(question, user_id, task)
-            .await
+            .await;
+        self.filtered(user_id, outcome).await
     }
 
     async fn answer_discord_task_within(
@@ -177,9 +236,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         readable_channel_ids: &BTreeSet<u64>,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_discord_task_within(question, user_id, task, readable_channel_ids)
-            .await
+            .await;
+        self.filtered(user_id, outcome).await
     }
 
     async fn answer(&self, question: &str) -> Result<BrainOutcome, BrainError> {
@@ -192,7 +253,8 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         user_id: u64,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(user_id).await?;
-        self.inner.answer_for_discord(question, user_id).await
+        let outcome = self.inner.answer_for_discord(question, user_id).await;
+        self.filtered(user_id, outcome).await
     }
 
     async fn answer_for_discord_with_history(
@@ -202,9 +264,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         dialog: &UserDialog,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(context.user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_for_discord_with_history(question, context, dialog)
-            .await
+            .await;
+        self.filtered(context.user_id, outcome).await
     }
 
     async fn answer_for_discord_with_context(
@@ -213,9 +277,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         context: &DiscordQueryContext,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(context.user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_for_discord_with_context(question, context)
-            .await
+            .await;
+        self.filtered(context.user_id, outcome).await
     }
 
     async fn answer_for_discord_with_read_access(
@@ -225,9 +291,11 @@ impl AiAnswerer for PrivacyGatedAnswerer {
         allow_discord_reads: bool,
     ) -> Result<BrainOutcome, BrainError> {
         self.admit(user_id).await?;
-        self.inner
+        let outcome = self
+            .inner
             .answer_for_discord_with_read_access(question, user_id, allow_discord_reads)
-            .await
+            .await;
+        self.filtered(user_id, outcome).await
     }
 }
 
@@ -386,5 +454,69 @@ mod tests {
         assert!(notices.claim(2, day));
         assert!(notices.claim(1, next));
         assert!(!notices.claim(1, next));
+    }
+
+    struct LinkedSteam;
+
+    #[async_trait]
+    impl BrainPrivacyGate for LinkedSteam {
+        async fn withheld(&self, _user_id: u64) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        async fn linked(&self, _user_id: u64, action: AnswerAction) -> Result<bool, String> {
+            match action {
+                AnswerAction::SteamLink => Ok(true),
+                AnswerAction::TwitchLink => Err("Datenbank weg".into()),
+            }
+        }
+    }
+
+    struct OfferingBrain;
+
+    #[async_trait]
+    impl AiAnswerer for OfferingBrain {
+        async fn answer(&self, _question: &str) -> Result<BrainOutcome, BrainError> {
+            Ok(BrainOutcome::NoAnswer)
+        }
+
+        async fn converse(
+            &self,
+            _request: &DiscordConversationRequest,
+        ) -> Result<ConversationReply, BrainError> {
+            Ok(ConversationReply::Answered {
+                text: "Antwort".into(),
+                actions: AnswerAction::CATALOG.to_vec(),
+            })
+        }
+
+        async fn answer_for_discord(
+            &self,
+            _question: &str,
+            _user_id: u64,
+        ) -> Result<BrainOutcome, BrainError> {
+            Ok(BrainOutcome::Answer("Antwort".into()).linked(AnswerAction::CATALOG.to_vec()))
+        }
+    }
+
+    #[tokio::test]
+    async fn linked_accounts_get_no_button_and_an_unreadable_status_keeps_it() {
+        let answerer = PrivacyGatedAnswerer::wrap(
+            Arc::new(OfferingBrain),
+            Arc::new(LinkedSteam),
+            Duration::from_secs(1),
+        );
+        let reply = answerer.converse(&request()).await.expect("reply");
+        assert!(matches!(
+            reply,
+            ConversationReply::Answered { actions, .. } if actions == [AnswerAction::TwitchLink]
+        ));
+        let (outcome, actions) = answerer
+            .answer_for_discord("Frage", 7)
+            .await
+            .expect("outcome")
+            .split_links();
+        assert_eq!(outcome, BrainOutcome::Answer("Antwort".into()));
+        assert_eq!(actions, [AnswerAction::TwitchLink]);
     }
 }

@@ -861,7 +861,11 @@ impl FaqChat {
         })
     }
 
-    async fn lookup_bound(&self, ask: FaqAsk<'_>, history: Vec<dl_brain::DialogEntry>) -> String {
+    async fn lookup_bound(
+        &self,
+        ask: FaqAsk<'_>,
+        history: Vec<dl_brain::DialogEntry>,
+    ) -> (String, Option<serde_json::Value>) {
         let FaqAsk {
             question,
             user_id,
@@ -899,10 +903,12 @@ impl FaqChat {
         };
         let reply = dl_brain::answered_by(deadline, self.brain.converse(&request)).await;
         let notice = |kind| self.brain.notice(kind, channel_id).to_owned();
+        let mut link_rows = None;
         let (text, decision) = match reply {
-            Some(Ok(dl_brain::ConversationReply::Answered { text, .. }))
+            Some(Ok(dl_brain::ConversationReply::Answered { text, actions }))
                 if !text.trim().is_empty() =>
             {
+                link_rows = crate::concierge_community::link_rows(&actions);
                 (
                     dl_brain::links::truncate_utf16(text.trim(), dl_brain::FAQ_ANSWER_UNITS)
                         .to_owned(),
@@ -917,7 +923,7 @@ impl FaqChat {
             None => (notice(dl_brain::BrainNotice::Timeout), "timeout"),
         };
         tracing::info!(decision, "FAQ: Brain-Antwortentscheidung");
-        text
+        (text, link_rows)
     }
 
     async fn lookup_ticket(
@@ -937,12 +943,14 @@ impl FaqChat {
             .answer_discord_task_within(question, user_id, &task, &readable_channel_ids)
             .await
         {
-            Ok(dl_brain::BrainOutcome::Answer(text)) => KnowledgeLookup::Answer(KnowledgeAnswer {
-                answerable: true,
-                answer: Some(dl_brain::links::truncate_utf16(&text, 1900).to_owned()),
-                sources: Vec::new(),
-            }),
-            Ok(_) => KnowledgeLookup::Unanswerable,
+            Ok(outcome) => match outcome.split_links().0 {
+                dl_brain::BrainOutcome::Answer(text) => KnowledgeLookup::Answer(KnowledgeAnswer {
+                    answerable: true,
+                    answer: Some(dl_brain::links::truncate_utf16(&text, 1900).to_owned()),
+                    sources: Vec::new(),
+                }),
+                _ => KnowledgeLookup::Unanswerable,
+            },
             Err(_) => KnowledgeLookup::Transport,
         }
     }
@@ -1269,7 +1277,7 @@ impl FaqChat {
             Ok(found) => found,
             Err(write) => return Ok(write),
         };
-        let answer = self
+        let (answer, link_rows) = self
             .lookup_bound(
                 FaqAsk {
                     question,
@@ -1289,7 +1297,7 @@ impl FaqChat {
         let Some(tx) = stored else {
             return match tokio::time::timeout(
                 FAQ_DISCORD_IO_TIMEOUT,
-                self.port.send_message(channel_id, &answer, None),
+                self.port.send_message(channel_id, &answer, link_rows),
             )
             .await
             {
@@ -1314,7 +1322,7 @@ impl FaqChat {
         };
         let message_id = match tokio::time::timeout(
             FAQ_DISCORD_IO_TIMEOUT,
-            self.port.send_message(channel_id, &answer, None),
+            self.port.send_message(channel_id, &answer, link_rows),
         )
         .await
         {
@@ -1570,7 +1578,7 @@ impl FaqChat {
                 if let Some(question) =
                     dl_brain::question_or_image_default(content, !images.is_empty())
                 {
-                    let answer = self
+                    let (answer, link_rows) = self
                         .lookup_bound(
                             FaqAsk {
                                 question: &question,
@@ -1580,7 +1588,7 @@ impl FaqChat {
                             Vec::new(),
                         )
                         .await;
-                    if let Err(err) = self.port.send_message(channel_id, &answer, None).await {
+                    if let Err(err) = self.port.send_message(channel_id, &answer, link_rows).await {
                         tracing::warn!(%err, channel_id, "FAQ: Antwort konnte nicht gesendet werden");
                     }
                 }
@@ -1629,7 +1637,7 @@ impl FaqChat {
         match self.answer_statefully(&session_id, question, turn).await {
             Ok(FaqMessageWrite::Stored) => {}
             Ok(FaqMessageWrite::PrivacyBlocked | FaqMessageWrite::Missing) => {
-                let stateless_answer = self
+                let (stateless_answer, link_rows) = self
                     .lookup_bound(
                         FaqAsk {
                             question,
@@ -1641,7 +1649,7 @@ impl FaqChat {
                     .await;
                 if let Err(err) = self
                     .port
-                    .send_message(channel_id, &stateless_answer, None)
+                    .send_message(channel_id, &stateless_answer, link_rows)
                     .await
                 {
                     tracing::warn!(%err, channel_id, "FAQ: Stateless-Antwort konnte nicht gesendet werden");
@@ -4366,7 +4374,7 @@ mod tests {
                     Vec::new(),
                 )
                 .await;
-            assert_eq!(text, expected);
+            assert_eq!(text.0, expected);
         }
     }
 
