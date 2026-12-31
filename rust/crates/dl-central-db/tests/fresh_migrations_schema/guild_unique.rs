@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 
-use crate::guild_rollbacks::{execute, migrate_all, upgrade_from};
+use crate::guild_rollbacks::{execute, migrate_server_packages, upgrade_from};
 
 const BEFORE_UNIQUE: i64 = 20261230173400;
 
@@ -90,7 +90,7 @@ async fn alte_schreibwege_treffen_den_zweiten_index_nicht() {
             MENTORING_OLD,
         )
         .await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
 
         assert_eq!(
             two_sessions(&pool, LFG_INSERT).await,

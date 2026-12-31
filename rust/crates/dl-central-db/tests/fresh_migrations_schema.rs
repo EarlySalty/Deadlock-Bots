@@ -8,6 +8,8 @@ use std::{
 use dl_central_db::connect_pool;
 use sqlx::PgPool;
 
+#[path = "fresh_migrations_schema/guild_modules.rs"]
+mod guild_modules;
 #[path = "fresh_migrations_schema/guild_optout.rs"]
 mod guild_optout;
 #[path = "fresh_migrations_schema/guild_registry.rs"]
@@ -2546,7 +2548,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "reminder_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -2555,7 +2558,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "status_publication_approval_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -2564,7 +2568,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "replacement_request_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     for (table, index) in [

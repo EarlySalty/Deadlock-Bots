@@ -20,7 +20,7 @@ use dl_squads::scrim_match::{
     ScrimLobbyRequest, ScrimMatchErr,
 };
 use serde_json::{json, Value};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 
 use crate::db::{
     advisory_lock, i64_to_i32, unix_to_utc, utc_to_json_unix, DashboardDbError, DashboardDbResult,
@@ -2449,6 +2449,8 @@ async fn attach_match_result_refs(pool: &PgPool, matches: &mut [Value]) -> Dashb
                source_display_name,
                entered_at,
                fetch_status,
+               waiting_since,
+               wait_timed_out_at,
                fetched_at,
                last_error,
                winner_team_id::bigint AS winner_team_id,
@@ -2496,6 +2498,8 @@ fn match_result_ref_json(row: sqlx::postgres::PgRow) -> DashboardDbResult<Value>
         "source_display_name": row.try_get::<String, _>("source_display_name")?,
         "entered_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("entered_at")?),
         "fetch_status": row.try_get::<String, _>("fetch_status")?,
+        "waiting_since": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("waiting_since")?),
+        "wait_timed_out_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("wait_timed_out_at")?),
         "fetched_at": utc_to_json_unix(row.try_get::<Option<DateTime<Utc>>, _>("fetched_at")?),
         "last_error": row.try_get::<Option<String>, _>("last_error")?,
         "winner_team_id": row.try_get::<Option<i64>, _>("winner_team_id")?,
@@ -3959,6 +3963,8 @@ async fn add_match_result_ref(
         r#"
         UPDATE scrim.matches
            SET lobby_state = $2,
+               result_waiting_since = NULL,
+               result_wait_timed_out_at = NULL,
                updated_at = now()
          WHERE id = $1
         "#,
@@ -4011,16 +4017,44 @@ async fn set_lobby_request(
         r#"
         UPDATE scrim.matches
            SET lobby_state = $2,
+               result_waiting_since = CASE WHEN $2 = $3 THEN NULL ELSE result_waiting_since END,
+               result_wait_timed_out_at = CASE WHEN $2 = $3 THEN NULL ELSE result_wait_timed_out_at END,
                updated_at = now()
          WHERE id = $1
         "#,
     )
     .bind(match_id)
     .bind(requested_state)
+    .bind(STATE_RESULT_REQUESTED)
     .execute(&mut *tx)
     .await?;
+    if requested_state == STATE_RESULT_REQUESTED {
+        reopen_timed_out_result_refs(&mut tx, match_id).await?;
+    }
     tx.commit().await?;
     Ok(LobbyRequest::Updated(requested_state))
+}
+
+async fn reopen_timed_out_result_refs(
+    tx: &mut Transaction<'_, Postgres>,
+    match_id: i32,
+) -> DashboardDbResult<()> {
+    sqlx::query(
+        r#"
+        UPDATE scrim.match_result_refs
+           SET fetch_status = 'pending',
+               last_error = NULL,
+               waiting_since = NULL,
+               wait_timed_out_at = NULL,
+               updated_at = now()
+         WHERE match_id = $1
+           AND wait_timed_out_at IS NOT NULL
+        "#,
+    )
+    .bind(match_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 fn state_blocks_lobby_request(current: &str, requested_state: &str) -> bool {
@@ -6495,6 +6529,119 @@ mod tests {
                 .fetch_one(db.pool())
                 .await?;
         assert_eq!(primary_id, Some(111));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_result_ref_wird_ohne_fehler_ausgeliefert_und_neue_id_startet_uhr_neu(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, app, session_id, csrf) = app_with_session().await?;
+        insert_team(db.pool(), 1, "A").await?;
+        insert_team(db.pool(), 2, "B").await?;
+        insert_match(db.pool(), 23, "result_fetching").await?;
+        sqlx::query(
+            "UPDATE scrim.matches
+                SET result_waiting_since = now() - interval '7 hours',
+                    result_wait_timed_out_at = now() - interval '1 hour'
+              WHERE id = 23",
+        )
+        .execute(db.pool())
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO scrim.match_result_refs(
+                match_id, steam_match_id, source_user_id, source_display_name,
+                fetch_status, validation_status, waiting_since, entered_at, updated_at
+            )
+            VALUES(23, 333, '42', 'Coach', 'waiting', 'unvalidated', now(), now(), now())
+            "#,
+        )
+        .execute(db.pool())
+        .await?;
+
+        let response = app
+            .oneshot(auth_post(
+                "/api/scrims/matches/23/match-ids",
+                &session_id,
+                &csrf,
+                json!({ "match_id": 444 }),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16384).await?;
+        let data: Value = serde_json::from_slice(&body)?;
+        let refs = data["match"]["match_result_refs"]
+            .as_array()
+            .expect("match_result_refs array");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["steam_match_id"], 333);
+        assert_eq!(refs[0]["fetch_status"], "waiting");
+        assert_eq!(refs[0]["last_error"], Value::Null);
+        assert!(refs[0]["waiting_since"].is_number());
+        assert_eq!(refs[1]["steam_match_id"], 444);
+        assert_eq!(refs[1]["fetch_status"], "pending");
+        assert_eq!(refs[1]["waiting_since"], Value::Null);
+
+        let cleared: (bool, bool) = sqlx::query_as(
+            "SELECT result_waiting_since IS NULL, result_wait_timed_out_at IS NULL
+               FROM scrim.matches
+              WHERE id = 23",
+        )
+        .fetch_one(db.pool())
+        .await?;
+        assert_eq!(cleared, (true, true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ergebnis_holen_gibt_abgelaufene_match_id_wieder_frei(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (db, app, session_id, csrf) = app_with_session().await?;
+        insert_team(db.pool(), 1, "A").await?;
+        insert_team(db.pool(), 2, "B").await?;
+        insert_match(db.pool(), 24, "result_failed").await?;
+        insert_match(db.pool(), 25, "result_failed").await?;
+        sqlx::query(
+            r#"
+            INSERT INTO scrim.match_result_refs(
+                match_id, steam_match_id, source_user_id, source_display_name,
+                fetch_status, validation_status, waiting_since, wait_timed_out_at,
+                last_error, entered_at, updated_at
+            )
+            VALUES
+                (24, 555, '42', 'Coach', 'failed', 'unvalidated', now(), now(), 'alt', now(), now()),
+                (24, 556, '42', 'Coach', 'failed', 'unvalidated', NULL, NULL, 'anderer Fehler', now(), now()),
+                (25, 557, '42', 'Coach', 'failed', 'unvalidated', now(), now(), 'alt', now(), now())
+            "#,
+        )
+        .execute(db.pool())
+        .await?;
+
+        let response = app
+            .oneshot(auth_post(
+                "/api/scrims/matches/24/result",
+                &session_id,
+                &csrf,
+                json!({}),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let refs: Vec<(i64, String, bool, bool)> = sqlx::query_as(
+            "SELECT steam_match_id::bigint, fetch_status, wait_timed_out_at IS NULL, last_error IS NULL
+               FROM scrim.match_result_refs
+              ORDER BY steam_match_id",
+        )
+        .fetch_all(db.pool())
+        .await?;
+        assert_eq!(
+            refs,
+            vec![
+                (555, "pending".to_string(), true, true),
+                (556, "failed".to_string(), true, false),
+                (557, "failed".to_string(), false, false),
+            ]
+        );
         Ok(())
     }
 }

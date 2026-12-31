@@ -3,8 +3,8 @@ use sqlx::Row;
 
 use dl_squads::scrim_match::{
     build_create_custom_lobby_payload, build_invite_player_payload, build_leave_payload,
-    build_match_result_payload, build_set_spectator_payload,
-    fetch_scrim_match_result_by_steam_match_id, ScrimLobbyStart, ScrimLobbyTimeouts,
+    build_match_result_payload, build_set_spectator_payload, fetch_scrim_match_result,
+    fetch_scrim_match_result_by_steam_match_id, ScrimLobbyStart, ScrimLobbyTimeouts, ScrimMatchErr,
     GC_CREATE_CUSTOM_LOBBY, GC_GET_MATCH_RESULT, GC_LOBBY_INVITE_PLAYER, GC_LOBBY_LEAVE,
     GC_LOBBY_SET_SPECTATOR,
 };
@@ -105,7 +105,7 @@ async fn geladenes_ergebnis_bleibt_gespeichert_wenn_lobby_leave_fehlschlaegt(
     let result_task = wait_for_steam_task(pool, GC_GET_MATCH_RESULT).await?;
     sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = $2::jsonb WHERE id = $1")
         .bind(result_task)
-        .bind(json!({ "match_id": 987654321, "winning_team": 0 }))
+        .bind(json!({ "final": true, "match_id": 987654321, "winning_team": 0 }))
         .execute(pool)
         .await?;
 
@@ -166,7 +166,7 @@ async fn explizite_lookup_id_bleibt_bei_result_ohne_eigene_match_id_erhalten(
     let result_task = wait_for_steam_task(pool, GC_GET_MATCH_RESULT).await?;
     sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = $2::jsonb WHERE id = $1")
         .bind(result_task)
-        .bind(json!({ "winning_team": 1 }))
+        .bind(json!({ "final": true, "winning_team": 1 }))
         .execute(pool)
         .await?;
 
@@ -178,6 +178,123 @@ async fn explizite_lookup_id_bleibt_bei_result_ohne_eigene_match_id_erhalten(
             .await?;
     assert_eq!(primary_id, Some(111));
     Ok(())
+}
+
+#[tokio::test]
+async fn nicht_finales_ergebnis_beendet_das_match_nicht() -> Result<(), Box<dyn std::error::Error>>
+{
+    let db = dl_central_db::testing::test_pool().await?;
+    let pool = db.pool();
+    for (id, name) in [(1, "A"), (2, "B")] {
+        sqlx::query("INSERT INTO scrim.teams(id, name, created_at) VALUES($1, $2, now())")
+            .bind(id)
+            .bind(name)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO scrim.matches(
+            id, team_a_id, team_b_id, status, lobby_state, party_id, created_at, updated_at
+        )
+        VALUES(12, 1, 2, 'scheduled', 'result_fetching', '4242', now(), now())
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let pool_for_fetch = pool.clone();
+    let fetch = tokio::spawn(async move {
+        fetch_scrim_match_result(&pool_for_fetch, 12, &ScrimLobbyTimeouts::default()).await
+    });
+    let result_task = wait_for_steam_task(pool, GC_GET_MATCH_RESULT).await?;
+    sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = $2::jsonb WHERE id = $1")
+        .bind(result_task)
+        .bind(json!({ "status": "in_progress", "final": false, "match_id": "700" }))
+        .execute(pool)
+        .await?;
+
+    let outcome = tokio::time::timeout(test_wait(), fetch).await??;
+    assert!(matches!(
+        outcome,
+        Err(ScrimMatchErr::ResultNotFinal { match_id: 12, .. })
+    ));
+    let row = sqlx::query(
+        "SELECT lobby_state, steam_match_id, result_json FROM scrim.matches WHERE id = 12",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(row.get::<String, _>("lobby_state"), "result_fetching");
+    assert_eq!(row.get::<Option<i64>, _>("steam_match_id"), None);
+    assert!(row.get::<Option<Value>, _>("result_json").is_none());
+    let leaves: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM steam.steam_tasks WHERE type = $1")
+        .bind(GC_LOBBY_LEAVE)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(leaves, 0);
+
+    let pool_for_second_fetch = pool.clone();
+    let second_fetch = tokio::spawn(async move {
+        fetch_scrim_match_result(&pool_for_second_fetch, 12, &ScrimLobbyTimeouts::default()).await
+    });
+    let second_task = wait_for_steam_task_after(pool, GC_GET_MATCH_RESULT, result_task).await?;
+    let second_payload: Value =
+        sqlx::query_scalar("SELECT payload::jsonb FROM steam.steam_tasks WHERE id = $1")
+            .bind(second_task)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(second_payload, json!({ "party_id": "4242" }));
+
+    sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = $2::jsonb WHERE id = $1")
+        .bind(second_task)
+        .bind(json!({ "final": true, "match_id": 701, "winning_team": 1 }))
+        .execute(pool)
+        .await?;
+    let leave_task = wait_for_steam_task(pool, GC_LOBBY_LEAVE).await?;
+    sqlx::query("UPDATE steam.steam_tasks SET status = 'DONE', result = '{}'::jsonb WHERE id = $1")
+        .bind(leave_task)
+        .execute(pool)
+        .await?;
+
+    let final_outcome = tokio::time::timeout(test_wait(), second_fetch).await???;
+    assert_eq!(final_outcome.steam_match_id, Some(701));
+    assert_eq!(final_outcome.winner_team_id, Some(2));
+    let finished_row = sqlx::query(
+        "SELECT lobby_state, steam_match_id, winner_team_id FROM scrim.matches WHERE id = 12",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(finished_row.get::<String, _>("lobby_state"), "finished");
+    assert_eq!(
+        finished_row.get::<Option<i64>, _>("steam_match_id"),
+        Some(701)
+    );
+    assert_eq!(
+        finished_row.get::<Option<i32>, _>("winner_team_id"),
+        Some(2)
+    );
+    Ok(())
+}
+
+async fn wait_for_steam_task_after(
+    pool: &sqlx::PgPool,
+    task_type: &str,
+    after_id: i64,
+) -> Result<i64, Box<dyn std::error::Error>> {
+    for _ in 0..100 {
+        if let Some(id) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM steam.steam_tasks WHERE type = $1 AND id > $2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(task_type)
+        .bind(after_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(id);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Err(format!("Steam task {task_type} after {after_id} was not created").into())
 }
 
 async fn wait_for_steam_task(

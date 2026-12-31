@@ -169,6 +169,7 @@ pub struct Studio {
     pub media_wake: Notify,
     pub fast_wake: Notify,
     pub members_reconciled: AtomicBool,
+    pub admission: upload::Admission,
 }
 
 pub type Shared = Arc<Studio>;
@@ -266,6 +267,7 @@ pub async fn start(deps: Deps, dispatcher: &Dispatcher) -> anyhow::Result<Option
         media_wake: Notify::new(),
         fast_wake: Notify::new(),
         members_reconciled: AtomicBool::new(false),
+        admission: upload::Admission::default(),
     });
     let app = public_router(studio.clone()).into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
