@@ -663,6 +663,29 @@ impl Handler {
         served.sort_unstable_by_key(|&guild_id| (guild_id != home, guild_id));
         served
     }
+
+    async fn guild_gone(&self, guild: serenity::all::UnavailableGuild) {
+        if guild.id.get() != self.dispatcher.home() {
+            if guild.unavailable {
+                self.installs.unavailable(guild.id.get()).await;
+            } else {
+                self.installs.left(guild.id.get()).await;
+            }
+            if !self.serves(guild.id.get()) {
+                return;
+            }
+        } else if !guild.unavailable {
+            tracing::error!(path = "guild_delete", "home_deletion_blocked");
+        }
+        self.adapter.member_chunks.forget(guild.id.get());
+        self.adapter
+            .invite_snapshot_health()
+            .invalidate(guild.id.get())
+            .await;
+        self.adapter
+            .voice_cache_health
+            .guild_unavailable(guild.id.get());
+    }
 }
 
 fn interaction_guild_id(interaction: &Interaction) -> Option<GuildId> {
@@ -821,23 +844,7 @@ impl EventHandler for Handler {
         guild: serenity::all::UnavailableGuild,
         _full: Option<serenity::all::Guild>,
     ) {
-        if guild.id.get() != self.dispatcher.home() {
-            if guild.unavailable {
-                self.installs.unavailable(guild.id.get()).await;
-            } else {
-                self.installs.left(guild.id.get()).await;
-            }
-            if !self.serves(guild.id.get()) {
-                return;
-            }
-        } else if !guild.unavailable {
-            tracing::error!(path = "guild_delete", "home_deletion_blocked");
-        }
-        self.adapter.member_chunks.forget(guild.id.get());
-        self.adapter.invite_snapshot_health().invalidate_all().await;
-        self.adapter
-            .voice_cache_health
-            .guild_unavailable(guild.id.get());
+        self.guild_gone(guild).await;
     }
 
     async fn cache_ready(&self, ctx: Context, guilds: Vec<GuildId>) {

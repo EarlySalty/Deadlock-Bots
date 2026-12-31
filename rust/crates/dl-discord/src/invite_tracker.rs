@@ -31,6 +31,8 @@ struct InviteSnap {
 #[derive(Default)]
 struct InviteHealthState {
     generation: u64,
+    all_invalidated_at: u64,
+    guild_invalidated_at: HashMap<u64, u64>,
     current_guilds: HashSet<u64>,
 }
 
@@ -50,7 +52,12 @@ impl InviteSnapshotHealth {
 
     async fn mark_current(&self, guild_id: u64, generation: u64) {
         let mut state = self.state.write().await;
-        if state.generation == generation {
+        let guild_invalidated_at = state.guild_invalidated_at.get(&guild_id).copied();
+        if generation
+            >= state
+                .all_invalidated_at
+                .max(guild_invalidated_at.unwrap_or(0))
+        {
             state.current_guilds.insert(guild_id);
         }
     }
@@ -58,7 +65,16 @@ impl InviteSnapshotHealth {
     pub(crate) async fn invalidate_all(&self) {
         let mut state = self.state.write().await;
         state.generation = state.generation.wrapping_add(1);
+        state.all_invalidated_at = state.generation;
         state.current_guilds.clear();
+    }
+
+    pub(crate) async fn invalidate(&self, guild_id: u64) {
+        let mut state = self.state.write().await;
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        state.guild_invalidated_at.insert(guild_id, generation);
+        state.current_guilds.remove(&guild_id);
     }
 
     async fn mark_stale(&self, guild_id: u64) {
@@ -876,6 +892,22 @@ mod tests {
             .persist_complete_snapshot(guild_id as u64, &after_real_join, chrono::Utc::now())
             .await
             .expect("later join snapshot");
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_started_before_a_removal_is_refused_for_that_server_only() {
+        let health = InviteSnapshotHealth::default();
+        let started = health.generation().await;
+        health.invalidate(43).await;
+        health.mark_current(43, started).await;
+        health.mark_current(42, started).await;
+        assert!(!health.is_current(43).await);
+        assert!(health.is_current(42).await);
+        health.mark_current(43, health.generation().await).await;
+        assert!(health.is_current(43).await);
+        health.invalidate_all().await;
+        health.mark_current(42, started).await;
+        assert!(!health.is_current(42).await);
     }
 
     #[test]

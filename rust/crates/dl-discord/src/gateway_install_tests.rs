@@ -6,8 +6,13 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::Installs;
+use super::{Handler, Installs};
 use crate::adapter::DiscordAdapter;
+use crate::core_user_sync::CoreUserSync;
+use crate::dispatcher::Dispatcher;
+use crate::guild_gate::GuildGate;
+use crate::interactions::InteractionRouter;
+use crate::invite_tracker::InviteTracker;
 
 const HOME: u64 = crate::community::GUILD;
 const SERVER: u64 = 111;
@@ -88,6 +93,7 @@ async fn serve(listener: TcpListener, discord: Arc<Mutex<Discord>>) {
 
 struct Fixture {
     db: TestDb,
+    adapter: Arc<DiscordAdapter>,
     service: InstallService,
     installs: Arc<Installs>,
     discord: Arc<Mutex<Discord>>,
@@ -101,6 +107,7 @@ impl Fixture {
         let discord = Arc::new(Mutex::new(Discord::default()));
         tokio::spawn(serve(listener, discord.clone()));
         Self {
+            adapter: adapter.clone(),
             service: InstallService::new(db.clone()),
             installs: Installs::new(adapter, db.clone()),
             db,
@@ -216,4 +223,55 @@ async fn the_reconcile_needs_a_complete_list_and_confirms_every_absence() {
         .await
         .expect("count");
     assert_eq!(rows, 3);
+}
+
+fn handler(fixture: &Fixture, invite_tracker: Arc<InviteTracker>) -> Handler {
+    Handler {
+        installs: fixture.installs.clone(),
+        adapter: fixture.adapter.clone(),
+        dispatcher: Arc::new(Dispatcher::gated(GuildGate::testing(
+            HOME,
+            &[(SERVER, &[])],
+        ))),
+        router: Arc::new(InteractionRouter::new()),
+        invite_tracker,
+        core_user_sync: Arc::new(CoreUserSync::new(fixture.db.clone())),
+        reaction_roles: None,
+        presence_status: "fixture".into(),
+        recording_readiness: Default::default(),
+        recording_guild_id: HOME,
+    }
+}
+
+#[tokio::test]
+async fn a_lost_server_only_drops_its_own_invite_baseline() {
+    let fixture = Fixture::new().await;
+    let health = fixture.adapter.invite_snapshot_health();
+    let tracker = Arc::new(InviteTracker::with_health(
+        fixture.db.clone(),
+        health.clone(),
+    ));
+    let handler = handler(&fixture, tracker.clone());
+    for (gone, kept, unavailable) in [
+        (SERVER, HOME, true),
+        (SERVER, HOME, false),
+        (HOME, SERVER, true),
+    ] {
+        fixture.answers(None, Some((200, json!([]))));
+        for guild in [HOME, SERVER] {
+            assert!(tracker
+                .prime(&fixture.adapter.http, guild)
+                .await
+                .expect("prime"));
+        }
+        fixture.answers(None, Some(refusal(404, 10004)));
+        let guild = serde_json::from_value(json!({
+            "id": gone.to_string(),
+            "unavailable": unavailable,
+        }))
+        .expect("guild");
+        handler.guild_gone(guild).await;
+        assert!(!health.is_current(gone).await);
+        assert!(health.is_current(kept).await);
+    }
 }

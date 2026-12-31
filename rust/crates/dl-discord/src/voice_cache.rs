@@ -46,7 +46,15 @@ struct ShardCache {
     connected: bool,
     expected: HashSet<u64>,
     loaded: HashSet<u64>,
+    reloaded: HashMap<u64, u64>,
     observations: HashMap<u64, HashMap<u64, VoiceObservation>>,
+}
+
+impl ShardCache {
+    fn generation_of(&self, guild_id: u64) -> u64 {
+        let reloaded = self.reloaded.get(&guild_id).copied().unwrap_or(0);
+        self.generation.max(reloaded)
+    }
 }
 
 /// Getrennt vom allgemeinen READY-Flag: READY allein enthält keine Voice-States.
@@ -68,6 +76,7 @@ impl VoiceCacheHealth {
                 connected: true,
                 expected: guilds.into_iter().collect(),
                 loaded: HashSet::new(),
+                reloaded: HashMap::new(),
                 observations: HashMap::new(),
             },
         );
@@ -88,8 +97,9 @@ impl VoiceCacheHealth {
         };
         for shard in shards.values_mut() {
             if shard.loaded.remove(&guild_id) {
-                shard.generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                shard.observations.clear();
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                shard.reloaded.insert(guild_id, generation);
+                shard.observations.remove(&guild_id);
             }
         }
     }
@@ -153,7 +163,7 @@ impl VoiceCacheHealth {
     pub(crate) fn snapshot(&self, cache: &Cache, guild_id: u64) -> Option<GuildVoiceSnapshot> {
         self.with_confirmed_guild(cache, guild_id, |shard, guild| GuildVoiceSnapshot {
             guild_id,
-            generation: shard.generation,
+            generation: shard.generation_of(guild_id),
             observations: shard
                 .observations
                 .get(&guild_id)
@@ -283,5 +293,35 @@ mod tests {
         health.guild_unavailable(42);
         assert!(!available(&health, 42));
         assert!(!health.resumed(0).contains(&42));
+    }
+
+    #[test]
+    fn an_outage_of_one_server_keeps_the_voice_evidence_of_the_others() {
+        let health = VoiceCacheHealth::default();
+        health.ready(0, [42, 43]);
+        health.guild_loaded(0, 42);
+        health.guild_loaded(0, 43);
+        health.observe_voice(42, 1, None, Some(5), false, Utc::now());
+        health.observe_voice(43, 2, None, Some(6), false, Utc::now());
+        let evidence = |guild: u64| {
+            let shards = health.shards.lock().expect("shards");
+            let shard = &shards[&0];
+            (
+                shard.generation_of(guild),
+                shard.observations.contains_key(&guild),
+            )
+        };
+        let other = evidence(42);
+        let lost = evidence(43);
+        health.guild_unavailable(43);
+        assert_eq!(evidence(42), other);
+        assert!(available(&health, 42));
+        health.guild_loaded(0, 43);
+        let (generation, observed) = evidence(43);
+        assert!(generation > lost.0);
+        assert!(!observed);
+        health.disconnected(0);
+        assert!(evidence(43).0 > generation);
+        assert!(evidence(42).0 > other.0);
     }
 }
