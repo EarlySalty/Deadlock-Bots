@@ -208,3 +208,12 @@ Nachtrag Stand 2026-12-26: Die Konfiguration im Repository führt zusätzlich de
 Slot `brain_core_v2_discord` für die Antworten des Discord-Bots. Er entspricht
 `brain_core_v2`, nur der erste Weg nutzt `claude-sonnet-5-6` statt
 `claude-haiku-5-5`. Beide Fallbacks sind unverändert.
+
+Nachtrag Stand 2026-12-30: Deadlock Brain hat in `config/dl-ai-gateway.toml` nur
+noch einen Block, `[software.brain]`, mit einer geordneten Anbieterliste
+(`claude_plan`, `anthropic_api`, `antigravity_plan`). Die bisherigen Slot-Namen
+sind Etiketten für die Verbrauchserfassung. Abweichende Modelle stehen als
+`label_models` in der Zeile des Anbieters. Hintergrundjobs stehen unter
+`[software.brain.background]` und erreichen nie einen bezahlten Anbieter.
+`brain_core_v2_shadow` ist entfallen. Die Zeilenangaben der älteren Nachträge
+gelten nicht mehr.

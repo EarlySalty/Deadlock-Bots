@@ -253,6 +253,7 @@ mod tests {
         let ueber_gateway = [
             dl_ai::LlmUseCase::ModerationText,
             dl_ai::LlmUseCase::ModerationVerify,
+            dl_ai::LlmUseCase::BrainFollowupAddressee,
         ];
         assert_eq!(
             warnungen.len(),

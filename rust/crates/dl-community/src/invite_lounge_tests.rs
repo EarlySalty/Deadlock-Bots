@@ -1351,7 +1351,13 @@ fn zeile_ohne_hinweisfeld_bleibt_lesbar() {
 fn old_kind(entry: &OutboxEntry) -> bool {
     !matches!(
         entry.update.current(),
-        Some(InviteLoungeUpdate::Confirmed {} | InviteLoungeUpdate::Reply {})
+        Some(
+            InviteLoungeUpdate::Confirmed {}
+                | InviteLoungeUpdate::Reply {}
+                | InviteLoungeUpdate::Problem {
+                    problem: dl_brain::InviteProblem::AccountLimited
+                }
+        )
     )
 }
 
@@ -1399,7 +1405,8 @@ async fn vorige_version_schreibt_neue_zeilen_byte_gleich_zurueck() {
     }
     let mut readable = every.clone();
     readable.outbox.retain(old_kind);
-    assert_eq!(readable.outbox.len(), Notice::ALL.len() - 1);
+    readable.status.forget(Notice::LimitedUser);
+    assert_eq!(readable.outbox.len(), Notice::ALL.len() - 2);
     rows.extend([every, readable, LoungeState::default()]);
     let mut unreadable = 0;
     for row in rows {
@@ -1634,6 +1641,38 @@ async fn ablehnung_nach_angenommen_nachricht_erreicht_das_mitglied() {
             InviteLoungeUpdate::Problem {
                 problem: dl_brain::InviteProblem::SteamRejected,
             },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn eingeschraenkter_account_erfaehrt_den_grund_und_darf_erneut_bitten() {
+    let lounge = setup();
+    *lounge.invite.reply.lock().await = Some(format!(
+        "<@{USER}> Steam hat den Invite abgelehnt.\nDein Account ist eingeschränkt. Du musst mindestens 5 € auf Steam ausgeben, 4,99 € reichen nicht."
+    ));
+    lounge.direct_request().await;
+    lounge.poll(NOW + 3600).await;
+    lounge.decide(vec![wants(InviteTurnAction::Invite, None)]);
+    let asked = to_bot("Guthaben ist drauf, lade mich nochmal ein 123456789");
+    lounge
+        .post(message(2, NOW + 7200, &asked), NOW + 7200)
+        .await;
+    lounge.poll(NOW + 9000).await;
+    assert_eq!(lounge.calls().await, 2);
+    assert_eq!(
+        updates(&lounge.brain),
+        vec![Notice::LimitedUser.update(); 2]
+    );
+    let keys: Vec<_> = notices(&lounge.brain)
+        .into_iter()
+        .map(|(_, notice)| notice.idempotency_key)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "invite-lounge:1:account_limited",
+            "invite-lounge:2:account_limited"
         ]
     );
 }
@@ -2737,6 +2776,7 @@ async fn bestaetigung_schliesst_nicht_waehrend_steam_wartet_oder_versendet() {
     for (outcome, notice) in [
         (SteamOutcome::Sent, Notice::Invite),
         (SteamOutcome::Rejected, Notice::Rejected),
+        (SteamOutcome::LimitedUser, Notice::LimitedUser),
     ] {
         let mut waiting = pending(true);
         waiting.status.wait = Some(SteamWait::Delivery);
