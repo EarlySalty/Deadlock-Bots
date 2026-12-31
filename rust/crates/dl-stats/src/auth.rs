@@ -3,11 +3,15 @@ use std::collections::{BTreeMap, HashMap};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use dl_webcore::dashboard::{generate_browser_token, is_browser_token, ConsumeError};
+use dl_webcore::dashboard::{
+    attempt_cookie_name, generate_browser_token, is_attempt_cookie_name, is_browser_token,
+    ConsumeError, MAX_BROWSER_TOKENS,
+};
+use dl_webcore::redirect::sanitize_local_redirect;
 use serde_json::{json, Value};
 
 use crate::{
-    cookie_values, SharedApp, DEFAULT_REDIRECT, PRE_AUTH_COOKIE, PRE_AUTH_TTL, SESSION_COOKIE,
+    cookie_pairs, SharedApp, DEFAULT_REDIRECT, PRE_AUTH_COOKIE, PRE_AUTH_TTL, SESSION_COOKIE,
     SESSION_TTL,
 };
 
@@ -15,16 +19,16 @@ type Params = Query<HashMap<String, String>>;
 
 const LOGIN_PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+struct AttemptCookie {
+    cookie_name: String,
+    state_id: String,
+    browser_token: String,
+    redirect: String,
+    iat: i64,
+}
+
 fn sanitize_redirect(value: Option<&str>) -> String {
-    let raw = value.unwrap_or("").trim();
-    if raw.is_empty()
-        || !raw.starts_with('/')
-        || raw.starts_with("//")
-        || raw.contains(['\r', '\n', '\0'])
-    {
-        return DEFAULT_REDIRECT.to_string();
-    }
-    raw.to_string()
+    sanitize_local_redirect(value, DEFAULT_REDIRECT)
 }
 
 fn set_cookie(value: String) -> HeaderValue {
@@ -38,8 +42,8 @@ fn cookie_header(app: &SharedApp, name: &str, value: &str, max_age: i64) -> Head
     ))
 }
 
-fn delete_cookie_header(name: &str) -> HeaderValue {
-    set_cookie(format!("{name}=; Max-Age=0; Path=/"))
+fn delete_cookie_header(app: &SharedApp, name: &str) -> HeaderValue {
+    cookie_header(app, name, "", 0)
 }
 
 fn redirect_to(location: &str) -> Response {
@@ -50,32 +54,101 @@ fn redirect_to(location: &str) -> Response {
         .into_response()
 }
 
-fn verified_pre_auths(
-    app: &SharedApp,
-    headers: &HeaderMap,
-    now: i64,
-) -> Vec<serde_json::Map<String, Value>> {
-    cookie_values(headers, PRE_AUTH_COOKIE)
-        .into_iter()
-        .filter_map(|cookie| app.codec.verify(&cookie, now))
-        .collect()
-}
-
-fn extract_browser_tokens(claims: &[serde_json::Map<String, Value>]) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for entry in claims {
-        if let Some(token) = entry
+fn verified_attempts(app: &SharedApp, headers: &HeaderMap, now: i64) -> Vec<AttemptCookie> {
+    let mut attempts = Vec::new();
+    for (cookie_name, raw_value) in cookie_pairs(headers) {
+        if !is_attempt_cookie_name(&cookie_name, PRE_AUTH_COOKIE) {
+            continue;
+        }
+        let Some(claims) = app.codec.verify(&raw_value, now) else {
+            continue;
+        };
+        let Some(browser_token) = claims
             .get("browser_token")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| is_browser_token(value))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(state_id) = claims
+            .get("state_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if attempt_cookie_name(PRE_AUTH_COOKIE, &state_id) != cookie_name {
+            continue;
+        }
+        let redirect = sanitize_redirect(claims.get("redirect").and_then(Value::as_str));
+        let iat = claims.get("iat").and_then(Value::as_i64).unwrap_or(0);
+        attempts.push(AttemptCookie {
+            cookie_name,
+            state_id,
+            browser_token,
+            redirect,
+            iat,
+        });
+    }
+    attempts.sort_by(|a, b| {
+        b.iat
+            .cmp(&a.iat)
+            .then_with(|| a.cookie_name.cmp(&b.cookie_name))
+    });
+    attempts
+}
+
+fn collect_browser_tokens(attempts: &[AttemptCookie]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for attempt in attempts {
+        if !tokens
+            .iter()
+            .any(|existing| existing == &attempt.browser_token)
         {
-            if !tokens.iter().any(|existing| existing == token) {
-                tokens.push(token.to_string());
-            }
+            tokens.push(attempt.browser_token.clone());
         }
     }
     tokens
+}
+
+fn attempt_redirect(attempts: &[AttemptCookie], origin_state_id: Option<&str>) -> String {
+    origin_state_id
+        .and_then(|origin| attempts.iter().find(|entry| entry.state_id == origin))
+        .map(|entry| entry.redirect.clone())
+        .unwrap_or_else(|| DEFAULT_REDIRECT.to_string())
+}
+
+fn clear_origin_cookie(
+    app: &SharedApp,
+    mut response: Response,
+    origin_state_id: Option<&str>,
+) -> Response {
+    if let Some(origin) = origin_state_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let name = attempt_cookie_name(PRE_AUTH_COOKIE, origin);
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, delete_cookie_header(app, &name));
+    }
+    response
+}
+
+fn attempt_cookie_names(headers: &HeaderMap) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, _) in cookie_pairs(headers) {
+        if is_attempt_cookie_name(&name, PRE_AUTH_COOKIE)
+            && !names.iter().any(|existing| existing == &name)
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn login_base_path(callback_url: &str) -> String {
@@ -143,8 +216,9 @@ fn login_error_page(
     message: &str,
     redirect_path: &str,
 ) -> Response {
-    let retry_href = html_escape(&login_retry_href(app, redirect_path));
-    let back_href = html_escape(redirect_path);
+    let safe_redirect = sanitize_redirect(Some(redirect_path));
+    let retry_href = html_escape(&login_retry_href(app, &safe_redirect));
+    let back_href = html_escape(&safe_redirect);
     let heading = html_escape(heading);
     let message = html_escape(message);
     let html = format!(
@@ -192,18 +266,10 @@ fn login_error_page(
         .into_response()
 }
 
-pub async fn handle_login(
-    State(app): State<SharedApp>,
-    headers: HeaderMap,
-    Query(params): Params,
-) -> Response {
+pub async fn handle_login(State(app): State<SharedApp>, Query(params): Params) -> Response {
     let redirect_path = sanitize_redirect(params.get("redirect").map(String::as_str));
     let now = chrono::Utc::now().timestamp();
-    let existing = verified_pre_auths(&app, &headers, now);
-    let browser_token = extract_browser_tokens(&existing)
-        .into_iter()
-        .next()
-        .unwrap_or_else(generate_browser_token);
+    let browser_token = generate_browser_token();
 
     let Some(initiate) = app
         .dashboard
@@ -235,12 +301,14 @@ pub async fn handle_login(
 
     let ttl_seconds = initiate
         .state_ttl_seconds
-        .unwrap_or_default()
-        .max(PRE_AUTH_TTL);
+        .filter(|&ttl| ttl > 0)
+        .unwrap_or(PRE_AUTH_TTL);
     let exp = now + ttl_seconds;
     let payload: BTreeMap<String, Value> = BTreeMap::from([
         ("browser_token".to_string(), json!(browser_token)),
+        ("state_id".to_string(), json!(initiate.state_id)),
         ("redirect".to_string(), json!(redirect_path)),
+        ("iat".to_string(), json!(now)),
         ("exp".to_string(), json!(exp)),
     ]);
     let Some(pre_auth) = app.codec.sign(&payload) else {
@@ -254,10 +322,11 @@ pub async fn handle_login(
         );
     };
 
+    let cookie_name = attempt_cookie_name(PRE_AUTH_COOKIE, &initiate.state_id);
     let mut response = redirect_to(&initiate.authorize_url);
     response.headers_mut().append(
         header::SET_COOKIE,
-        cookie_header(&app, PRE_AUTH_COOKIE, &pre_auth, ttl_seconds),
+        cookie_header(&app, &cookie_name, &pre_auth, ttl_seconds),
     );
     response
 }
@@ -273,13 +342,8 @@ pub async fn handle_complete(
         .unwrap_or_default();
 
     let now = chrono::Utc::now().timestamp();
-    let pre_auths = verified_pre_auths(&app, &headers, now);
-    let redirect_path = sanitize_redirect(
-        pre_auths
-            .iter()
-            .find_map(|claims| claims.get("redirect").and_then(Value::as_str)),
-    );
-    let browser_tokens = extract_browser_tokens(&pre_auths);
+    let attempts = verified_attempts(&app, &headers, now);
+    let browser_tokens = collect_browser_tokens(&attempts);
 
     if state_id.is_empty() {
         tracing::warn!("discord_complete: kein state_id → kein Login");
@@ -288,7 +352,7 @@ pub async fn handle_complete(
             StatusCode::BAD_REQUEST,
             "Anmeldung abgelaufen",
             "Der Anmeldelink ist unvollständig oder ungültig. Bitte starte die Anmeldung neu.",
-            &redirect_path,
+            DEFAULT_REDIRECT,
         );
     }
     if browser_tokens.is_empty() {
@@ -298,7 +362,20 @@ pub async fn handle_complete(
             StatusCode::BAD_REQUEST,
             "Anmeldung nicht abgeschlossen",
             "Dein Browser hat kein gültiges Anmelde-Cookie mitgeschickt. Das passiert, wenn der Link in einem anderen Browser geöffnet wurde, Cookies blockiert sind oder die Anmeldung abgelaufen ist. Bitte starte die Anmeldung hier neu.",
-            &redirect_path,
+            DEFAULT_REDIRECT,
+        );
+    }
+    if browser_tokens.len() > MAX_BROWSER_TOKENS {
+        tracing::warn!(
+            count = browser_tokens.len(),
+            "discord_complete: zu viele offene Anmelde-Cookies → kein Login"
+        );
+        return login_error_page(
+            &app,
+            StatusCode::BAD_REQUEST,
+            "Zu viele offene Anmeldeversuche",
+            "In diesem Browser sind zu viele offene Anmelde-Cookies gespeichert. Bitte melde dich einmal ab oder lösche die Cookies für diese Seite und starte die Anmeldung neu.",
+            DEFAULT_REDIRECT,
         );
     }
 
@@ -317,16 +394,30 @@ pub async fn handle_complete(
                 StatusCode::BAD_REQUEST,
                 "Anmeldung aus anderem Browser",
                 "Diese Anmeldung wurde nicht in diesem Browser gestartet. Zu deiner Sicherheit wurde niemand angemeldet. Bitte starte die Anmeldung hier neu.",
-                &redirect_path,
+                DEFAULT_REDIRECT,
             );
         }
-        Err(ConsumeError::Cancelled) => {
+        Err(ConsumeError::TooManyAttempts) => {
             return login_error_page(
                 &app,
                 StatusCode::BAD_REQUEST,
-                "Anmeldung abgebrochen",
-                "Du hast die Anmeldung über Discord abgebrochen. Du bist nicht angemeldet.",
-                &redirect_path,
+                "Zu viele offene Anmeldeversuche",
+                "In diesem Browser sind zu viele offene Anmelde-Cookies gespeichert. Bitte melde dich einmal ab oder lösche die Cookies für diese Seite und starte die Anmeldung neu.",
+                DEFAULT_REDIRECT,
+            );
+        }
+        Err(ConsumeError::Cancelled { origin_state_id }) => {
+            let redirect_path = attempt_redirect(&attempts, origin_state_id.as_deref());
+            return clear_origin_cookie(
+                &app,
+                login_error_page(
+                    &app,
+                    StatusCode::BAD_REQUEST,
+                    "Anmeldung abgebrochen",
+                    "Du hast die Anmeldung über Discord abgebrochen. Du bist nicht angemeldet.",
+                    &redirect_path,
+                ),
+                origin_state_id.as_deref(),
             );
         }
         Err(ConsumeError::ExpiredOrUsed) => {
@@ -335,16 +426,21 @@ pub async fn handle_complete(
                 StatusCode::BAD_REQUEST,
                 "Anmeldung abgelaufen",
                 "Dieser Anmeldelink ist abgelaufen oder wurde bereits verwendet. Bitte starte die Anmeldung neu.",
-                &redirect_path,
+                DEFAULT_REDIRECT,
             );
         }
-        Err(ConsumeError::OAuthFailed) => {
-            return login_error_page(
+        Err(ConsumeError::OAuthFailed { origin_state_id }) => {
+            let redirect_path = attempt_redirect(&attempts, origin_state_id.as_deref());
+            return clear_origin_cookie(
                 &app,
-                StatusCode::BAD_GATEWAY,
-                "Anmeldung fehlgeschlagen",
-                "Die Anmeldung über Discord hat nicht geklappt. Bitte versuche es erneut.",
-                &redirect_path,
+                login_error_page(
+                    &app,
+                    StatusCode::BAD_GATEWAY,
+                    "Anmeldung fehlgeschlagen",
+                    "Die Anmeldung über Discord hat nicht geklappt. Bitte versuche es erneut.",
+                    &redirect_path,
+                ),
+                origin_state_id.as_deref(),
             );
         }
         Err(ConsumeError::ServiceUnavailable) => {
@@ -353,17 +449,19 @@ pub async fn handle_complete(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Anmeldung gerade nicht erreichbar",
                 "Der Anmeldedienst ist kurzzeitig nicht erreichbar. Bitte versuche es gleich noch einmal.",
-                &redirect_path,
+                DEFAULT_REDIRECT,
             );
         }
     };
 
+    let origin_state_id = consume.origin_state_id.as_deref();
+    let fallback_redirect = attempt_redirect(&attempts, origin_state_id);
     let final_redirect = consume
         .service_metadata
         .get("redirect")
         .and_then(Value::as_str)
         .map(|value| sanitize_redirect(Some(value)))
-        .unwrap_or(redirect_path);
+        .unwrap_or(fallback_redirect);
 
     let payload: BTreeMap<String, Value> = BTreeMap::from([
         ("user_id".to_string(), json!(consume.discord_id)),
@@ -380,12 +478,16 @@ pub async fn handle_complete(
     ]);
     let Some(session) = app.codec.sign(&payload) else {
         tracing::warn!("discord_complete: Session-Cookie konnte nicht signiert werden");
-        return login_error_page(
+        return clear_origin_cookie(
             &app,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Anmeldung fehlgeschlagen",
-            "Deine Sitzung konnte gerade nicht erstellt werden. Bitte versuche es erneut.",
-            &final_redirect,
+            login_error_page(
+                &app,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Anmeldung fehlgeschlagen",
+                "Deine Sitzung konnte gerade nicht erstellt werden. Bitte versuche es erneut.",
+                &final_redirect,
+            ),
+            origin_state_id,
         );
     };
 
@@ -394,17 +496,24 @@ pub async fn handle_complete(
         header::SET_COOKIE,
         cookie_header(&app, SESSION_COOKIE, &session, SESSION_TTL),
     );
-    response
+    clear_origin_cookie(&app, response, origin_state_id)
 }
 
-pub async fn handle_logout() -> Response {
+pub async fn handle_logout(State(app): State<SharedApp>, headers: HeaderMap) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, delete_cookie_header(SESSION_COOKIE));
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, delete_cookie_header(PRE_AUTH_COOKIE));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        delete_cookie_header(&app, SESSION_COOKIE),
+    );
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        delete_cookie_header(&app, PRE_AUTH_COOKIE),
+    );
+    for name in attempt_cookie_names(&headers) {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, delete_cookie_header(&app, &name));
+    }
     response
 }
 
@@ -420,7 +529,9 @@ mod tests {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use axum::{Json, Router};
-    use dl_webcore::dashboard::generate_browser_token;
+    use dl_webcore::dashboard::{
+        attempt_cookie_name, generate_browser_token, hash_browser_token, MAX_BROWSER_TOKENS,
+    };
     use dl_webcore::{DashboardClient, SessionCodec};
     use serde_json::{json, Value};
 
@@ -429,7 +540,8 @@ mod tests {
 
     #[derive(Clone)]
     struct StoredResult {
-        browser_token: Option<String>,
+        origin_state_id: String,
+        browser_token_hash: Option<String>,
         service: String,
         redirect: Option<String>,
         error: Option<String>,
@@ -456,10 +568,10 @@ mod tests {
                         };
                         let state_id = format!("origin-{id}");
                         let result_id = format!("result-{id}");
-                        let browser_token = body
+                        let browser_token_hash = body
                             .get("browser_token")
                             .and_then(Value::as_str)
-                            .map(str::to_string);
+                            .map(hash_browser_token);
                         let redirect = body
                             .get("metadata")
                             .and_then(|m| m.get("redirect"))
@@ -473,7 +585,8 @@ mod tests {
                         results.lock().expect("results lock").insert(
                             result_id,
                             StoredResult {
-                                browser_token,
+                                origin_state_id: state_id.clone(),
+                                browser_token_hash,
                                 service,
                                 redirect,
                                 error: None,
@@ -537,20 +650,31 @@ mod tests {
                                     .into_response();
                             }
                         }
-                        let provided: Vec<&str> = body
-                            .get("browser_tokens")
-                            .and_then(Value::as_array)
-                            .map(|list| list.iter().filter_map(Value::as_str).collect())
+                        let raw_list = body.get("browser_tokens").and_then(Value::as_array);
+                        if raw_list.is_some_and(|list| list.len() > MAX_BROWSER_TOKENS) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": "too_many_browser_tokens" })),
+                            )
+                                .into_response();
+                        }
+                        let provided_hashes: Vec<String> = raw_list
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(hash_browser_token)
+                                    .collect()
+                            })
                             .unwrap_or_default();
-                        match entry.browser_token.as_deref() {
-                            Some(expected) if !provided.contains(&expected) => {
+                        match entry.browser_token_hash.as_deref() {
+                            Some(expected) if !provided_hashes.iter().any(|h| h == expected) => {
                                 return (
                                     StatusCode::FORBIDDEN,
                                     Json(json!({ "error": "browser_mismatch" })),
                                 )
                                     .into_response();
                             }
-                            None if !provided.is_empty() => {
+                            None if !provided_hashes.is_empty() => {
                                 return (
                                     StatusCode::FORBIDDEN,
                                     Json(json!({ "error": "browser_mismatch" })),
@@ -561,7 +685,13 @@ mod tests {
                         }
                         entry.consumed = true;
                         if let Some(error) = &entry.error {
-                            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": error,
+                                    "origin_state_id": entry.origin_state_id,
+                                })),
+                            )
                                 .into_response();
                         }
                         let mut service_metadata = serde_json::Map::new();
@@ -573,8 +703,9 @@ mod tests {
                             Json(json!({
                                 "discord_id": "4242",
                                 "discord_name": "tester",
+                                "origin_state_id": entry.origin_state_id,
                                 "service_metadata": service_metadata,
-                                "browser_bound": entry.browser_token.is_some(),
+                                "browser_bound": entry.browser_token_hash.is_some(),
                             })),
                         )
                             .into_response()
@@ -616,23 +747,12 @@ mod tests {
         (app, store)
     }
 
-    async fn start_login(
-        app: &SharedApp,
-        cookie: Option<&str>,
-        redirect: Option<&str>,
-    ) -> Response {
-        let mut headers = HeaderMap::new();
-        if let Some(cookie) = cookie {
-            headers.insert(
-                header::COOKIE,
-                HeaderValue::from_str(cookie).expect("cookie header"),
-            );
-        }
+    async fn start_login(app: &SharedApp, redirect: Option<&str>) -> Response {
         let mut params = HashMap::new();
         if let Some(redirect) = redirect {
             params.insert("redirect".to_string(), redirect.to_string());
         }
-        handle_login(State(app.clone()), headers, Query(params)).await
+        handle_login(State(app.clone()), Query(params)).await
     }
 
     async fn complete(app: &SharedApp, state_id: &str, cookie: Option<&str>) -> Response {
@@ -657,13 +777,14 @@ mod tests {
             .collect()
     }
 
-    fn cookie_pair(response: &Response, name: &str) -> String {
+    fn attempt_cookie_pair(response: &Response, state_id: &str) -> String {
+        let name = attempt_cookie_name(PRE_AUTH_COOKIE, state_id);
         let prefix = format!("{name}=");
         cookies(response)
             .into_iter()
             .find(|value| value.starts_with(&prefix))
             .and_then(|value| value.split(';').next().map(str::to_string))
-            .expect("cookie pair")
+            .expect("attempt cookie pair")
     }
 
     async fn body_text(response: Response) -> String {
@@ -673,60 +794,84 @@ mod tests {
         String::from_utf8(bytes.to_vec()).expect("utf8 body")
     }
 
-    fn pre_auth_cookie(app: &SharedApp, browser_token: &str) -> String {
+    fn signed_attempt_cookie(
+        app: &SharedApp,
+        state_id: &str,
+        browser_token: &str,
+        redirect: &str,
+    ) -> String {
+        let name = attempt_cookie_name(PRE_AUTH_COOKIE, state_id);
+        let now = chrono::Utc::now().timestamp();
         let payload: BTreeMap<String, Value> = BTreeMap::from([
             ("browser_token".to_string(), json!(browser_token)),
-            ("redirect".to_string(), json!("/aktivitaet/")),
-            (
-                "exp".to_string(),
-                json!(chrono::Utc::now().timestamp() + 60),
-            ),
+            ("state_id".to_string(), json!(state_id)),
+            ("redirect".to_string(), json!(redirect)),
+            ("iat".to_string(), json!(now)),
+            ("exp".to_string(), json!(now + 60)),
         ]);
         let signed = app.codec.sign(&payload).expect("signed pre auth");
-        format!("{PRE_AUTH_COOKIE}={signed}")
+        format!("{name}={signed}")
     }
 
     #[tokio::test]
-    async fn mehrere_tabs_im_selben_browser_schliessen_beide_anmeldungen_ab() {
-        let (app, _store) = app_with_store(None).await;
-        let session_prefix = format!("{SESSION_COOKIE}=");
+    async fn zwei_starts_ohne_cookie_schliessen_in_jeder_reihenfolge_ab_und_loeschen_nur_eigenes_cookie(
+    ) {
+        for reverse_order in [false, true] {
+            let (app, _store) = app_with_store(None).await;
+            let session_prefix = format!("{SESSION_COOKIE}=");
 
-        let tab1 = start_login(&app, None, Some("/aktivitaet/?tab=1")).await;
-        assert_eq!(tab1.status(), StatusCode::FOUND);
-        let cookie1 = cookie_pair(&tab1, PRE_AUTH_COOKIE);
+            let tab1 = start_login(&app, Some("/aktivitaet/?tab=1")).await;
+            let tab2 = start_login(&app, Some("/aktivitaet/?tab=2")).await;
+            assert_eq!(tab1.status(), StatusCode::FOUND);
+            assert_eq!(tab2.status(), StatusCode::FOUND);
 
-        let tab2 = start_login(&app, Some(&cookie1), Some("/aktivitaet/?tab=2")).await;
-        assert_eq!(tab2.status(), StatusCode::FOUND);
-        let cookie2 = cookie_pair(&tab2, PRE_AUTH_COOKIE);
+            let name1 = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-1");
+            let name2 = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-2");
+            assert_ne!(name1, name2);
+            let cookie1 = attempt_cookie_pair(&tab1, "origin-1");
+            let cookie2 = attempt_cookie_pair(&tab2, "origin-2");
+            let jar = format!("{cookie1}; {cookie2}");
 
-        let first = complete(&app, "result-1", Some(&cookie2)).await;
-        assert_eq!(first.status(), StatusCode::FOUND);
-        assert_eq!(
-            first
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("/aktivitaet/?tab=1")
-        );
-        assert!(cookies(&first)
-            .iter()
-            .any(|value| value.starts_with(&session_prefix)));
-        assert!(!cookies(&first)
-            .iter()
-            .any(|value| value.starts_with(&format!("{PRE_AUTH_COOKIE}=;"))));
+            let steps = if reverse_order {
+                [
+                    ("result-2", "/aktivitaet/?tab=2", &name2, &name1),
+                    ("result-1", "/aktivitaet/?tab=1", &name1, &name2),
+                ]
+            } else {
+                [
+                    ("result-1", "/aktivitaet/?tab=1", &name1, &name2),
+                    ("result-2", "/aktivitaet/?tab=2", &name2, &name1),
+                ]
+            };
 
-        let second = complete(&app, "result-2", Some(&cookie2)).await;
-        assert_eq!(second.status(), StatusCode::FOUND);
-        assert_eq!(
-            second
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("/aktivitaet/?tab=2")
-        );
-        assert!(cookies(&second)
-            .iter()
-            .any(|value| value.starts_with(&session_prefix)));
+            for (result_id, expected_target, cleared_name, kept_name) in steps {
+                let response = complete(&app, result_id, Some(&jar)).await;
+                assert_eq!(response.status(), StatusCode::FOUND);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::LOCATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some(expected_target)
+                );
+                let set = cookies(&response);
+                assert!(set.iter().any(|value| value.starts_with(&session_prefix)));
+                assert!(
+                    set.iter()
+                        .any(|value| value.starts_with(&format!("{cleared_name}=;"))
+                            && value.contains("Max-Age=0")
+                            && value.contains("HttpOnly")
+                            && value.contains("SameSite=Lax")
+                            && value.contains("Secure")),
+                    "{set:?}"
+                );
+                assert!(
+                    !set.iter()
+                        .any(|value| value.starts_with(&format!("{kept_name}="))),
+                    "{set:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -734,16 +879,19 @@ mod tests {
         let (app, _store) = app_with_store(None).await;
         let session_prefix = format!("{SESSION_COOKIE}=");
 
-        let started = start_login(&app, None, Some("/aktivitaet/")).await;
-        let own = cookie_pair(&started, PRE_AUTH_COOKIE);
-        let foreign = pre_auth_cookie(&app, &generate_browser_token());
+        let started = start_login(&app, Some("/aktivitaet/?tab=1")).await;
+        let own = attempt_cookie_pair(&started, "origin-1");
+        let foreign = signed_attempt_cookie(
+            &app,
+            "origin-other",
+            &generate_browser_token(),
+            "/aktivitaet/",
+        );
 
         for cookie in [None, Some(foreign.as_str())] {
             let response = complete(&app, "result-1", cookie).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(!cookies(&response)
-                .iter()
-                .any(|value| value.starts_with(&session_prefix)));
+            assert!(cookies(&response).is_empty());
             let html = body_text(response).await;
             assert!(html.contains("Erneut anmelden"), "{html}");
             assert!(
@@ -760,22 +908,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fehlerfaelle_zeigen_deutsche_erklaerung_statt_stiller_weiterleitung() {
+    async fn fehlerfaelle_zeigen_deutsche_erklaerung_und_loeschen_abgeschlossenen_versuch() {
         let (app, store) = app_with_store(None).await;
-        let started = start_login(&app, None, Some("/aktivitaet/")).await;
-        let own = cookie_pair(&started, PRE_AUTH_COOKIE);
-        let token = store
-            .lock()
-            .expect("store")
-            .get("result-1")
-            .and_then(|entry| entry.browser_token.clone())
-            .expect("browser token");
+        let token_cancel = generate_browser_token();
+        let token_err = generate_browser_token();
+        let cookie_cancel = signed_attempt_cookie(
+            &app,
+            "origin-cancel",
+            &token_cancel,
+            "/aktivitaet/?from=cancel",
+        );
+        let cookie_err =
+            signed_attempt_cookie(&app, "origin-err", &token_err, "/aktivitaet/?from=err");
+        let jar = format!("{cookie_cancel}; {cookie_err}");
+
         store.lock().expect("store").insert(
             "cancelled".to_string(),
             StoredResult {
-                browser_token: Some(token.clone()),
+                origin_state_id: "origin-cancel".to_string(),
+                browser_token_hash: Some(hash_browser_token(&token_cancel)),
                 service: "activity".to_string(),
-                redirect: Some("/aktivitaet/".to_string()),
+                redirect: Some("/aktivitaet/?from=cancel".to_string()),
                 error: Some("access_denied".to_string()),
                 consumed: false,
             },
@@ -783,33 +936,73 @@ mod tests {
         store.lock().expect("store").insert(
             "oauth-err".to_string(),
             StoredResult {
-                browser_token: Some(token),
+                origin_state_id: "origin-err".to_string(),
+                browser_token_hash: Some(hash_browser_token(&token_err)),
                 service: "activity".to_string(),
-                redirect: Some("/aktivitaet/".to_string()),
+                redirect: Some("/aktivitaet/?from=err".to_string()),
                 error: Some("token_exchange_failed".to_string()),
                 consumed: false,
             },
         );
 
-        for (state_id, expected_status, expected_text) in [
-            ("", StatusCode::BAD_REQUEST, "unvollständig"),
-            ("missing-state", StatusCode::BAD_REQUEST, "abgelaufen"),
-            ("cancelled", StatusCode::BAD_REQUEST, "abgebrochen"),
-            ("oauth-err", StatusCode::BAD_GATEWAY, "nicht geklappt"),
+        let cancel_name = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-cancel");
+        let err_name = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-err");
+
+        for (state_id, expected_status, expected_text, expected_clear, kept_name) in [
+            ("", StatusCode::BAD_REQUEST, "unvollständig", None, None),
+            (
+                "missing-state",
+                StatusCode::BAD_REQUEST,
+                "abgelaufen",
+                None,
+                None,
+            ),
+            (
+                "cancelled",
+                StatusCode::BAD_REQUEST,
+                "abgebrochen",
+                Some(cancel_name.as_str()),
+                Some(err_name.as_str()),
+            ),
+            (
+                "oauth-err",
+                StatusCode::BAD_GATEWAY,
+                "nicht geklappt",
+                Some(err_name.as_str()),
+                Some(cancel_name.as_str()),
+            ),
             (
                 "unbound-broker-reply",
                 StatusCode::BAD_REQUEST,
                 "nicht in diesem Browser",
+                None,
+                None,
             ),
         ] {
-            let response = complete(&app, state_id, Some(&own)).await;
+            let response = complete(&app, state_id, Some(&jar)).await;
             assert_eq!(response.status(), expected_status, "{state_id}");
+            let set = cookies(&response);
             assert!(
-                !cookies(&response)
-                    .iter()
+                !set.iter()
                     .any(|value| value.starts_with(&format!("{SESSION_COOKIE}="))),
                 "{state_id}"
             );
+            if let Some(clear_name) = expected_clear {
+                assert!(
+                    set.iter().any(|v| v.starts_with(&format!("{clear_name}=;"))
+                        && v.contains("Max-Age=0")
+                        && v.contains("Secure")),
+                    "{state_id}: {set:?}"
+                );
+            } else {
+                assert!(set.is_empty(), "{state_id}: {set:?}");
+            }
+            if let Some(kept) = kept_name {
+                assert!(
+                    !set.iter().any(|v| v.starts_with(&format!("{kept}="))),
+                    "{state_id}: {set:?}"
+                );
+            }
             let html = body_text(response).await;
             assert!(html.contains(expected_text), "{state_id}: {html}");
             assert!(html.contains("Erneut anmelden"), "{state_id}: {html}");
@@ -817,14 +1010,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zu_viele_versuchs_cookies_zeigen_klare_fehlermeldung_statt_stiller_ablehnung() {
+        let (app, _store) = app_with_store(None).await;
+        let parts: Vec<String> = (0..=MAX_BROWSER_TOKENS)
+            .map(|idx| {
+                signed_attempt_cookie(
+                    &app,
+                    &format!("origin-many-{idx}"),
+                    &generate_browser_token(),
+                    "/aktivitaet/",
+                )
+            })
+            .collect();
+        let jar = parts.join("; ");
+        let response = complete(&app, "result-1", Some(&jar)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(cookies(&response).is_empty());
+        let html = body_text(response).await;
+        assert!(html.contains("Zu viele offene Anmeldeversuche"), "{html}");
+    }
+
+    #[tokio::test]
     async fn anmelde_cookie_lebt_so_lange_wie_der_broker_state() {
-        for (broker_ttl, expected) in [(None, 21_600), (Some(600), 21_600), (Some(43_200), 43_200)]
-        {
+        for (broker_ttl, expected) in [(None, 21_600), (Some(600), 600), (Some(43_200), 43_200)] {
             let (app, _store) = app_with_store(broker_ttl).await;
-            let response = start_login(&app, None, None).await;
+            let response = start_login(&app, None).await;
+            let expected_name = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-1");
             let cookie = cookies(&response)
                 .into_iter()
-                .find(|value| value.starts_with(&format!("{PRE_AUTH_COOKIE}=")))
+                .find(|value| value.starts_with(&format!("{expected_name}=")))
                 .expect("pre auth cookie");
             assert!(
                 cookie.contains(&format!("Max-Age={expected}")),
@@ -842,16 +1056,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn logout_loescht_session_und_anmelde_cookie() {
-        let response = handle_logout().await;
+    async fn logout_loescht_session_und_alle_anmelde_cookies() {
+        let (app, _store) = app_with_store(None).await;
+        let name1 = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-1");
+        let name2 = attempt_cookie_name(PRE_AUTH_COOKIE, "origin-2");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{name1}=v1; {name2}=v2; foreign_cookie=keep"))
+                .expect("cookie header"),
+        );
+        let response = handle_logout(State(app), headers).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let set_cookies = cookies(&response);
-        assert!(set_cookies
-            .iter()
-            .any(|v| v.starts_with(&format!("{SESSION_COOKIE}=;"))));
-        assert!(set_cookies
-            .iter()
-            .any(|v| v.starts_with(&format!("{PRE_AUTH_COOKIE}=;"))));
+        for name in [SESSION_COOKIE, PRE_AUTH_COOKIE, &name1, &name2] {
+            assert!(
+                set_cookies
+                    .iter()
+                    .any(|v| v.starts_with(&format!("{name}=;"))
+                        && v.contains("Max-Age=0")
+                        && v.contains("HttpOnly")
+                        && v.contains("SameSite=Lax")
+                        && v.contains("Secure")),
+                "{name}: {set_cookies:?}"
+            );
+        }
+        assert!(!set_cookies.iter().any(|v| v.starts_with("foreign_cookie=")));
     }
 
     #[test]
@@ -877,15 +1107,23 @@ mod tests {
         assert_eq!(sanitize_redirect(None), "/aktivitaet/");
         assert_eq!(sanitize_redirect(Some("")), "/aktivitaet/");
         assert_eq!(sanitize_redirect(Some("/stats")), "/stats");
-        assert_eq!(sanitize_redirect(Some("//evil.example")), "/aktivitaet/");
         assert_eq!(
-            sanitize_redirect(Some("https://evil.example")),
-            "/aktivitaet/"
+            sanitize_redirect(Some("/aktivitaet/rang/verlauf?season=2&tab=voice")),
+            "/aktivitaet/rang/verlauf?season=2&tab=voice"
         );
-        assert_eq!(
-            sanitize_redirect(Some("/x\r\nSet-Cookie: a=b")),
-            "/aktivitaet/"
-        );
-        assert_eq!(sanitize_redirect(Some("relativ")), "/aktivitaet/");
+        for bad in [
+            "//evil.example",
+            "/\\evil.example",
+            "/%5Cevil.example",
+            "/\t/evil.example",
+            "/%09/evil.example",
+            "/%255Cevil.example",
+            "/%252Fevil.example",
+            "https://evil.example",
+            "/x\r\nSet-Cookie: a=b",
+            "relativ",
+        ] {
+            assert_eq!(sanitize_redirect(Some(bad)), "/aktivitaet/", "{bad:?}");
+        }
     }
 }

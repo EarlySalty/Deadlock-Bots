@@ -10,8 +10,13 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::agent_access::AgentIssuer;
+
+pub const MAX_BROWSER_TOKENS: usize = 200;
+const BROWSER_TOKEN_HASH_DOMAIN: &str = "ddc-browser-token-v1:";
+const ATTEMPT_COOKIE_SUFFIX_HEX_LEN: usize = 16;
 
 pub fn generate_browser_token() -> String {
     let mut raw = [0_u8; 32];
@@ -25,6 +30,35 @@ pub fn is_browser_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub fn hash_browser_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(BROWSER_TOKEN_HASH_DOMAIN.as_bytes());
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn state_cookie_suffix(state_id: &str) -> String {
+    let digest = Sha256::digest(state_id.as_bytes());
+    hex::encode(&digest[..ATTEMPT_COOKIE_SUFFIX_HEX_LEN / 2])
+}
+
+pub fn attempt_cookie_name(prefix: &str, state_id: &str) -> String {
+    format!("{prefix}_{}", state_cookie_suffix(state_id))
+}
+
+pub fn is_attempt_cookie_name(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(suffix) = rest.strip_prefix('_') else {
+        return false;
+    };
+    suffix.len() == ATTEMPT_COOKIE_SUFFIX_HEX_LEN
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,12 +78,13 @@ pub struct ConsumeResult {
     pub browser_bound: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsumeError {
     BrowserMismatch,
     ExpiredOrUsed,
-    Cancelled,
-    OAuthFailed,
+    TooManyAttempts,
+    Cancelled { origin_state_id: Option<String> },
+    OAuthFailed { origin_state_id: Option<String> },
     ServiceUnavailable,
 }
 
@@ -146,19 +181,6 @@ impl DashboardClient {
         }
     }
 
-    pub async fn discord_initiate(
-        &self,
-        redirect_after: &str,
-        requesting_service: &str,
-    ) -> Option<InitiateResult> {
-        self.discord_initiate_payload(json!({
-            "scope": "identify",
-            "redirect_after": redirect_after,
-            "requesting_service": requesting_service,
-        }))
-        .await
-    }
-
     pub async fn discord_initiate_for_browser(
         &self,
         redirect_after: &str,
@@ -175,10 +197,6 @@ impl DashboardClient {
         if let Some(metadata) = metadata {
             payload["metadata"] = metadata;
         }
-        self.discord_initiate_payload(payload).await
-    }
-
-    async fn discord_initiate_payload(&self, payload: Value) -> Option<InitiateResult> {
         let data = self
             .post(
                 self.relay_token.as_deref(),
@@ -193,17 +211,6 @@ impl DashboardClient {
             state_id,
             state_ttl_seconds: data.get("state_ttl_seconds").and_then(Value::as_i64),
         })
-    }
-
-    pub async fn discord_consume(&self, state_id: &str) -> Option<ConsumeResult> {
-        let data = self
-            .post(
-                self.relay_token.as_deref(),
-                "/internal/v1/discord/consume-result",
-                json!({ "state_id": state_id }),
-            )
-            .await?;
-        parse_consume_result(&data)
     }
 
     pub async fn discord_consume_for_browser(
@@ -231,38 +238,27 @@ impl DashboardClient {
                 .and_then(|v| v.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let origin_state_id = parsed
+                .as_ref()
+                .and_then(|v| non_empty_str(v, "origin_state_id"));
             tracing::warn!(
                 path = "/internal/v1/discord/consume-result",
                 %status,
                 error_code = code,
                 "Dashboard-API Fehler"
             );
-            return Err(classify_consume_error(status, code));
+            return Err(classify_consume_error(status, code, origin_state_id));
         }
         let data = parsed
             .filter(Value::is_object)
             .ok_or(ConsumeError::ServiceUnavailable)?;
-        let result = parse_consume_result(&data).ok_or(ConsumeError::OAuthFailed)?;
+        let origin_state_id = non_empty_str(&data, "origin_state_id");
+        let result =
+            parse_consume_result(&data).ok_or(ConsumeError::OAuthFailed { origin_state_id })?;
         if !result.browser_bound {
             return Err(ConsumeError::BrowserMismatch);
         }
         Ok(result)
-    }
-
-    pub async fn discord_consume_ccs(
-        &self,
-        state_id: &str,
-        service: &str,
-        callback: &str,
-    ) -> Option<ConsumeResult> {
-        let data = self
-            .post(
-                self.relay_token.as_deref(),
-                "/internal/v1/discord/consume-result",
-                json!({"state_id":state_id,"requesting_service":service,"redirect_after":callback}),
-            )
-            .await?;
-        parse_consume_result(&data)
     }
     /// `POST /internal/twitch/v1/discord/validate-session` — prüft einen
     /// `master_dash_session`-Cookie-Wert. Sliding-TTL passiert serverseitig.
@@ -333,12 +329,21 @@ fn parse_consume_result(data: &Value) -> Option<ConsumeResult> {
     })
 }
 
-fn classify_consume_error(status: reqwest::StatusCode, code: &str) -> ConsumeError {
+fn classify_consume_error(
+    status: reqwest::StatusCode,
+    code: &str,
+    origin_state_id: Option<String>,
+) -> ConsumeError {
     match (status, code) {
         (reqwest::StatusCode::FORBIDDEN, "browser_mismatch" | "service_mismatch") => {
             ConsumeError::BrowserMismatch
         }
-        (reqwest::StatusCode::BAD_REQUEST, "access_denied") => ConsumeError::Cancelled,
+        (reqwest::StatusCode::BAD_REQUEST, "too_many_browser_tokens") => {
+            ConsumeError::TooManyAttempts
+        }
+        (reqwest::StatusCode::BAD_REQUEST, "access_denied") => {
+            ConsumeError::Cancelled { origin_state_id }
+        }
         (
             reqwest::StatusCode::NOT_FOUND
             | reqwest::StatusCode::CONFLICT
@@ -347,7 +352,7 @@ fn classify_consume_error(status: reqwest::StatusCode, code: &str) -> ConsumeErr
         ) => ConsumeError::ExpiredOrUsed,
         (reqwest::StatusCode::BAD_REQUEST, "missing_state_id") => ConsumeError::ExpiredOrUsed,
         (reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::BAD_GATEWAY, _) => {
-            ConsumeError::OAuthFailed
+            ConsumeError::OAuthFailed { origin_state_id }
         }
         _ => ConsumeError::ServiceUnavailable,
     }
@@ -359,4 +364,61 @@ fn non_empty_str(data: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attempt_cookie_name_and_hash_helpers() {
+        let token = generate_browser_token();
+        assert!(is_browser_token(&token));
+        let hashed = hash_browser_token(&token);
+        assert_eq!(hashed.len(), 64);
+        assert_ne!(hashed, token);
+        assert_eq!(hashed, hash_browser_token(&token));
+
+        let name = attempt_cookie_name("dl_pre_auth", "origin-1");
+        assert!(name.starts_with("dl_pre_auth_"));
+        assert!(is_attempt_cookie_name(&name, "dl_pre_auth"));
+        assert!(!is_attempt_cookie_name("dl_pre_auth", "dl_pre_auth"));
+        assert!(!is_attempt_cookie_name(
+            "dl_pre_auth_ZZZZZZZZZZZZZZZZ",
+            "dl_pre_auth"
+        ));
+        assert!(!is_attempt_cookie_name(&name, "ddc_pre_auth"));
+    }
+
+    #[test]
+    fn consume_error_classification_preserves_origin_state_id() {
+        assert_eq!(
+            classify_consume_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                "access_denied",
+                Some("origin-1".into()),
+            ),
+            ConsumeError::Cancelled {
+                origin_state_id: Some("origin-1".into())
+            }
+        );
+        assert_eq!(
+            classify_consume_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                "too_many_browser_tokens",
+                None,
+            ),
+            ConsumeError::TooManyAttempts
+        );
+        assert_eq!(
+            classify_consume_error(
+                reqwest::StatusCode::BAD_GATEWAY,
+                "invalid_discord_user",
+                Some("origin-2".into()),
+            ),
+            ConsumeError::OAuthFailed {
+                origin_state_id: Some("origin-2".into())
+            }
+        );
+    }
 }

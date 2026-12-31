@@ -278,16 +278,23 @@ pub(crate) fn session_user_id(
     parsed.filter(|v| *v > 0).ok_or_else(unauthenticated)
 }
 
-pub(crate) fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+pub(crate) fn cookie_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|raw| raw.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .filter(|(k, _)| k.trim() == name)
-        .map(|(_, v)| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+pub(crate) fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    cookie_pairs(headers)
+        .into_iter()
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| v)
         .collect()
 }
 
