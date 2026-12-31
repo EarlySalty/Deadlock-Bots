@@ -6255,12 +6255,28 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         &self,
         channel_id: u64,
         mut body: serde_json::Map<String, serde_json::Value>,
+        files: Vec<dl_community::coaching_requests::RequestAttachment>,
         mention_users: Vec<u64>,
     ) -> Result<dl_community::coaching_requests::ChannelTextOutcome, String> {
         use dl_community::coaching_requests::ChannelTextOutcome;
         self.recipients.posts_allowed()?;
         self.recipients.apply_mentions(&mut body, &mention_users);
-        match self.adapter.send_raw_bounded_typed(channel_id, &body).await {
+        let mut files = files.into_iter();
+        let file = files.next();
+        if files.next().is_some() {
+            return Err("Coaching: Channel-Nachricht mit mehr als einer Datei".to_string());
+        }
+        let sent = match file {
+            Some(file) => {
+                let attachment =
+                    serenity::builder::CreateAttachment::bytes(file.bytes, file.filename);
+                self.adapter
+                    .send_raw_with_file_typed(channel_id, &body, attachment)
+                    .await
+            }
+            None => self.adapter.send_raw_bounded_typed(channel_id, &body).await,
+        };
+        match sent {
             Ok(_) => Ok(ChannelTextOutcome::Sent),
             Err(err) => {
                 let err = DmError::send_message(*err);
@@ -12597,10 +12613,21 @@ mod tests {
             .expect("create_thread finished within guard");
         let panel = tokio::time::timeout(
             guard,
-            coaching_glue.post_message(42, serde_json::Map::new(), Vec::new()),
+            coaching_glue.post_message(42, serde_json::Map::new(), Vec::new(), Vec::new()),
         )
         .await
         .expect("post_message finished within guard");
+        let card = tokio::time::timeout(
+            guard,
+            coaching_glue.post_message(
+                42,
+                serde_json::Map::new(),
+                dl_community::coaching_requests::request_banner_attachments(),
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("post_message with file finished within guard");
         let notice = tokio::time::timeout(guard, coaching_glue.send_channel_text(42, "Hinweis"))
             .await
             .expect("send_channel_text finished within guard");
@@ -12608,7 +12635,69 @@ mod tests {
 
         assert!(created.is_err());
         assert_eq!(panel, Ok(ChannelTextOutcome::Uncertain));
+        assert_eq!(card, Ok(ChannelTextOutcome::Uncertain));
         assert_eq!(notice, Ok(ChannelTextOutcome::Uncertain));
+    }
+
+    #[tokio::test]
+    async fn coaching_card_upload_names_the_file_like_its_reference() {
+        use dl_community::coaching_requests::CoachingPort;
+        let bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().expect("bodies lock").push(body.to_vec());
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    axum::Json(json!({ "code": 50013, "message": "Missing Permissions" })),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind coaching card mock");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve coaching card mock");
+        });
+        let limit = Duration::from_secs(5);
+        let glue = CoachingReqGlue {
+            adapter: DiscordAdapter::local_simulator_with_timeout(addr, limit),
+            uploader: crate::coaching_seam::CardUploader {
+                client: reqwest::Client::new(),
+                token: "test".to_string(),
+            },
+            recipients: crate::coaching_seam::RecipientPolicy::new(Some(vec![1])),
+            website: None,
+            precheck_timeout: limit,
+            takeaway_reminder_enabled: false,
+            future_only_delivery_required: false,
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("flags".into(), json!(32768));
+
+        let refused = glue
+            .post_message(
+                42,
+                body,
+                dl_community::coaching_requests::request_banner_attachments(),
+                Vec::new(),
+            )
+            .await;
+        server.abort();
+
+        assert!(refused.is_err(), "{refused:?}");
+        let bodies = bodies.lock().expect("bodies lock");
+        assert_eq!(bodies.len(), 1);
+        let wire = String::from_utf8_lossy(&bodies[0]);
+        assert!(wire.contains("name=\"files[0]\""));
+        assert!(wire.contains(dl_community::coaching_requests::REQUEST_BANNER_FILENAME));
+        assert!(wire.contains("name=\"payload_json\""));
+        assert!(wire.contains("32768"));
     }
 
     #[tokio::test]

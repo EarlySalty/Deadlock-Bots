@@ -8,10 +8,14 @@ use std::{
 use dl_central_db::connect_pool;
 use sqlx::PgPool;
 
+#[path = "fresh_migrations_schema/guild_optout.rs"]
+mod guild_optout;
 #[path = "fresh_migrations_schema/guild_registry.rs"]
 mod guild_registry;
 #[path = "fresh_migrations_schema/guild_rollbacks.rs"]
 mod guild_rollbacks;
+#[path = "fresh_migrations_schema/guild_unique.rs"]
+mod guild_unique;
 mod support;
 
 // DB-Tests sind bewusst #[ignore]: CI Phase D (central_ci.sh) startet eine

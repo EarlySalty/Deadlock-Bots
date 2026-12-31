@@ -644,6 +644,18 @@ impl DiscordAdapter {
         Ok(message.id.get())
     }
 
+    pub async fn send_raw_with_file_typed(
+        &self,
+        channel_id: u64,
+        body: &Map<String, Value>,
+        file: CreateAttachment,
+    ) -> Result<u64, Box<serenity::Error>> {
+        let message = self
+            .rest_upload(|http| http.send_message(ChannelId::new(channel_id), vec![file], body))
+            .await?;
+        Ok(message.id.get())
+    }
+
     /// Öffentliche Variante für den Interaction-Dispatch (Panel-Posts).
     pub async fn send_raw_public(
         &self,

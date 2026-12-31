@@ -1,12 +1,16 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
 
 const LAST_BEFORE: i64 = 20261230120000;
 const BASE_SCHEMA: i64 = 20261230130900;
+const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 11] = [
+const ROLLBACKS: [&str; 14] = [
+    include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
+    include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
+    include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
     include_str!("../../rollbacks/20261230173300_guild_registry_owners_rollback.sql"),
     include_str!("../../rollbacks/20261230173200_guild_operator_tables_rollback.sql"),
     include_str!("../../rollbacks/20261230173100_guild_row_columns_rollback.sql"),
@@ -20,6 +24,20 @@ const ROLLBACKS: [&str; 11] = [
     include_str!("../../rollbacks/20261230130000_guild_lifecycle_rollback.sql"),
 ];
 
+const ADDED_INDEXES: [&str; 5] = [
+    "CREATE INDEX guild_concierge_profiles_opted_out_idx ON bot.guild_concierge_profiles \
+     USING btree (user_id) WHERE opted_out",
+    "CREATE INDEX guild_nudge_state_opted_out_idx ON steam.guild_nudge_state \
+     USING btree (user_id) WHERE opt_out",
+    "CREATE INDEX guild_retention_tracking_opted_out_idx ON activity.guild_retention_tracking \
+     USING btree (user_id) WHERE opted_out",
+    "CREATE UNIQUE INDEX concierge_pate_requests_one_open_per_guild_user ON \
+     bot.concierge_pate_requests USING btree (guild_id, user_id) WHERE (status = 'open'::text)",
+    "CREATE UNIQUE INDEX lfg_posts_guild_owner_active_uidx ON voice.lfg_posts \
+     USING btree (guild_id, owner_id) \
+     WHERE (status = ANY (ARRAY['creating'::text, 'open'::text]))",
+];
+
 async fn applied(pool: &PgPool) -> Vec<(i64, String)> {
     sqlx::query_as(
         "SELECT version, installed_on::text FROM _sqlx_migrations WHERE success ORDER BY version",
@@ -29,7 +47,7 @@ async fn applied(pool: &PgPool) -> Vec<(i64, String)> {
     .expect("applied migrations")
 }
 
-async fn execute(pool: &PgPool, sql: &str) {
+pub(crate) async fn execute(pool: &PgPool, sql: &str) {
     sqlx::raw_sql(sql)
         .execute(pool)
         .await
@@ -268,7 +286,7 @@ async fn assert_usage_view(pool: &PgPool) {
     assert_eq!(shared, 2);
 }
 
-async fn upgrade_from<C, F>(version: i64, check: C)
+pub(crate) async fn upgrade_from<C, F>(version: i64, check: C)
 where
     C: FnOnce(PgPool) -> F,
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -306,11 +324,69 @@ where
     }
 }
 
-async fn migrate_all(pool: &PgPool) {
+pub(crate) async fn migrate_all(pool: &PgPool) {
     sqlx::migrate!("./migrations")
         .run(pool)
         .await
         .expect("new migrations on existing data");
+}
+
+async fn optout_objects(pool: &PgPool) -> (String, i64) {
+    sqlx::query_as(
+        "SELECT pg_get_functiondef('core.dm_optout_active_source(bigint)'::regprocedure),
+                (SELECT count(*) FROM pg_trigger
+                  WHERE tgname = 'dm_optout_sync' AND NOT tgisinternal)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("opt-out objects")
+}
+
+async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
+    sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+          WHERE schemaname <> 'pg_catalog'
+            AND (schemaname, tablename) <> ('portal', 'member_sessions')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("index definitions")
+    .into_iter()
+    .collect()
+}
+
+fn without(left: &BTreeSet<String>, right: &BTreeSet<String>) -> Vec<String> {
+    left.difference(right).cloned().collect()
+}
+
+#[tokio::test]
+#[ignore = "braucht CENTRAL_TEST_DSN; via Test-Skript/CI laufen lassen"]
+async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
+    upgrade_from(BEFORE_OPTOUT, |pool| async move {
+        let before = optout_objects(&pool).await;
+        let indexes_before = index_definitions(&pool).await;
+        migrate_all(&pool).await;
+        assert_ne!(optout_objects(&pool).await, before);
+        let indexes_migrated = index_definitions(&pool).await;
+        let (since_optout, older) = ROLLBACKS.split_at(3);
+        for rollback in since_optout {
+            execute(&pool, rollback).await;
+        }
+        let indexes_rolled_back = index_definitions(&pool).await;
+        assert_eq!(
+            (
+                without(&indexes_migrated, &indexes_before),
+                without(&indexes_before, &indexes_rolled_back),
+                without(&indexes_rolled_back, &indexes_before),
+            ),
+            (ADDED_INDEXES.map(String::from).to_vec(), vec![], vec![])
+        );
+        for rollback in older {
+            execute(&pool, rollback).await;
+        }
+        assert_eq!(optout_objects(&pool).await, before);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -328,7 +404,10 @@ async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     .await;
 }
 
-const CHANGED_TABLES: [&str; 11] = [
+const CHANGED_TABLES: [&str; 14] = [
+    "voice.lfg_posts",
+    "bot.concierge_patenschaften",
+    "bot.concierge_pate_requests",
     "activity.voice_feedback_responses",
     "activity.voice_mate_ratings",
     "bot.survey_waves",
@@ -356,6 +435,14 @@ async fn seed_changed_tables(pool: &PgPool) {
          INSERT INTO bot.faq_chat_messages (session_id, role, content) VALUES ('s', 'user', 'x');
          INSERT INTO voice.rename_requests (channel_id, new_name) VALUES (5, 'x');
          INSERT INTO voice.tempvoice_lane_tag_filter (channel_id) VALUES (5);
+         INSERT INTO voice.lfg_posts
+             (guild_id, forum_channel_id, owner_id, mode, requested_slots, status, expires_at)
+         VALUES (6, 5, 2, 'casual', 1, 'open', now());
+         INSERT INTO bot.concierge_patenschaften (user_id, pate_id, guild_id, created_at)
+         VALUES (2, 3, 6, now());
+         INSERT INTO bot.concierge_pate_requests
+             (user_id, guild_id, channel_id, message_id, created_at)
+         VALUES (2, 6, 5, 1, now());
          INSERT INTO guild_config.activity_stats (guild_id) VALUES (6);
          INSERT INTO patchnotes.guild_settings (guild_id, updated_by_user_id, channel_id, enabled)
          VALUES (20, 1, 5, true)",
