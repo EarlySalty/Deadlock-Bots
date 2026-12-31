@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT display_name, survey_token, user_bucket, reason_code,\n                   follow_up_question, follow_up_text, extra_text,\n                   EXTRACT(EPOCH FROM web_submitted_at)::BIGINT AS \"web_submitted_at?\",\n                   web_payload::text AS \"web_payload?\",\n                   EXTRACT(EPOCH FROM left_at)::BIGINT AS \"left_at!\",\n                   EXTRACT(EPOCH FROM responded_at)::BIGINT AS \"responded_at?\"\n              FROM activity.member_leave_surveys\n             WHERE responded_at IS NOT NULL OR web_submitted_at IS NOT NULL\n             ORDER BY COALESCE(web_submitted_at, responded_at) DESC, id DESC\n             LIMIT 30\n            ",
+  "query": "\n            SELECT display_name, survey_token, user_bucket, reason_code,\n                   follow_up_question, follow_up_text, extra_text,\n                   EXTRACT(EPOCH FROM web_submitted_at)::BIGINT AS \"web_submitted_at?\",\n                   web_payload::text AS \"web_payload?\",\n                   EXTRACT(EPOCH FROM left_at)::BIGINT AS \"left_at!\",\n                   EXTRACT(EPOCH FROM responded_at)::BIGINT AS \"responded_at?\"\n              FROM activity.member_leave_surveys\n             WHERE guild_id = $1\n               AND (responded_at IS NOT NULL OR web_submitted_at IS NOT NULL)\n             ORDER BY COALESCE(web_submitted_at, responded_at) DESC, id DESC\n             LIMIT 30\n            ",
   "describe": {
     "columns": [
       {
@@ -60,7 +60,9 @@
       }
     ],
     "parameters": {
-      "Left": []
+      "Left": [
+        "Int8"
+      ]
     },
     "nullable": [
       true,
@@ -76,5 +78,5 @@
       null
     ]
   },
-  "hash": "669d057106398b595a1d2483bd6c3da17507176da3a04d5ab098d8541199d842"
+  "hash": "5d65bc74970e60a4e2a9ba51bc7c62603e5067505f1e98165edb9d58a54b70fc"
 }

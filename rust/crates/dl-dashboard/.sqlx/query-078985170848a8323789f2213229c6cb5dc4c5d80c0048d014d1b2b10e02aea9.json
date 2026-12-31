@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COALESCE(NULLIF(user_bucket, ''), 'unknown') AS \"bucket!\",\n                   COUNT(*) AS \"count!\"\n              FROM activity.member_leave_surveys\n             WHERE guild_id = $1\n             GROUP BY COALESCE(NULLIF(user_bucket, ''), 'unknown')\n             ORDER BY 1 ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "bucket!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "078985170848a8323789f2213229c6cb5dc4c5d80c0048d014d1b2b10e02aea9"
+}
