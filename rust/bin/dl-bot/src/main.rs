@@ -8,6 +8,8 @@
 
 mod aiglue;
 mod asker_scope;
+mod brain_emoji_sync;
+mod brain_names;
 mod build_publisher;
 mod clip_studio;
 mod coaching_launch;
@@ -1425,6 +1427,8 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 brain_privacy_budget,
             );
             tracing::info!("Direkte Discord-Brain-Antworten angeschlossen");
+            let emoji_index = Arc::new(brain_names::BrainEmojiIndex::default());
+            brain_emoji_sync::spawn(emoji_index.clone(), adapter.clone(), central_pool.clone());
             Some(Arc::new(modglue::BrainHandler {
                 adapter: adapter.clone(),
                 config: Arc::new(dl_brain::BrainConfig {
@@ -1440,7 +1444,7 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 followup_classifier: followup_classifier(followup_budget(options), operating_value),
                 channel_allowlist: None,
                 all_guild_channels: false,
-                emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),
+                emoji_index,
                 guide_pending: Default::default(),
                 conversations: Default::default(),
                 followup_decisions: Default::default(),
