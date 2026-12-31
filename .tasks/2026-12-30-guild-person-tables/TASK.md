@@ -118,3 +118,18 @@ Two findings, one cause: the opt-out index for `steam.guild_nudge_state` reused 
 
 Sweep: every index name of `20261230173400` to `20261230173600` searched over all migrations; one reused name before the fix, none after. Table names created by this branch: none reused. The new indexes now fail loudly on a taken name, and the rollback test compares the index catalog.
 
+## Checks on blocks 2 to 4
+
+- `cargo fmt --all -- --check`: clean.
+- `cargo-slot clippy -p dl-central-db -p dl-community --features dl-community/testing --all-targets`: only finding `dl-community/src/coaching_requests.rs:5844`, a file these blocks did not change. Not rerun after the later merges of the main branch.
+- DB tests through `test-db-run`: `dl-central-db` and `dl-community` with `testing`, 36 targets, 991 passed, 0 failed, before the last merge of the main branch. After that merge: the privacy tests (131) and the schema tests (14). `dl-voice` with `testing` on the merged head: 585 passed, 0 failed.
+- Merge review: round 1 found the reused index name, round 2 passed.
+
+## Unproven and open for blocks 2 to 4
+
+- Nothing ran against the live database.
+- The old index on open LFG posts gives the error name only because it is checked before the new one.
+- The mentoring assertion in the two-session test runs without a second index; the failing run that led to leaving it out is described above and not kept as a test.
+- `core.dm_optout_active_source` changed. Nothing in this repository computes the suppression contract digest from the database; if the live contract is marked ready, whoever attested it should know.
+- The search for readers of `core.dm_optout.source` covered this repository, Website and Turniere, not the other bots.
+

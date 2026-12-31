@@ -178,10 +178,11 @@ async fn read_values(
     Ok(values)
 }
 
-fn as_map(settings: &FeatureSettings) -> Map<String, Value> {
+pub(crate) fn as_map(settings: &FeatureSettings) -> Result<Map<String, Value>, StoreError> {
     match serde_json::to_value(settings) {
-        Ok(Value::Object(values)) => values,
-        _ => Map::new(),
+        Ok(Value::Object(values)) => Ok(values),
+        Ok(Value::Null) => Ok(Map::new()),
+        _ => Err(StoreError::invalid("settings")),
     }
 }
 
@@ -215,7 +216,7 @@ fn apply(
     Ok(merged)
 }
 
-fn assign_lane_kind(list: &List, value: &mut Value) -> Result<(), StoreError> {
+pub(crate) fn assign_lane_kind(list: &List, value: &mut Value) -> Result<(), StoreError> {
     if list.field != "staging" {
         return Ok(());
     }
@@ -323,6 +324,18 @@ fn difference(current: &Map<String, Value>, next: &Map<String, Value>) -> Vec<Ch
         .collect()
 }
 
+async fn start_recording(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO guild_config.activity_stats (guild_id, recording_started_at) \
+         VALUES ($1, now()) \
+         ON CONFLICT (guild_id) DO UPDATE SET recording_started_at = EXCLUDED.recording_started_at",
+    )
+    .bind(guild_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn update(
     pool: &PgPool,
     guild_id: i64,
@@ -331,8 +344,50 @@ pub async fn update(
     patch: Patch,
     editor: Editor,
 ) -> Result<Stored, StoreError> {
+    write(
+        pool,
+        guild_id,
+        feature,
+        Some(expected_revision),
+        patch,
+        editor,
+    )
+    .await
+}
+
+pub(crate) async fn create(
+    pool: &PgPool,
+    guild_id: i64,
+    feature: FeatureKey,
+    patch: Patch,
+    editor: Editor,
+) -> Result<Stored, StoreError> {
+    write(pool, guild_id, feature, None, patch, editor).await
+}
+
+async fn write(
+    pool: &PgPool,
+    guild_id: i64,
+    feature: FeatureKey,
+    expected_revision: Option<i64>,
+    patch: Patch,
+    editor: Editor,
+) -> Result<Stored, StoreError> {
     require_feature_row(feature)?;
     let mut tx = pool.begin().await?;
+    let mut created = false;
+    if expected_revision.is_none() {
+        let inserted = sqlx::query(
+            "INSERT INTO guild_config.feature (guild_id, feature, enabled) VALUES ($1, $2, false) \
+             ON CONFLICT (guild_id, feature) DO NOTHING",
+        )
+        .bind(guild_id)
+        .bind(feature.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| invalid_field(error, "feature"))?;
+        created = inserted.rows_affected() > 0;
+    }
     let row: Option<(bool, i64)> = sqlx::query_as(
         "SELECT enabled, revision FROM guild_config.feature \
          WHERE guild_id = $1 AND feature = $2 FOR UPDATE",
@@ -342,7 +397,7 @@ pub async fn update(
     .fetch_optional(&mut *tx)
     .await?;
     let (was_enabled, current_revision) = row.ok_or(StoreError::NotFound)?;
-    if current_revision != expected_revision {
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
         tracing::info!(
             guild_id,
             feature = feature.as_str(),
@@ -355,20 +410,23 @@ pub async fn update(
     let current = as_map(&typed(
         feature,
         read_values(&mut tx, guild_id, feature).await?,
-    )?);
+    )?)?;
     let settings = FeatureSettings::from_json(
         feature,
         Value::Object(apply(feature, &current, patch.fields)?),
     )
     .map_err(|_| StoreError::invalid("fields"))?;
-    let next = as_map(&settings);
+    let next = as_map(&settings)?;
     let mut changes = difference(&current, &next);
     if feature == FeatureKey::Faq {
         known_entry_ids(&current, &next)?;
     }
     write_values(&mut tx, guild_id, feature, &next, &changes).await?;
     let enabled = patch.enabled.unwrap_or(was_enabled);
-    if enabled != was_enabled {
+    if feature == FeatureKey::ActivityStats && enabled && !was_enabled {
+        start_recording(&mut tx, guild_id).await?;
+    }
+    if created || enabled != was_enabled {
         changes.push(Change {
             setting: "enabled".to_owned(),
             old: Value::Bool(was_enabled),

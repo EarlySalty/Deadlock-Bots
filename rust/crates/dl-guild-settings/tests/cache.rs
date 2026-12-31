@@ -4,7 +4,7 @@ use dl_central_db::{test_pool, TestDb};
 use dl_core::feature_key::FeatureKey;
 use dl_guild_settings::cache::SettingsCache;
 use dl_guild_settings::installs::InstallService;
-use dl_guild_settings::multi_server::{self, Change, Stoppable};
+use dl_guild_settings::multi_server::{self, Change, OwnerSource, Stoppable};
 use dl_guild_settings::store::{self, Editor, Patch, Source};
 use sqlx::PgPool;
 
@@ -113,7 +113,7 @@ async fn multi_server_reads_as_off_when_missing_or_unreadable() {
         stop: vec![Stoppable::ClipStudioPublish],
         ..Change::default()
     };
-    let saved = multi_server::update(&db, 0, &change, None)
+    let saved = multi_server::update(&db, 0, &change, None, OwnerSource::AdminTool)
         .await
         .expect("update");
     for _ in 0..200 {
@@ -125,14 +125,20 @@ async fn multi_server_reads_as_off_when_missing_or_unreadable() {
     let on = cache.multi_server().await;
     assert!(on.allows(Stoppable::Feature(FeatureKey::Brain)));
     assert!(!on.allows(Stoppable::ClipStudioPublish));
-    assert!(multi_server::update(&db, 0, &change, None).await.is_err());
+    assert!(
+        multi_server::update(&db, 0, &change, None, OwnerSource::AdminTool)
+            .await
+            .is_err()
+    );
     let typo = Change {
         resume: vec!["brian".to_owned()],
         ..Change::default()
     };
-    assert!(multi_server::update(&db, saved.revision, &typo, None)
-        .await
-        .is_err());
+    assert!(
+        multi_server::update(&db, saved.revision, &typo, None, OwnerSource::AdminTool)
+            .await
+            .is_err()
+    );
     sqlx::query("UPDATE guild_config.multi_server SET stopped_features = '{nope}'")
         .execute(&*db)
         .await
@@ -142,7 +148,7 @@ async fn multi_server_reads_as_off_when_missing_or_unreadable() {
         resume: vec!["nope".to_owned()],
         ..Change::default()
     };
-    multi_server::update(&db, saved.revision, &fixed, None)
+    multi_server::update(&db, saved.revision, &fixed, None, OwnerSource::AdminTool)
         .await
         .expect("resume");
     assert!(multi_server::current(&db).await.foreign_enabled);
