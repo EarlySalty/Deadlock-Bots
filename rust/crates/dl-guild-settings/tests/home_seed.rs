@@ -5,6 +5,7 @@ use dl_guild_settings::home_catalog::Catalog;
 use dl_guild_settings::home_compare::{compare, CompareReport, Outcome};
 use dl_guild_settings::home_legacy::{home_guild_id, LegacySource, NoConstants, OldWay};
 use dl_guild_settings::home_seed::seed;
+use dl_guild_settings::StoreError;
 use serde_json::{json, Value};
 
 struct Constants;
@@ -38,6 +39,15 @@ async fn database() -> (TestDb, i64) {
     let db = test_pool().await.expect("test database");
     let home = home_guild_id(&db).await.expect("home");
     (db, home)
+}
+
+async fn read(old: &OldWay<'_>, name: &str) -> Result<Option<Value>, StoreError> {
+    let catalog = Catalog::load().expect("catalog");
+    let (entry, target) = catalog
+        .settings()
+        .find(|(entry, _)| entry.setting == name)
+        .expect("setting");
+    old.value(entry, target).await
 }
 
 fn names(report: &CompareReport, result: Outcome) -> Vec<&str> {
@@ -223,4 +233,105 @@ async fn a_switch_seeded_as_off_is_not_flipped_by_a_later_seed() {
 
     assert_eq!(seed(&catalog, &old, false).await.expect("seed").changed, 0);
     assert_eq!(seed(&catalog, &old, true).await.expect("seed").changed, 1);
+}
+
+#[tokio::test]
+async fn config_values_honoured_only_under_a_condition_are_left_to_the_code_source() {
+    let (db, _) = database().await;
+    let config = parsed(
+        "[runtime.community]\nconcierge_pate_channel_id = 999\n\
+         scrim_category_id = 998\nconcierge_proactive = true\n",
+    );
+    let old = OldWay::new(&db, &config, &NoConstants)
+        .await
+        .expect("old way");
+
+    for name in [
+        "mentors.request_channel_id",
+        "scrims.category_id",
+        "dm_mentors.enabled",
+    ] {
+        assert_eq!(read(&old, name).await.expect(name), None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_configured_scan_list_falls_through_to_the_code_source() {
+    let (db, _) = database().await;
+    let config = parsed("[runtime.moderation]\nscan_channel_ids = []\n");
+    let old = OldWay::new(&db, &config, &Constants)
+        .await
+        .expect("old way");
+
+    let name = "moderation.scan_channel_ids";
+    assert_eq!(read(&old, name).await.expect(name), Constants.value(name));
+}
+
+#[tokio::test]
+async fn voice_config_values_are_read_as_the_tracker_reads_them() {
+    let (db, home) = database().await;
+    let config = config();
+    let old = OldWay::new(&db, &config, &Constants)
+        .await
+        .expect("old way");
+    let key = home.to_string();
+
+    dl_central_db::kv::set(
+        &db,
+        "voice_cfg",
+        &key,
+        r#"{"grace_period_duration":"90","session_timeout":120}"#,
+    )
+    .await
+    .expect("voice config");
+    for (name, wanted) in [
+        ("activity_stats.grace_period_seconds", 90),
+        ("activity_stats.session_timeout_seconds", 120),
+        ("activity_stats.min_users", 2),
+    ] {
+        assert_eq!(read(&old, name).await.expect(name), Some(json!(wanted)));
+    }
+
+    for raw in [
+        "[]",
+        r#"{"min_users_for_tracking":1.5}"#,
+        r#"{"min_users_for_tracking":null}"#,
+        r#"{"min_users_for_tracking":"many"}"#,
+    ] {
+        dl_central_db::kv::set(&db, "voice_cfg", &key, raw)
+            .await
+            .expect("voice config");
+        assert!(
+            read(&old, "activity_stats.min_users").await.is_err(),
+            "{raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rank_role_row_without_a_role_is_not_seeded() {
+    let (db, home) = database().await;
+    let catalog = Catalog::load().expect("catalog");
+    let config = config();
+    sqlx::query(
+        "INSERT INTO voice.deadlock_subrank_roles (guild_id, rank_value, subrank, role_id) \
+         VALUES ($1, 1, 1, 0), ($1, 1, 2, 555)",
+    )
+    .bind(home)
+    .execute(&*db)
+    .await
+    .expect("subrank roles");
+    let old = OldWay::new(&db, &config, &Constants)
+        .await
+        .expect("old way");
+
+    seed(&catalog, &old, false).await.expect("seed");
+
+    let seeded: Vec<i64> =
+        sqlx::query_scalar("SELECT role_id FROM guild_config.rank_role WHERE guild_id = $1")
+            .bind(home)
+            .fetch_all(&*db)
+            .await
+            .expect("rank roles");
+    assert_eq!(seeded, [555]);
 }

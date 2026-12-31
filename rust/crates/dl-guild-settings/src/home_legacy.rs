@@ -96,7 +96,7 @@ impl<'a> OldWay<'a> {
     async fn rank_roles(&self) -> Result<Option<Value>, StoreError> {
         let rows: Vec<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(r) FROM (SELECT rank_value, subrank, role_id \
-             FROM voice.deadlock_subrank_roles WHERE guild_id = $1 ORDER BY rank_value, subrank) AS r",
+             FROM voice.deadlock_subrank_roles WHERE guild_id = $1 AND role_id > 0 ORDER BY rank_value, subrank) AS r",
         )
         .bind(self.guild_id)
         .fetch_all(self.pool)

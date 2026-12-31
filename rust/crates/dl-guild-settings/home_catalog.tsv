@@ -74,7 +74,7 @@ coaching.coach_role_id	code:crates/dl-community/src/coaching_requests.rs#COACH_R
 coaching.active_role_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_ACTIVE_ROLE_ID*1	setting	coaching.active_role_id
 coaching.reward_role_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_REWARD_ROLE_ID*1	setting	coaching.reward_role_id
 coaching.reward_days	code	setting	coaching.reward_days
-scrims.category_id	config:runtime.community.scrim_category_id|code	setting	scrims.category_id
+scrims.category_id	code	setting	scrims.category_id
 scrims.log_channel_id	code:crates/dl-moderation/src/lib.rs#LOG_CHANNEL_ID*1	setting	scrims.log_channel_id
 scrims.participant_role_id	code:crates/dl-community/src/reaction_roles.rs#SCRIM_SIGNUP_ROLE_ID*1	setting	scrims.participant_role_id
 scrims.coach_role_id	code:crates/dl-voice/src/scrim_record.rs#COACH_ROLE_ID*1	setting	scrims.coach_role_id
@@ -83,7 +83,7 @@ tournaments.organiser_role_ids	code:bin/dl-bot/src/turnierglue.rs#COMMUNITY_MOD_
 pugs.display_channel_id	code:bin/dl-bot/src/pugglue/render.rs#MIRROR_CHANNEL_ID*1	setting	pugs.display_channel_id
 mentors.category_id	config:runtime.community.concierge_pate_category_id|code:crates/dl-community/src/concierge.rs#DEFAULT_PATE_CATEGORY_ID*1	setting	mentors.category_id
 mentors.panel_channel_id	config:runtime.community.concierge_pate_panel_channel_id	setting	mentors.panel_channel_id
-mentors.request_channel_id	config:runtime.community.concierge_pate_channel_id|code:crates/dl-community/src/concierge.rs#PATE_REQUEST_CHANNEL_ID*1	setting	mentors.request_channel_id
+mentors.request_channel_id	code:crates/dl-community/src/concierge.rs#PATE_REQUEST_CHANNEL_ID*1	setting	mentors.request_channel_id
 mentors.help_channel_id	config:runtime.community.concierge_pate_help_channel_id|code:crates/dl-community/src/concierge.rs#FRAG_DIE_COMMUNITY_CHANNEL_ID*1	setting	mentors.help_channel_id
 mentors.mentor_role_id	code:crates/dl-community/src/concierge.rs#PATE_ROLE_ID*1	setting	mentors.mentor_role_id
 mentors.newcomer_role_id	code:crates/dl-community/src/concierge.rs#FRESHLING_ROLE_ID*1	setting	mentors.newcomer_role_id
@@ -100,7 +100,7 @@ mentors.enabled	config:runtime.community.concierge_enabled|code	setting	mentors.
 leave_survey.enabled	code	setting	leave_survey.enabled
 miss_you.enabled	code	setting	miss_you.enabled
 survey_pulse.enabled	config:runtime.community.survey_pulse|code	setting	survey_pulse.enabled
-dm_mentors.enabled	config:runtime.community.concierge_proactive|code	setting	dm_mentors.enabled
+dm_mentors.enabled	code	setting	dm_mentors.enabled
 dm_router_intro.enabled	code	setting	dm_router_intro.enabled
 dm_router_feedback.enabled	code	setting	dm_router_feedback.enabled
 dm_voice_feedback.enabled	code	setting	dm_voice_feedback.enabled
@@ -220,3 +220,5 @@ home_only:runtime.guild_settings.stored_features	config:runtime.guild_settings.s
 home_only:runtime.guild_settings.purge_enabled	config:runtime.guild_settings.purge_enabled	home_only	-
 home_only:runtime.ai.brain_channels	config:runtime.ai.brain_channels	home_only	-
 home_only:runtime.community.lfg_freetext_channel_id	config:runtime.community.lfg_freetext_channel_id	home_only	-
+home_only:runtime.community.concierge_pate_channel_id	config:runtime.community.concierge_pate_channel_id	home_only	-
+home_only:runtime.community.scrim_category_id	config:runtime.community.scrim_category_id	home_only	-
