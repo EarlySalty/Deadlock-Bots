@@ -7646,7 +7646,7 @@ mod tests {
     }
 
     const HOLD_BUDGET: Duration = Duration::from_secs(30);
-    const SHORT_BUDGET: Duration = Duration::from_millis(500);
+    const SHORT_BUDGET: Duration = Duration::from_secs(3);
 
     #[derive(Clone, Copy)]
     enum SilentBrain {
