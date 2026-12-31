@@ -27,10 +27,10 @@ Dieser Branch fügt keinen neuen Absender hinzu. Er verhindert, dass ein Post na
 | Clip Studio: Einreichungs-Panel | wie oben | wie oben, Erkennung über den Job im Button-Link | wie oben |
 | Clip Studio: DM an die Einreichenden | Auftrag läuft später erneut | keine Wiederholung | keine Wiederholung, auch bei Opt-out |
 | Scrim-Erinnerung | neuer Versuch jede Minute, höchstens 30 Minuten nach dem geplanten Zeitpunkt; verlässt der Bot den Legacy-Betrieb, stellt die Outbox sie zu | keine Wiederholung, Erinnerung gilt als fehlgeschlagen | keine Wiederholung |
-| Scrim-Terminstatus | neuer Versuch | keine Wiederholung | keine Wiederholung |
+| Scrim-Terminstatus | nur die nicht erreichten Teams, jede Minute innerhalb von 1 Stunde nach Freigabe; bei neuer Freigabe oder neuem Lauf wird der alte Wiederholungsstand verworfen | keine Wiederholung | keine Wiederholung |
 | Scrim-Terminabfrage | nur die nicht erreichten Teams, jede Minute bis zur Antwortfrist | keine Wiederholung | keine Wiederholung |
-| Lobby-Karte und Lobby-Code | neuer Versuch für 5 Minuten, danach als fehlgeschlagen vermerkt | fehlgeschlagen; ein späterer Anlauf liest zuerst den Channel | fehlgeschlagen |
-| Scrim-Ergebnis | Outbox versucht es bis zu 60-mal im Minutenabstand (rund 1 Stunde); ein neueres Ergebnis ersetzt das wartende | keine Wiederholung | keine Wiederholung |
+| Lobby-Karte und Lobby-Code | nur die nicht erreichten Kanäle für 5 Minuten (ohne bereits gespeicherte Nachrichten neu zu bearbeiten), danach als fehlgeschlagen vermerkt; bei manuellem Zustandswechsel oder neuem Code startet das Zeitfenster neu | fehlgeschlagen, nicht automatisch wiederholt; ein späterer manueller Anlauf liest zuerst den Channel | fehlgeschlagen, nicht automatisch wiederholt |
+| Scrim-Ergebnis | vor dem Senden je Kanal und Ergebnis-Vorkommen dauerhaft in der Outbox vorgemerkt; Outbox versucht es bis zu 60-mal im Minutenabstand (rund 1 Stunde); ein neueres oder korrigiertes Ergebnis ersetzt das wartende und wird neu gepostet | keine Wiederholung, auch nicht nach Absturz oder erneutem Abruf desselben Ergebnisses | keine Wiederholung |
 | Outbox: verzögerte Posts, Änderungen und DMs | bis zu 60 Versuche, danach „nicht gesendet“ im Scrim-Log; eine neuere Änderung derselben Nachricht ersetzt die wartende | keine Wiederholung, Hinweis im Scrim-Log | keine Wiederholung |
 
 Neue Texte im Scrim-Log-Channel (nur Orga):
