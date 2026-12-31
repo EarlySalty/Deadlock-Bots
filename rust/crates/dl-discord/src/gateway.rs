@@ -29,8 +29,8 @@ use crate::dispatcher::{
     GatewayEvent, InteractionEvent, MemberEvent, MessageAttachment, MessageDeleteEvent,
     MessageEvent, MessageRevisionEvent, PresenceEvent, VoiceEvent,
 };
-use crate::interactions::InteractionRouter;
 use crate::guild_gate::Scope;
+use crate::interactions::InteractionRouter;
 use crate::invite_tracker::InviteTracker;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
