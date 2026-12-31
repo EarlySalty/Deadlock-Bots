@@ -77,7 +77,7 @@ Run on 31 December 2026 in a scratch copy of 699d40a70. The test file of this br
 
 | Finding | Test, or probe of the reviewer | Old code | This branch |
 |---|---|---|---|
-| 1, 11 copies of other servers stay | `kopien_anderer_server_folgen_...` | red: 2 rows for one person instead of 1 | green |
+| 1, 11 copies of other servers stay | `kopien_anderer_server_folgen_...` | red: 2 rows for one person instead of 1. The test stops there; that a copy with a deleted source also stays (1 row) is shown by the reviewer's probe | green, 0 rows in the probe |
 | 2 undo leaves such copies | reviewer's probe for moved sources; reviewer's fuzz run | 2 rows left; 7, 9, 12 and 9 rows left in the four tables with the row's own server | 0 left in both |
 | 3, 10 undo removes values of others | `rueckweg_ohne_lauf_laesst_werte_...` | red: clears a value it never wrote | green |
 | 3, 10 apply replaces home rows of others | `heimatzeilen_anderer_programme_...` | red: overwrites and deletes them | green |
