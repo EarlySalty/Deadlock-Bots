@@ -2,9 +2,9 @@
 
 ## Goal
 
-Every table of `clip_studio` carries its server. The present clip studio behaves exactly as before, and every running program keeps working. A second, separate commit gives coaching its own channel for claimed threads.
+Every table of `clip_studio` carries its server. The present clip studio behaves exactly as before, and every running program keeps working. Separate commits give coaching its own channel for claimed threads and let the per-server tag tables keep an empty time.
 
-Commits read for the claims below: Deadlock-Bots `f7687abe1`, Deadlock-Turniere `07c4596`, Website `9d6de1b`, Steam bot `6259769`, Twitch bot `70d1ad9fa`. Tests named without a file are in `rust/crates/dl-central-db/tests/fresh_migrations_schema/guild_clips.rs`.
+Commits read for the claims below: Deadlock-Bots `f7687abe1`, then everything up to `1def4485f`, Deadlock-Turniere `07c4596`, Website `9d6de1b`, Steam bot `6259769`, Twitch bot `70d1ad9fa`. Tests named without a file are in `rust/crates/dl-central-db/tests/fresh_migrations_schema/guild_clips.rs`.
 
 ## Boundaries
 
@@ -13,7 +13,8 @@ Commits read for the claims below: Deadlock-Bots `f7687abe1`, Deadlock-Turniere 
 Changed outside that list because it was necessary:
 
 - `rust/bin/dl-guild-admin/src/test_home.rs`: `test-home` moves rows to another home server. Foreign keys that contain `guild_id` refuse this row by row, so the command makes these keys deferrable for its own transaction, moves the rows, checks and restores the keys. Proof: `takes_a_filled_clip_studio_along`, which compares every constraint before and after.
-- `rust/crates/dl-community/src/privacy.rs`: one line in the test list of columns that another package erases (`clip_studio.person_requests.discord_id`).
+- `rust/crates/dl-community/src/privacy.rs`, tests only: the guard no longer calls `clip_studio.person_requests.discord_id` handled. It accepts the column as open, by name, through `PERSONAL_COLUMNS_WITHOUT_WRITER` of `dl-clip-studio`.
+- `core.guild_user_tags` and `core.guild_user_mod_tags`: `set_at` may be empty (own commit).
 
 ## Acceptance
 
@@ -28,6 +29,8 @@ Changed outside that list because it was necessary:
 | two sessions with today's statements never collide on a second index | `neue_clipindizes_aendern_heutige_schreibwege_nicht` |
 | the index that was left out would break today's statement | `zweiter_index_auf_importsperren_wuerde_den_heutigen_schreibweg_brechen` |
 | a person request keeps the person until it is confirmed | `personenanfragen_halten_die_person_bis_zur_bestaetigung` |
+| a person column without export and erasure is reported as open and stays without a writer | `personal_columns_without_writer_have_none` in `dl-clip-studio/tests/person_columns.rs`, `spalten_ohne_schreiber_gelten_nicht_als_behandelt` in `dl-community/src/privacy.rs` |
+| tags without a time are copied unchanged; the rollback demands the time only where no row lacks it | `tags_ohne_zeit_werden_unveraendert_kopiert`, `tagrueckweg_verlangt_die_zeit_nur_ohne_leere_zeilen` in `guild_tags.rs` |
 | insert, erase and retention paths work against the new schema | all contract tests of `dl-clip-studio`, ignored ones included |
 
 ## Migrations
@@ -39,6 +42,7 @@ Changed outside that list because it was necessary:
 - `20261231120400`: two insert triggers on `publication_items` for `clip_id` and `consent_id`. These two have no foreign key today, because the evidence outlives the clip and the consent.
 - `20261231120500`: tables `twitch_state` and `person_requests`, their registry and privacy rows, privacy rows for the two licence contact columns.
 - `20261231120600`: registry rows of the thirteen existing tables set to delete by `guild_id`, orders 10 to 130. The new tables have 140 and 150.
+- `20261231120700`: drops `NOT NULL` from `set_at` in `core.guild_user_tags` and `core.guild_user_mod_tags` (own commit). The old tables allow an empty time and hold two such rows live, and values are copied, not invented. The default `now()` stays. Nothing relies on the value: both tables are empty live, no program reads or writes them, no view or function names them.
 
 ## Decisions
 
@@ -48,6 +52,8 @@ Own choices, not given by the task:
 - The second index on `license_versions` is safe: the only insert outside tests is the seed in migration `20261209120000`. The foreign keys need it.
 - `outbox` stays unique on `(kind, ref_id)`. `outbox.ref_id` and `audit.target` get no parent check, because they point to different tables depending on the kind.
 - The old single-column keys stay. Dropping them belongs to the package that moves the writers.
+- The four person columns `person_requests.discord_id`, `person_requests.twitch_ids`, `license_versions.rights_holder` and `license_versions.rights_contact` are neither exported nor erased today, and nothing writes them. They get no export or erase code now: a row of `person_requests` is itself the open deletion order and is cleared by its confirmation, and that step does not exist yet. The list `PERSONAL_COLUMNS_WITHOUT_WRITER` says so, and a source search fails with the first writer. SWEEP.md has the class.
+- `coaching.discord_erasure_queue`, new on main with migration `20261231100000`, needs no migration here. It already has `guild_id bigint NOT NULL DEFAULT core.home_guild_id()` and a registry row (delete by `guild_id`, order 100). It gets no parent check, because it holds only Discord channel and message ids and no key of a parent row, like the other coaching tables without a parent key. It is the only table created on main since `f7687abe1`.
 - `rights_holder` and `rights_contact` are registered as free text with manual review, because a server may enter the name of a person and the text is evidence of a grant. `channel_name` is a public channel name of a server, treated like `community_points.twitch_streamer_daily.streamer_login`.
 
 ## Edge values
@@ -75,12 +81,12 @@ Own choices, not given by the task:
 - `guild_config.coaching` is read with named columns only (`dl-guild-settings/src/features.rs`), so an older binary keeps working.
 - Child rows take the server from the default. The server the bot is configured for must therefore equal `core.home_guild_id()`. Live, the one settings row does (checked read only).
 - Each file gives up after waiting five seconds for a lock, without changes, and can be started again.
-- Other branches hold unmerged migrations with lower numbers (`20261231100000`, `20261231100100`, `20261230173700`). The integrator has to settle the order before the live run.
+- The newest migration on main and live is `20261231100200`, so all numbers of this package are higher. `20261230173700` was renumbered by its owner and exists on no branch.
 
 ## Open for later packages
 
 - The writers have to set `guild_id` themselves; then the `import_blocks` index and the new conflict targets follow, and the old keys go.
-- Nothing writes `twitch_state` and `person_requests` yet. The package that does must erase and confirm the person fields, and validate the server.
+- Nothing writes `twitch_state` and `person_requests` yet. The package that does owes the export and the erasure of the person fields, has to clear them with the confirmation and validate the server. The same goes for the two licence contact columns.
 - A purge of one server deletes its unconfirmed `person_requests` at step 140. If those must survive a removal, that package has to change the order or the scope.
 - `clip_studio.publications_video_idx` is unchanged and spans all servers.
 
@@ -103,13 +109,15 @@ Throwaway database with 100,000 rows each in clips, project items, publication i
 
 ## Checks
 
-All on the final tree, unless a line says otherwise.
+After the merge of main `1def4485f`, with all migrations of this package. DB tests through `test-db-run` with `--include-ignored`.
 
-- `cargo fmt --check` for the six touched crates: clean.
-- `cargo-slot clippy --workspace --all-targets -- -D warnings`: exit 0. The same for `dl-central-db` and `dl-guild-admin` with `dl-central-db/testing`: exit 0.
-- Known red, not caused here: clippy with `dl-community/testing` and all targets stops at `dl-community/src/coaching_requests.rs:5873` (`type_complexity`); the file is the same as on main.
-- DB tests through `test-db-run`, `--include-ignored`: `dl-central-db`, `dl-guild-settings`, `dl-guild-admin`, `dl-clip-studio` 211 passed, 0 failed. `dl-community`, `dl-bot`, `dl-dashboard`, `dl-central-migrate` 1683 passed, 0 failed.
-- The remaining programs and crates that depend on `dl-central-db`: 1638 passed, 1 failed. The failure is `six_live_questions_against_approved_snapshot` in `dl-knowledge`, an ignored test that reads the live document snapshot, which does not exist on the build machine; it does not use the database.
-- An earlier run had five red targets. Three were real and are fixed (baseline, privacy guard, order of steps in the new contract test). `dl_central_migrate_builds_contract_schema_and_is_idempotent` failed because the copied files had old timestamps and the build kept its previous migration list. `laufender_schreibzugriff_serialisiert_runtime_umschaltung` ran into its two second limit, probably because of load; its code is unchanged. Both are green in the final run.
-- `check_names.py` in this folder searches every new index, key, trigger and table name in all other migrations: 22 names, 0 hits.
-- `guild_scope_baseline.txt` gained three queries of `dl-clip-studio/src/store/settings.rs`, because `license_versions` now counts as a server table. The package that moves the clip studio queries has to clear them.
+- `cargo fmt --check` for `dl-central-db`, `dl-clip-studio`, `dl-community`, `dl-guild-admin`, `dl-guild-settings`, `dl-bot`: clean.
+- `cargo-slot clippy --workspace --all-targets -- -D warnings`: exit 0.
+- Red on main too: the same with `dl-community/testing` stops at `dl-community/src/coaching_requests.rs:5876` (`type_complexity`). Main `1def4485f` gives the same single error, and this branch does not change the file. With only that lint allowed, `dl-community`, `dl-central-db`, `dl-guild-admin` and `dl-clip-studio` exit 0.
+- `dl-central-db` with `testing`: all targets green, among them 33 tests of `fresh_migrations_schema` and 3 of `guild_scope_queries`.
+- `dl-guild-settings`, `dl-clip-studio`, `dl-guild-admin`, `dl-central-migrate`, `dl-dashboard`: 180 passed, 0 failed. `dl-community` with `testing`: 875 passed, 0 failed. `dl-bot`: 714 passed, 0 failed.
+- `dl-bot` with `ccs-preview`, clip studio tests: 24 passed, 0 failed. These run the code that is new on main (disk waiting, reservations, abandoned files) against the new schema; the plain run leaves them out.
+- All other crates of the workspace: 1963 passed, 1 failed. `six_live_questions_against_approved_snapshot` in `dl-knowledge` reads the live document snapshot, which the build machine does not have. It fails on main with the same message.
+- Counter-check of the privacy guards: with a planted `INSERT` into `person_requests` the source search fails and names the file; with `discord_id` taken off the list the guard in `dl-community` fails and names the column. Both were taken back.
+- `guild_scope_baseline.txt`: the entry of `scrimglue.rs` was outdated on main and is regenerated here. The file also has three queries of `dl-clip-studio/src/store/settings.rs`, because `license_versions` now counts as a server table. The package that moves the clip studio queries has to clear them.
+- `check_names.py` in this folder: 22 names, 0 hits.
