@@ -18,6 +18,8 @@ mod guild_optout;
 mod guild_registry;
 #[path = "fresh_migrations_schema/guild_rollbacks.rs"]
 mod guild_rollbacks;
+#[path = "fresh_migrations_schema/guild_tags.rs"]
+mod guild_tags;
 #[path = "fresh_migrations_schema/guild_unique.rs"]
 mod guild_unique;
 mod support;

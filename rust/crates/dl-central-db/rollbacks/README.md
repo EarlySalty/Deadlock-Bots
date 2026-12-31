@@ -144,3 +144,10 @@ weiter den eigenen Server.
 
 Vor einem erneuten Vorwärtsrollen muss eine neue Migration Indizes, Schlüssel und
 Trigger wieder anlegen.
+
+## 20261231120700: leere Zeitangabe bei Tags
+
+Die alten Tabellen `core.user_tags` und `core.user_mod_tags` erlauben ein leeres
+`set_at`, die neuen Tabellen je Server jetzt auch. Der Rückweg verlangt den Wert je
+Tabelle nur dann wieder, wenn dort keine Zeile ohne Zeit steht. Sonst meldet er das
+und lässt die Spalte, wie sie ist.

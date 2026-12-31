@@ -23,7 +23,8 @@ macro_rules! rollback {
     };
 }
 
-const ROLLBACKS: [(i64, &str); 30] = [
+const ROLLBACKS: [(i64, &str); 31] = [
+    rollback!(20261231120700, "guild_tags_set_at_nullable"),
     rollback!(20261231120600, "clip_guild_registry"),
     rollback!(20261231120500, "clip_guild_tables"),
     rollback!(20261231120400, "clip_guild_parent_triggers"),
