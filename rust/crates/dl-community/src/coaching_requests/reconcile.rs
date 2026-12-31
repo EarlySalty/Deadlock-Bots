@@ -1,7 +1,7 @@
 use super::coach_followups::{after_launch_sql, new_flow_sql};
 use super::effect_attempts::{
     cycle_subject, effect_open_sql, Attempt, CYCLE_SUBJECT_SQL, EFFECT_ACTIVE_ROLE,
-    EFFECT_CARD_DELETE, EFFECT_CARD_POST, EFFECT_REWARD_ROLE, EFFECT_SURVEY_DM,
+    EFFECT_CARD_DELETE, EFFECT_CARD_POST, EFFECT_REWARD_ROLE, EFFECT_SUGGESTIONS, EFFECT_SURVEY_DM,
 };
 use super::*;
 
@@ -217,6 +217,49 @@ impl CoachingRequests {
             };
             if let Err(err) = result {
                 tracing::warn!(%err, request_id, "Coaching-Karte weiter nicht abgeglichen");
+            }
+        }
+    }
+
+    pub(super) async fn reconcile_suggestions(&self) {
+        let pending = sqlx::query_as::<_, (i32, String)>(&format!(
+            r#"
+            SELECT r.bot_request_id, ea.subject
+              FROM coaching.requests r
+              JOIN coaching.effect_attempts ea
+                ON ea.effect = '{EFFECT_SUGGESTIONS}' AND ea.subject = {CYCLE_SUBJECT_SQL}
+             WHERE {}
+               AND r.status = 'analyzed'
+               AND r.claimed_at IS NULL
+               AND r.card_message_id IS NOT NULL
+               AND ea.gave_up_at IS NULL
+               AND (ea.next_attempt_at IS NULL OR ea.next_attempt_at <= $1)
+             ORDER BY r.bot_request_id
+             LIMIT $2
+            "#,
+            new_flow_sql("r.deadline_start_at"),
+        ))
+        .bind(self.now())
+        .bind(RECONCILE_BATCH)
+        .fetch_all(&self.pool)
+        .await;
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::warn!(%err, "Coaching-Vorschläge zum Nachholen nicht lesbar");
+                return;
+            }
+        };
+        for (request_id, subject) in pending {
+            let result = self
+                .attempt_effect(EFFECT_SUGGESTIONS, &subject, async {
+                    self.send_suggestions(request_id, None)
+                        .await
+                        .map(|()| Attempt::Done)
+                })
+                .await;
+            if let Err(err) = result {
+                tracing::warn!(%err, request_id, "Coaching-Vorschläge weiter nicht zugestellt");
             }
         }
     }

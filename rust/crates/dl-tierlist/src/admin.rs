@@ -2,7 +2,7 @@
 //! `master_dash_session`, validiert per interner Dashboard-API (statt des
 //! Python-In-Process-Griffs in fremde Session-Dicts).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,10 +11,11 @@ use dl_webcore::envelope::{error_message, unauthorized_tierlist};
 use serde_json::{json, Map, Value};
 
 use crate::data::admin_hero_payload;
+use crate::overview::overview_payload;
 use crate::refresh::{refresh_once, RefreshError};
 use crate::settings::{normalize_thresholds, read_settings, set_setting, SESSION_COOKIE};
 use crate::util::{coerce_bool, coerce_int, i32_from_i64, now_utc, parse_unix_or_iso};
-use crate::SharedApp;
+use crate::{invalid_bucket, parse_bucket, SharedApp};
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
@@ -80,6 +81,23 @@ pub async fn handle_admin_me(State(app): State<SharedApp>, headers: HeaderMap) -
         session.display_name
     };
     Json(json!({ "id": id, "username": username })).into_response()
+}
+
+pub async fn handle_admin_overview(
+    State(app): State<SharedApp>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_viewer(&app, &headers).await {
+        return *resp;
+    }
+    let Some(bucket) = parse_bucket(&params) else {
+        return invalid_bucket();
+    };
+    match overview_payload(&app, &bucket).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => internal(err),
+    }
 }
 
 pub async fn handle_admin_hero_get(

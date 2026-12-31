@@ -24,6 +24,7 @@ const IDLE: Duration = Duration::from_secs(15);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const SETTINGS_REFRESH: Duration = Duration::from_secs(5 * 60);
 const DISABLED_RETRY_MINUTES: i64 = 15;
+const WAIT_RETRY_MINUTES: i64 = 5;
 const DISABLED: &str = "Clip Studio deaktiviert";
 
 fn is_outward(kind: &str) -> bool {
@@ -128,6 +129,10 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
 async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String>) {
     let stored = match result {
         Ok(Outcome::Done) => outbox::complete(&studio.pool, job.id).await,
+        Ok(Outcome::Wait(reason)) => {
+            let until = Utc::now() + chrono::Duration::minutes(WAIT_RETRY_MINUTES);
+            outbox::wait(&studio.pool, job.id, &reason, until).await
+        }
         Ok(Outcome::Retry(reason)) => {
             outbox::fail(
                 &studio.pool,
@@ -238,6 +243,7 @@ async fn daily_loop(studio: Shared) {
         replay(&studio).await;
         sweep(&studio).await;
         upload::sweep_stale(&studio, 24 * 60 * 60).await;
+        media::sweep_work(&studio, DAY).await;
         tokio::time::sleep(DAY).await;
     }
 }
@@ -308,7 +314,10 @@ async fn delete_clip(studio: &Studio, clip_id: i64, now: DateTime<Utc>) -> bool 
             }
         },
     };
-    if !(remove(Some(media::poster_path(studio, clip_id))).await && remove(media).await) {
+    if !(remove(Some(media::poster_path(studio, clip_id))).await
+        && remove(media).await
+        && media::discard_work(studio, clip_id).await)
+    {
         return false;
     }
     let projects = deletion.projects.clone();

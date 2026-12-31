@@ -1716,6 +1716,33 @@ async fn failed_card_post_on_new_request_is_retried_by_the_tick() {
 
 #[tokio::test]
 #[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
+async fn suggestions_follow_a_retried_card_post_exactly_once() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    seed_coaches(&db).await;
+    port.card_post_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let request_id = create_new_flow_request(&coaching, "card-retry-dm").await;
+    assert!(dm_recipients(&port).is_empty());
+
+    port.card_post_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.run_deadline_tick().await;
+    let sent = dm_recipients(&port);
+    assert!(sent.contains(&MATCH_COACH));
+    assert!(sent.contains(&WISH_COACH));
+
+    coaching.run_deadline_tick().await;
+    coaching
+        .post_request_created_notification(&new_flow_item("card-retry-dm"))
+        .await
+        .expect("redelivered notification");
+    coaching.run_deadline_tick().await;
+    assert_eq!(dm_recipients(&port), sent);
+    assert_eq!(log_channels(&db, request_id).await.len(), sent.len());
+}
+
+#[tokio::test]
+#[ignore = "requires DEADLOCK_TEST_DATABASE_URL"]
 async fn failed_card_delete_after_claim_is_retried_by_the_tick() {
     let (db, port, coaching, clock) = launched_coaching().await;
     seed_coaches(&db).await;

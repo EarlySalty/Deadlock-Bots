@@ -9,6 +9,7 @@ pub(super) const EFFECT_REWARD_ROLE: &str = "reward_role";
 pub(super) const EFFECT_SURVEY_DM: &str = "survey_dm";
 pub(super) const EFFECT_CARD_POST: &str = "card_post";
 pub(super) const EFFECT_CARD_DELETE: &str = "card_delete";
+pub(super) const EFFECT_SUGGESTIONS: &str = "suggestions";
 pub(super) const EFFECT_CLAIMED_THREAD: &str = "claimed_thread";
 pub(super) const EFFECT_ASSIGNMENT_CHAIN: &str = "assignment_chain";
 pub(super) const EFFECT_HANDOFF_CHAIN: &str = "handoff_chain";
@@ -237,7 +238,28 @@ impl CoachingRequests {
         Ok(())
     }
 
-    async fn clear_effect(&self, effect: &str, subject: &str) -> Result<(), String> {
+    pub(super) async fn mark_suggestions_due(&self, request_id: i32) -> Result<String, String> {
+        let cycle = sqlx::query_scalar::<_, i32>(
+            "SELECT cycle FROM coaching.requests WHERE bot_request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let subject = cycle_subject(request_id, cycle);
+        sqlx::query(
+            "INSERT INTO coaching.effect_attempts(effect, subject) VALUES ($1, $2) \
+             ON CONFLICT (effect, subject) DO NOTHING",
+        )
+        .bind(EFFECT_SUGGESTIONS)
+        .bind(&subject)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(subject)
+    }
+
+    pub(super) async fn clear_effect(&self, effect: &str, subject: &str) -> Result<(), String> {
         sqlx::query("DELETE FROM coaching.effect_attempts WHERE effect = $1 AND subject = $2")
             .bind(effect)
             .bind(subject)

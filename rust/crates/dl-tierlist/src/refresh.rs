@@ -5,7 +5,9 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::Result as TierlistResult;
-use crate::settings::{read_settings, BUCKETS, SNAPSHOT_RETENTION_PER_BUCKET};
+use crate::settings::{
+    read_settings, BUCKETS, GAME_PATCH_WORDS, OTHER_MODE_WORDS, SNAPSHOT_RETENTION_PER_BUCKET,
+};
 use crate::util::{coerce_float, coerce_int, now_ts, parse_unix_or_iso, py_round4, unix_to_utc};
 use crate::SharedApp;
 
@@ -23,12 +25,12 @@ pub enum RefreshError {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct HeroStats {
-    hero_id: i64,
-    matches: i64,
+pub(crate) struct HeroStats {
+    pub(crate) hero_id: i64,
+    pub(crate) matches: i64,
     wins: i64,
     losses: i64,
-    winrate: f64,
+    pub(crate) winrate: f64,
 }
 
 async fn fetch_json(
@@ -66,43 +68,79 @@ async fn fetch_json(
         .map_err(|e| RefreshError::Retryable(format!("upstream request failed: {e}")))
 }
 
-/// Neuesten Patch per pub_date/pubDate bestimmen.
-async fn fetch_current_patch(app: &SharedApp) -> Result<(String, i64), RefreshError> {
-    let payload = fetch_json(app, &format!("{}/patches", app.api_base), &[]).await?;
-    let candidates = match &payload {
-        Value::Object(obj) => obj.get("patches").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
-    };
-    let Value::Array(items) = candidates else {
-        return Err(RefreshError::Fatal("unexpected patch payload".to_string()));
-    };
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SkippedPost {
+    title: String,
+    unix: i64,
+}
 
-    let mut latest_unix = -1i64;
-    let mut latest_item: Option<&serde_json::Map<String, Value>> = None;
-    let items_refs: Vec<&serde_json::Map<String, Value>> =
-        items.iter().filter_map(Value::as_object).collect();
-    for item in &items_refs {
-        let pub_date = item.get("pub_date").or_else(|| item.get("pubDate"));
-        let Some(patch_unix) = parse_unix_or_iso(pub_date) else {
-            continue;
-        };
-        if patch_unix > latest_unix {
-            latest_unix = patch_unix;
-            latest_item = Some(item);
+struct CurrentPatch {
+    id: String,
+    unix: i64,
+    skipped: Vec<SkippedPost>,
+}
+
+fn post_title(item: &Value) -> &str {
+    item["title"].as_str().unwrap_or_default().trim()
+}
+
+fn is_game_patch(item: &Value) -> bool {
+    match item["source"].as_str() {
+        Some("forum") => true,
+        Some("steam") => {
+            let title = post_title(item).to_lowercase();
+            GAME_PATCH_WORDS.iter().any(|word| title.contains(word))
+                && !OTHER_MODE_WORDS.iter().any(|word| title.contains(word))
         }
+        _ => false,
     }
-    let Some(item) = latest_item else {
-        return Err(RefreshError::Fatal(
-            "could not determine current patch".to_string(),
-        ));
-    };
-    let patch_id = ["pub_date", "pubDate", "patch_id", "id"]
+}
+
+fn select_patch(payload: &Value) -> Result<CurrentPatch, RefreshError> {
+    let items = payload
+        .as_array()
+        .ok_or_else(|| RefreshError::Fatal("unexpected patch payload".to_string()))?;
+    let mut posts: Vec<(i64, &Value)> = items
         .iter()
-        .find_map(|k| item.get(*k))
-        .map(value_to_display_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| latest_unix.to_string());
-    Ok((patch_id, latest_unix))
+        .filter_map(|item| Some((parse_unix_or_iso(item.get("pub_date"))?, item)))
+        .collect();
+    posts.sort_by_key(|(unix, _)| std::cmp::Reverse(*unix));
+    let position = posts
+        .iter()
+        .position(|(_, item)| is_game_patch(item))
+        .ok_or_else(|| RefreshError::Fatal("could not determine current patch".to_string()))?;
+    let (unix, item) = posts[position];
+    Ok(CurrentPatch {
+        id: value_to_display_string(&item["pub_date"]),
+        unix,
+        skipped: posts[..position]
+            .iter()
+            .map(|(unix, item)| SkippedPost {
+                title: post_title(item).to_string(),
+                unix: *unix,
+            })
+            .collect(),
+    })
+}
+
+struct AppliedPatch {
+    id: String,
+    unix: i64,
+    manual: bool,
+}
+
+fn apply_override(id: String, fetched_unix: i64, override_unix: Option<i64>) -> AppliedPatch {
+    let by_hand = override_unix.filter(|unix| *unix != 0);
+    AppliedPatch {
+        id,
+        unix: by_hand.unwrap_or(fetched_unix),
+        manual: by_hand.is_some(),
+    }
+}
+
+async fn fetch_current_patch(app: &SharedApp) -> Result<CurrentPatch, RefreshError> {
+    let payload = fetch_json(app, &format!("{}/v2/patches", app.api_base), &[]).await?;
+    select_patch(&payload)
 }
 
 fn value_to_display_string(v: &Value) -> String {
@@ -200,6 +238,27 @@ fn normalize_hero_stats(payload: &Value) -> Vec<HeroStats> {
     by_hero.into_values().collect()
 }
 
+pub(crate) async fn fetch_hero_stats(
+    app: &SharedApp,
+    min_badge: i64,
+    max_badge: i64,
+    min_unix: i64,
+    max_unix: Option<i64>,
+) -> Result<Vec<HeroStats>, RefreshError> {
+    let mut params = vec![
+        ("min_average_badge", min_badge.to_string()),
+        ("max_average_badge", max_badge.to_string()),
+        ("min_unix_timestamp", min_unix.to_string()),
+        ("game_mode", "normal".to_string()),
+    ];
+    if let Some(max_unix) = max_unix {
+        params.push(("max_unix_timestamp", max_unix.to_string()));
+    }
+    let url = format!("{}/v1/analytics/hero-stats", app.api_base);
+    let payload = fetch_json(app, &url, &params).await?;
+    Ok(normalize_hero_stats(&payload))
+}
+
 async fn allocate_fetched_at(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
@@ -277,25 +336,25 @@ async fn insert_snapshot_heroes(
 async fn insert_snapshot_bundle(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     stats: &[HeroStats],
 ) -> TierlistResult<Value> {
     let snapshot_ts = allocate_fetched_at(tx, bucket, fetched_at).await?;
-    let patch_at = unix_to_utc(patch_unix)?;
+    let patch_at = unix_to_utc(patch.unix)?;
     let snapshot_at = unix_to_utc(snapshot_ts)?;
     let row = sqlx::query!(
         r#"
         INSERT INTO tierlist.tierlist_snapshots
-            (bucket, patch_id, patch_at, fetched_at)
-        VALUES ($1, $2, $3, $4)
+            (bucket, patch_id, patch_at, fetched_at, patch_manual)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
         bucket,
-        patch_id,
+        patch.id,
         patch_at,
         snapshot_at,
+        patch.manual,
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -314,25 +373,25 @@ async fn insert_snapshot_bundle(
 async fn insert_snapshot_bundle_per_row(
     tx: &mut Transaction<'_, Postgres>,
     bucket: &str,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     stats: &[HeroStats],
 ) -> TierlistResult<Value> {
     let snapshot_ts = allocate_fetched_at(tx, bucket, fetched_at).await?;
-    let patch_at = unix_to_utc(patch_unix)?;
+    let patch_at = unix_to_utc(patch.unix)?;
     let snapshot_at = unix_to_utc(snapshot_ts)?;
     let row = sqlx::query!(
         r#"
         INSERT INTO tierlist.tierlist_snapshots
-            (bucket, patch_id, patch_at, fetched_at)
-        VALUES ($1, $2, $3, $4)
+            (bucket, patch_id, patch_at, fetched_at, patch_manual)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING id
         "#,
         bucket,
-        patch_id,
+        patch.id,
         patch_at,
         snapshot_at,
+        patch.manual,
     )
     .fetch_one(&mut **tx)
     .await?;
@@ -379,18 +438,14 @@ async fn load_active_hero_ids(pool: &PgPool) -> TierlistResult<std::collections:
 
 async fn insert_refresh_results(
     pool: &PgPool,
-    patch_id: &str,
-    patch_unix: i64,
+    patch: &AppliedPatch,
     fetched_at: i64,
     bucket_results: &[(&str, Vec<HeroStats>)],
 ) -> TierlistResult<Vec<Value>> {
     let mut tx = pool.begin().await?;
     let mut inserted = Vec::new();
     for (bucket, stats) in bucket_results {
-        inserted.push(
-            insert_snapshot_bundle(&mut tx, bucket, patch_id, patch_unix, fetched_at, stats)
-                .await?,
-        );
+        inserted.push(insert_snapshot_bundle(&mut tx, bucket, patch, fetched_at, stats).await?);
     }
     tx.commit().await?;
     Ok(inserted)
@@ -403,12 +458,12 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
         .await
         .map_err(|e| RefreshError::Fatal(e.to_string()))?;
 
-    let (patch_id, fetched_patch_unix) = fetch_current_patch(app).await?;
-    // Python: int(settings["patch_override_unix"] or patch["patch_unix"]) — 0 ist falsy.
-    let patch_unix = settings
-        .patch_override_unix
-        .filter(|v| *v != 0)
-        .unwrap_or(fetched_patch_unix);
+    let CurrentPatch {
+        id: patch_id,
+        unix: fetched_patch_unix,
+        skipped,
+    } = fetch_current_patch(app).await?;
+    let patch = apply_override(patch_id, fetched_patch_unix, settings.patch_override_unix);
     let fetched_at = now_ts();
 
     let known: std::collections::HashSet<i64> = load_active_hero_ids(&app.pool)
@@ -417,35 +472,24 @@ pub async fn refresh_once(app: &SharedApp) -> Result<Value, RefreshError> {
 
     let mut bucket_results: Vec<(&str, Vec<HeroStats>)> = Vec::new();
     for (bucket, min_badge, max_badge) in BUCKETS {
-        let payload = fetch_json(
-            app,
-            &format!("{}/analytics/hero-stats", app.api_base),
-            &[
-                ("min_average_badge", min_badge.to_string()),
-                ("max_average_badge", max_badge.to_string()),
-                ("min_unix_timestamp", patch_unix.to_string()),
-                ("game_mode", "normal".to_string()),
-            ],
-        )
-        .await?;
-        let stats: Vec<HeroStats> = normalize_hero_stats(&payload)
+        let stats: Vec<HeroStats> = fetch_hero_stats(app, *min_badge, *max_badge, patch.unix, None)
+            .await?
             .into_iter()
             .filter(|s| known.contains(&s.hero_id))
             .collect();
         bucket_results.push((bucket, stats));
     }
 
-    let patch_id_for_db = patch_id.clone();
-    let inserted = insert_refresh_results(
-        &app.pool,
-        &patch_id_for_db,
-        patch_unix,
-        fetched_at,
-        &bucket_results,
-    )
-    .await
-    .map_err(|e| RefreshError::Fatal(e.to_string()))?;
+    let inserted = insert_refresh_results(&app.pool, &patch, fetched_at, &bucket_results)
+        .await
+        .map_err(|e| RefreshError::Fatal(e.to_string()))?;
+    *app.skipped_posts.write().await = Some(skipped);
 
+    let AppliedPatch {
+        id: patch_id,
+        unix: patch_unix,
+        ..
+    } = patch;
     tracing::info!(%patch_id, patch_unix, buckets = inserted.len(), "Tierlist-Refresh abgeschlossen");
     Ok(json!({
         "ok": true,
@@ -480,6 +524,69 @@ pub async fn refresh_loop(app: SharedApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post(source: &str, title: &str, pub_date: &str) -> Value {
+        json!({"source": source, "title": title, "pub_date": pub_date})
+    }
+
+    #[test]
+    fn newest_game_patch_wins_over_events_and_other_modes() {
+        let feed = json!([
+            post("forum", "09-29-2026", "2026-10-15T03:12:00Z"),
+            post(
+                "steam",
+                "Halloween 2026 + Gameplay Update",
+                "2026-10-30T20:51:49Z"
+            ),
+            post(
+                "steam",
+                " Minor Update - 11-30-2026",
+                "2026-11-30T15:23:43Z"
+            ),
+            post(
+                "steam",
+                "Holiday Greetings from NYC",
+                "2026-12-10T20:23:21Z"
+            ),
+            post(
+                "steam",
+                "Street Brawl Hotfix - 12-19-2026",
+                "2026-12-20T04:47:53Z"
+            ),
+        ]);
+        let Ok(patch) = select_patch(&feed) else {
+            panic!("patch expected");
+        };
+        assert_eq!(patch.id, "2026-11-30T15:23:43Z");
+        let titles: Vec<&str> = patch.skipped.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Street Brawl Hotfix - 12-19-2026",
+                "Holiday Greetings from NYC"
+            ]
+        );
+    }
+
+    #[test]
+    fn feed_without_a_game_patch_is_an_error() {
+        let feed = json!([post("steam", "Holiday Greetings", "2026-12-10T20:23:21Z")]);
+        assert!(select_patch(&feed).is_err());
+        assert!(select_patch(&json!([])).is_err());
+        assert!(select_patch(&json!({"error": "x"})).is_err());
+    }
+
+    #[test]
+    fn override_sets_date_and_manual_flag_together() {
+        for unset in [None, Some(0)] {
+            let patch = apply_override("p".to_string(), 100, unset);
+            assert_eq!((patch.unix, patch.manual), (100, false), "{unset:?}");
+        }
+        for by_hand in [50, 100] {
+            let patch = apply_override("p".to_string(), 100, Some(by_hand));
+            assert_eq!((patch.unix, patch.manual), (by_hand, true));
+        }
+    }
 
     #[test]
     fn stats_normalisierung_mit_aliassen_und_ableitungen() {
@@ -538,33 +645,20 @@ mod pg_tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let batched_db = dl_central_db::testing::test_pool().await?;
         let per_row_db = dl_central_db::testing::test_pool().await?;
-        let patch_unix = 1_767_225_600;
-        let fetched_at = patch_unix + 60;
+        let patch = apply_override("patch".to_string(), 1_767_225_600, None);
+        let fetched_at = patch.unix + 60;
 
         for count in [501, 500, 0, 501] {
             let stats = hero_stats(count);
             let mut batched_tx = batched_db.pool().begin().await?;
-            let batched = insert_snapshot_bundle(
-                &mut batched_tx,
-                "all",
-                "patch",
-                patch_unix,
-                fetched_at,
-                &stats,
-            )
-            .await?;
+            let batched =
+                insert_snapshot_bundle(&mut batched_tx, "all", &patch, fetched_at, &stats).await?;
             batched_tx.commit().await?;
 
             let mut per_row_tx = per_row_db.pool().begin().await?;
-            let per_row = insert_snapshot_bundle_per_row(
-                &mut per_row_tx,
-                "all",
-                "patch",
-                patch_unix,
-                fetched_at,
-                &stats,
-            )
-            .await?;
+            let per_row =
+                insert_snapshot_bundle_per_row(&mut per_row_tx, "all", &patch, fetched_at, &stats)
+                    .await?;
             per_row_tx.commit().await?;
 
             assert_eq!(serde_json::to_vec(&batched)?, serde_json::to_vec(&per_row)?);

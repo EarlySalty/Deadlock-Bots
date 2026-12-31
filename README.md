@@ -32,11 +32,18 @@ Follow `/home/nathanael/Documents/claude-config/machines/v50671/RUST-BUILDS.md` 
 
 ## Deploy
 
-Releases live in `/opt/deadlock/bots/releases/<sha>`. `/opt/deadlock/bots/current` is a symlink to the active release, and `/opt/deadlock/bots/rollback` keeps the previous one. The release installer is `rust/bin/dl-bot/examples/install_discord_release.rs`; it flips the `current` symlink and rebuilds `dl-bot` and `dl-ai-gateway`. After a switch, restart the affected units:
+`scripts/deploy.sh` is the only way to deploy. Run it from a clean checkout at `origin/main`:
 
 ```bash
-systemctl --user restart deadlock-bot-rust.service deadlock-web-rust.service dl-ai-gateway.service
+scripts/deploy.sh                      # dl-bot, dl-web, dl-ai-gateway
+scripts/deploy.sh dl-web               # only the named binaries
 ```
+
+It builds through `deploy-release`, so a newer deploy that covers the same binaries replaces a waiting or building one, also from another checkout. It copies the live release to a new folder under `/opt/deadlock/bots/releases`, puts in the rebuilt binaries (plus `assets` with `dl-bot`, `service/static` and `assets/visual-brain.json` with `dl-web`, the gateway config with `dl-ai-gateway`), switches `/opt/deadlock/bots/current`, restarts the affected units and checks their health. An unhealthy release is switched back. `BUILD-PROVENANCE.toml` records the commit of every release.
+
+Exit code 81 means replaced: a newer deploy contains this commit, nothing was installed or restarted here.
+
+The script never runs migrations. If `rust/crates/dl-central-db/migrations` changed since the live release, it stops; apply them with `dl-central-migrate` first and rerun with `--migrations-applied`.
 
 ## Check that it is live
 
@@ -47,7 +54,7 @@ ss -ltn | grep -E ':(8766|8768|8770|8771|8899)\b'
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8768/
 ```
 
-The live release path must equal the deployed `origin/main` SHA.
+The live release folder is named after the deployed `origin/main` SHA, with a number appended when that SHA was released before.
 
 ## Features and operations (October 2026)
 

@@ -134,6 +134,8 @@ pub enum ScrimMatchErr {
         value: i64,
         source: TryFromIntError,
     },
+    #[error("Ergebnis für Match {match_id} ist noch nicht final (Status {status})")]
+    ResultNotFinal { match_id: i64, status: String },
     #[error("Steam task {0} fehlt")]
     SteamTaskMissing(i64),
     #[error("Steam task {task_id} fehlgeschlagen: {error}")]
@@ -958,6 +960,16 @@ async fn fetch_scrim_match_result_with_lookup(
     }
 
     let result = run_steam_task(pool, GC_GET_MATCH_RESULT, payload, timeouts.result()).await?;
+    if result.get("final").and_then(Value::as_bool) != Some(true) {
+        return Err(ScrimMatchErr::ResultNotFinal {
+            match_id,
+            status: result
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unbekannt")
+                .to_string(),
+        });
+    }
     let steam_match_id = first_match_id(&result)?
         .or(lookup_steam_match_id)
         .or(scrim_match.steam_match_id);

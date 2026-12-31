@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 use tower_http::services::ServeDir;
 
 use super::{
-    assets, auth, events, http_client, public_router, seconds, Config, Studio, BASE,
+    assets, auth, events, http_client, public_router, seconds, upload, Config, Studio, BASE,
     DEFAULT_DOWNLOAD_TIMEOUT_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_JOB_MAX_AGE_SECS,
     DEFAULT_JOB_MAX_ATTEMPTS, DEFAULT_POST_MAX_AGE_SECS, DEFAULT_PROBE_TIMEOUT_SECS,
     DEFAULT_PUBLISH_TIMEOUT_SECS, DEFAULT_SCAN_TIMEOUT_SECS,
@@ -637,6 +637,7 @@ async fn studio(pool: PgPool, cfg: Config, session_key: Vec<u8>) -> anyhow::Resu
         media_wake: Notify::new(),
         fast_wake: Notify::new(),
         members_reconciled: AtomicBool::new(true),
+        admission: upload::Admission::default(),
     })
 }
 
@@ -734,9 +735,12 @@ mod session_tests {
 
 #[cfg(test)]
 mod flow_tests {
+    use super::super::{media, upload};
     use super::*;
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Method, Request};
+    use dl_clip_studio::model::Lane;
+    use dl_clip_studio::store::outbox;
     use serde_json::Value;
     use tower::ServiceExt;
 
@@ -816,6 +820,173 @@ mod flow_tests {
         }
         let site = Site::new(db.pool()).await;
         (db, site)
+    }
+
+    #[tokio::test]
+    async fn abandoned_work_files_go_and_open_uploads_reserve_their_rest() {
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let license = configure(db.pool()).await.expect("settings");
+        let withdrawn = clip(
+            db.pool(),
+            MEMBER,
+            "zurueck",
+            ClipState::Processing,
+            &license,
+        )
+        .await
+        .expect("processing clip");
+        let running = clip(db.pool(), MEMBER, "laeuft", ClipState::Processing, &license)
+            .await
+            .expect("running clip");
+        let storage = tempfile::tempdir().expect("storage");
+        let cfg = config(0, false, storage.path().to_path_buf());
+        let studio = studio(db.pool().clone(), cfg, KEY.to_vec())
+            .await
+            .expect("studio");
+        let gone = 999_999;
+        for clip_id in [withdrawn, running, gone] {
+            let dir = media::work_dir(&studio, clip_id);
+            tokio::fs::create_dir_all(&dir).await.expect("work dir");
+            tokio::fs::write(dir.join("media.mp4"), b"raw")
+                .await
+                .expect("raw file");
+        }
+        clips::withdraw(db.pool(), withdrawn, id(MEMBER))
+            .await
+            .expect("withdraw");
+
+        media::process(&studio, withdrawn, 1)
+            .await
+            .expect("process withdrawn clip");
+        assert!(!media::work_dir(&studio, withdrawn).exists());
+
+        media::sweep_work(&studio, std::time::Duration::from_secs(3600)).await;
+        assert!(media::work_dir(&studio, gone).exists());
+        media::sweep_work(&studio, std::time::Duration::ZERO).await;
+        assert!(!media::work_dir(&studio, gone).exists());
+        assert!(media::work_dir(&studio, running).exists());
+
+        let upload = "11111111-1111-4111-8111-111111111111";
+        let incoming = storage.path().join("incoming");
+        tokio::fs::write(
+            incoming.join(format!("{upload}.json")),
+            r#"{"owner":1,"kind":"clip","size":100,"ext":"mp4","created_at":0}"#,
+        )
+        .await
+        .expect("sidecar");
+        tokio::fs::write(incoming.join(format!("{upload}.part")), [0_u8; 40])
+            .await
+            .expect("part");
+        assert_eq!(upload::pending_bytes(&studio).await, 60);
+    }
+
+    #[tokio::test]
+    async fn idle_reservations_expire_and_imports_share_the_disk_admission() {
+        const MIB: u64 = 1024 * 1024;
+        let _ = dl_central_db::dm_optout::initialize_suppression_keys(&format!(
+            "1;1:{}",
+            "11".repeat(32)
+        ));
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("scratch database from CENTRAL_TEST_DSN");
+        let storage = tempfile::tempdir().expect("storage");
+        let mut cfg = config(0, false, storage.path().to_path_buf());
+        cfg.max_upload_bytes = 700 * MIB;
+        cfg.disk_reserve_bytes = fs2::available_space(storage.path())
+            .expect("free space")
+            .checked_sub(1024 * MIB)
+            .expect("test needs 1 GiB of free disk");
+        let studio = studio(db.pool().clone(), cfg, KEY.to_vec())
+            .await
+            .expect("studio");
+        let id = "22222222-2222-4222-8222-222222222222";
+        let incoming = storage.path().join("incoming");
+        let sidecar = incoming.join(format!("{id}.json"));
+        let part = incoming.join(format!("{id}.part"));
+        tokio::fs::write(
+            &sidecar,
+            format!(
+                r#"{{"owner":1,"kind":"clip","size":{},"ext":"mp4","created_at":0}}"#,
+                700 * MIB
+            ),
+        )
+        .await
+        .expect("sidecar");
+        tokio::fs::write(&part, b"").await.expect("part");
+
+        assert_eq!(upload::pending_bytes(&studio).await, 700 * MIB);
+        assert!(upload::reserve_import(&studio).await.is_none());
+
+        let idle = std::time::SystemTime::now()
+            - upload::RESERVATION_IDLE
+            - std::time::Duration::from_secs(60);
+        for path in [&sidecar, &part] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(idle))
+                .expect("age upload");
+        }
+        assert_eq!(upload::pending_bytes(&studio).await, 0);
+
+        let import = upload::reserve_import(&studio).await.expect("import");
+        assert!(!upload::admits(&studio, 700 * MIB).await);
+        assert!(upload::open_for_chunk(&studio, id, 700 * MIB, 1)
+            .await
+            .is_err());
+        assert!(part.exists() && sidecar.exists());
+        drop(import);
+
+        upload::open_for_chunk(&studio, id, 700 * MIB, 1)
+            .await
+            .expect("resume with room");
+        assert_eq!(upload::pending_bytes(&studio).await, 700 * MIB);
+
+        let license = configure(db.pool()).await.expect("settings");
+        let link = clip(db.pool(), MEMBER, "voll", ClipState::Processing, &license)
+            .await
+            .expect("link clip");
+        assert!(matches!(
+            media::process(&studio, link, media::MAX_TRANSIENT_ATTEMPTS).await,
+            Ok(media::Outcome::Wait(_))
+        ));
+        let waiting = clips::get(db.pool(), link).await.expect("link clip");
+        assert_eq!(waiting.state, ClipState::Processing.as_str());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs CENTRAL_TEST_DSN scratch database"]
+    async fn waiting_for_disk_space_keeps_the_download_attempts_and_the_age_limit() {
+        let db = seeded().await.0;
+        let pool = db.pool();
+        let now = Utc::now();
+        let lease = chrono::Duration::minutes(1);
+        let kind = outbox_kind::MEDIA_PROCESS;
+        outbox::enqueue(pool, Lane::Media, kind, i64::MAX, now)
+            .await
+            .expect("enqueue");
+        let claim = |at| async move {
+            outbox::claim(pool, Lane::Media, at, 100, lease)
+                .await
+                .expect("claim")
+                .into_iter()
+                .find(|job| job.ref_id == i64::MAX)
+                .expect("job")
+        };
+        let first = claim(now + lease).await;
+        outbox::wait(pool, first.id, "Speicher voll", now)
+            .await
+            .expect("wait");
+        let second = claim(now + lease).await;
+        assert_eq!(second.attempts, first.attempts);
+        assert_eq!(second.first_due_at, first.first_due_at);
     }
 
     async fn first_waiting(pool: &PgPool) -> dl_clip_studio::model::Clip {
