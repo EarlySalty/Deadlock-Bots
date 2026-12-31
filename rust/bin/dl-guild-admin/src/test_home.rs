@@ -10,27 +10,32 @@ pub async fn run(pool: &PgPool, guild_id: i64) -> anyhow::Result<i64> {
         .fetch_one(&mut *tx)
         .await?;
     refuse_live(&database)?;
+    let previous = move_home(&mut tx, guild_id).await?;
+    tx.commit().await?;
+    Ok(previous)
+}
+
+async fn move_home(conn: &mut PgConnection, guild_id: i64) -> anyhow::Result<i64> {
     let previous: i64 = sqlx::query_scalar("SELECT core.home_guild_id()")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
-    let columns = server_columns(&mut tx).await?;
-    refuse_other_servers(&mut tx, &columns, previous).await?;
+    let columns = server_columns(&mut *conn).await?;
+    refuse_other_servers(&mut *conn, &columns, previous).await?;
     sqlx::query(&format!(
         "CREATE OR REPLACE FUNCTION core.home_guild_id() RETURNS bigint \
          LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT {guild_id}::bigint $$"
     ))
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     let moved =
         sqlx::query("UPDATE core.guild_installs SET guild_id = $1 WHERE guild_id = $2 AND is_home")
             .bind(guild_id)
             .bind(previous)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?
             .rows_affected();
     ensure!(moved == 1, "home install row is missing");
-    move_home_rows(&mut tx, &columns, previous, guild_id).await?;
-    tx.commit().await?;
+    move_home_rows(&mut *conn, &columns, previous, guild_id).await?;
     Ok(previous)
 }
 
@@ -81,15 +86,12 @@ async fn move_home_rows(
     previous: i64,
     home: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *conn)
-        .await
-        .context("moving append-only rows needs a superuser")?;
     for (table, column) in columns {
-        sqlx::query(&format!(
-            "UPDATE {table} SET {column} = '{home}' WHERE {column}::text = $1"
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} DISABLE TRIGGER USER; \
+             UPDATE {table} SET {column} = '{home}' WHERE {column}::text = '{previous}'; \
+             ALTER TABLE {table} ENABLE TRIGGER USER"
         ))
-        .bind(previous.to_string())
         .execute(&mut *conn)
         .await
         .with_context(|| format!("moving {table}.{column}"))?;
@@ -184,6 +186,56 @@ mod tests {
             .execute(&*db)
             .await
             .expect_err("the journal must refuse updates again");
+    }
+
+    async fn trigger_states(conn: &mut PgConnection) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT tgrelid::regclass::text || '.' || tgname, tgenabled::text \
+             FROM pg_trigger ORDER BY 1",
+        )
+        .fetch_all(conn)
+        .await
+        .expect("trigger states")
+    }
+
+    #[tokio::test]
+    async fn the_owner_needs_no_superuser_and_every_trigger_is_on_again() {
+        let db = test_pool().await.expect("test database");
+        let mut tx = db.begin().await.expect("transaction");
+        let before = trigger_states(&mut tx).await;
+        sqlx::raw_sql(
+            "CREATE ROLE test_home_owner; \
+             DO $$ DECLARE item record; BEGIN \
+               FOR item IN SELECT nspname FROM pg_namespace \
+                 WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' LOOP \
+                 EXECUTE format('ALTER SCHEMA %I OWNER TO test_home_owner', item.nspname); \
+               END LOOP; \
+               FOR item IN SELECT schemaname, tablename FROM pg_tables \
+                 WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema' LOOP \
+                 EXECUTE format('ALTER TABLE %I.%I OWNER TO test_home_owner', \
+                                item.schemaname, item.tablename); \
+               END LOOP; \
+             END $$; \
+             ALTER FUNCTION core.home_guild_id() OWNER TO test_home_owner; \
+             SET LOCAL ROLE test_home_owner",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("owner role");
+        let superuser: bool =
+            sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("role");
+        assert!(!superuser);
+        move_home(&mut tx, 4242).await.expect("test home");
+        let history: Vec<i64> =
+            sqlx::query_scalar("SELECT DISTINCT guild_id FROM scrim.runtime_control_history")
+                .fetch_all(&mut *tx)
+                .await
+                .expect("history");
+        assert_eq!(history, [4242]);
+        assert_eq!(trigger_states(&mut tx).await, before);
     }
 
     #[tokio::test]

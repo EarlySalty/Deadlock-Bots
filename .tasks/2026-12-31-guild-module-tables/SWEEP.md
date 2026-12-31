@@ -10,10 +10,10 @@ Pattern: a migration writes rows into a table with a server column, and the home
 |---|---|---|
 | `turnier.tournament_presets` (`20261202170000:122`) | 4 | fixed |
 | `scrim.slot_presets` (`2026072420:13`) | 1 | fixed |
-| `scrim.runtime_control_history` (`2026072408:452`) | 1 | fixed, triggers suspended for the transaction because the journal refuses updates |
+| `scrim.runtime_control_history` (`2026072408:452`) | 1 | fixed, its triggers are off during the update because the journal refuses updates |
 | `scrim.audit_actor_pseudonyms` (written by the call at `2026072408:470`) | 1 | fixed |
 
-Fixed in one place: `move_home_rows` walks every server column, so later seeds are covered too. Test: `takes_the_seeded_rows_along_and_can_run_again`.
+Fixed in one place: `move_home_rows` walks every server column, so later seeds are covered too. Tests: `takes_the_seeded_rows_along_and_can_run_again`, `the_owner_needs_no_superuser_and_every_trigger_is_on_again`.
 
 ## 2. The parent check needs rights the inserting role may not have
 
@@ -34,7 +34,7 @@ Pattern: a column that holds `coaching.coaches.id` but has no trigger. Search: e
 | `coaching.goals.coach_id` | fixed |
 | `coaching.session_notes.coach_id` | fixed |
 | `coaching.appointments.coach_id` | fixed |
-| `coaching.coach_reviews.coach_id` | fixed |
+| `coaching.coach_reviews.coach_id` | fixed for coach ids; the fallback may store a Discord id, which is accepted |
 | `coaching.sessions.coach_id` | fixed for coach ids; a Discord id finds no parent and is accepted |
 | `coaching.requests.preferred_coach_id` | fixed |
 | `coaching.requests.assigned_coach_id` | exempt: Discord ids only, 0 of 33 live match |
