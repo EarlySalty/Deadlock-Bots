@@ -14,6 +14,7 @@ pub mod agent_access;
 #[cfg(any(test, feature = "testing"))]
 pub mod agent_testing;
 
+pub mod card_page;
 pub mod client_ip;
 pub mod config;
 pub mod dashboard;
