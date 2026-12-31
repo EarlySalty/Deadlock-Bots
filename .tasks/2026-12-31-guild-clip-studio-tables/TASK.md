@@ -121,3 +121,4 @@ After the merge of main `1def4485f`, with all migrations of this package. DB tes
 - Counter-check of the privacy guards: with a planted `INSERT` into `person_requests` the source search fails and names the file; with `discord_id` taken off the list the guard in `dl-community` fails and names the column. Both were taken back.
 - `guild_scope_baseline.txt`: the entry of `scrimglue.rs` was outdated on main and is regenerated here. The file also has three queries of `dl-clip-studio/src/store/settings.rs`, because `license_versions` now counts as a server table. The package that moves the clip studio queries has to clear them.
 - `check_names.py` in this folder: 22 names, 0 hits.
+- Main then moved by one tier list commit (`2f6da2abd`, no migration). After merging it: `dl-central-db`, `dl-dashboard`, `dl-tierlist`, `dl-webcore`, `dl-clip-studio` 320 passed, 0 failed, and workspace clippy exit 0.
