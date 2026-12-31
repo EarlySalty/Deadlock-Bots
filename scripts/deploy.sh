@@ -185,7 +185,7 @@ install_release() {
   mapfile -t todo <<<"$outdated"
   require_migrations "$sha" "$previous"
 
-  target=$(cd rust && cargo metadata --no-deps --format-version 1 | jq -er .target_directory)
+  target=$(cd rust && cargo-slot metadata --no-deps --format-version 1 | jq -er .target_directory)
   stage=$(sudo -n mktemp -d "$BASE/releases/.stage-XXXXXXXX")
   trap 'sudo -n rm -rf "$stage"' EXIT
   sudo -n cp -a "$previous/." "$stage/"
