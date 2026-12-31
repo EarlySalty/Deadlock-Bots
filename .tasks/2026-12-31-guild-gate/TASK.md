@@ -24,7 +24,7 @@ Only `guilds_with` calls `check`. The event handler does not ask the gate in thi
 | `GuildContext` | home: active, German, revision 0. Other: revision of the switch for a feature, else of the server settings (0 without a row); language English only for `en` | none yet |
 | `GateError` | id above `i64::MAX`, load slower than 10 seconds, store error | `follow`, `refresh_logged` |
 | `Signal::Changed` | with server id: reload that server; without one (global row, unreadable payload): full load; negative id: ignored until the 60 second load | `GuildGate::follow` |
-| `Signal::Resync` | listener connected or lost: full load | `GuildGate::follow` |
+| `Signal::Resync` | listener connected or reconnected: full load (a lost listener is covered by the 60 second load) | `GuildGate::follow` |
 | `gate_state::Server` | `unavailable`, `paused`, `stopped`, `deletion_requested` false or true; `language` empty | gate snapshot, reconcile, start log line |
 | `gate_state::FeatureSwitch` | missing row means off; patch notes count as on only with `sender = 'master_bot'` | gate snapshot |
 | `GateState::home_rows` | none, the home id, another id | start check |
@@ -33,13 +33,17 @@ Only `guilds_with` calls `check`. The event handler does not ask the gate in thi
 | `State::multi_server_off` | set on fallback, cleared by the next good read | `SettingsCache::multi_server` log |
 | `Membership` | `Member` keeps the row, `Gone` removes, `Uncertain` marks unavailable | `Installs::left` |
 
+## Proof and its limits
+
+Workspace clippy, all tests of `dl-discord`, `dl-guild-settings` and `dl-bot` including ignored ones, and the query guard of `dl-central-db` run against throwaway databases. No test sends gateway events through the event handler, and the branch of the reconcile that reads the gateway cache has no test; both are checked by reading only. Nothing ran against Discord or the live database.
+
 ## Removal
 
 `observe_removed` now switches the master bot patch notes of the server off and suppresses its pending rows in `bot.action_outbox`, in the same transaction and only when the state really changes. Handed on, because these have their own dispatchers: `patchnotes.guild_dispatch` rows, `bot.notification_queue`, `bot.brain_dm_origin`, the team application status messages (home only). `core.guild_job_runs` has no writer yet.
 
 ## Decisions made while building
 
-- `AlwaysOn` on another server is also allowed while setup is pending.
+- `AlwaysOn` on another server is also allowed while setup is pending and on a stopped server, because the privacy commands use it. Every command with that scope answers there; the next package has to assign it with this in mind.
 - A feature on the global stop list answers `SwitchedOff`.
 - A rejected home answers `StoreUnavailable` for every other server.
 - The reconcile takes presence from the REST list and the gateway cache, absence only from a complete REST list plus a second request per server.
