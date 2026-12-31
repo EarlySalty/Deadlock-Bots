@@ -148,6 +148,7 @@ pub(crate) fn register_privacy(
     dl_community::privacy_ui::register_with_scout_receipts(
         router,
         central_pool.clone(),
+        shared.gate.home(),
         {
             let concierge = concierge.clone();
             Arc::new(move |user_id| concierge.clear_user_runtime(user_id))

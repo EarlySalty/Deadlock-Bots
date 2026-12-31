@@ -31,6 +31,7 @@ enum Action {
 struct PrivacyHandler {
     pool: PgPool,
     action: Action,
+    home: u64,
     clear_runtime_state: RuntimePrivacyCleanup,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
     receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
@@ -98,10 +99,10 @@ impl InteractionHandler for PrivacyHandler {
                 match delete_user_data(&self.pool, uid, "slash_datenschutz".to_string(), now).await {
                     Ok(s) => {
                         (self.clear_runtime_state)(interaction.user_id);
-                        if interaction.guild_id > 0 && !s.already_erased {
+                        if interaction.guild_id == self.home && !s.already_erased {
                             if let Err(err) = dl_activity::journey::record_privacy_opt_out_aggregate(
                                 &self.pool,
-                                interaction.guild_id,
+                                self.home,
                                 chrono::Utc::now(),
                             )
                             .await
@@ -251,23 +252,26 @@ fn command_spec(name: &str, description: &str) -> CommandSpec {
 pub fn register(
     router: &mut InteractionRouter,
     pool: PgPool,
+    home: u64,
     clear_runtime_state: RuntimePrivacyCleanup,
 ) {
-    register_with_scout(router, pool, clear_runtime_state, None);
+    register_with_scout(router, pool, home, clear_runtime_state, None);
 }
 
 pub fn register_with_scout(
     router: &mut InteractionRouter,
     pool: PgPool,
+    home: u64,
     clear_runtime_state: RuntimePrivacyCleanup,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
 ) {
-    register_with_scout_receipts(router, pool, clear_runtime_state, scout_client, None);
+    register_with_scout_receipts(router, pool, home, clear_runtime_state, scout_client, None);
 }
 
 pub fn register_with_scout_receipts(
     router: &mut InteractionRouter,
     pool: PgPool,
+    home: u64,
     clear_runtime_state: RuntimePrivacyCleanup,
     scout_client: Option<Arc<dl_bridges::twitch::TwitchApiClient>>,
     receipt_keys: Option<Arc<crate::scout_privacy::ReceiptKeys>>,
@@ -283,6 +287,7 @@ pub fn register_with_scout_receipts(
             scout_client: scout_client.clone(),
             receipt_keys: receipt_keys.clone(),
             action: Action::Datenschutz,
+            home,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
     );
@@ -299,6 +304,7 @@ pub fn register_with_scout_receipts(
             scout_client: scout_client.clone(),
             receipt_keys: receipt_keys.clone(),
             action: Action::OptIn,
+            home,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
     );
@@ -310,6 +316,7 @@ pub fn register_with_scout_receipts(
             scout_client: scout_client.clone(),
             receipt_keys: receipt_keys.clone(),
             action: Action::Confirm,
+            home,
             clear_runtime_state: clear_runtime_state.clone(),
         }),
     );
@@ -321,6 +328,7 @@ pub fn register_with_scout_receipts(
             scout_client: scout_client.clone(),
             receipt_keys: receipt_keys.clone(),
             action: Action::Export,
+            home,
             clear_runtime_state,
         }),
     );
@@ -453,6 +461,7 @@ mod tests {
             let handler = PrivacyHandler {
                 pool: db.pool().clone(),
                 action: Action::Export,
+                home: 7,
                 clear_runtime_state: Arc::new(|_| {}),
                 scout_client,
                 receipt_keys: None,
@@ -487,6 +496,7 @@ mod tests {
             receipt_keys: None,
             pool: unavailable_pool(),
             action: Action::OptIn,
+            home: 7,
             clear_runtime_state: Arc::new(|_| {}),
         };
 
@@ -520,6 +530,7 @@ mod tests {
             receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::OptIn,
+            home: 7,
             clear_runtime_state: Arc::new(|_| {}),
         };
 
@@ -556,6 +567,7 @@ mod tests {
             receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::OptIn,
+            home: 7,
             clear_runtime_state: Arc::new(|_| {}),
         };
 
@@ -580,6 +592,7 @@ mod tests {
             receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::Confirm,
+            home: 7,
             clear_runtime_state: Arc::new(|_| {}),
         };
 
@@ -607,6 +620,44 @@ mod tests {
         assert_eq!(counted, 1);
     }
 
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn only_a_deletion_confirmed_at_home_is_counted() {
+        let db = dl_central_db::testing::test_pool()
+            .await
+            .expect("test pool");
+        let handler = PrivacyHandler {
+            scout_client: None,
+            receipt_keys: None,
+            pool: db.pool().clone(),
+            action: Action::Confirm,
+            home: 7,
+            clear_runtime_state: Arc::new(|_| {}),
+        };
+
+        for (user_id, guild_id) in [(42, 8), (43, 0)] {
+            let reply = handler
+                .handle(BridgeInteraction {
+                    user_id,
+                    guild_id,
+                    ..BridgeInteraction::default()
+                })
+                .await;
+            assert!(reply
+                .content
+                .expect("sichtbare Antwort")
+                .contains("wurden gelöscht"));
+        }
+
+        let counted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM activity.journey_daily_aggregates WHERE event_type = 'opt_out'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("Tagesaggregat");
+        assert_eq!(counted, 0);
+    }
+
     #[tokio::test]
     async fn datenschutz_db_fehler_leert_runtime_zustand_nicht() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -615,6 +666,7 @@ mod tests {
             receipt_keys: None,
             pool: unavailable_pool(),
             action: Action::Confirm,
+            home: 7,
             clear_runtime_state: {
                 let calls = calls.clone();
                 Arc::new(move |_| {
@@ -650,6 +702,7 @@ mod tests {
             receipt_keys: None,
             pool: db.pool().clone(),
             action: Action::Confirm,
+            home: 7,
             clear_runtime_state: {
                 let calls = calls.clone();
                 let cleared_user = cleared_user.clone();
