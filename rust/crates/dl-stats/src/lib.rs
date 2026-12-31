@@ -278,16 +278,21 @@ pub(crate) fn session_user_id(
     parsed.filter(|v| *v > 0).ok_or_else(unauthenticated)
 }
 
+pub(crate) fn cookie_values(headers: &HeaderMap, name: &str) -> Vec<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in raw.split(';') {
-        if let Some((k, v)) = pair.trim().split_once('=') {
-            if k == name {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
+    cookie_values(headers, name).into_iter().next()
 }
 
 /// `_parse_positive_int`: 400 `{"error":"invalid_<field>"}` bei Parse-/Bereichsfehler.

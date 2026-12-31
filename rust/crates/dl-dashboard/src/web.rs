@@ -1180,19 +1180,22 @@ async fn own_login_complete(
     }
     let now = now_unix_f64();
     let browser_tokens = read_cookies(headers, LOGIN_COOKIE);
-    let login_state = {
+    let outcome = {
         let mut states = app.login_states();
         prune_login_states(&mut states, now);
-        match states.get(state) {
-            Some(pending) if !started_by(pending, &browser_tokens) => {
-                tracing::warn!("Admin-Login ohne Anmelde-Cookie dieses Browsers abgewiesen");
-                None
-            }
-            _ => states.remove(state),
+        if states
+            .get(state)
+            .is_some_and(|pending| !started_by(pending, &browser_tokens))
+        {
+            tracing::warn!("Admin-Login ohne Anmelde-Cookie dieses Browsers abgewiesen");
+            Err(CallbackFailure::WrongBrowser)
+        } else {
+            states.remove(state).ok_or(CallbackFailure::Expired)
         }
     };
-    let Some(login_state) = login_state else {
-        return callback_page(app.cfg(), true, CallbackFailure::Expired);
+    let login_state = match outcome {
+        Ok(login_state) => login_state,
+        Err(failure) => return callback_page(app.cfg(), true, failure),
     };
 
     let token = app
@@ -1304,12 +1307,15 @@ async fn logout(State(app): State<DashboardApp>, headers: HeaderMap) -> Response
     } else {
         "/admin"
     };
-    redirect(
+    let domain = session_cookie_domain(&app.cfg().discord_redirect_uri);
+    let mut response = redirect(
         &auth::safe_href(target, "/admin"),
-        Some(clear_session_cookie(
-            session_cookie_domain(&app.cfg().discord_redirect_uri).as_deref(),
-        )),
-    )
+        Some(clear_session_cookie(domain.as_deref())),
+    );
+    if let Ok(value) = HeaderValue::from_str(&clear_cookie(LOGIN_COOKIE, domain.as_deref())) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
 }
 
 // ── Interne Routen: delegierter Flow ────────────────────────────────────────
@@ -1347,13 +1353,23 @@ async fn initiate(
         return err_json(400, "missing_requesting_service");
     }
 
+    let browser_token = match parse_optional_browser_token(&payload) {
+        Ok(token) => token,
+        Err(resp) => return resp,
+    };
+
     let state = crate::token::session_token();
     let redirect_uri = app.cfg().discord_redirect_uri.clone();
     let mut metadata = Map::new();
+    for (key, value) in service_metadata {
+        if !is_reserved_metadata_key(&key) {
+            metadata.insert(key, value);
+        }
+    }
     metadata.insert("redirect_uri".into(), json!(redirect_uri));
     metadata.insert("scope".into(), json!(scope));
-    for (key, value) in service_metadata {
-        metadata.insert(key, value);
+    if let Some(browser_token) = browser_token {
+        metadata.insert(BROWSER_TOKEN_KEY.into(), json!(browser_token));
     }
     let metadata = Value::Object(metadata);
 
@@ -1421,6 +1437,29 @@ async fn consume_result(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if let Some(requesting_service) = string_field(&payload, "requesting_service") {
+        if state_data.requesting_service.as_deref() != Some(requesting_service.as_str()) {
+            tracing::warn!(
+                expected = ?state_data.requesting_service,
+                got = %requesting_service,
+                "Delegierter OAuth-Login für falschen Dienst abgewiesen"
+            );
+            return err_json(403, "service_mismatch");
+        }
+    }
+    let expected_browser = metadata.get(BROWSER_TOKEN_KEY).and_then(Value::as_str);
+    let (browser_check_requested, provided_tokens) = extract_browser_tokens(&payload);
+    match expected_browser {
+        Some(expected) if !token_matches_any(expected, &provided_tokens) => {
+            tracing::warn!("Delegierter OAuth-Login ohne passendes Browser-Token abgewiesen");
+            return err_json(403, "browser_mismatch");
+        }
+        None if browser_check_requested => {
+            tracing::warn!("Ungebundener OAuth-State für Browser-gebundenen Abruf abgewiesen");
+            return err_json(403, "browser_mismatch");
+        }
+        _ => {}
+    }
     let Some(oauth_result) = metadata.get("oauth_result").and_then(Value::as_object) else {
         return err_json(202, "oauth_not_completed");
     };
@@ -1463,12 +1502,7 @@ async fn consume_result(
 
     let service_metadata: Map<String, Value> = metadata
         .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "redirect_uri" | "scope" | "oauth_result" | ORIGIN_STATE_KEY
-            )
-        })
+        .filter(|(k, _)| !is_reserved_metadata_key(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
@@ -1479,6 +1513,7 @@ async fn consume_result(
         "discord_roles_known": discord_roles.is_some(),
         "discord_roles": discord_roles.unwrap_or_default(),
         "service_metadata": service_metadata,
+        "browser_bound": expected_browser.is_some(),
     });
     if let Some(origin) = metadata.get(ORIGIN_STATE_KEY) {
         result["origin_state_id"] = origin.clone();
@@ -2419,6 +2454,7 @@ enum CallbackFailure {
     TooMany,
     Misconfigured,
     Expired,
+    WrongBrowser,
     Store,
 }
 
@@ -2442,6 +2478,11 @@ fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -
             "Anmeldung abgelaufen",
             "Die Anmeldung ist abgelaufen oder ungültig. Bitte starte sie neu.",
         ),
+        CallbackFailure::WrongBrowser => (
+            400,
+            "Anmeldung aus anderem Browser",
+            "Diese Anmeldung wurde nicht in diesem Browser gestartet oder das Anmelde-Cookie fehlt. Bitte starte die Anmeldung hier neu.",
+        ),
         CallbackFailure::Store => (
             500,
             "Anmeldung fehlgeschlagen",
@@ -2462,6 +2503,64 @@ fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -
 }
 
 const ORIGIN_STATE_KEY: &str = "broker_origin_state";
+const BROWSER_TOKEN_KEY: &str = "broker_browser_token";
+
+fn is_reserved_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "redirect_uri" | "scope" | "oauth_result" | ORIGIN_STATE_KEY | BROWSER_TOKEN_KEY
+    )
+}
+
+fn parse_optional_browser_token(payload: &Value) -> Result<Option<String>, Response> {
+    let Some(raw) = payload.get("browser_token") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(token) = raw.as_str().map(str::trim) else {
+        return Err(err_json(400, "invalid_browser_token"));
+    };
+    if !is_browser_token(token) {
+        return Err(err_json(400, "invalid_browser_token"));
+    }
+    Ok(Some(token.to_string()))
+}
+
+fn extract_browser_tokens(payload: &Value) -> (bool, Vec<String>) {
+    let requested = payload.get("browser_token").is_some_and(|v| !v.is_null())
+        || payload.get("browser_tokens").is_some_and(|v| !v.is_null());
+    let mut tokens = Vec::new();
+    if let Some(token) = payload
+        .get("browser_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| is_browser_token(value))
+    {
+        tokens.push(token.to_string());
+    }
+    if let Some(list) = payload.get("browser_tokens").and_then(Value::as_array) {
+        for item in list {
+            if let Some(token) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|value| is_browser_token(value))
+            {
+                if !tokens.iter().any(|existing| existing == token) {
+                    tokens.push(token.to_string());
+                }
+            }
+        }
+    }
+    (requested, tokens)
+}
+
+fn token_matches_any(expected: &str, provided: &[String]) -> bool {
+    provided
+        .iter()
+        .any(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()))
+}
 
 async fn issue_result_state(
     app: &DashboardApp,
@@ -2658,14 +2757,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn read_cookies(headers: &HeaderMap, name: &str) -> Vec<String> {
-    let Some(raw) = headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return Vec::new();
-    };
     let prefix = format!("{name}=");
-    raw.split(';')
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
         .map(str::trim)
         .filter_map(|part| part.strip_prefix(&prefix))
         .map(|value| value.trim().to_string())
@@ -2742,7 +2839,11 @@ fn build_cookie(
 }
 
 fn clear_session_cookie(domain: Option<&str>) -> String {
-    let mut cookie = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    clear_cookie(SESSION_COOKIE, domain)
+}
+
+fn clear_cookie(name: &str, domain: Option<&str>) -> String {
+    let mut cookie = format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
     if let Some(domain) = domain.filter(|value| !value.trim().is_empty()) {
         cookie.push_str("; Domain=");
         cookie.push_str(domain);
@@ -4082,14 +4183,29 @@ mod tests {
                     "{callback_path}"
                 );
                 assert!(!response.headers().contains_key(header::SET_COOKIE));
+                let html = body_string(response).await;
+                assert!(html.contains("nicht in diesem Browser"), "{html}");
+                assert!(html.contains("Erneut anmelden"), "{html}");
             }
 
             let second_tab = app
                 .clone()
-                .oneshot(with_cookie("/auth/discord/login", Some(&own)))
+                .oneshot(with_cookie(
+                    "/auth/discord/login?next=%2Finsights",
+                    Some(&own),
+                ))
                 .await
                 .expect("second login");
             assert_eq!(cookie_pair(&second_tab), own);
+            let second_location = second_tab
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .expect("second authorize url");
+            let second_uri = format!(
+                "{callback_path}?state={}&code=abc",
+                query_param(second_location, "state")
+            );
 
             let response = app
                 .clone()
@@ -4098,7 +4214,266 @@ mod tests {
                 .expect("callback");
             assert_eq!(response.status(), StatusCode::FOUND, "{callback_path}");
             assert!(cookie_pair(&response).starts_with(&format!("{SESSION_COOKIE}=")));
+
+            let second_response = app
+                .clone()
+                .oneshot(with_cookie(&second_uri, Some(&own)))
+                .await
+                .expect("second callback");
+            assert_eq!(
+                second_response.status(),
+                StatusCode::FOUND,
+                "{callback_path}"
+            );
+            assert!(cookie_pair(&second_response).starts_with(&format!("{SESSION_COOKIE}=")));
+            let second_target = second_response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .expect("second redirect");
+            assert!(second_target.ends_with("/insights"), "{second_target}");
         }
+    }
+
+    #[tokio::test]
+    async fn delegated_browser_binding_supports_multiple_tabs_and_blocks_foreign_browsers() {
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_router(twitch_link_cfg(&api)).await;
+        let own_token = crate::token::session_token();
+        let foreign_token = crate::token::session_token();
+
+        for bad in [
+            json!(""),
+            json!("short"),
+            json!(123),
+            json!("!@#$%^&*()_+-=[]{}|;':\",./<>?0123456789abc"),
+        ] {
+            let invalid = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/initiate",
+                    "brk",
+                    json!({
+                        "scope": "identify",
+                        "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                        "requesting_service": "builds",
+                        "browser_token": bad,
+                    }),
+                ))
+                .await
+                .expect("invalid initiate");
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let start = |next: &'static str| {
+            let app = app.clone();
+            let token = own_token.clone();
+            async move {
+                let response = app
+                    .clone()
+                    .oneshot(internal_post(
+                        "/internal/v1/discord/initiate",
+                        "brk",
+                        json!({
+                            "scope": "identify",
+                            "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                            "requesting_service": "builds",
+                            "browser_token": token,
+                            "metadata": {
+                                "next": next,
+                                "broker_browser_token": "spoofed",
+                                "broker_origin_state": "spoofed",
+                            },
+                        }),
+                    ))
+                    .await
+                    .expect("initiate");
+                assert_eq!(response.status(), StatusCode::OK);
+                let data: Value = serde_json::from_str(&body_string(response).await).expect("json");
+                let origin = data["state_id"].as_str().expect("state").to_string();
+                let cb = app
+                    .oneshot(loopback_get(&format!(
+                        "/callback/discord?state={origin}&code=abc"
+                    )))
+                    .await
+                    .expect("callback");
+                assert_eq!(cb.status(), StatusCode::FOUND);
+                result_state_id(&cb)
+            }
+        };
+
+        let result_tab1 = start("/coaching/").await;
+        let result_tab2 = start("/wrapped").await;
+
+        for payload in [
+            json!({"state_id": result_tab1}),
+            json!({"state_id": result_tab1, "browser_tokens": []}),
+            json!({"state_id": result_tab1, "browser_tokens": [foreign_token]}),
+            json!({"state_id": result_tab1, "requesting_service": "activity", "browser_tokens": [own_token]}),
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/consume-result",
+                    "brk",
+                    payload,
+                ))
+                .await
+                .expect("denied consume");
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+
+        for (result_id, expected_next) in [(&result_tab1, "/coaching/"), (&result_tab2, "/wrapped")]
+        {
+            let consumed = app
+                .clone()
+                .oneshot(internal_post(
+                    "/internal/v1/discord/consume-result",
+                    "brk",
+                    json!({
+                        "state_id": result_id,
+                        "requesting_service": "builds",
+                        "browser_tokens": [foreign_token, own_token],
+                    }),
+                ))
+                .await
+                .expect("consume");
+            assert_eq!(consumed.status(), StatusCode::OK);
+            let data: Value = serde_json::from_str(&body_string(consumed).await).expect("json");
+            assert_eq!(data["discord_id"], "4242");
+            assert_eq!(data["browser_bound"], json!(true));
+            assert_eq!(data["service_metadata"]["next"], json!(expected_next));
+            assert!(data["service_metadata"]
+                .get("broker_browser_token")
+                .is_none());
+            assert!(data["service_metadata"]
+                .get("broker_origin_state")
+                .is_none());
+        }
+
+        let unbound_init = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/initiate",
+                "brk",
+                json!({
+                    "scope": "identify",
+                    "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                    "requesting_service": "turnier",
+                }),
+            ))
+            .await
+            .expect("unbound init");
+        let unbound_origin = serde_json::from_str::<Value>(&body_string(unbound_init).await)
+            .expect("json")["state_id"]
+            .as_str()
+            .expect("state")
+            .to_string();
+        let unbound_cb = app
+            .clone()
+            .oneshot(loopback_get(&format!(
+                "/callback/discord?state={unbound_origin}&code=abc"
+            )))
+            .await
+            .expect("unbound cb");
+        let unbound_result = result_state_id(&unbound_cb);
+
+        let rejected_cross = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": unbound_result, "browser_tokens": [own_token]}),
+            ))
+            .await
+            .expect("rejected cross");
+        assert_eq!(rejected_cross.status(), StatusCode::FORBIDDEN);
+
+        let legacy_ok = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": unbound_result}),
+            ))
+            .await
+            .expect("legacy ok");
+        assert_eq!(legacy_ok.status(), StatusCode::OK);
+        let legacy_data: Value = serde_json::from_str(&body_string(legacy_ok).await).expect("json");
+        assert_eq!(legacy_data["browser_bound"], json!(false));
+
+        let err_init = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/initiate",
+                "brk",
+                json!({
+                    "scope": "identify",
+                    "redirect_after": "https://deutsche-deadlock-community.de/fertig",
+                    "requesting_service": "builds",
+                    "browser_token": own_token,
+                }),
+            ))
+            .await
+            .expect("err init");
+        let err_origin = serde_json::from_str::<Value>(&body_string(err_init).await).expect("json")
+            ["state_id"]
+            .as_str()
+            .expect("state")
+            .to_string();
+        let err_cb = app
+            .clone()
+            .oneshot(loopback_get(&format!(
+                "/callback/discord?state={err_origin}&error=access_denied"
+            )))
+            .await
+            .expect("err cb");
+        let err_result = result_state_id(&err_cb);
+        let foreign_err = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": err_result, "browser_tokens": [foreign_token]}),
+            ))
+            .await
+            .expect("foreign err");
+        assert_eq!(foreign_err.status(), StatusCode::FORBIDDEN);
+        let own_err = app
+            .clone()
+            .oneshot(internal_post(
+                "/internal/v1/discord/consume-result",
+                "brk",
+                json!({"state_id": err_result, "browser_tokens": [own_token]}),
+            ))
+            .await
+            .expect("own err");
+        assert_eq!(own_err.status(), StatusCode::BAD_REQUEST);
+        assert!(body_string(own_err).await.contains("access_denied"));
+    }
+
+    #[tokio::test]
+    async fn logout_clears_session_and_login_cookie() {
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_router(twitch_link_cfg(&api)).await;
+        let response = app
+            .oneshot(loopback_get("/auth/logout"))
+            .await
+            .expect("logout");
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let set_cookies: Vec<String> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::to_string)
+            .collect();
+        assert!(set_cookies
+            .iter()
+            .any(|v| v.starts_with(&format!("{SESSION_COOKIE}=;"))));
+        assert!(set_cookies
+            .iter()
+            .any(|v| v.starts_with(&format!("{LOGIN_COOKIE}=;"))));
     }
 
     #[tokio::test]
