@@ -22,6 +22,7 @@ pub mod guild_gate;
 pub mod guild_scope;
 pub mod interactions;
 pub mod invite_tracker;
+pub mod mcp_guard;
 pub mod member_chunks;
 pub mod supporter_welcome;
 pub mod voice_cache;

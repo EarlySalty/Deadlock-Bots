@@ -2,7 +2,7 @@
 //!
 //! Claude (Desktop/Cowork) verbindet sich als MCP-Client auf
 //! http://127.0.0.1:8890/mcp und arbeitet mit der Identität des laufenden Bots:
-//! volle Discord-REST-Abdeckung im Rahmen der Bot-Berechtigungen plus
+//! Discord-REST für unseren Server im Rahmen der Bot-Berechtigungen plus
 //! Export-Tools für Analysen (z.B. komplette Kategorien als JSON dumpen).
 //!
 //! Muster wie Broker/Changelog/Server-Sync: eigener axum-Router, loopback-only,
@@ -23,6 +23,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use dl_core::runtime_config::StartOptions;
+use dl_discord::mcp_guard::{self, Call, Lookup};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -45,7 +46,7 @@ pub struct McpState {
     public_policy: StartOptions,
     public_tempvoice: Option<Arc<dl_voice::tempvoice::TempVoiceEngine>>,
     voice_lane_panel_enabled: bool,
-    default_guild: Option<String>,
+    home: u64,
     export_dir: PathBuf,
     public_source: Option<(Arc<dl_discord::DiscordAdapter>, sqlx::PgPool, u64)>,
     public_cache: tokio::sync::Mutex<Option<public::CachedFacts>>,
@@ -77,7 +78,7 @@ impl McpState {
             public_policy: config.clone(),
             public_tempvoice: None,
             voice_lane_panel_enabled: false,
-            default_guild: config.mcp_guild_id.map(|id| id.to_string()),
+            home: dl_discord::GuildScope::default().home(),
             export_dir: config
                 .mcp_export_dir
                 .clone()
@@ -93,8 +94,7 @@ impl McpState {
         pool: sqlx::PgPool,
         guild_id: u64,
     ) -> Self {
-        self.default_guild
-            .get_or_insert_with(|| guild_id.to_string());
+        self.home = guild_id;
         self.public_source = Some((adapter, pool, guild_id));
         self
     }
@@ -438,7 +438,8 @@ fn initialize_result(params: &Value) -> Value {
         "serverInfo": { "name": "deadlock-mcp-connector", "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Discord-Zugriff über den laufenden Deadlock-Bot (REST v10, Bot-Identität). \
             Typisierte Tools für Überblick/History/Threads/Export/Senden/Member; `api_call` deckt \
-            die restliche Discord-API generisch ab (Pfad relativ zu /api/v10). Große \
+            weitere REST-Pfade ab (relativ zu /api/v10). Erreichbar ist nur unser eigener \
+            Server, die Grenzen stehen in der Beschreibung von api_call. Große \
             Nachrichtenmengen mit export_category oder read_messages(save_to_file=true) als \
             JSON-Datei exportieren statt inline zurückgeben."
     })
@@ -458,19 +459,9 @@ async fn tools_call(st: &Arc<McpState>, params: &Value) -> Result<Value> {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let outcome = match name {
-        "public_server_facts" => public::facts(st, &args)
-            .await
-            .and_then(|facts| serde_json::to_value(facts).map_err(Into::into)),
-        "server_overview" => tool_server_overview(st, &args).await,
-        "list_channels" => tool_list_channels(st, &args).await,
-        "read_messages" => tool_read_messages(st, &args).await,
-        "list_threads" => tool_list_threads(st, &args).await,
-        "export_category" => tool_export_category(st, &args).await,
-        "send_message" => tool_send_message(st, &args).await,
-        "search_members" => tool_search_members(st, &args).await,
-        "api_call" => tool_api_call(st, &args).await,
-        other => Err(anyhow!("Unbekanntes Tool: {other}")),
+    let outcome = match mcp_guard::requested_server(st.home, args.get("guild_id")) {
+        Ok(_) => run_tool(st, name, &args).await,
+        Err(refusal) => Err(refusal.into()),
     };
 
     Ok(match outcome {
@@ -494,6 +485,23 @@ async fn tools_call(st: &Arc<McpState>, params: &Value) -> Result<Value> {
     })
 }
 
+async fn run_tool(st: &McpState, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "public_server_facts" => public::facts(st, args)
+            .await
+            .and_then(|facts| serde_json::to_value(facts).map_err(Into::into)),
+        "server_overview" => tool_server_overview(st).await,
+        "list_channels" => tool_list_channels(st).await,
+        "read_messages" => tool_read_messages(st, args).await,
+        "list_threads" => tool_list_threads(st, args).await,
+        "export_category" => tool_export_category(st, args).await,
+        "send_message" => tool_send_message(st, args).await,
+        "search_members" => tool_search_members(st, args).await,
+        "api_call" => tool_api_call(st, args).await,
+        other => Err(anyhow!("Unbekanntes Tool: {other}")),
+    }
+}
+
 fn tool_definitions() -> Value {
     json!([
         {
@@ -505,14 +513,14 @@ fn tool_definitions() -> Value {
             "name": "server_overview",
             "description": "Überblick über den Server: Guild-Infos, Rollen, Kategorien mit Channels, Member-Zahl.",
             "inputSchema": { "type": "object", "properties": {
-                "guild_id": {"type": "string", "description": "Optional; sonst Default-Guild"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
             "name": "list_channels",
             "description": "Alle Channels der Guild, gruppiert nach Kategorie (inkl. IDs, Typen, Topics).",
             "inputSchema": { "type": "object", "properties": {
-                "guild_id": {"type": "string"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -529,7 +537,7 @@ fn tool_definitions() -> Value {
                 "before": {"type": "string", "description": "ISO-Datum/Zeit oder Snowflake"},
                 "include_threads": {"type": "boolean", "description": "Threads des Channels mitlesen"},
                 "save_to_file": {"type": "boolean"},
-                "guild_id": {"type": "string", "description": "Nur nötig für include_threads"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -537,7 +545,7 @@ fn tool_definitions() -> Value {
             "description": "Aktive + archivierte Threads eines Channels (auch Forum-Channels).",
             "inputSchema": { "type": "object", "required": ["channel_id"], "properties": {
                 "channel_id": {"type": "string"},
-                "guild_id": {"type": "string"}
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"}
             }}
         },
         {
@@ -547,7 +555,7 @@ fn tool_definitions() -> Value {
                 Liefert Zusammenfassung mit Pfaden und Zählern. Für große Analysen der richtige Weg.",
             "inputSchema": { "type": "object", "required": ["category"], "properties": {
                 "category": {"type": "string", "description": "Kategorie-Name (case-insensitiv) oder ID"},
-                "guild_id": {"type": "string"},
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"},
                 "include_threads": {"type": "boolean", "description": "default true"},
                 "after": {"type": "string", "description": "Nur Nachrichten nach diesem ISO-Datum"}
             }}
@@ -566,15 +574,19 @@ fn tool_definitions() -> Value {
             "description": "Mitglieder per Namens-Prefix suchen (Username/Nickname).",
             "inputSchema": { "type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string"},
-                "guild_id": {"type": "string"},
+                "guild_id": {"type": "string", "description": "Optional; nur unser eigener Server"},
                 "limit": {"type": "integer", "description": "default 10, max 1000"}
             }}
         },
         {
             "name": "api_call",
-            "description": "Generischer Discord-REST-Call (v10) mit Bot-Token — voller API-Zugriff im Rahmen \
-                der Bot-Berechtigungen. path relativ, z.B. '/guilds/{id}/roles'. Destruktive Aufrufe \
-                (DELETE, Bans, Prune, Bulk-Delete) verlangen confirm=true. Optional reason für Audit-Log.",
+            "description": format!(
+                "Discord-REST-Call (v10) mit Bot-Token im Rahmen der Bot-Berechtigungen. {} \
+                path relativ, z.B. '/guilds/{{id}}/roles'. \
+                Destruktive Aufrufe (DELETE, Bans, Prune, Bulk-Delete) verlangen confirm=true. \
+                Optional reason für Audit-Log.",
+                mcp_guard::api_call_rules()
+            ),
             "inputSchema": { "type": "object", "required": ["method", "path"], "properties": {
                 "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
                 "path": {"type": "string"},
@@ -725,32 +737,24 @@ fn truncate_str(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-async fn resolve_guild(st: &McpState, args: &Value) -> Result<String> {
-    if let Some(g) = args.get("guild_id").and_then(|v| v.as_str()) {
-        if !g.trim().is_empty() {
-            return Ok(g.to_string());
-        }
+impl Lookup for McpState {
+    async fn lookup(&self, path: String) -> Option<Value> {
+        discord_call(self, "GET", &path, &[], None, None).await.ok()
     }
-    if let Some(g) = &st.default_guild {
-        return Ok(g.clone());
-    }
-    let guilds = discord_call(st, "GET", "/users/@me/guilds", &[], None, None).await?;
-    let arr = guilds.as_array().cloned().unwrap_or_default();
-    match arr.len() {
-        1 => Ok(arr[0]["id"].as_str().unwrap_or_default().to_string()),
-        0 => bail!("Bot ist in keiner Guild"),
-        n => bail!(
-            "Bot ist in {n} Guilds — guild_id angeben oder MCP_DEFAULT_GUILD_ID setzen. Guilds: {}",
-            arr.iter()
-                .map(|g| format!(
-                    "{} ({})",
-                    g["name"].as_str().unwrap_or("?"),
-                    g["id"].as_str().unwrap_or("?")
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+}
+
+async fn home_channel<'a>(
+    st: &McpState,
+    args: &'a Value,
+    method: &str,
+    suffix: &str,
+    body: Option<&Value>,
+) -> Result<&'a str> {
+    let channel_id = args["channel_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
+    mcp_guard::channel_call(st.home, st, method, channel_id, suffix, body).await?;
+    Ok(channel_id)
 }
 
 /// ISO-Datum/Zeit oder rohe Snowflake → Snowflake-ID (u64).
@@ -988,8 +992,8 @@ fn spill_to_file(st: &McpState, prefix: &str, v: &Value) -> Result<PathBuf> {
 
 // ───────────────────────────── Tools ─────────────────────────────
 
-async fn tool_server_overview(st: &McpState, args: &Value) -> Result<Value> {
-    let guild_id = resolve_guild(st, args).await?;
+async fn tool_server_overview(st: &McpState) -> Result<Value> {
+    let guild_id = st.home;
     let guild = discord_call(
         st,
         "GET",
@@ -1064,8 +1068,8 @@ fn group_channels(channels: &Value) -> Value {
     Value::Array(out)
 }
 
-async fn tool_list_channels(st: &McpState, args: &Value) -> Result<Value> {
-    let guild_id = resolve_guild(st, args).await?;
+async fn tool_list_channels(st: &McpState) -> Result<Value> {
+    let guild_id = st.home;
     let channels = discord_call(
         st,
         "GET",
@@ -1079,9 +1083,7 @@ async fn tool_list_channels(st: &McpState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_read_messages(st: &McpState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
+    let channel_id = home_channel(st, args, "GET", "/messages", None).await?;
     let full = args["full"].as_bool().unwrap_or(false);
     let max = args["max"]
         .as_u64()
@@ -1106,9 +1108,8 @@ async fn tool_read_messages(st: &McpState, args: &Value) -> Result<Value> {
     });
 
     if args["include_threads"].as_bool().unwrap_or(false) {
-        let guild_id = resolve_guild(st, args).await?;
         let mut thread_dumps: Vec<Value> = Vec::new();
-        for t in fetch_threads(st, &guild_id, channel_id).await? {
+        for t in fetch_threads(st, &st.home.to_string(), channel_id).await? {
             let tid = t["id"].as_str().unwrap_or_default().to_string();
             let tmsgs = fetch_messages(st, &tid, after, None, 0).await?;
             thread_dumps.push(json!({
@@ -1136,11 +1137,8 @@ async fn tool_read_messages(st: &McpState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_list_threads(st: &McpState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
-    let threads = fetch_threads(st, &guild_id, channel_id).await?;
+    let channel_id = home_channel(st, args, "GET", "", None).await?;
+    let threads = fetch_threads(st, &st.home.to_string(), channel_id).await?;
     Ok(json!(threads
         .iter()
         .map(|t| json!({
@@ -1156,7 +1154,7 @@ async fn tool_export_category(st: &McpState, args: &Value) -> Result<Value> {
     let category_arg = args["category"]
         .as_str()
         .ok_or_else(|| anyhow!("category fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
+    let guild_id = st.home.to_string();
     let include_threads = args["include_threads"].as_bool().unwrap_or(true);
     let after = match args["after"].as_str() {
         Some(s) => Some(to_snowflake(s)?),
@@ -1292,9 +1290,6 @@ async fn tool_export_category(st: &McpState, args: &Value) -> Result<Value> {
 }
 
 async fn tool_send_message(st: &McpState, args: &Value) -> Result<Value> {
-    let channel_id = args["channel_id"]
-        .as_str()
-        .ok_or_else(|| anyhow!("channel_id fehlt"))?;
     let content = args["content"]
         .as_str()
         .ok_or_else(|| anyhow!("content fehlt"))?;
@@ -1302,6 +1297,7 @@ async fn tool_send_message(st: &McpState, args: &Value) -> Result<Value> {
     if let Some(reply) = args["reply_to"].as_str() {
         body["message_reference"] = json!({ "message_id": reply, "fail_if_not_exists": false });
     }
+    let channel_id = home_channel(st, args, "POST", "/messages", Some(&body)).await?;
     let msg = discord_call(
         st,
         "POST",
@@ -1318,7 +1314,7 @@ async fn tool_search_members(st: &McpState, args: &Value) -> Result<Value> {
     let q = args["query"]
         .as_str()
         .ok_or_else(|| anyhow!("query fehlt"))?;
-    let guild_id = resolve_guild(st, args).await?;
+    let guild_id = st.home;
     let limit = args["limit"].as_u64().unwrap_or(10).min(1000);
     let res = discord_call(
         st,
@@ -1348,39 +1344,12 @@ async fn tool_search_members(st: &McpState, args: &Value) -> Result<Value> {
         .collect::<Vec<_>>()))
 }
 
-fn is_destructive(method: &str, path: &str) -> bool {
-    if method.eq_ignore_ascii_case("DELETE") {
-        return true;
-    }
-    let p = path.to_lowercase();
-    p.contains("/bans/")
-        || p.ends_with("/bans")
-        || p.contains("/prune")
-        || p.contains("bulk-delete")
-}
-
 async fn tool_api_call(st: &McpState, args: &Value) -> Result<Value> {
     let method = args["method"]
         .as_str()
         .ok_or_else(|| anyhow!("method fehlt"))?
         .to_uppercase();
-    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-        bail!("Methode nicht erlaubt: {method}");
-    }
-    let path_raw = args["path"].as_str().ok_or_else(|| anyhow!("path fehlt"))?;
-    let path = if path_raw.starts_with('/') {
-        path_raw.to_string()
-    } else {
-        format!("/{path_raw}")
-    };
-
-    if path.contains("..") || path.starts_with("//") {
-        bail!("Pfad unzulässig");
-    }
-    if is_destructive(&method, &path) && !args["confirm"].as_bool().unwrap_or(false) {
-        bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
-    }
-
+    let path = args["path"].as_str().ok_or_else(|| anyhow!("path fehlt"))?;
     let query: Vec<(String, String)> = args["query"]
         .as_object()
         .map(|o| {
@@ -1398,12 +1367,23 @@ async fn tool_api_call(st: &McpState, args: &Value) -> Result<Value> {
         .unwrap_or_default();
     let body = args.get("body").filter(|b| !b.is_null());
     let reason = args["reason"].as_str();
+    let call = Call {
+        method: &method,
+        path,
+        query: &query,
+        body,
+    };
+    let cleared = mcp_guard::authorize(st.home, st, call).await?;
+    let path = cleared.path.as_str();
+    if mcp_guard::is_destructive(&method, path) && !args["confirm"].as_bool().unwrap_or(false) {
+        bail!("Destruktiver Aufruf ({method} {path}) — erneut mit confirm=true aufrufen.");
+    }
 
-    let res = discord_call(st, &method, &path, &query, body, reason).await?;
+    let res = discord_call(st, &method, path, &cleared.query, body, reason).await?;
     Ok(if res.is_null() {
         json!({"ok": true, "note": "204 No Content"})
     } else {
-        res
+        cleared.answer(res)
     })
 }
 
@@ -1906,6 +1886,207 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn auf_zwei_servern_erreichen_die_werkzeuge_nur_unseren() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let mock = Router::new().fallback(move |request: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                seen.lock()
+                    .expect("Protokoll")
+                    .push(format!("{method} {path}"));
+                let answer = match (method.as_str(), path.as_str()) {
+                    ("GET", "/guilds/20") => json!({"id":"20","name":"Heim"}),
+                    ("GET", "/guilds/20/channels") => json!([
+                        {"id":"201","type":4,"name":"Kategorie","position":0},
+                        {"id":"200","type":0,"name":"chat","parent_id":"201"}
+                    ]),
+                    ("GET", "/guilds/20/roles") => json!([{"id":"20","name":"@everyone"}]),
+                    ("GET", "/guilds/20/members/search") => json!([{"user":{"id":"42"}}]),
+                    ("GET", "/guilds/20/threads/active") => json!({"threads":[]}),
+                    ("GET", "/channels/200") => json!({"id":"200","guild_id":"20","type":0}),
+                    ("GET", "/channels/100") => json!({"id":"100","guild_id":"10","type":0}),
+                    ("GET", "/channels/200/messages") => json!([]),
+                    (
+                        "GET",
+                        "/channels/200/threads/archived/public"
+                        | "/channels/200/threads/archived/private",
+                    ) => json!({"threads":[]}),
+                    ("POST", "/channels/200/messages") => json!({"id":"900"}),
+                    ("GET", "/users/@me") => json!({"id":"7"}),
+                    ("GET", "/users/@me/guilds") => {
+                        json!([{"id":"10","name":"Fremd"},{"id":"20","name":"Heim"}])
+                    }
+                    ("GET", "/webhooks/501") => json!({"id":"501","guild_id":"10"}),
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                axum::Json(answer).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Testlistener");
+        let addr = listener.local_addr().expect("Testadresse");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, mock).await.expect("Testserver");
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql:///synthetic")
+            .expect("Testpool");
+        let mut st = state(Some("synthetic"))
+            .expect("Teststate")
+            .with_public_source(dl_discord::DiscordAdapter::new("synthetic-bot"), pool, 20);
+        st.discord_api = format!("http://{addr}");
+        let export = std::env::temp_dir().join(format!("dl-mcp-home-{}", std::process::id()));
+        st.export_dir = export.clone();
+        let st = Arc::new(st);
+        let call = |name: &'static str, arguments: Value| {
+            let st = st.clone();
+            async move {
+                let result = tools_call(&st, &json!({"name":name,"arguments":arguments}))
+                    .await
+                    .expect("Werkzeugantwort");
+                let text = result["content"][0]["text"]
+                    .as_str()
+                    .expect("Text")
+                    .to_owned();
+                (result["isError"] == true, text)
+            }
+        };
+
+        for (name, arguments) in [
+            ("server_overview", json!({})),
+            ("list_channels", json!({"guild_id":"20"})),
+            (
+                "read_messages",
+                json!({"channel_id":"200","include_threads":true}),
+            ),
+            ("list_threads", json!({"channel_id":"200"})),
+            ("export_category", json!({"category":"Kategorie"})),
+            ("send_message", json!({"channel_id":"200","content":"Test"})),
+            ("search_members", json!({"query":"na"})),
+            ("api_call", json!({"method":"get","path":"guilds/20/roles"})),
+            ("api_call", json!({"method":"GET","path":"/users/@me"})),
+        ] {
+            let (failed, text) = call(name, arguments.clone()).await;
+            assert!(!failed, "{name} {arguments} {text}");
+        }
+        let (failed, text) = call(
+            "api_call",
+            json!({"method":"GET","path":"/users/@me/guilds"}),
+        )
+        .await;
+        assert!(!failed, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).expect("Serverliste"),
+            json!([{"id":"20","name":"Heim"}])
+        );
+
+        for (name, arguments, reason) in [
+            (
+                "server_overview",
+                json!({"guild_id":"10"}),
+                "eigenen Server",
+            ),
+            ("list_channels", json!({"guild_id":10}), "eigenen Server"),
+            (
+                "search_members",
+                json!({"query":"na","guild_id":"10"}),
+                "eigenen Server",
+            ),
+            (
+                "export_category",
+                json!({"category":"Kategorie","guild_id":"10"}),
+                "eigenen Server",
+            ),
+            (
+                "send_message",
+                json!({"channel_id":"200","content":"x","guild_id":"10"}),
+                "eigenen Server",
+            ),
+            (
+                "read_messages",
+                json!({"channel_id":"100"}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "list_threads",
+                json!({"channel_id":"100"}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "send_message",
+                json!({"channel_id":"100","content":"x"}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "read_messages",
+                json!({"channel_id":"999"}),
+                "keinem Server",
+            ),
+            (
+                "read_messages",
+                json!({"channel_id":"200/../100"}),
+                "Eine Angabe",
+            ),
+            (
+                "api_call",
+                json!({"method":"GET","path":"/guilds/10/channels"}),
+                "eigenen Server",
+            ),
+            (
+                "api_call",
+                json!({"method":"DELETE","path":"/channels/100/messages/9"}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "api_call",
+                json!({"method":"GET","path":"/webhooks/501"}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "api_call",
+                json!({"method":"POST","path":"/channels/200/messages","body":{"message_reference":{"type":1,"message_id":"9","channel_id":"100"}}}),
+                "gehört nicht zu unserem Server",
+            ),
+            (
+                "api_call",
+                json!({"method":"PUT","path":"/applications/7/commands","body":[]}),
+                "feste",
+            ),
+        ] {
+            let (failed, text) = call(name, arguments.clone()).await;
+            assert!(failed, "{name} {arguments} {text}");
+            assert!(text.contains(reason), "{name} {arguments} {text}");
+            assert!(!text.contains("Fremd"), "{name} {arguments} {text}");
+        }
+
+        let requests = requests.lock().expect("Protokoll").clone();
+        for request in &requests {
+            assert!(!request.contains("/guilds/10"), "{request}");
+            assert!(
+                !request.contains("/channels/100") || request == "GET /channels/100",
+                "{request}"
+            );
+            assert!(
+                !request.contains("/webhooks/") || request == "GET /webhooks/501",
+                "{request}"
+            );
+        }
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| !request.starts_with("GET "))
+                .collect::<Vec<_>>(),
+            ["POST /channels/200/messages"]
+        );
+        std::fs::remove_dir_all(export).expect("Testexport");
+        task.abort();
+    }
+
     #[test]
     fn fehlender_oder_leerer_token_sperrt_den_mcp_start() {
         assert!(state(None).is_err());
@@ -1913,18 +2094,17 @@ mod tests {
     }
 
     #[test]
-    fn typed_toml_options_steuern_nur_port_guild_und_exportpfad() {
+    fn typed_toml_options_steuern_port_und_exportpfad_aber_nie_den_server() {
         let config = StartOptions {
             mcp_host: Some("0.0.0.0".parse().expect("gültige Test-IP")),
             mcp_port: Some(8891),
-            mcp_guild_id: Some(12345),
             mcp_export_dir: Some(PathBuf::from("data/test-exports")),
             ..Default::default()
         };
         let state = McpState::from_config("bot-token".into(), Some(" expected ".into()), &config)
             .expect("gültiger Test-State");
         assert_eq!(state.auth_token, "expected");
-        assert_eq!(state.default_guild.as_deref(), Some("12345"));
+        assert_eq!(state.home, dl_discord::GuildScope::default().home());
         assert_eq!(state.export_dir, PathBuf::from("data/test-exports"));
         assert_eq!(McpState::bind_addr(&config), "127.0.0.1:8891");
     }

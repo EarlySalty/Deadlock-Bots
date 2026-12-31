@@ -460,6 +460,7 @@ const RETIRED_KEYS: &[&[&str]] = &[
     &["runtime", "ai", "brain_discord_build_publish_enabled"],
     &["runtime", "ai", "brain_bin"],
     &["runtime", "ai", "brain_open_test_mode"],
+    &["runtime", "start", "mcp_guild_id"],
 ];
 
 pub(crate) fn strip_retired_keys(document: &mut toml_edit::DocumentMut) -> bool {
@@ -833,6 +834,11 @@ mod tests {
             .expect("retired key tolerated");
             assert_eq!(config.runtime.ai.brain_command_enabled, Some(false));
         }
+        let config = BotConfig::parse(
+            "schema_version = 1\n[runtime.start]\nmcp_guild_id = 1\nmcp_port = 8790\n",
+        )
+        .expect("retired key tolerated");
+        assert_eq!(config.runtime.start.mcp_port, Some(8790));
         rejected("schema_version = 1\n[runtime.ai]\nbrain_retrieval_url_x = 'x'\n");
         rejected("schema_version = 1\n[runtime.community]\nlane_pairing_x = false\n");
         rejected("schema_version = 1\n[runtime.start]\nlane_pairing = false\n");

@@ -230,7 +230,6 @@ section!(StartOptions {
     broker_idempotency_max_entries: usize => "MASTER_BROKER_IDEMPOTENCY_MAX_ENTRIES",
     mcp_host: IpAddr => "MCP_CONNECTOR_HOST",
     mcp_port: u16 => "MCP_CONNECTOR_PORT",
-    mcp_guild_id: u64 => "MCP_DEFAULT_GUILD_ID",
     mcp_export_dir: PathBuf => "MCP_EXPORT_DIR",
     mcp_verified_role_id: u64 => "MCP_VERIFIED_ROLE_ID",
 });
@@ -839,7 +838,6 @@ impl RuntimeConfig {
         for id in [
             self.start.owner_id,
             self.start.command_guild_id,
-            self.start.mcp_guild_id,
             self.start.mcp_verified_role_id,
             self.bridges.matcher_guild_id,
             self.bridges.matcher_notify_channel_id,
