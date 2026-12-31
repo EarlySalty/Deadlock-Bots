@@ -156,7 +156,10 @@ async fn tabelle_mit_serverspalte_wird_nicht_mehr_behalten() {
     let db = test_pool().await.expect("Wegwerf-DB");
     let stale = list(
         db.pool(),
-        &format!("r.purge_action = 'keep' AND r.reason LIKE '%comes later%' AND {HAS_GUILD_ID}"),
+        &format!(
+            "r.purge_action = 'keep' AND {HAS_GUILD_ID}
+             AND (r.reason LIKE '%comes later%' OR r.reason LIKE '%server column comes%')"
+        ),
     )
     .await;
     assert!(

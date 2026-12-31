@@ -6688,31 +6688,31 @@ mod tests {
         ),
         (
             "coaching.bans",
-            "discord_user_id banned_at expires_at",
+            "discord_user_id banned_at expires_at guild_id",
         ),
         (
             "coaching.coach_applications",
-            "id discord_user_id discord_username display_name application_text experience_text rank specialties_json availability_json status reviewed_at created_at updated_at",
+            "id discord_user_id discord_username display_name application_text experience_text rank specialties_json availability_json status reviewed_at created_at updated_at guild_id",
         ),
         (
             "coaching.coachees",
-            "id discord_user_id discord_username display_name rank main_heroes_json created_at updated_at",
+            "id discord_user_id discord_username display_name rank main_heroes_json created_at updated_at guild_id",
         ),
         (
             "coaching.coaches",
-            "id discord_user_id discord_username display_name avatar_url bio specialties_json availability_json status avg_rating total_reviews total_sessions twitch_url website_coach_id created_at updated_at main_heroes wanted_heroes rank_min rank_max coach_experience time_keys vacation_from vacation_until",
+            "id discord_user_id discord_username display_name avatar_url bio specialties_json availability_json status avg_rating total_reviews total_sessions twitch_url website_coach_id created_at updated_at main_heroes wanted_heroes rank_min rank_max coach_experience time_keys vacation_from vacation_until guild_id",
         ),
         (
             "coaching.requests",
-            "request_uid bot_request_id website_request_id status created_at updated_at reserved_until message_id channel_id role_assigned_at role_expires_at role_removed_at notify_discord_at card_channel_id card_message_id thread_id claimed_at first_claimed_at deadline_start_at reminder_14_sent_at handoff_21_at silent_closed_at legacy_migrated_at is_legacy cycle close_cleanup_done_at",
+            "request_uid bot_request_id website_request_id status created_at updated_at reserved_until message_id channel_id role_assigned_at role_expires_at role_removed_at notify_discord_at card_channel_id card_message_id thread_id claimed_at first_claimed_at deadline_start_at reminder_14_sent_at handoff_21_at silent_closed_at legacy_migrated_at is_legacy cycle close_cleanup_done_at guild_id",
         ),
         (
             "coaching.sessions",
-            "id request_uid bot_request_id website_request_id discord_channel_id discord_thread_id status role_assigned_at role_reminder_at role_expires_at voice_channel_id voice_started_at voice_last_seen_at survey_sent_at scheduled_at started_at completed_at created_at reward_role_expires_at reward_role_removed_at bot_session_id takeaway_link_sent_at takeaway_reminder_sent_at end_reason dashboard_posted_at player_dashboard_dm_at reward_role_granted_at claim_player_dm_at claim_channel_notice_at claim_player_dm_unclear_at claim_channel_notice_unclear_at cancel_player_dm_at cancel_channel_notice_at cancel_player_dm_unclear_at cancel_channel_notice_unclear_at",
+            "id request_uid bot_request_id website_request_id discord_channel_id discord_thread_id status role_assigned_at role_reminder_at role_expires_at voice_channel_id voice_started_at voice_last_seen_at survey_sent_at scheduled_at started_at completed_at created_at reward_role_expires_at reward_role_removed_at bot_session_id takeaway_link_sent_at takeaway_reminder_sent_at end_reason dashboard_posted_at player_dashboard_dm_at reward_role_granted_at claim_player_dm_at claim_channel_notice_at claim_player_dm_unclear_at claim_channel_notice_unclear_at cancel_player_dm_at cancel_channel_notice_at cancel_player_dm_unclear_at cancel_channel_notice_unclear_at guild_id",
         ),
         (
             "coaching.suggestion_log",
-            "id bot_request_id coach_discord_id kind cycle sent_at channel reason reaction reacted_at respond_by",
+            "id bot_request_id coach_discord_id kind cycle sent_at channel reason reaction reacted_at respond_by guild_id",
         ),
         (
             "community.streamer_suggestions",
@@ -6784,63 +6784,63 @@ mod tests {
         ),
         (
             "scrim.announcement_approvals",
-            "id draft_id decision decided_by_user_id decided_by_display_name decision_data decided_at",
+            "id draft_id decision decided_by_user_id decided_by_display_name decision_data decided_at guild_id",
         ),
         (
             "scrim.announcement_drafts",
-            "id scope block_key title body payload payload_hash status idempotency_key idempotency_generation created_by_user_id created_by_display_name approved_by_user_id approved_by_display_name approved_at published_at remote_system remote_message_id created_at updated_at",
+            "id scope block_key title body payload payload_hash status idempotency_key idempotency_generation created_by_user_id created_by_display_name approved_by_user_id approved_by_display_name approved_at published_at remote_system remote_message_id created_at updated_at guild_id",
         ),
         (
             "scrim.lagebild_corrections",
-            "id team_id snapshot_id role author_user_id author_display_name message created_at",
+            "id team_id snapshot_id role author_user_id author_display_name message created_at guild_id",
         ),
         (
             "scrim.match_lineup_snapshots",
-            "id match_id snapshot_kind lineup_payload source request_id correlation_id created_by_user_id created_by_display_name created_at",
+            "id match_id snapshot_kind lineup_payload source request_id correlation_id created_by_user_id created_by_display_name created_at guild_id",
         ),
         (
             "scrim.match_request_batches",
-            "id template deadline_at status created_by_user_id created_by_display_name created_at updated_at",
+            "id template deadline_at status created_by_user_id created_by_display_name created_at updated_at guild_id",
         ),
         (
             "scrim.match_request_reminders",
-            "id action request_id team_id template target_kind target_role_id missing_count approved_by_user_id approved_by_display_name approved_at scheduled_for status discord_channel_id source_message_id discord_message_id posted_at created_at updated_at",
+            "id action request_id team_id template target_kind target_role_id missing_count approved_by_user_id approved_by_display_name approved_at scheduled_for status discord_channel_id source_message_id discord_message_id posted_at created_at updated_at guild_id",
         ),
         (
             "scrim.match_requests",
-            "id batch_id team_a_id team_b_id status slot_options created_at updated_at team_query_message_ids posted_at released_slot_index released_slot released_at released_by_user_id released_by_display_name override_reason team_status_message_ids status_message_state status_message_last_error status_message_posted_at status_message_updated_at",
+            "id batch_id team_a_id team_b_id status slot_options created_at updated_at team_query_message_ids posted_at released_slot_index released_slot released_at released_by_user_id released_by_display_name override_reason team_status_message_ids status_message_state status_message_last_error status_message_posted_at status_message_updated_at guild_id",
         ),
         (
             "scrim.match_result_clarifications",
-            "id result_ref_id clarification_kind status request_payload response_payload requested_by_user_id requested_by_display_name remote_system remote_message_id created_at resolved_at",
+            "id result_ref_id clarification_kind status request_payload response_payload requested_by_user_id requested_by_display_name remote_system remote_message_id created_at resolved_at guild_id",
         ),
         (
             "scrim.match_result_refs",
-            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id",
+            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id guild_id",
         ),
         (
             "scrim.match_result_selections",
-            "match_id result_ref_id selected_at selected_by_user_id selected_by_display_name selection_reason created_at",
+            "match_id result_ref_id selected_at selected_by_user_id selected_by_display_name selection_reason created_at guild_id",
         ),
         (
             "scrim.matches",
-            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids",
+            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids guild_id",
         ),
         (
             "scrim.participants",
-            "id discord_id display_name rank rank_source rank_verified roles availability status source created_at updated_at availability_slots",
+            "id discord_id display_name rank rank_source rank_verified roles availability status source created_at updated_at availability_slots guild_id",
         ),
         (
             "scrim.replacement_needs",
-            "id match_id team_id participant_id needed_role status request_id correlation_id created_at updated_at closed_at match_request_id slot_index",
+            "id match_id team_id participant_id needed_role status request_id correlation_id created_at updated_at closed_at match_request_id slot_index guild_id",
         ),
         (
             "scrim.replacement_requests",
-            "id need_id candidate_id participant_id discord_user_id status request_payload remote_system remote_message_id requested_by_user_id requested_by_display_name requested_at responded_at updated_at",
+            "id need_id candidate_id participant_id discord_user_id status request_payload remote_system remote_message_id requested_by_user_id requested_by_display_name requested_at responded_at updated_at guild_id",
         ),
         (
             "scrim.status_publication_approvals",
-            "id target_kind target_id status_kind payload payload_hash decision decided_by_user_id decided_by_display_name decision_data remote_system remote_message_id created_at decided_at",
+            "id target_kind target_id status_kind payload payload_hash decision decided_by_user_id decided_by_display_name decision_data remote_system remote_message_id created_at decided_at guild_id",
         ),
         (
             "steam.beta_invite_audit",
@@ -6876,19 +6876,19 @@ mod tests {
         ),
         (
             "turnier.audit_log",
-            "id action user_id created_at",
+            "id action user_id created_at guild_id",
         ),
         (
             "turnier.captain_pick_pool",
-            "tournament_id picked_turn picked_team_id pick_source picked_at",
+            "tournament_id picked_turn picked_team_id pick_source picked_at guild_id",
         ),
         (
             "turnier.match_casters",
-            "id match_id match_type assigned_at",
+            "id match_id match_type assigned_at guild_id",
         ),
         (
             "turnier.pug_requests",
-            "id preset_id start_at state decided_at tournament_id created_at updated_at",
+            "id preset_id start_at state decided_at tournament_id created_at updated_at guild_id",
         ),
         (
             "turnier.sessions",
@@ -6896,19 +6896,19 @@ mod tests {
         ),
         (
             "turnier.team_applications",
-            "id team_id discord_id discord_name status created_at as_bench",
+            "id team_id discord_id discord_name status created_at as_bench guild_id",
         ),
         (
             "turnier.team_members",
-            "id team_id discord_id discord_name steam_id rank rank_score role joined_at is_bench",
+            "id team_id discord_id discord_name steam_id rank rank_score role joined_at is_bench guild_id",
         ),
         (
             "turnier.tournament_casters",
-            "id tournament_id assigned_at",
+            "id tournament_id assigned_at guild_id",
         ),
         (
             "turnier.tournament_signups",
-            "id tournament_id discord_id steam_id rank rank_score team_id signed_up_at discord_name invited_by_team_id",
+            "id tournament_id discord_id steam_id rank rank_score team_id signed_up_at discord_name invited_by_team_id guild_id",
         ),
         (
             "turnier.user_profiles",
@@ -6940,15 +6940,15 @@ mod tests {
         ),
         (
             "scrim.ai_runs",
-            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at",
+            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at guild_id",
         ),
         (
             "scrim.audit_actor_pseudonyms",
-            "actor_pseudonym actor_ref actor_type created_at",
+            "actor_pseudonym actor_ref actor_type created_at guild_id",
         ),
         (
             "scrim.replacement_candidates",
-            "candidate_data created_at discord_user_id id need_id participant_id score_data status updated_at",
+            "candidate_data created_at discord_user_id id need_id participant_id score_data status updated_at guild_id",
         ),
         (
             "steam.v1_operations",
