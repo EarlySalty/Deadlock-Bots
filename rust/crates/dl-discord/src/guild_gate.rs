@@ -12,7 +12,6 @@ use tokio::sync::{broadcast, Mutex};
 use tokio::time::MissedTickBehavior;
 
 const COMPARE_INTERVAL: Duration = Duration::from_secs(60);
-const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVE_APPLICATION_ID: u64 = 1_355_078_189_894_078_597;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,7 +408,8 @@ impl GuildGate {
     }
 
     async fn load(&self, guild_id: Option<i64>) -> Result<GateState, GateError> {
-        tokio::time::timeout(LOAD_TIMEOUT, gate_state::load(&self.inner.pool, guild_id))
+        let limit = self.inner.pool.options().get_acquire_timeout();
+        tokio::time::timeout(limit, gate_state::load(&self.inner.pool, guild_id))
             .await
             .map_err(|_| GateError::Timeout)?
             .map_err(GateError::from)
