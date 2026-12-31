@@ -70,14 +70,14 @@ Live, the allowed set holds home only (`main.rs` passes no extra server). None o
 
 ## Proof and its limits
 
-Run on commit `f74d02e8e`, the last code commit after the review fixes. `origin/main` had not moved. Everything compiled off this host.
+Run on merge commit `953060ecd`, which holds the review fixes and `origin/main` at `d22a82bb0`. Everything compiled off this host. `dl-brain` is in the test list because the merge brought changes to it.
 
 | Command (in `rust/`) | Result |
 |---|---|
 | `cargo fmt --check --all` | exit 0 |
 | `cargo-slot clippy --workspace --all-targets -- -D warnings` | exit 0 |
-| `cargo-slot test -p dl-discord -p dl-community -p dl-bot -p dl-activity -p dl-bridges -p dl-moderation -p dl-voice -- --include-ignored` (under `test-db-run`) | exit 0, 18 targets, 2175 passed, 0 failed, 0 ignored |
-| the same with `--features <crate>/testing` for the six library crates | exit 0, 18 targets, 2800 passed, 0 failed, 0 ignored |
+| `cargo-slot test -p dl-discord -p dl-community -p dl-bot -p dl-activity -p dl-bridges -p dl-moderation -p dl-voice -p dl-brain -- --include-ignored` (under `test-db-run`) | exit 0, 21 targets, 2239 passed, 0 failed, 0 ignored |
+| the same with `--features <crate>/testing` for the six library crates | exit 0, 21 targets, 2864 passed, 0 failed, 0 ignored |
 | `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries` | exit 0, 3 passed, baseline unchanged |
 | `python3 .tasks/2026-12-31-mandatory-scope/check_scopes.py` | 197 calls, 197 matched, 213 ids, 0 failures |
 | `cargo-slot clippy --workspace --all-targets` with the `testing` features | one `type_complexity` hit in test code that is already on `main` (`coaching_requests.rs`); exit 0 with that one lint allowed |
