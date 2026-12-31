@@ -8,6 +8,7 @@ mod locks;
 pub mod platform_connections;
 pub mod pool;
 mod proactive_dm;
+pub mod removed_heroes;
 pub mod scrim_runtime;
 mod streamer_link_state;
 #[cfg(any(test, feature = "testing"))]
@@ -34,6 +35,7 @@ pub use pool::{
     PoolProfile,
 };
 pub use proactive_dm::{is_proactive_dm_allowed, ProactiveDmDenialReason, ProactiveDmEligibility};
+pub use removed_heroes::{clear_hero_removal, mark_hero_removed, REMOVED_HEROES_KV_NS};
 pub use streamer_link_state::{
     lock_streamer_link_members, lock_streamer_link_state, parse_legacy_link_state,
     streamer_link_subject_hidden, strip_hidden_link_members, take_over_link_state, LegacyLinkRow,

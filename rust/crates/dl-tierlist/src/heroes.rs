@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use dl_central_db::REMOVED_HEROES_KV_NS;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -62,23 +63,42 @@ async fn stored_hero_ids(pool: &PgPool) -> Result<HashSet<i64>, sqlx::Error> {
 }
 
 async fn insert_heroes(pool: &PgPool, heroes: &[AssetHero]) -> Result<HashSet<i64>, sqlx::Error> {
-    let inserted: Vec<(i64, String)> = sqlx::query_as(
+    let settled: Vec<(i64, bool)> = sqlx::query_as(
         r#"
-        INSERT INTO tierlist.deadlock_heroes (hero_id, name, is_active)
-        SELECT hero.hero_id, hero.name, TRUE
-          FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS hero(hero_id, name)
-        ON CONFLICT DO NOTHING
-        RETURNING hero_id, name
+        WITH candidate AS (
+            SELECT hero.hero_id, hero.name
+              FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS hero(hero_id, name)
+        ),
+        removed AS (
+            SELECT candidate.hero_id
+              FROM candidate
+              JOIN bot.kv_store AS marker
+                ON marker.ns = $3 AND marker.k = candidate.hero_id::TEXT
+        ),
+        inserted AS (
+            INSERT INTO tierlist.deadlock_heroes (hero_id, name, is_active)
+            SELECT hero_id, name, TRUE
+              FROM candidate
+             WHERE hero_id NOT IN (SELECT hero_id FROM removed)
+            ON CONFLICT DO NOTHING
+            RETURNING hero_id
+        )
+        SELECT hero_id, TRUE FROM inserted
+        UNION ALL
+        SELECT hero_id, FALSE FROM removed
         "#,
     )
     .bind(heroes.iter().map(|h| h.id).collect::<Vec<_>>())
     .bind(heroes.iter().map(|h| h.name.as_str()).collect::<Vec<_>>())
+    .bind(REMOVED_HEROES_KV_NS)
     .fetch_all(pool)
     .await?;
-    for (hero_id, name) in &inserted {
-        tracing::info!(hero_id, %name, "Tierlist: neuen Helden übernommen");
+    for (hero_id, _) in settled.iter().filter(|(_, inserted)| *inserted) {
+        if let Some(hero) = heroes.iter().find(|h| h.id == *hero_id) {
+            tracing::info!(hero_id, name = %hero.name, "Tierlist: neuen Helden übernommen");
+        }
     }
-    Ok(inserted.into_iter().map(|(hero_id, _)| hero_id).collect())
+    Ok(settled.into_iter().map(|(hero_id, _)| hero_id).collect())
 }
 
 async fn take_over(app: &SharedApp) -> Result<HashSet<i64>, String> {
@@ -90,13 +110,10 @@ async fn take_over(app: &SharedApp) -> Result<HashSet<i64>, String> {
     if missing.is_empty() {
         return Ok(HashSet::new());
     }
-    let inserted = insert_heroes(&app.pool, &missing)
+    let settled = insert_heroes(&app.pool, &missing)
         .await
-        .unwrap_or_else(|err| {
-            tracing::warn!(%err, "Tierlist: neue Helden nicht gespeichert");
-            HashSet::new()
-        });
-    missing.retain(|hero| !inserted.contains(&hero.id));
+        .map_err(|e| e.to_string())?;
+    missing.retain(|hero| !settled.contains(&hero.id));
     for hero in &missing {
         tracing::warn!(hero_id = hero.id, name = %hero.name, "Tierlist: Held nicht angelegt");
     }
@@ -208,6 +225,16 @@ mod pg_tests {
             .into_iter()
             .map(|(id, name, active, _)| (id, name, active))
             .collect())
+    }
+
+    async fn delete_by_hand(pool: &PgPool, hero_id: i64) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM tierlist.deadlock_heroes WHERE hero_id = $1")
+            .bind(hero_id)
+            .execute(&mut *tx)
+            .await?;
+        dl_central_db::mark_hero_removed(&mut tx, hero_id).await?;
+        tx.commit().await
     }
 
     async fn snapshot_hero_ids(pool: &PgPool) -> Result<Vec<i64>, sqlx::Error> {
@@ -334,6 +361,56 @@ mod pg_tests {
             assert_eq!(result["snapshots"][0]["heroes"], 1, "{status} {list}");
             assert_eq!(stored(pool).await?, before, "{status} {list}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn deleted_hero_stays_away() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        seed(pool, 1, "Infernus", true).await?;
+        seed(pool, 84, "Rat King", true).await?;
+        delete_by_hand(pool, 84).await?;
+        let list = json!([
+            asset(1, "Infernus", true, false),
+            asset(84, "Rat King", true, false),
+            asset(86, "Violet", true, false),
+        ]);
+        let app = app_with_heroes(pool, StatusCode::OK, list).await?;
+
+        for _ in 0..2 {
+            assert!(take_over_new_heroes(&app).await.is_empty());
+            refresh_once(&app).await?;
+
+            assert_eq!(
+                names(pool).await?,
+                [
+                    (1, "Infernus".to_string(), true),
+                    (86, "Violet".to_string(), true),
+                ]
+            );
+        }
+        assert_eq!(snapshot_hero_ids(pool).await?, [1, 86]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CENTRAL_TEST_DSN or DEADLOCK_CENTRAL_DSN"]
+    async fn unreadable_removal_markers_take_nothing_over() -> TestResult {
+        let db = dl_central_db::testing::test_pool().await?;
+        let pool = db.pool();
+        seed(pool, 1, "Infernus", true).await?;
+        sqlx::query("ALTER TABLE bot.kv_store RENAME TO kv_store_away")
+            .execute(pool)
+            .await?;
+        let list = json!([asset(84, "Rat King", true, false)]);
+        let app = app_with_heroes(pool, StatusCode::OK, list).await?;
+
+        let result = refresh_once(&app).await?;
+
+        assert_eq!(result["snapshots"][0]["heroes"], 1);
+        assert_eq!(names(pool).await?, [(1, "Infernus".to_string(), true)]);
         Ok(())
     }
 }

@@ -5038,6 +5038,89 @@ mod tests {
         }
     }
 
+    async fn hero_request(
+        app: &DashboardApp,
+        session_id: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let session = app
+            .inner
+            .sessions
+            .touch(session_id, now_unix_f64())
+            .await
+            .expect("session lookup")
+            .expect("session");
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={session_id}"))
+            .header(header::ORIGIN, app.cfg().allowed_origins[0].as_str())
+            .header("X-CSRF-Token", session.csrf_token)
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45679))));
+        let response = router(app.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(&body_string(response).await).expect("json")
+    }
+
+    async fn removed_heroes(pool: &sqlx::PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT k FROM bot.kv_store WHERE ns = $1 ORDER BY k")
+            .bind(dl_central_db::REMOVED_HEROES_KV_NS)
+            .fetch_all(pool)
+            .await
+            .expect("markers")
+    }
+
+    #[tokio::test]
+    async fn hero_delete_is_remembered_until_the_hero_is_added_again() {
+        let (_dir, db, app) = test_app(twitch_link_cfg("http://127.0.0.1:9")).await;
+        let session_id = mod_audit_session(&app, 42, "test").await;
+        let hero = json!({"hero_id": 84, "name": "Rat King"});
+
+        hero_request(
+            &app,
+            &session_id,
+            "POST",
+            "/api/deadlock/heroes",
+            hero.clone(),
+        )
+        .await;
+        let unknown = hero_request(
+            &app,
+            &session_id,
+            "DELETE",
+            "/api/deadlock/heroes/85",
+            json!({}),
+        )
+        .await;
+        assert_eq!(unknown["deleted"], false);
+        assert!(removed_heroes(db.pool()).await.is_empty());
+
+        let deleted = hero_request(
+            &app,
+            &session_id,
+            "DELETE",
+            "/api/deadlock/heroes/84",
+            json!({}),
+        )
+        .await;
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(removed_heroes(db.pool()).await, ["84"]);
+
+        let saved = hero_request(&app, &session_id, "POST", "/api/deadlock/heroes", hero).await;
+        assert_eq!(saved["hero"]["name"], "Rat King");
+        assert!(removed_heroes(db.pool()).await.is_empty());
+    }
+
     fn page_data_of(html: &str) -> Value {
         let block = html
             .split("<script type=\"application/json\" id=\"page-data\">")
