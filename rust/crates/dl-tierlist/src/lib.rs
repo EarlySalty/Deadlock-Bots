@@ -9,6 +9,7 @@ mod admin;
 mod agent_rules;
 mod data;
 mod error;
+mod heroes;
 mod overview;
 mod refresh;
 mod settings;
@@ -74,6 +75,7 @@ impl TierlistApp {
 pub fn router(app: SharedApp) -> Router {
     let guard = AgentGuard::new(app.dashboard.agent_issuer(), Service::Tierlist, AGENT_RULES);
     let router = Router::new()
+        .route("/auth/discord/login", get(handle_login))
         .route("/api/heroes", get(handle_heroes))
         .route("/api/tierlist", get(handle_tierlist))
         .route("/api/tierlist/history", get(handle_tierlist_history))
@@ -143,6 +145,14 @@ fn internal(err: impl std::fmt::Display) -> Response {
         "internal_error",
         "Interner Serverfehler.",
     )
+}
+
+async fn handle_login() -> Response {
+    let target = format!(
+        "{}/auth/discord/login?next=%2Fbuilds%2Fadmin%2F",
+        dl_webcore::ADMIN_ORIGIN
+    );
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 
 async fn handle_heroes(State(app): State<SharedApp>) -> Response {

@@ -126,3 +126,28 @@ done
 
 Auch hier gilt: Vor einem erneuten Vorwärtsrollen muss eine neue Migration die
 Trigger, die Funktion und die Indizes wieder anlegen.
+
+## 20261231120000: Kanal für Coaching-Threads
+
+`guild_config.coaching.thread_channel_id` ist eine neue leere Spalte. Der Rückweg
+lässt sie stehen, das alte Binary nennt sie nicht.
+
+## 20261231120100 bis 20261231120600: Serverspalte im Clip-Studio
+
+Der Rückweg entfernt die beiden Trigger `guild_parent_*` auf
+`clip_studio.publication_items`, die neun zusammengesetzten Fremdschlüssel
+`*_guild_*_fkey` und die sieben zweiten eindeutigen Indizes `*_guild_*_uidx`. Die
+alten Schlüssel und Indizes sind nie weg gewesen. Stehen bleiben die Spalten, die
+leeren Tabellen `twitch_state` und `person_requests` und ihre Registereinträge:
+das alte Binary nennt sie nicht, und jede neue Zeile bekommt über den Standardwert
+weiter den eigenen Server.
+
+Vor einem erneuten Vorwärtsrollen muss eine neue Migration Indizes, Schlüssel und
+Trigger wieder anlegen.
+
+## 20261231120700: leere Zeitangabe bei Tags
+
+Die alten Tabellen `core.user_tags` und `core.user_mod_tags` erlauben ein leeres
+`set_at`, die neuen Tabellen je Server jetzt auch. Der Rückweg verlangt den Wert je
+Tabelle nur dann wieder, wenn dort keine Zeile ohne Zeit steht. Sonst meldet er das
+und lässt die Spalte, wie sie ist.

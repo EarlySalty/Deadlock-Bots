@@ -3,6 +3,7 @@ use dl_webcore::agent_access::{Access, Category, Rule};
 use Access::{Blocked, Read};
 
 pub const AGENT_RULES: &[Rule] = &[
+    ("GET", "/auth/discord/login", Blocked(Category::Oauth)),
     ("GET", "/api/heroes", Read),
     ("GET", "/api/tierlist", Read),
     ("GET", "/api/tierlist/history", Read),
@@ -36,7 +37,8 @@ pub const AGENT_RULES: &[Rule] = &[
 mod tests {
     use std::time::Duration;
 
-    use axum::http::{header, StatusCode};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
     use axum::Router;
     use dl_webcore::agent_access::Access;
     use dl_webcore::agent_testing::{
@@ -69,6 +71,26 @@ mod tests {
             client,
             "http://127.0.0.1:1",
         ))
+    }
+
+    #[tokio::test]
+    async fn login_without_session_redirects_to_the_fixed_admin_login() {
+        let stub = StubIssuer::start().await;
+        let router = app(&stub);
+        for uri in [
+            "/auth/discord/login",
+            "/auth/discord/login?next=https%3A%2F%2Fevil.example%2F",
+        ] {
+            let request = Request::get(uri).body(Body::empty()).expect("request");
+            let (status, headers, _) = send(&router, request).await;
+            assert_eq!(status, StatusCode::FOUND, "{uri}");
+            assert_eq!(
+                headers[header::LOCATION],
+                "https://admin.deutsche-deadlock-community.de/auth/discord/login?next=%2Fbuilds%2Fadmin%2F",
+                "{uri}"
+            );
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{uri}");
+        }
     }
 
     #[tokio::test]

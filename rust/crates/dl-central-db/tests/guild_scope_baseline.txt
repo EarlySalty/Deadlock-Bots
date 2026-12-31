@@ -26,7 +26,6 @@ bin/dl-bot/src/scrimglue.rs	29f60da3e397572e	P10
 bin/dl-bot/src/scrimglue.rs	2dec9ec35e16eb9a	P10
 bin/dl-bot/src/scrimglue.rs	31a22f20c909d40a	P10
 bin/dl-bot/src/scrimglue.rs	348c914868adee1d	P10
-bin/dl-bot/src/scrimglue.rs	3b05dd9234fe3eb6	P10
 bin/dl-bot/src/scrimglue.rs	3d8ea8aede690a5c	P10
 bin/dl-bot/src/scrimglue.rs	43b8fb19ea277f99	P10
 bin/dl-bot/src/scrimglue.rs	465ab3711238106c	P10
@@ -78,6 +77,7 @@ bin/dl-bot/src/scrimglue.rs	ec0079fde2847bae	P10
 bin/dl-bot/src/scrimglue.rs	ef1da0d47649614b	P10
 bin/dl-bot/src/scrimglue.rs	efb7dd30dfd7842f	P10
 bin/dl-bot/src/scrimglue.rs	f2eac906af510e3b	P10
+bin/dl-bot/src/scrimglue.rs	f3351d1897f5e508	P10
 bin/dl-bot/src/scrimglue.rs	f628ddb9dadf7437	P10
 bin/dl-bot/src/scrimglue.rs	f6b67cecdeb4dad5	P10
 bin/dl-bot/src/scrimglue.rs	f76ad74f3b2e6a20	P10
@@ -260,6 +260,9 @@ crates/dl-clip-studio/src/store/retention.rs	c357b47dad8e3a91	P22
 crates/dl-clip-studio/src/store/retention.rs	dba4aa9f8948ece7	P22
 crates/dl-clip-studio/src/store/retention.rs	e16e782cf12e587d	P22
 crates/dl-clip-studio/src/store/retention.rs	ee653a727be93ba2	P22
+crates/dl-clip-studio/src/store/settings.rs	8fcc6b9b41a05132	P22
+crates/dl-clip-studio/src/store/settings.rs	a2c1f202388b1541	P22
+crates/dl-clip-studio/src/store/settings.rs	c8ec033ce3510358	P22
 crates/dl-clip-studio/src/voting.rs	04ca4c6fb39925f5	P22
 crates/dl-clip-studio/src/voting.rs	248022914c8a5aac	P22
 crates/dl-clip-studio/src/voting.rs	26706976f843c676	P22

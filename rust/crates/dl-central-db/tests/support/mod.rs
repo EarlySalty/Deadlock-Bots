@@ -132,12 +132,63 @@ fn inserted_rows(tokens: &[String]) -> Vec<(String, String)> {
     rows
 }
 
+fn rescoped_rows(tokens: &[String]) -> Vec<(String, String)> {
+    const HEAD: [&str; 5] = ["update", "core.guild_table_registry", "set", "scope", "="];
+    const KEY: [&str; 9] = [
+        "where",
+        "(",
+        "schema_name",
+        ",",
+        "table_name",
+        ")",
+        "in",
+        "(",
+        "(",
+    ];
+    let mut rows = Vec::new();
+    let starts = (0..tokens.len()).filter(|start| {
+        tokens[*start..]
+            .iter()
+            .take(2)
+            .eq(HEAD[..2].iter().copied())
+    });
+    for start in starts {
+        let statement: Vec<String> = tokens[start..]
+            .iter()
+            .take_while(|token| *token != ";")
+            .cloned()
+            .collect();
+        if !statement.iter().any(|token| token == "scope") {
+            continue;
+        }
+        let key = statement
+            .windows(KEY.len())
+            .position(|window| window.iter().map(String::as_str).eq(KEY));
+        let (true, Some(key)) = (
+            statement.iter().take(HEAD.len()).eq(HEAD.iter().copied()),
+            key,
+        ) else {
+            panic!("registry update must set scope first and name its tables: {statement:?}");
+        };
+        let scope = statement[HEAD.len()].trim_matches('\'');
+        let mut next = key + KEY.len() - 1;
+        while statement.get(next).is_some_and(|token| token == "(") {
+            let value = |offset: usize| statement[next + offset].trim_matches('\'');
+            rows.push((format!("{}.{}", value(1), value(3)), scope.to_string()));
+            next = closing(&statement, next) + 1;
+            next += usize::from(statement.get(next).is_some_and(|token| token == ","));
+        }
+    }
+    rows
+}
+
 pub fn registry() -> BTreeMap<String, String> {
     let mut registry = BTreeMap::new();
     for (_, tokens) in migrations() {
         for (table, scope) in inserted_rows(&tokens) {
             registry.entry(table).or_insert(scope);
         }
+        registry.extend(rescoped_rows(&tokens));
     }
     registry
 }
