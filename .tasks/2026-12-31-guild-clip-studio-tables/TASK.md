@@ -42,7 +42,7 @@ Changed outside that list because it was necessary:
 - `20261231120400`: two insert triggers on `publication_items` for `clip_id` and `consent_id`. These two have no foreign key today, because the evidence outlives the clip and the consent.
 - `20261231120500`: tables `twitch_state` and `person_requests`, their registry and privacy rows, privacy rows for the two licence contact columns.
 - `20261231120600`: registry rows of the thirteen existing tables set to delete by `guild_id`, orders 10 to 130. The new tables have 140 and 150.
-- `20261231120700`: drops `NOT NULL` from `set_at` in `core.guild_user_tags` and `core.guild_user_mod_tags` (own commit). The old tables allow an empty time and hold two such rows live, and values are copied, not invented. The default `now()` stays. Nothing relies on the value: both tables are empty live, no program reads or writes them, no view or function names them.
+- `20261231120700`: drops `NOT NULL` from `set_at` in `core.guild_user_tags` and `core.guild_user_mod_tags` (own commit). The old tables allow an empty time and hold two such rows live, and values are copied, not invented. The default `now()` stays. Nothing relies on the value: both tables are empty live and no view or function names them. The only code that names them is the privacy export and erasure in `dl-community/src/privacy.rs`; it selects by `user_id` and exports whole rows, where an empty time is a null.
 
 ## Decisions
 
@@ -109,7 +109,7 @@ Throwaway database with 100,000 rows each in clips, project items, publication i
 
 ## Checks
 
-After the merge of main `1def4485f`, with all migrations of this package. DB tests through `test-db-run` with `--include-ignored`.
+On `416f82306` (main `1def4485f` merged, all migrations of this package), unless a line says otherwise. DB tests through `test-db-run` with `--include-ignored`.
 
 - `cargo fmt --check` for `dl-central-db`, `dl-clip-studio`, `dl-community`, `dl-guild-admin`, `dl-guild-settings`, `dl-bot`: clean.
 - `cargo-slot clippy --workspace --all-targets -- -D warnings`: exit 0.

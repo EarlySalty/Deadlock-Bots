@@ -17,7 +17,7 @@ Four person columns, all fixed the same way: listed in `PERSONAL_COLUMNS_WITHOUT
 
 Exempt: `clip_studio.twitch_state.channel_name` is the public name of the channel a server connected and leaves with the server. The other new columns hold servers, channels, states, counters and times.
 
-Ten hand-written entries of the guard besides the removed one:
+Nine hand-written entries of the guard besides the removed one:
 
 | Entry | Code |
 |---|---|
@@ -26,7 +26,7 @@ Ten hand-written entries of the guard besides the removed one:
 | `activity.user_co_players`, `activity.guild_co_players` | erase by both person columns, export through `redact_co_players` |
 | `community.scout_privacy_outbox.discord_id` | erase and export in `scout_privacy.rs` |
 
-Limits of the source search: it knows INSERT, MERGE, UPDATE and COPY in string literals, also when table and column names are passed on as whole literals. Names built from parts at run time stay invisible.
+Limits of the source search: it knows INSERT, MERGE, UPDATE and COPY in string literals, also when table and column names are passed on as whole literals. It misses names built from parts at run time, an INSERT without a column list, and a column that is only named in another file than the write.
 
 ## 2. Copied columns that the new table refuses to leave empty
 
