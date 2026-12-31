@@ -18,6 +18,7 @@ pub mod client_ip;
 pub mod config;
 pub mod dashboard;
 pub mod envelope;
+pub mod redirect;
 pub mod session;
 
 pub use config::WebConfig;
