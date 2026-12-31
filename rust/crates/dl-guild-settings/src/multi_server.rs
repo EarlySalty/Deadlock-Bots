@@ -1,7 +1,8 @@
 use std::str::FromStr;
 
 use dl_core::feature_key::FeatureKey;
-use sqlx::PgPool;
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
 
 use crate::{Notice, StoreError};
 
@@ -78,6 +79,21 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerSource {
+    OwnerOverview,
+    AdminTool,
+}
+
+impl OwnerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerOverview => "owner_overview",
+            Self::AdminTool => "admin_tool",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Change {
     pub foreign_enabled: Option<bool>,
@@ -117,6 +133,7 @@ pub async fn update(
     expected_revision: i64,
     change: &Change,
     actor_id: Option<i64>,
+    source: OwnerSource,
 ) -> Result<Row, StoreError> {
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -133,6 +150,7 @@ pub async fn update(
     if revision != expected_revision {
         return Err(StoreError::Conflict { current: revision });
     }
+    let was = (foreign_enabled, stopped.clone());
     if change
         .resume
         .iter()
@@ -157,6 +175,26 @@ pub async fn update(
     .bind(actor_id)
     .fetch_one(&mut *tx)
     .await?;
+    if was.0 != foreign_enabled {
+        record(
+            &mut tx,
+            "foreign_enabled",
+            (Value::from(was.0), Value::from(foreign_enabled)),
+            actor_id,
+            source,
+        )
+        .await?;
+    }
+    if was.1 != stopped {
+        record(
+            &mut tx,
+            "stopped_features",
+            (Value::from(was.1), Value::from(stopped.clone())),
+            actor_id,
+            source,
+        )
+        .await?;
+    }
     Notice::default().send(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(
@@ -170,4 +208,26 @@ pub async fn update(
         stopped_features: stopped,
         revision,
     })
+}
+
+async fn record(
+    conn: &mut PgConnection,
+    setting: &str,
+    (old, new): (Value, Value),
+    actor_id: Option<i64>,
+    source: OwnerSource,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO guild_config.owner_change_log \
+         (guild_id, setting, old_value, new_value, actor_id, source) \
+         VALUES (NULL, $1, $2, $3, $4, $5)",
+    )
+    .bind(setting)
+    .bind(old)
+    .bind(new)
+    .bind(actor_id)
+    .bind(source.as_str())
+    .execute(conn)
+    .await?;
+    Ok(())
 }

@@ -20,7 +20,7 @@ Speichern startet keinen Dienst neu. Die Anzeige unterscheidet gespeicherten Dat
 
 Für jeden der 15 KI-Anwendungsfälle (`rust/crates/dl-core/src/settings_catalog.tsv:206-295`) sind Anbieter, Modell-Pin, Ausgabetoken-Limit, Temperatur, Denkaufwand und Zeitlimit je Anfrageversuch einstellbar. Nicht gesetzte Werte behalten die bisherige Aufrufsemantik bei, einschließlich JSON-Ausgabe und explizitem Denk-Aus der Klassifizierer. Ein äußeres Zeitlimit des jeweiligen Bot-Flows bleibt bestehen.
 
-Ausnahme sind Textmoderation und KI-Verifizierung: Anbieter, Modell, Temperatur und Denkaufwand legt dort das KI-Gateway in den Slots `moderation_text` und `moderation_verify` fest, die Felder sind im Katalog geschützt (`rust/crates/dl-core/src/settings_catalog.tsv:266-277`).
+Ausnahme sind Textmoderation, KI-Verifizierung und die Prüfung, ob eine Nachricht ohne Erwähnung an Deadlock Brain geht: Anbieter, Modell, Temperatur und Denkaufwand legt dort das KI-Gateway fest (Slots `moderation_text` und `moderation_verify`, für die Adressatenprüfung der Block `software.brain`), die Felder sind im Katalog geschützt (`rust/crates/dl-core/src/settings_catalog.tsv`).
 
 Die Modellpriorität ist:
 

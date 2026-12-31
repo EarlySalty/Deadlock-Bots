@@ -291,6 +291,31 @@ fn chat_text_generator(
     chat_text_generator_with(use_case, json_mode, operating_value)
 }
 
+fn followup_classifier(
+    budget: std::time::Duration,
+    lookup: impl Fn(&str) -> Option<String> + Copy,
+) -> Option<Arc<dyn dl_ai::TextGenerator>> {
+    let use_case = dl_ai::LlmUseCase::BrainFollowupAddressee;
+    let config = match dl_ai::LlmProviderConfig::from_env(lookup) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(
+                use_case = use_case.as_str(),
+                %error,
+                "LLM-Anbieterkonfiguration abgelehnt — Feature laeuft ohne KI"
+            );
+            return None;
+        }
+    };
+    let provider = config.build_gateway_provider_within(use_case, budget, lookup);
+    tracing::info!(
+        use_case = use_case.as_str(),
+        budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+        "LLM ueber den geprueften Anbieterweg verdrahtet"
+    );
+    Some(dl_ai::ChatTextGenerator::new_json(provider, use_case) as Arc<dyn dl_ai::TextGenerator>)
+}
+
 fn chat_text_generator_with(
     use_case: dl_ai::LlmUseCase,
     json_mode: bool,
@@ -390,6 +415,14 @@ fn brain_answer_timeout(options: &dl_core::runtime_config::AiOptions) -> std::ti
         options
             .brain_api_timeout_ms
             .unwrap_or(dl_core::runtime_config::BRAIN_API_DEFAULT_TIMEOUT_MS),
+    )
+}
+
+fn followup_budget(options: &dl_core::runtime_config::AiOptions) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        options
+            .brain_followup_check_timeout_ms
+            .unwrap_or(dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS),
     )
 }
 
@@ -1400,18 +1433,11 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
                 daily_limit: brain_daily_limit.clone(),
                 privacy_gate: brain_privacy_gate.clone(),
                 privacy_budget: brain_privacy_budget,
-                followup_budget: std::time::Duration::from_millis(
-                    options.brain_followup_check_timeout_ms.unwrap_or(
-                        dl_core::runtime_config::BRAIN_FOLLOWUP_CHECK_DEFAULT_TIMEOUT_MS,
-                    ),
-                ),
+                followup_budget: followup_budget(options),
                 privacy_notices: brain_privacy_notices.clone(),
                 answer_timeout: brain_answer_timeout(options),
                 answerer,
-                followup_classifier: chat_text_generator(
-                    dl_ai::LlmUseCase::BrainFollowupAddressee,
-                    true,
-                ),
+                followup_classifier: followup_classifier(followup_budget(options), operating_value),
                 channel_allowlist: None,
                 all_guild_channels: false,
                 emoji_index: Arc::new(modglue::BrainEmojiIndex::default()),

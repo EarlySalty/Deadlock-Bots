@@ -73,7 +73,7 @@ Ablauf des Tokens.
 ## 20261230: Tabellen für mehrere Server
 
 Die Migrationen `20261230130000` bis `20261230130900` und `20261230173000` bis
-`20261230173300` sind additiv. Das alte
+`20261230173600` sind additiv. Das alte
 Binary läuft auf dem neuen Schema weiter, deshalb bleiben neue Tabellen und
 Spalten bei einem Rückweg stehen. Ebenfalls stehen bleiben der Schutz der Zeile des
 eigenen Servers (Trigger mit Funktion), die Sicht `core.foreign_ai_usage`, ihr Index
@@ -81,6 +81,11 @@ und die Prüfregeln auf `public.llm_usage`: das alte Binary benutzt nichts davon
 Zurückgenommen werden die Absender-Trigger und Prüfregeln der Patchnotes-Tabellen,
 die neuen Prüfregeln der Moderationstabellen, der Zeitstempel-Trigger für `enabled_at` und die Freigabe von `NULL` in
 `moderation.scam_image_hashes.case_id`, solange keine Zeile ohne Fall existiert.
+Ebenso fallen die Opt-out-Trigger der drei Personentabellen je Server weg, und
+`core.dm_optout_active_source` bekommt ihren früheren Rumpf zurück. Einträge in
+`core.dm_optout` bleiben bestehen.
+Die zweiten eindeutigen Indizes je Server auf `voice.lfg_posts` und
+`bot.concierge_pate_requests` werden ebenfalls entfernt.
 
 Vor einem erneuten Vorwärtsrollen muss eine neue Migration wieder anlegen, was ein
 Rückweg entfernt hat: sqlx führt die alten Migrationen als angewendet und wendet sie

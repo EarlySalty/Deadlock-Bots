@@ -11,6 +11,7 @@ version = "0.1.0"
 anyhow.workspace = true
 clap.workspace = true
 dl-central-db.workspace = true
+dl-core.workspace = true
 dl-guild-settings.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
