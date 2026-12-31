@@ -14,6 +14,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::db::{utc_from_unix, CommunityDbError, CommunityDbResult};
 
+mod foreign_fields;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColumnType {
     I64,
@@ -1837,6 +1839,7 @@ const KV_CONCIERGE_PATE_CLAIM_NS: &str = "concierge:pate_claim";
 const KV_CONCIERGE_STECKBRIEF_REVOKED_NS: &str = "concierge:steckbrief_revoked";
 const USER_PRIVACY_REL: &str = "core.user_privacy";
 const LAUNCH_STEPS_REL: &str = "coaching.launch_steps";
+const COACHING_ERASURE_QUEUE_REL: &str = "coaching.discord_erasure_queue";
 const COLLECTED_DM_STEP_PREFIX: &str = "collected_dm:";
 const SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL: &str = "scrim.audit_actor_pseudonyms";
 
@@ -2298,6 +2301,73 @@ async fn relation_exists(pool: &PgPool, relation: &str) -> Result<bool, sqlx::Er
     row.try_get("exists")
 }
 
+const COACHING_DISCORD_ERASURE_SOURCES: &[(&str, &str)] = &[
+    (
+        "coaching.requests",
+        "WITH player AS MATERIALIZED (
+             SELECT card_channel_id, card_message_id, channel_id, message_id, thread_id
+               FROM coaching.requests
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT 'message', card_channel_id::BIGINT, card_message_id::BIGINT
+           FROM player
+          WHERE card_channel_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+            AND card_message_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         UNION
+         SELECT 'message', channel_id, message_id
+           FROM player
+          WHERE channel_id > 0 AND message_id > 0
+         UNION
+         SELECT 'thread', thread_id::BIGINT, 0
+           FROM player
+          WHERE thread_id ~ '^[1-9][0-9]{0,17}$|^[1-8][0-9]{18}$'
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions",
+        "WITH player AS MATERIALIZED (
+             SELECT discord_thread_id
+               FROM coaching.sessions
+              WHERE discord_user_id = $1
+                FOR UPDATE
+         )
+         INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', discord_thread_id, 0
+           FROM player
+          WHERE discord_thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+    (
+        "coaching.sessions_legacy",
+        "INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         SELECT DISTINCT 'thread', thread_id, 0
+           FROM coaching.sessions_legacy
+          WHERE user_id = $1 AND thread_id > 0
+         ON CONFLICT DO NOTHING",
+    ),
+];
+
+async fn queue_coaching_discord_erasure(
+    tx: &mut Transaction<'_, Postgres>,
+    relations: &HashSet<&'static str>,
+    user_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let mut queued = 0i64;
+    for (relation, statement) in COACHING_DISCORD_ERASURE_SOURCES {
+        if !relations.contains(relation) {
+            continue;
+        }
+        let result = sqlx::query(statement)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        queued += rows_to_i64(result.rows_affected());
+    }
+    Ok(queued)
+}
+
 async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx::Error> {
     let mut set = HashSet::new();
     for relation in USER_TABLES
@@ -2339,6 +2409,7 @@ async fn existing_relations(pool: &PgPool) -> Result<HashSet<&'static str>, sqlx
             SCRIM_AUDIT_ACTOR_PSEUDONYMS_REL,
             "scrim.match_result_selection_events",
             LAUNCH_STEPS_REL,
+            COACHING_ERASURE_QUEUE_REL,
         ])
     {
         if relation_exists(pool, relation).await? {
@@ -3959,8 +4030,17 @@ async fn select_rows_lookup(
     spec: TableSpec,
     value: LookupValue<'_>,
 ) -> Result<Vec<Value>, CommunityDbError> {
+    select_columns_lookup(pool, spec, "*", value).await
+}
+
+async fn select_columns_lookup(
+    pool: &PgPool,
+    spec: TableSpec,
+    columns: &str,
+    value: LookupValue<'_>,
+) -> Result<Vec<Value>, CommunityDbError> {
     let sql = format!(
-        "SELECT row_to_json(t)::text AS row_json FROM (SELECT * FROM {} WHERE {}) t",
+        "SELECT row_to_json(t)::text AS row_json FROM (SELECT {columns} FROM {} WHERE {}) t",
         spec.relation,
         spec.lookup_predicate()
     );
@@ -3990,6 +4070,80 @@ async fn select_rows_user(
         }
         ColumnType::Text => select_rows_lookup(pool, spec, LookupValue::Text(user_key)).await,
     }
+}
+
+fn actor_export_columns(spec: TableSpec) -> &'static [&'static str] {
+    match (spec.relation, spec.col) {
+        ("core.dev_access_requests", "requested_by") => &[
+            "id",
+            "action",
+            "status",
+            "created_at",
+            "confirmed_at",
+            "finished_at",
+        ],
+        ("turnier.pug_requests", "decided_by") => {
+            &["id", "state", "decided_at", "start_at", "decline_reason"]
+        }
+        ("turnier.captain_pick_pool", "picked_by") => &[
+            "tournament_id",
+            "picked_turn",
+            "picked_team_id",
+            "picked_at",
+        ],
+        ("community.team_applications", "reviewer_user_id") => &[
+            "id",
+            "kind",
+            "status",
+            "status_note",
+            "created_at",
+            "updated_at",
+        ],
+        ("coaching.requests", "assigned_coach_id") => &[
+            "bot_request_id",
+            "status",
+            "created_at",
+            "claimed_at",
+            "assigned_coach_username",
+        ],
+        ("coaching.requests", "preferred_coach_id") => &["bot_request_id", "status", "created_at"],
+        ("coaching.sessions", "coach_id") => &[
+            "id",
+            "bot_request_id",
+            "status",
+            "created_at",
+            "started_at",
+            "completed_at",
+        ],
+        ("scrim.teams", "coach_discord_id") => &["id", "name", "coach", "created_at"],
+        ("scrim.matches", "coach_spectator_discord_id") => {
+            &["id", "status", "scheduled_at", "created_at"]
+        }
+        _ => &[],
+    }
+}
+
+async fn select_actor_rows(
+    pool: &PgPool,
+    spec: TableSpec,
+    user_id: i64,
+    user_key: &str,
+) -> Result<Vec<Value>, CommunityDbError> {
+    let listed = actor_export_columns(spec);
+    if listed.is_empty() && export_privacy_for(spec.relation).is_some() {
+        return select_rows_user(pool, spec, user_id, user_key).await;
+    }
+    let columns = std::iter::once(spec.col)
+        .chain(listed.iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let value = match spec.col_type {
+        ColumnType::I64 | ColumnType::TwitchUser | ColumnType::TwitchHash => {
+            LookupValue::I64(user_id)
+        }
+        ColumnType::Text => LookupValue::Text(user_key),
+    };
+    select_columns_lookup(pool, spec, &columns, value).await
 }
 
 async fn kv_value(pool: &PgPool, ns: &str, key: &str) -> CommunityDbResult<Option<Value>> {
@@ -4907,28 +5061,64 @@ async fn purge_expired_server_sync_rollback_exports_tx(
 
 const MODERATION_CONTENT_RETENTION_DAYS: i64 = 90;
 
+const PURGE_EXPIRED_MODERATION_CASES: &str = r#"
+    UPDATE moderation.ai_moderation_cases
+    SET original_content = NULL,
+        attachments = NULL,
+        user_tag = NULL,
+        ai_reason = NULL,
+        mod_deny_reason = NULL,
+        ai_raw = CASE WHEN ai_raw IS NULL THEN NULL ELSE jsonb_strip_nulls(jsonb_build_object(
+            'purged', true,
+            'hash_match', jsonb_build_object('hash_id', COALESCE(
+                ai_raw #> '{hash_match,hash_id}',
+                CASE WHEN pg_input_is_valid(ai_raw #>> '{verification,raw}', 'jsonb')
+                     THEN (ai_raw #>> '{verification,raw}')::jsonb -> 'hash_id'
+                END
+            )),
+            'verification', jsonb_build_object('confirmed', ai_raw #> '{verification,confirmed}'),
+            'policy', jsonb_build_object('timeout_minutes', ai_raw #> '{policy,timeout_minutes}'),
+            'behavior', jsonb_build_object(
+                'messages', (
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'channel_id', message -> 'channel_id',
+                        'message_id', message -> 'message_id'
+                    ))
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(ai_raw #> '{behavior,messages}') = 'array'
+                             THEN ai_raw #> '{behavior,messages}'
+                             ELSE '[]'::jsonb
+                        END
+                    ) AS message
+                ),
+                'evidence', jsonb_build_object(
+                    'channel_ids', ai_raw #> '{behavior,evidence,channel_ids}',
+                    'message_ids', ai_raw #> '{behavior,evidence,message_ids}'
+                )
+            )
+        )) END
+    WHERE created_at < $1
+      AND (
+          original_content IS NOT NULL
+          OR attachments IS NOT NULL
+          OR user_tag IS NOT NULL
+          OR ai_reason IS NOT NULL
+          OR mod_deny_reason IS NOT NULL
+          OR (ai_raw IS NOT NULL AND ai_raw -> 'purged' IS NULL)
+      )
+"#;
+
 pub async fn anonymize_expired_moderation_content(
     pool: &PgPool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> CommunityDbResult<u64> {
     let cutoff = now - chrono::Duration::days(MODERATION_CONTENT_RETENTION_DAYS);
     // ponytail: NULL created_at wird bewusst nicht erfasst; diese Altlast ist akzeptiert.
-    let cases = sqlx::query(
-        r#"
-        UPDATE moderation.ai_moderation_cases
-        SET original_content = NULL,
-            attachments = NULL,
-            user_tag = NULL,
-            ai_reason = NULL,
-            mod_deny_reason = NULL
-        WHERE created_at < $1
-          AND original_content IS NOT NULL
-        "#,
-    )
-    .bind(cutoff)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    let cases = sqlx::query(PURGE_EXPIRED_MODERATION_CASES)
+        .bind(cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected();
     let ragebait_hits = sqlx::query(
         r#"
         UPDATE moderation.ai_moderation_ragebait_hits
@@ -5327,6 +5517,11 @@ pub async fn delete_user_data(
         );
     }
 
+    if relations.contains(COACHING_ERASURE_QUEUE_REL) {
+        let queued = queue_coaching_discord_erasure(&mut tx, &relations, user_id).await?;
+        counts.insert("coaching_discord_erasure_queued".to_string(), queued);
+    }
+
     // Twitch-IDs vor dem Entfernen ihrer Discord-Verknüpfung anonymisieren.
     for &spec in NULLABLE_USER_COLUMNS {
         if matches!(spec.col_type, ColumnType::TwitchUser) && relations.contains(spec.relation) {
@@ -5596,7 +5791,7 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
         }
         tbl.insert(
             spec.count_key(),
-            Value::Array(select_rows_user(pool, spec, user_id, &user_key).await?),
+            Value::Array(select_actor_rows(pool, spec, user_id, &user_key).await?),
         );
     }
 
@@ -5738,6 +5933,8 @@ pub async fn export_user_data(pool: &PgPool, user_id: i64, now: i64) -> Communit
     }
 
     apply_export_privacy(&mut tbl, &user_key, &target_refs);
+
+    foreign_fields::redact(&mut tbl, &target_refs);
 
     let mut kv_out = serde_json::Map::new();
     if relations.contains(KV_REL) {
@@ -6451,6 +6648,31 @@ mod privacy_contract_tests {
         .collect()
     }
 
+    fn personal_columns_without_writer() -> BTreeSet<(String, String)> {
+        dl_clip_studio::privacy::PERSONAL_COLUMNS_WITHOUT_WRITER
+            .iter()
+            .map(|(relation, column)| (relation.to_string(), column.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn spalten_ohne_schreiber_gelten_nicht_als_behandelt() {
+        let open = personal_columns_without_writer();
+        let unknown = open
+            .difference(&migration_columns())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(unknown.is_empty(), "Spalten ohne Schema: {unknown:?}");
+        let handled = open
+            .intersection(&privacy_user_table_columns())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            handled.is_empty(),
+            "zugleich als behandelt und als offen geführt: {handled:?}"
+        );
+    }
+
     #[test]
     fn legacy_actor_column_backlog_enthaelt_nur_ungeregelte_spalten() {
         let schema_tables = migration_user_id_columns();
@@ -6501,9 +6723,11 @@ mod privacy_contract_tests {
         let privacy_tables = privacy_user_table_columns();
         let allowlist = privacy_contract_allowlist();
         let backlog = legacy_actor_column_backlog();
+        let without_writer = personal_columns_without_writer();
         let missing = schema_tables
             .difference(&privacy_tables)
             .filter(|entry| !allowlist.contains(*entry) && !backlog.contains(*entry))
+            .filter(|entry| !without_writer.contains(*entry))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -6688,31 +6912,31 @@ mod tests {
         ),
         (
             "coaching.bans",
-            "discord_user_id banned_at expires_at",
+            "discord_user_id banned_at expires_at guild_id",
         ),
         (
             "coaching.coach_applications",
-            "id discord_user_id discord_username display_name application_text experience_text rank specialties_json availability_json status reviewed_at created_at updated_at",
+            "id discord_user_id discord_username display_name application_text experience_text rank specialties_json availability_json status reviewed_at created_at updated_at guild_id",
         ),
         (
             "coaching.coachees",
-            "id discord_user_id discord_username display_name rank main_heroes_json created_at updated_at",
+            "id discord_user_id discord_username display_name rank main_heroes_json created_at updated_at guild_id",
         ),
         (
             "coaching.coaches",
-            "id discord_user_id discord_username display_name avatar_url bio specialties_json availability_json status avg_rating total_reviews total_sessions twitch_url website_coach_id created_at updated_at main_heroes wanted_heroes rank_min rank_max coach_experience time_keys vacation_from vacation_until",
+            "id discord_user_id discord_username display_name avatar_url bio specialties_json availability_json status avg_rating total_reviews total_sessions twitch_url website_coach_id created_at updated_at main_heroes wanted_heroes rank_min rank_max coach_experience time_keys vacation_from vacation_until guild_id",
         ),
         (
             "coaching.requests",
-            "request_uid bot_request_id website_request_id status created_at updated_at reserved_until message_id channel_id role_assigned_at role_expires_at role_removed_at notify_discord_at card_channel_id card_message_id thread_id claimed_at first_claimed_at deadline_start_at reminder_14_sent_at handoff_21_at silent_closed_at legacy_migrated_at is_legacy cycle close_cleanup_done_at",
+            "request_uid bot_request_id website_request_id status created_at updated_at reserved_until message_id channel_id role_assigned_at role_expires_at role_removed_at notify_discord_at card_channel_id card_message_id thread_id claimed_at first_claimed_at deadline_start_at reminder_14_sent_at handoff_21_at silent_closed_at legacy_migrated_at is_legacy cycle close_cleanup_done_at guild_id",
         ),
         (
             "coaching.sessions",
-            "id request_uid bot_request_id website_request_id discord_channel_id discord_thread_id status role_assigned_at role_reminder_at role_expires_at voice_channel_id voice_started_at voice_last_seen_at survey_sent_at scheduled_at started_at completed_at created_at reward_role_expires_at reward_role_removed_at bot_session_id takeaway_link_sent_at takeaway_reminder_sent_at end_reason dashboard_posted_at player_dashboard_dm_at reward_role_granted_at claim_player_dm_at claim_channel_notice_at claim_player_dm_unclear_at claim_channel_notice_unclear_at cancel_player_dm_at cancel_channel_notice_at cancel_player_dm_unclear_at cancel_channel_notice_unclear_at",
+            "id request_uid bot_request_id website_request_id discord_channel_id discord_thread_id status role_assigned_at role_reminder_at role_expires_at voice_channel_id voice_started_at voice_last_seen_at survey_sent_at scheduled_at started_at completed_at created_at reward_role_expires_at reward_role_removed_at bot_session_id takeaway_link_sent_at takeaway_reminder_sent_at end_reason dashboard_posted_at player_dashboard_dm_at reward_role_granted_at claim_player_dm_at claim_channel_notice_at claim_player_dm_unclear_at claim_channel_notice_unclear_at cancel_player_dm_at cancel_channel_notice_at cancel_player_dm_unclear_at cancel_channel_notice_unclear_at guild_id",
         ),
         (
             "coaching.suggestion_log",
-            "id bot_request_id coach_discord_id kind cycle sent_at channel reason reaction reacted_at respond_by",
+            "id bot_request_id coach_discord_id kind cycle sent_at channel reason reaction reacted_at respond_by guild_id",
         ),
         (
             "community.streamer_suggestions",
@@ -6784,63 +7008,63 @@ mod tests {
         ),
         (
             "scrim.announcement_approvals",
-            "id draft_id decision decided_by_user_id decided_by_display_name decision_data decided_at",
+            "id draft_id decision decided_by_user_id decided_by_display_name decision_data decided_at guild_id",
         ),
         (
             "scrim.announcement_drafts",
-            "id scope block_key title body payload payload_hash status idempotency_key idempotency_generation created_by_user_id created_by_display_name approved_by_user_id approved_by_display_name approved_at published_at remote_system remote_message_id created_at updated_at",
+            "id scope block_key title body payload payload_hash status idempotency_key idempotency_generation created_by_user_id created_by_display_name approved_by_user_id approved_by_display_name approved_at published_at remote_system remote_message_id created_at updated_at guild_id",
         ),
         (
             "scrim.lagebild_corrections",
-            "id team_id snapshot_id role author_user_id author_display_name message created_at",
+            "id team_id snapshot_id role author_user_id author_display_name message created_at guild_id",
         ),
         (
             "scrim.match_lineup_snapshots",
-            "id match_id snapshot_kind lineup_payload source request_id correlation_id created_by_user_id created_by_display_name created_at",
+            "id match_id snapshot_kind lineup_payload source request_id correlation_id created_by_user_id created_by_display_name created_at guild_id",
         ),
         (
             "scrim.match_request_batches",
-            "id template deadline_at status created_by_user_id created_by_display_name created_at updated_at",
+            "id template deadline_at status created_by_user_id created_by_display_name created_at updated_at guild_id",
         ),
         (
             "scrim.match_request_reminders",
-            "id action request_id team_id template target_kind target_role_id missing_count approved_by_user_id approved_by_display_name approved_at scheduled_for status discord_channel_id source_message_id discord_message_id posted_at created_at updated_at",
+            "id action request_id team_id template target_kind target_role_id missing_count approved_by_user_id approved_by_display_name approved_at scheduled_for status discord_channel_id source_message_id discord_message_id posted_at created_at updated_at guild_id",
         ),
         (
             "scrim.match_requests",
-            "id batch_id team_a_id team_b_id status slot_options created_at updated_at team_query_message_ids posted_at released_slot_index released_slot released_at released_by_user_id released_by_display_name override_reason team_status_message_ids status_message_state status_message_last_error status_message_posted_at status_message_updated_at",
+            "id batch_id team_a_id team_b_id status slot_options created_at updated_at team_query_message_ids posted_at released_slot_index released_slot released_at released_by_user_id released_by_display_name override_reason team_status_message_ids status_message_state status_message_last_error status_message_posted_at status_message_updated_at guild_id",
         ),
         (
             "scrim.match_result_clarifications",
-            "id result_ref_id clarification_kind status request_payload response_payload requested_by_user_id requested_by_display_name remote_system remote_message_id created_at resolved_at",
+            "id result_ref_id clarification_kind status request_payload response_payload requested_by_user_id requested_by_display_name remote_system remote_message_id created_at resolved_at guild_id",
         ),
         (
             "scrim.match_result_refs",
-            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id",
+            "id match_id steam_match_id entered_at fetch_status fetched_at last_error winner_team_id raw_result_json normalized_result_json updated_at external_result_ref validation_status clarification_state clarification_payload is_selected selected_at voided_at superseded_by_ref_id waiting_since wait_timed_out_at guild_id",
         ),
         (
             "scrim.match_result_selections",
-            "match_id result_ref_id selected_at selected_by_user_id selected_by_display_name selection_reason created_at",
+            "match_id result_ref_id selected_at selected_by_user_id selected_by_display_name selection_reason created_at guild_id",
         ),
         (
             "scrim.matches",
-            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids",
+            "id team_a_id team_b_id scheduled_at status created_at party_id join_code steam_match_id winner_team_id lobby_state updated_at lobby_code_updated_at lobby_code_message_ids result_waiting_since result_wait_timed_out_at guild_id",
         ),
         (
             "scrim.participants",
-            "id discord_id display_name rank rank_source rank_verified roles availability status source created_at updated_at availability_slots",
+            "id discord_id display_name rank rank_source rank_verified roles availability status source created_at updated_at availability_slots guild_id",
         ),
         (
             "scrim.replacement_needs",
-            "id match_id team_id participant_id needed_role status request_id correlation_id created_at updated_at closed_at match_request_id slot_index",
+            "id match_id team_id participant_id needed_role status request_id correlation_id created_at updated_at closed_at match_request_id slot_index guild_id",
         ),
         (
             "scrim.replacement_requests",
-            "id need_id candidate_id participant_id discord_user_id status request_payload remote_system remote_message_id requested_by_user_id requested_by_display_name requested_at responded_at updated_at",
+            "id need_id candidate_id participant_id discord_user_id status request_payload remote_system remote_message_id requested_by_user_id requested_by_display_name requested_at responded_at updated_at guild_id",
         ),
         (
             "scrim.status_publication_approvals",
-            "id target_kind target_id status_kind payload payload_hash decision decided_by_user_id decided_by_display_name decision_data remote_system remote_message_id created_at decided_at",
+            "id target_kind target_id status_kind payload payload_hash decision decided_by_user_id decided_by_display_name decision_data remote_system remote_message_id created_at decided_at guild_id",
         ),
         (
             "steam.beta_invite_audit",
@@ -6876,19 +7100,19 @@ mod tests {
         ),
         (
             "turnier.audit_log",
-            "id action user_id created_at",
+            "id action user_id created_at guild_id",
         ),
         (
             "turnier.captain_pick_pool",
-            "tournament_id picked_turn picked_team_id pick_source picked_at",
+            "tournament_id picked_turn picked_team_id pick_source picked_at guild_id",
         ),
         (
             "turnier.match_casters",
-            "id match_id match_type assigned_at",
+            "id match_id match_type assigned_at guild_id",
         ),
         (
             "turnier.pug_requests",
-            "id preset_id start_at state decided_at tournament_id created_at updated_at",
+            "id preset_id start_at state decided_at tournament_id created_at updated_at guild_id",
         ),
         (
             "turnier.sessions",
@@ -6896,19 +7120,19 @@ mod tests {
         ),
         (
             "turnier.team_applications",
-            "id team_id discord_id discord_name status created_at as_bench",
+            "id team_id discord_id discord_name status created_at as_bench guild_id",
         ),
         (
             "turnier.team_members",
-            "id team_id discord_id discord_name steam_id rank rank_score role joined_at is_bench",
+            "id team_id discord_id discord_name steam_id rank rank_score role joined_at is_bench guild_id",
         ),
         (
             "turnier.tournament_casters",
-            "id tournament_id assigned_at",
+            "id tournament_id assigned_at guild_id",
         ),
         (
             "turnier.tournament_signups",
-            "id tournament_id discord_id steam_id rank rank_score team_id signed_up_at discord_name invited_by_team_id",
+            "id tournament_id discord_id steam_id rank rank_score team_id signed_up_at discord_name invited_by_team_id guild_id",
         ),
         (
             "turnier.user_profiles",
@@ -6940,15 +7164,15 @@ mod tests {
         ),
         (
             "scrim.ai_runs",
-            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at",
+            "attempts correlation_id created_at decision_ref_id decision_ref_kind finished_at id idempotency_generation input_hash lagebild_snapshot_id last_error_code last_error_hash lease_owner lease_until model next_attempt_at provider request_id run_kind started_at state subject_id subject_kind updated_at guild_id",
         ),
         (
             "scrim.audit_actor_pseudonyms",
-            "actor_pseudonym actor_ref actor_type created_at",
+            "actor_pseudonym actor_ref actor_type created_at guild_id",
         ),
         (
             "scrim.replacement_candidates",
-            "candidate_data created_at discord_user_id id need_id participant_id score_data status updated_at",
+            "candidate_data created_at discord_user_id id need_id participant_id score_data status updated_at guild_id",
         ),
         (
             "steam.v1_operations",
@@ -7952,7 +8176,8 @@ mod tests {
         assert_eq!(set["reason"], "redacted");
         let own = &tables["guild_user_mod_tags.user_id"][0];
         assert_eq!(own["set_by"], "redacted");
-        assert_eq!(own["reason"], "Eigengrund");
+        assert_eq!(own["reason"], "redacted");
+        assert_eq!(own["mod_tag"], "b");
         assert_eq!(
             tables["guild_lane_bans.owner_id"][0]["banned_id"],
             "redacted"
@@ -8255,6 +8480,112 @@ mod tests {
                 .await
                 .expect("request count");
         assert_eq!(request_left, 1);
+    }
+
+    #[tokio::test]
+    async fn erasing_a_player_queues_the_coaching_posts_for_deletion() {
+        let db = mk_db().await;
+        let pool = db.pool();
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (43)")
+            .execute(pool)
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, discord_user_id, rank, subrank,
+                card_channel_id, card_message_id, channel_id, message_id, thread_id
+            ) VALUES
+                ('erase-card', 71, 42, 'Phantom', 'III', '1576601921542688828', '501', 600, 601, '700'),
+                ('keep-card', 72, 43, 'Phantom', 'III', '1576601921542688828', '502', 600, 602, '701')
+            "#,
+        )
+        .execute(pool)
+        .await
+        .expect("requests");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, discord_user_id, discord_thread_id, status)
+             VALUES ('erase-session', 42, 702, 'completed'), ('keep-session', 43, 703, 'completed')",
+        )
+        .execute(pool)
+        .await
+        .expect("sessions");
+
+        delete_user_data(pool, 42, "test".into(), 1_700_000_000)
+            .await
+            .expect("delete");
+
+        let queued: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT kind, channel_id, message_id
+               FROM coaching.discord_erasure_queue
+              ORDER BY kind, channel_id, message_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("queue");
+        assert_eq!(
+            queued,
+            vec![
+                ("message".to_string(), 600, 601),
+                ("message".to_string(), 1576601921542688828, 501),
+                ("thread".to_string(), 700, 0),
+                ("thread".to_string(), 702, 0),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn coach_export_leaves_the_players_data_out() {
+        let db = mk_db().await;
+        sqlx::query("INSERT INTO core.users(discord_id) VALUES (42), (990000111)")
+            .execute(db.pool())
+            .await
+            .expect("users");
+        sqlx::query(
+            r#"
+            INSERT INTO coaching.requests(
+                request_uid, bot_request_id, website_request_id, discord_user_id,
+                discord_username, rank, subrank, current_problems, ai_summary, status,
+                assigned_coach_id, assigned_coach_username, preferred_coach_id,
+                created_at, updated_at
+            ) VALUES (
+                'coach-export', 79, 'coach-export-web', 990000111,
+                'PlayerName', 'Phantom', 'III', 'private problem', 'private summary', 'matched',
+                '42', 'Coach', '42', now(), now()
+            )
+            "#,
+        )
+        .execute(db.pool())
+        .await
+        .expect("request");
+        sqlx::query(
+            "INSERT INTO coaching.sessions(id, request_uid, bot_request_id, coach_id, discord_user_id,
+                                           discord_username, status, created_at)
+             VALUES ('coach-export-session', 'coach-export', 79, '42', 990000111, 'PlayerName', 'active', now())",
+        )
+        .execute(db.pool())
+        .await
+        .expect("session");
+
+        let exported = export_user_data(db.pool(), 42, 1_700_000_000)
+            .await
+            .expect("export");
+        for key in [
+            "coaching_requests.assigned_coach_id",
+            "coaching_requests.preferred_coach_id",
+            "coaching_sessions.coach_id",
+        ] {
+            let rows = exported["tables"][key].to_string();
+            assert!(rows.contains("42"), "{key}: {rows}");
+            for foreign in [
+                "990000111",
+                "PlayerName",
+                "private problem",
+                "private summary",
+            ] {
+                assert!(!rows.contains(foreign), "{key}: {rows}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -12930,6 +13261,71 @@ mod tests {
         assert!(old.0.is_none());
         assert_eq!(old.1.as_deref(), Some("spam"));
         assert_eq!(fresh.as_deref(), Some("frisch"));
+    }
+
+    #[tokio::test]
+    async fn moderation_retention_strips_ai_raw_but_keeps_the_hash_reference() {
+        let db = mk_db().await;
+        let now = Utc::now();
+        sqlx::query(
+            r#"
+            INSERT INTO moderation.ai_moderation_cases(
+                case_id, guild_id, channel_id, message_id, user_id, action, created_at, ai_raw
+            )
+            VALUES
+              ('raw-old', 1, 2, 3, 4, 'proposed', $1, $2::jsonb),
+              ('raw-string', 1, 2, 5, 4, 'proposed', $1, to_jsonb('GEHEIM_TEXT'::text))
+            "#,
+        )
+        .bind(now - chrono::Duration::days(91))
+        .bind(
+            serde_json::json!({
+                "analysis": {"reason": "GEHEIM_ANALYSE", "raw": "GEHEIM_ROH"},
+                "verification": {
+                    "confirmed": true,
+                    "reason": "GEHEIM_GRUND",
+                    "raw": "{\"hash_id\": 42, \"note\": \"GEHEIM_NOTIZ\"}",
+                },
+                "policy": {"action": "proposed", "timeout_minutes": 60},
+                "behavior": {
+                    "messages": [{"channel_id": "20", "message_id": "30", "content": "GEHEIM_POST"}],
+                    "evidence": {"image_urls": ["https://example.invalid/GEHEIM.png"]},
+                },
+            })
+            .to_string(),
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert moderation cases");
+
+        let purged = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize");
+        assert_eq!(purged, 2);
+        let repeated = anonymize_expired_moderation_content(db.pool(), now)
+            .await
+            .expect("anonymize again");
+        assert_eq!(repeated, 0);
+
+        let stored: String = sqlx::query_scalar(
+            "SELECT string_agg(ai_raw::text, ' ') FROM moderation.ai_moderation_cases",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("ai_raw");
+        assert!(!stored.contains("GEHEIM"), "{stored}");
+
+        let case = dl_moderation::store::ModerationStore {
+            pool: db.pool().clone(),
+        }
+        .fetch_case("raw-old")
+        .await
+        .expect("fetch case")
+        .expect("case");
+        assert_eq!(case.matched_hash_id, Some(42));
+        assert_eq!(case.timeout_minutes, Some(60));
+        assert_eq!(case.wave_messages, vec![(20, 30), (2, 3)]);
+        assert!(case.image_urls.is_empty());
     }
 
     #[tokio::test]

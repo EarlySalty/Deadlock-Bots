@@ -8,12 +8,18 @@ use std::{
 use dl_central_db::connect_pool;
 use sqlx::PgPool;
 
+#[path = "fresh_migrations_schema/guild_clips.rs"]
+mod guild_clips;
+#[path = "fresh_migrations_schema/guild_modules.rs"]
+mod guild_modules;
 #[path = "fresh_migrations_schema/guild_optout.rs"]
 mod guild_optout;
 #[path = "fresh_migrations_schema/guild_registry.rs"]
 mod guild_registry;
 #[path = "fresh_migrations_schema/guild_rollbacks.rs"]
 mod guild_rollbacks;
+#[path = "fresh_migrations_schema/guild_tags.rs"]
+mod guild_tags;
 #[path = "fresh_migrations_schema/guild_unique.rs"]
 mod guild_unique;
 mod support;
@@ -2494,11 +2500,13 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "clip_studio.import_blocks",
             "clip_studio.license_versions",
             "clip_studio.outbox",
+            "clip_studio.person_requests",
             "clip_studio.project_items",
             "clip_studio.projects",
             "clip_studio.publication_items",
             "clip_studio.publications",
             "clip_studio.settings",
+            "clip_studio.twitch_state",
             "clips.clip_fetch_history",
             "clips.clip_last_hashtags",
             "clips.clip_templates_global",
@@ -2546,7 +2554,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "reminder_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -2555,7 +2564,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "status_publication_approval_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     assert_eq!(
@@ -2564,7 +2574,8 @@ async fn dl_central_migrate_builds_contract_schema_and_is_idempotent() {
             "replacement_request_id",
             "outbox_effect_id",
             "created_at",
-            "reconciled_at"
+            "reconciled_at",
+            "guild_id"
         ]
     );
     for (table, index) in [

@@ -9,10 +9,13 @@ mod admin;
 mod agent_rules;
 mod data;
 mod error;
+mod heroes;
+mod overview;
 mod refresh;
 mod settings;
 mod util;
 mod votes;
+mod week;
 
 use std::sync::Arc;
 
@@ -29,7 +32,7 @@ use sqlx::PgPool;
 pub use refresh::refresh_loop;
 pub use settings::SESSION_COOKIE;
 
-pub const DEADLOCK_API_BASE: &str = "https://api.deadlock-api.com/v1";
+pub const DEADLOCK_API_BASE: &str = "https://api.deadlock-api.com";
 
 pub struct TierlistApp {
     pub pool: PgPool,
@@ -39,6 +42,8 @@ pub struct TierlistApp {
     pub api_base: String,
     pub votes: std::sync::Mutex<votes::VoteRateLimiter>,
     pub refresh_lock: tokio::sync::Mutex<()>,
+    week_cache: week::WeekCache,
+    skipped_posts: tokio::sync::RwLock<Option<Vec<refresh::SkippedPost>>>,
 }
 
 pub use agent_rules::AGENT_RULES;
@@ -61,6 +66,8 @@ impl TierlistApp {
             api_base: api_base.into().trim_end_matches('/').to_string(),
             votes: std::sync::Mutex::new(votes::VoteRateLimiter::default()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            week_cache: week::WeekCache::default(),
+            skipped_posts: tokio::sync::RwLock::new(None),
         })
     }
 }
@@ -68,6 +75,7 @@ impl TierlistApp {
 pub fn router(app: SharedApp) -> Router {
     let guard = AgentGuard::new(app.dashboard.agent_issuer(), Service::Tierlist, AGENT_RULES);
     let router = Router::new()
+        .route("/auth/discord/login", get(handle_login))
         .route("/api/heroes", get(handle_heroes))
         .route("/api/tierlist", get(handle_tierlist))
         .route("/api/tierlist/history", get(handle_tierlist_history))
@@ -76,6 +84,7 @@ pub fn router(app: SharedApp) -> Router {
             post(votes::handle_build_vote),
         )
         .route("/api/admin/me", get(admin::handle_admin_me))
+        .route("/api/admin/overview", get(admin::handle_admin_overview))
         .route(
             "/api/admin/hero/{hero_id}",
             get(admin::handle_admin_hero_get).put(admin::handle_admin_hero_put),
@@ -136,6 +145,14 @@ fn internal(err: impl std::fmt::Display) -> Response {
         "internal_error",
         "Interner Serverfehler.",
     )
+}
+
+async fn handle_login() -> Response {
+    let target = format!(
+        "{}/auth/discord/login?next=%2Fbuilds%2Fadmin%2F",
+        dl_webcore::ADMIN_ORIGIN
+    );
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 
 async fn handle_heroes(State(app): State<SharedApp>) -> Response {

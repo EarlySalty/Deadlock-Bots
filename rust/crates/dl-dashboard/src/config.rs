@@ -25,7 +25,6 @@ const DEFAULT_OAUTH_STATE_TTL_SECONDS: i64 = 21_600;
 const DEFAULT_REPO_REFRESH_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_DISCORD_REDIRECT_URI: &str =
     "https://deutsche-deadlock-community.de/callback/discord";
-const DEFAULT_PUBLIC_BASE_URL: &str = "https://admin.deutsche-deadlock-community.de";
 const DEFAULT_LISTEN_BASE_URL: &str = "http://127.0.0.1:8766";
 const DISCORD_API_BASE: &str = "https://discord.com/api/v10";
 const DEFAULT_BROKER_BASE: &str = "http://127.0.0.1:8770";
@@ -132,7 +131,7 @@ impl DashboardConfig {
 
         let public_base_url = Some(
             get("MASTER_DASHBOARD_PUBLIC_URL")
-                .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
+                .unwrap_or_else(|| dl_webcore::ADMIN_ORIGIN.to_string()),
         );
         let listen_base_url = get("MASTER_DASHBOARD_LISTEN_URL")
             .unwrap_or_else(|| DEFAULT_LISTEN_BASE_URL.to_string());
@@ -330,7 +329,7 @@ mod tests {
         assert_eq!(cfg.discord_redirect_uri, DEFAULT_DISCORD_REDIRECT_URI);
         assert_eq!(
             cfg.public_base_url.as_deref(),
-            Some(DEFAULT_PUBLIC_BASE_URL)
+            Some(dl_webcore::ADMIN_ORIGIN)
         );
         assert!(cfg
             .allowed_origins

@@ -367,6 +367,7 @@ pub(crate) const INVITE_TRACKING: Table = Table {
 pub struct Coaching {
     pub panel_channel_id: Option<i64>,
     pub request_channel_id: Option<i64>,
+    pub thread_channel_id: Option<i64>,
     pub coach_chat_channel_id: Option<i64>,
     pub feedback_channel_id: Option<i64>,
     pub voice_category_id: Option<i64>,
@@ -377,11 +378,11 @@ pub struct Coaching {
 }
 
 pub(crate) const COACHING: Table = Table {
-    select: "SELECT to_jsonb(r) FROM (SELECT panel_channel_id, request_channel_id, coach_chat_channel_id, feedback_channel_id, voice_category_id, coach_role_id, active_role_id, reward_role_id, reward_days FROM guild_config.coaching \
+    select: "SELECT to_jsonb(r) FROM (SELECT panel_channel_id, request_channel_id, thread_channel_id, coach_chat_channel_id, feedback_channel_id, voice_category_id, coach_role_id, active_role_id, reward_role_id, reward_days FROM guild_config.coaching \
              WHERE guild_id = $1) AS r",
-    write: "INSERT INTO guild_config.coaching (guild_id, panel_channel_id, request_channel_id, coach_chat_channel_id, feedback_channel_id, voice_category_id, coach_role_id, active_role_id, reward_role_id, reward_days) \
-             SELECT $1, r.panel_channel_id, r.request_channel_id, r.coach_chat_channel_id, r.feedback_channel_id, r.voice_category_id, r.coach_role_id, r.active_role_id, r.reward_role_id, r.reward_days FROM jsonb_to_record($2) AS r(panel_channel_id bigint, request_channel_id bigint, coach_chat_channel_id bigint, feedback_channel_id bigint, voice_category_id bigint, coach_role_id bigint, active_role_id bigint, reward_role_id bigint, reward_days integer) \
-             ON CONFLICT (guild_id) DO UPDATE SET panel_channel_id = EXCLUDED.panel_channel_id, request_channel_id = EXCLUDED.request_channel_id, coach_chat_channel_id = EXCLUDED.coach_chat_channel_id, feedback_channel_id = EXCLUDED.feedback_channel_id, voice_category_id = EXCLUDED.voice_category_id, coach_role_id = EXCLUDED.coach_role_id, active_role_id = EXCLUDED.active_role_id, reward_role_id = EXCLUDED.reward_role_id, reward_days = EXCLUDED.reward_days",
+    write: "INSERT INTO guild_config.coaching (guild_id, panel_channel_id, request_channel_id, thread_channel_id, coach_chat_channel_id, feedback_channel_id, voice_category_id, coach_role_id, active_role_id, reward_role_id, reward_days) \
+             SELECT $1, r.panel_channel_id, r.request_channel_id, r.thread_channel_id, r.coach_chat_channel_id, r.feedback_channel_id, r.voice_category_id, r.coach_role_id, r.active_role_id, r.reward_role_id, r.reward_days FROM jsonb_to_record($2) AS r(panel_channel_id bigint, request_channel_id bigint, thread_channel_id bigint, coach_chat_channel_id bigint, feedback_channel_id bigint, voice_category_id bigint, coach_role_id bigint, active_role_id bigint, reward_role_id bigint, reward_days integer) \
+             ON CONFLICT (guild_id) DO UPDATE SET panel_channel_id = EXCLUDED.panel_channel_id, request_channel_id = EXCLUDED.request_channel_id, thread_channel_id = EXCLUDED.thread_channel_id, coach_chat_channel_id = EXCLUDED.coach_chat_channel_id, feedback_channel_id = EXCLUDED.feedback_channel_id, voice_category_id = EXCLUDED.voice_category_id, coach_role_id = EXCLUDED.coach_role_id, active_role_id = EXCLUDED.active_role_id, reward_role_id = EXCLUDED.reward_role_id, reward_days = EXCLUDED.reward_days",
 };
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

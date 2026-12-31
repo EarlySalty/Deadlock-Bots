@@ -16,10 +16,23 @@ const ADMIN: u64 = 1 << 3;
 const SEND: u64 = 1 << 11;
 const TTL: Duration = Duration::from_secs(60);
 const BOT_INFO_FETCHES: usize = 8;
+const NO_CALLER_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const TOOL_BUDGET: Duration = Duration::from_secs(3);
 const MAX_TERMS: usize = 16;
 const MAX_TERM_CHARS: usize = 64;
 const MIN_MATCH_CHARS: usize = 4;
 const MAX_MATCHED_CHANNELS: usize = 4;
+
+#[derive(Debug)]
+pub(super) struct OutOfTime;
+
+impl std::fmt::Display for OutOfTime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Zeitbudget erschöpft")
+    }
+}
+
+impl std::error::Error for OutOfTime {}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +47,8 @@ pub(super) struct Facts {
     bot_infos: Vec<BotInfo>,
     tempvoice: TempVoice,
     messages: Vec<ReadResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -341,7 +356,7 @@ struct SendArgs {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-struct ReadResult {
+pub(super) struct ReadResult {
     channel_id: String,
     messages: Vec<Message>,
 }
@@ -399,52 +414,67 @@ pub(super) fn check_arguments(tool: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
+async fn read_messages(
+    st: &McpState,
+    access: &Access,
+    args: &ReadArgs,
+    limit: u64,
+) -> Result<Value> {
+    channel_permission(st, access, args.channel_id, VIEW | HISTORY).await?;
+    let mut query = vec![("limit".to_owned(), limit.to_string())];
+    if args.order == Order::Oldest {
+        query.push(("after".into(), "0".into()));
+    }
+    let raw = discord_call(
+        st,
+        "GET",
+        &format!("/channels/{}/messages", args.channel_id),
+        &query,
+        None,
+        None,
+    )
+    .await?;
+    let mut page = raw
+        .as_array()
+        .context("Nachrichtenformat ist unbekannt")?
+        .clone();
+    sort_page(&mut page, args.order)?;
+    let mut messages = Vec::new();
+    for message in &page {
+        if let Some(found) = found_message(st, message)? {
+            messages.push(found);
+        }
+    }
+    Ok(serde_json::to_value(ReadOutput {
+        channel_id: args.channel_id.to_string(),
+        messages,
+    })?)
+}
+
 pub(super) async fn request_tool(
     st: &McpState,
     tool: &str,
     args: &Value,
     access: &Access,
+    deadline: tokio::time::Instant,
 ) -> Result<Value> {
     match tool {
         "read_messages" => {
             let args: ReadArgs = serde_json::from_value(args.clone())?;
             let limit = message_limit(args.limit)?;
-            channel_permission(st, access, args.channel_id, VIEW | HISTORY).await?;
-            let mut query = vec![("limit".to_owned(), limit.to_string())];
-            if args.order == Order::Oldest {
-                query.push(("after".into(), "0".into()));
-            }
-            let raw = discord_call(
-                st,
-                "GET",
-                &format!("/channels/{}/messages", args.channel_id),
-                &query,
-                None,
-                None,
-            )
-            .await?;
-            let mut page = raw
-                .as_array()
-                .context("Nachrichtenformat ist unbekannt")?
-                .clone();
-            sort_page(&mut page, args.order)?;
-            let mut messages = Vec::new();
-            for message in &page {
-                if let Some(found) = found_message(st, message)? {
-                    messages.push(found);
-                }
-            }
-            Ok(serde_json::to_value(ReadOutput {
-                channel_id: args.channel_id.to_string(),
-                messages,
-            })?)
+            tokio::time::timeout_at(deadline, read_messages(st, access, &args, limit))
+                .await
+                .map_err(|_| OutOfTime)?
         }
         "search_messages" => {
             let args: SearchArgs = serde_json::from_value(args.clone())?;
             let filter = SearchFilter::new(&args)?;
-            channel_permission(st, access, args.channel_id, VIEW | HISTORY).await?;
+            let permission = channel_permission(st, access, args.channel_id, VIEW | HISTORY);
+            tokio::time::timeout_at(deadline, permission)
+                .await
+                .map_err(|_| OutOfTime)??;
             Ok(serde_json::to_value(
-                search_messages(st, args.channel_id, &filter).await?,
+                search_messages(st, args.channel_id, &filter, deadline).await?,
             )?)
         }
         "send_message" => {
@@ -476,8 +506,8 @@ pub(super) async fn request_tool(
 
 const MAX_LIMIT: u64 = 50;
 const DEFAULT_LIMIT: u64 = 20;
-const SEARCH_PAGE: usize = 50;
-const SEARCH_MAX_PAGES: usize = 10;
+const SEARCH_PAGE: usize = 100;
+const SEARCH_MAX_PAGES: usize = 5;
 const SEARCH_MAX_TEXT: usize = 200;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
@@ -706,6 +736,7 @@ async fn search_messages(
     st: &McpState,
     channel_id: u64,
     filter: &SearchFilter,
+    deadline: tokio::time::Instant,
 ) -> Result<SearchOutput> {
     let mut cursor = match filter.order {
         Order::Newest => filter.before,
@@ -715,20 +746,21 @@ async fn search_messages(
     let mut scanned = 0;
     let mut truncated = true;
     'pages: for round in 0..SEARCH_MAX_PAGES {
-        let raw = match discord_call(
-            st,
-            "GET",
-            &format!("/channels/{channel_id}/messages"),
-            &filter.page_query(cursor, SEARCH_PAGE),
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(raw) => raw,
-            Err(error) if round == 0 => return Err(error),
-            Err(error) => {
+        let path = format!("/channels/{channel_id}/messages");
+        let query = filter.page_query(cursor, SEARCH_PAGE);
+        let call = discord_call(st, "GET", &path, &query, None, None);
+        let raw = match tokio::time::timeout_at(deadline, call).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(error)) if round == 0 => return Err(error),
+            Ok(Err(error)) => {
                 tracing::warn!(channel_id, %error, "MCP: Suche unvollständig");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(channel_id, scanned, "MCP: Suche am Zeitbudget beendet");
+                if scanned == 0 {
+                    return Err(OutOfTime.into());
+                }
                 break;
             }
         };
@@ -1040,26 +1072,74 @@ fn registered_info(message: &Value, bot_id: &str, channel: &str, id: &str) -> Op
     own_info(message, bot_id)
 }
 
-pub(super) async fn facts(st: &McpState, args: &Value) -> Result<Facts> {
-    let access = access(st, None).await?;
-    facts_for(st, args, &access).await
+pub(super) async fn read_channels(
+    st: &McpState,
+    access: &Access,
+    channel_ids: Vec<u64>,
+    deadline: tokio::time::Instant,
+    messages: &mut Vec<ReadResult>,
+) -> Result<bool> {
+    for channel_id in channel_ids {
+        let arguments = json!({"channel_id":channel_id});
+        match request_tool(st, "read_messages", &arguments, access, deadline).await {
+            Ok(value) => messages.push(serde_json::from_value(value)?),
+            Err(error) if error.is::<OutOfTime>() && !messages.is_empty() => {
+                tracing::warn!(channel_id, "MCP: Kanalnachrichten am Zeitbudget beendet");
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
-pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> Result<Facts> {
+pub(super) async fn fetch_bot_infos(
+    st: &McpState,
+    references: BTreeSet<(String, String)>,
+    bot_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<Value>, bool)> {
+    let mut infos = Vec::new();
+    let mut cut = false;
+    let mut fetched = futures_util::stream::iter(references)
+        .map(|(id, message_id)| async move {
+            let path = format!("/channels/{id}/messages/{message_id}");
+            let call = discord_call(st, "GET", &path, &[], None, None);
+            let message = tokio::time::timeout_at(deadline, call).await;
+            (id, message_id, message)
+        })
+        .buffered(BOT_INFO_FETCHES);
+    while let Some((id, message_id, message)) = fetched.next().await {
+        let Ok(message) = message else {
+            cut = true;
+            continue;
+        };
+        let message = message?;
+        if let Some(text) = registered_info(&message, bot_id, &id, &message_id) {
+            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
+        }
+    }
+    Ok((infos, cut))
+}
+
+pub(super) async fn facts(st: &McpState, args: &Value) -> Result<Facts> {
+    let deadline = tokio::time::Instant::now() + NO_CALLER_LIMIT;
+    let access = access(st, None).await?;
+    facts_for(st, args, &access, deadline).await
+}
+
+pub(super) async fn facts_for(
+    st: &McpState,
+    args: &Value,
+    access: &Access,
+    deadline: tokio::time::Instant,
+) -> Result<Facts> {
     let arguments: FactsArgs = serde_json::from_value(args.clone())?;
     let terms = normalized_terms(&arguments.channel_terms)?;
     let personal = arguments.channel_id.is_some() || !arguments.channel_terms.is_empty();
     let mut messages: Vec<ReadResult> = Vec::new();
     if let Some(channel_id) = arguments.channel_id.filter(|_| access.user_id.is_some()) {
-        messages.push(serde_json::from_value(
-            request_tool(
-                st,
-                "read_messages",
-                &json!({"channel_id":channel_id}),
-                access,
-            )
-            .await?,
-        )?);
+        read_channels(st, access, vec![channel_id], deadline, &mut messages).await?;
     }
     let (adapter, pool, guild_number) = st
         .public_source
@@ -1092,17 +1172,8 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         })
         .map(|c| c["id"].clone())
         .collect();
-    for channel_id in requested_channels(arguments.channel_id, access, &raw, &readable, &terms) {
-        messages.push(serde_json::from_value(
-            request_tool(
-                st,
-                "read_messages",
-                &json!({"channel_id":channel_id}),
-                access,
-            )
-            .await?,
-        )?);
-    }
+    let requested = requested_channels(arguments.channel_id, access, &raw, &readable, &terms);
+    let mut cut = read_channels(st, access, requested, deadline, &mut messages).await?;
     let channels_value = json!({"channels": channels, "readable": readable});
     let shareable = access.user_id.is_none() && !personal;
     if shareable {
@@ -1177,27 +1248,8 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
     if references.len() > 64 {
         bail!("Zu viele zugelassene Bot-Infotexte für den begrenzten Live-Aufruf");
     }
-    let mut infos = Vec::new();
-    let mut fetched = futures_util::stream::iter(references)
-        .map(|(id, message_id)| async move {
-            let message = discord_call(
-                st,
-                "GET",
-                &format!("/channels/{id}/messages/{message_id}"),
-                &[],
-                None,
-                None,
-            )
-            .await;
-            (id, message_id, message)
-        })
-        .buffered(BOT_INFO_FETCHES);
-    while let Some((id, message_id, message)) = fetched.next().await {
-        let message = message?;
-        if let Some(text) = registered_info(&message, &bot_id, &id, &message_id) {
-            infos.push(json!({"channel_id": id, "message_id": message_id, "text": text}));
-        }
-    }
+    let (infos, infos_cut) = fetch_bot_infos(st, references, &bot_id, deadline).await?;
+    cut |= infos_cut;
     let mut tempvoice = TempVoice::default();
     if let Some(engine) = &st.public_tempvoice {
         tempvoice.join_channel_ids = join_channel_ids(&channels, &engine.config)?;
@@ -1224,9 +1276,12 @@ pub(super) async fn facts_for(st: &McpState, args: &Value, access: &Access) -> R
         }
     }
     let result: Facts = serde_json::from_value(
-        json!({"schema": "discord.public-facts.v2", "guild_id": guild_id, "observed_at": chrono::Utc::now().to_rfc3339(), "cache_seconds": 60, "audience": if access.user_id.is_some() { "requester" } else { "verified_members" }, "channels": channels, "voice_counts": voice_counts, "bot_infos": infos, "tempvoice":tempvoice,"messages":messages}),
+        json!({"schema": "discord.public-facts.v2", "guild_id": guild_id, "observed_at": chrono::Utc::now().to_rfc3339(), "cache_seconds": 60, "audience": if access.user_id.is_some() { "requester" } else { "verified_members" }, "channels": channels, "voice_counts": voice_counts, "bot_infos": infos, "tempvoice":tempvoice,"messages":messages,"truncated":cut}),
     )?;
-    if shareable {
+    if cut {
+        tracing::warn!("MCP: Serverfakten am Zeitbudget gekürzt");
+    }
+    if shareable && !cut {
         *st.public_cache.lock().await = Some(CachedFacts {
             guild: guild_id,
             channels: channels_value,

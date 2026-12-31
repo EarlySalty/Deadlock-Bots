@@ -106,3 +106,48 @@ done
 
 Wichtig vor dem Rückweg zu `20261230130200`: danach verhindert nichts mehr, dass
 ein Server mit Patchnotes-Bot auf den Master-Bot als Absender umgestellt wird.
+
+## 20261231: Serverspalte in coaching, scrim und turnier
+
+Die Migrationen `20261231090000` bis `20261231090800` sind additiv. Der Rückweg
+entfernt die Trigger `guild_parent_*`, die Funktion
+`core.refuse_foreign_guild_parent()` und die zweiten eindeutigen Indizes je Server.
+Die Spalten `guild_id` und ihre Einträge in `core.guild_table_registry` bleiben
+stehen: das alte Binary benutzt sie nicht, und jede neue Zeile bekommt über den
+Standardwert weiter den eigenen Server.
+
+Gefahren wird in umgekehrter Reihenfolge, vor den Dateien zu 20261230:
+
+```bash
+for datei in $(ls -r 20261231*_rollback.sql); do
+  psql "$DEADLOCK_CENTRAL_DSN" -v ON_ERROR_STOP=1 -f "$datei"
+done
+```
+
+Auch hier gilt: Vor einem erneuten Vorwärtsrollen muss eine neue Migration die
+Trigger, die Funktion und die Indizes wieder anlegen.
+
+## 20261231120000: Kanal für Coaching-Threads
+
+`guild_config.coaching.thread_channel_id` ist eine neue leere Spalte. Der Rückweg
+lässt sie stehen, das alte Binary nennt sie nicht.
+
+## 20261231120100 bis 20261231120600: Serverspalte im Clip-Studio
+
+Der Rückweg entfernt die beiden Trigger `guild_parent_*` auf
+`clip_studio.publication_items`, die neun zusammengesetzten Fremdschlüssel
+`*_guild_*_fkey` und die sieben zweiten eindeutigen Indizes `*_guild_*_uidx`. Die
+alten Schlüssel und Indizes sind nie weg gewesen. Stehen bleiben die Spalten, die
+leeren Tabellen `twitch_state` und `person_requests` und ihre Registereinträge:
+das alte Binary nennt sie nicht, und jede neue Zeile bekommt über den Standardwert
+weiter den eigenen Server.
+
+Vor einem erneuten Vorwärtsrollen muss eine neue Migration Indizes, Schlüssel und
+Trigger wieder anlegen.
+
+## 20261231120700: leere Zeitangabe bei Tags
+
+Die alten Tabellen `core.user_tags` und `core.user_mod_tags` erlauben ein leeres
+`set_at`, die neuen Tabellen je Server jetzt auch. Der Rückweg verlangt den Wert je
+Tabelle nur dann wieder, wenn dort keine Zeile ohne Zeit steht. Sonst meldet er das
+und lässt die Spalte, wie sie ist.

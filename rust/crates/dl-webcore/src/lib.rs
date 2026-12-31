@@ -18,7 +18,10 @@ pub mod client_ip;
 pub mod config;
 pub mod dashboard;
 pub mod envelope;
+pub mod redirect;
 pub mod session;
+
+pub const ADMIN_ORIGIN: &str = "https://admin.deutsche-deadlock-community.de";
 
 pub use config::WebConfig;
 pub use dashboard::DashboardClient;

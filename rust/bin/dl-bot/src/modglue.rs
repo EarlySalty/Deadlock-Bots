@@ -6401,6 +6401,33 @@ impl dl_community::coaching_requests::CoachingPort for CoachingReqGlue {
         }
     }
 
+    async fn delete_thread(&self, thread_id: u64) -> Result<(), String> {
+        match self
+            .adapter
+            .rest(|http| http.get_channel(ChannelId::new(thread_id)))
+            .await
+        {
+            Ok(serenity::all::Channel::Guild(channel)) if is_thread_kind(channel.kind) => {}
+            Ok(_) => {
+                tracing::error!(thread_id, "Löschziel ist kein Thread und bleibt bestehen");
+                return Ok(());
+            }
+            Err(err) if is_channel_not_found(&err) => return Ok(()),
+            Err(err) => return Err(err.to_string()),
+        }
+        match self
+            .adapter
+            .rest(|http| {
+                http.delete_channel(ChannelId::new(thread_id), Some("Datenlöschung Coaching"))
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_channel_not_found(&err) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     async fn create_thread(&self, channel_id: u64, name: &str) -> Result<u64, String> {
         self.recipients.posts_allowed()?;
         let body = json!({ "name": name, "type": 11, "auto_archive_duration": 10080 });
@@ -7645,7 +7672,7 @@ mod tests {
     }
 
     const HOLD_BUDGET: Duration = Duration::from_secs(30);
-    const SHORT_BUDGET: Duration = Duration::from_millis(500);
+    const SHORT_BUDGET: Duration = Duration::from_secs(3);
 
     #[derive(Clone, Copy)]
     enum SilentBrain {

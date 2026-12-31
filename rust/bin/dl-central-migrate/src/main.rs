@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use dl_central_db::{
     connect_pool_profile, parse_legacy_link_state, LinkStateTakeover, PoolProfile,
 };
-mod peer_config;
+use dl_central_migrate::peer_config;
 
 const STEAM_CREDENTIAL_VERSIONS: [i64; 2] = [20260930220100, 20260930220400];
 

@@ -1492,7 +1492,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dl-central-db",
+ "dl-community",
  "dl-core",
+ "dl-moderation",
  "sqlx",
  "tempfile",
  "tokio",
@@ -1547,6 +1549,7 @@ dependencies = [
  "dl-clip-studio",
  "dl-core",
  "dl-discord",
+ "dl-moderation",
  "dl-squads",
  "flate2",
  "hmac",

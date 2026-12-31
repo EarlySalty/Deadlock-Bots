@@ -4,25 +4,66 @@ use dl_central_db::{connect_pool, testing::test_pool};
 use sqlx::PgPool;
 
 const LAST_BEFORE: i64 = 20261230120000;
+pub(crate) const LAST_PACKAGE: i64 = 20261231090800;
 const BASE_SCHEMA: i64 = 20261230130900;
 const BEFORE_OPTOUT: i64 = 20261230173300;
 
-const ROLLBACKS: [&str; 14] = [
-    include_str!("../../rollbacks/20261230173600_portal_member_sessions_rollback.sql"),
-    include_str!("../../rollbacks/20261230173500_guild_unique_indexes_rollback.sql"),
-    include_str!("../../rollbacks/20261230173400_guild_dm_optout_rollback.sql"),
-    include_str!("../../rollbacks/20261230173300_guild_registry_owners_rollback.sql"),
-    include_str!("../../rollbacks/20261230173200_guild_operator_tables_rollback.sql"),
-    include_str!("../../rollbacks/20261230173100_guild_row_columns_rollback.sql"),
-    include_str!("../../rollbacks/20261230173000_guild_person_tables_rollback.sql"),
-    include_str!("../../rollbacks/20261230130900_guild_table_registry_rollback.sql"),
-    include_str!("../../rollbacks/20261230130500_portal_rollback.sql"),
-    include_str!("../../rollbacks/20261230130400_guild_moderation_rollback.sql"),
-    include_str!("../../rollbacks/20261230130300_guild_usage_rollback.sql"),
-    include_str!("../../rollbacks/20261230130200_patchnotes_sender_rollback.sql"),
-    include_str!("../../rollbacks/20261230130100_guild_config_rollback.sql"),
-    include_str!("../../rollbacks/20261230130000_guild_lifecycle_rollback.sql"),
+macro_rules! rollback {
+    ($version:literal, $name:literal) => {
+        (
+            $version,
+            include_str!(concat!(
+                "../../rollbacks/",
+                $version,
+                "_",
+                $name,
+                "_rollback.sql"
+            )),
+        )
+    };
+}
+
+const ROLLBACKS: [(i64, &str); 31] = [
+    rollback!(20261231120700, "guild_tags_set_at_nullable"),
+    rollback!(20261231120600, "clip_guild_registry"),
+    rollback!(20261231120500, "clip_guild_tables"),
+    rollback!(20261231120400, "clip_guild_parent_triggers"),
+    rollback!(20261231120300, "clip_guild_foreign_keys"),
+    rollback!(20261231120200, "clip_guild_unique_indexes"),
+    rollback!(20261231120100, "clip_guild_columns"),
+    rollback!(20261231120000, "coaching_thread_channel"),
+    rollback!(20261231090800, "guild_module_registry"),
+    rollback!(20261231090700, "turnier_guild_parent_triggers"),
+    rollback!(20261231090600, "scrim_guild_parent_triggers"),
+    rollback!(20261231090500, "coaching_guild_parent_triggers"),
+    rollback!(20261231090400, "guild_parent_function"),
+    rollback!(20261231090300, "guild_module_unique_indexes"),
+    rollback!(20261231090200, "turnier_guild_columns"),
+    rollback!(20261231090100, "scrim_guild_columns"),
+    rollback!(20261231090000, "coaching_guild_columns"),
+    rollback!(20261230173600, "portal_member_sessions"),
+    rollback!(20261230173500, "guild_unique_indexes"),
+    rollback!(20261230173400, "guild_dm_optout"),
+    rollback!(20261230173300, "guild_registry_owners"),
+    rollback!(20261230173200, "guild_operator_tables"),
+    rollback!(20261230173100, "guild_row_columns"),
+    rollback!(20261230173000, "guild_person_tables"),
+    rollback!(20261230130900, "guild_table_registry"),
+    rollback!(20261230130500, "portal"),
+    rollback!(20261230130400, "guild_moderation"),
+    rollback!(20261230130300, "guild_usage"),
+    rollback!(20261230130200, "patchnotes_sender"),
+    rollback!(20261230130100, "guild_config"),
+    rollback!(20261230130000, "guild_lifecycle"),
 ];
+
+pub(crate) fn rollbacks(after: i64, up_to: i64) -> Vec<&'static str> {
+    ROLLBACKS
+        .iter()
+        .filter(|(version, _)| *version > after && *version <= up_to)
+        .map(|(_, sql)| *sql)
+        .collect()
+}
 
 const ADDED_INDEXES: [&str; 5] = [
     "CREATE INDEX guild_concierge_profiles_opted_out_idx ON bot.guild_concierge_profiles \
@@ -66,7 +107,7 @@ async fn rueckwege_laufen_zweimal_und_der_migrator_wendet_nichts_erneut_an() {
     let pool = db.pool();
     let before = applied(pool).await;
 
-    for rollback in ROLLBACKS.iter().chain(ROLLBACKS.iter()) {
+    for (_, rollback) in ROLLBACKS.iter().chain(ROLLBACKS.iter()) {
         execute(pool, rollback).await;
     }
     sqlx::migrate!("./migrations")
@@ -286,6 +327,19 @@ async fn assert_usage_view(pool: &PgPool) {
     assert_eq!(shared, 2);
 }
 
+fn migrations_up_to(version: i64) -> sqlx::migrate::Migrator {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = Cow::Owned(
+        migrator
+            .migrations
+            .iter()
+            .filter(|migration| migration.version <= version)
+            .cloned()
+            .collect(),
+    );
+    migrator
+}
+
 pub(crate) async fn upgrade_from<C, F>(version: i64, check: C)
 where
     C: FnOnce(PgPool) -> F,
@@ -301,15 +355,7 @@ where
         .await
         .expect("connect fresh database");
 
-    let mut old = sqlx::migrate!("./migrations");
-    old.migrations = Cow::Owned(
-        old.migrations
-            .iter()
-            .filter(|migration| migration.version <= version)
-            .cloned()
-            .collect(),
-    );
-    let outcome = match old.run(&pool).await {
+    let outcome = match migrations_up_to(version).run(&pool).await {
         Ok(()) => tokio::spawn(check(pool.clone())).await,
         Err(err) => {
             crate::drop_db(&admin, &name).await;
@@ -325,7 +371,15 @@ where
 }
 
 pub(crate) async fn migrate_all(pool: &PgPool) {
-    sqlx::migrate!("./migrations")
+    migrate_to(pool, i64::MAX).await;
+}
+
+pub(crate) async fn migrate_server_packages(pool: &PgPool) {
+    migrate_to(pool, LAST_PACKAGE).await;
+}
+
+pub(crate) async fn migrate_to(pool: &PgPool, version: i64) {
+    migrations_up_to(version)
         .run(pool)
         .await
         .expect("new migrations on existing data");
@@ -346,6 +400,7 @@ async fn index_definitions(pool: &PgPool) -> BTreeSet<String> {
     sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes
           WHERE schemaname <> 'pg_catalog'
+            AND schemaname NOT IN ('coaching', 'scrim', 'turnier')
             AND (schemaname, tablename) <> ('portal', 'member_sessions')",
     )
     .fetch_all(pool)
@@ -365,11 +420,10 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
     upgrade_from(BEFORE_OPTOUT, |pool| async move {
         let before = optout_objects(&pool).await;
         let indexes_before = index_definitions(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_ne!(optout_objects(&pool).await, before);
         let indexes_migrated = index_definitions(&pool).await;
-        let (since_optout, older) = ROLLBACKS.split_at(3);
-        for rollback in since_optout {
+        for rollback in rollbacks(BEFORE_OPTOUT, LAST_PACKAGE) {
             execute(&pool, rollback).await;
         }
         let indexes_rolled_back = index_definitions(&pool).await;
@@ -381,7 +435,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
             ),
             (ADDED_INDEXES.map(String::from).to_vec(), vec![], vec![])
         );
-        for rollback in older {
+        for rollback in rollbacks(0, BEFORE_OPTOUT) {
             execute(&pool, rollback).await;
         }
         assert_eq!(optout_objects(&pool).await, before);
@@ -394,7 +448,7 @@ async fn rueckwege_stellen_das_optout_von_vorher_wieder_her() {
 async fn migrationen_laufen_auf_dem_heutigen_schema_mit_bestandsdaten() {
     upgrade_from(LAST_BEFORE, |pool| async move {
         seed_todays_rows(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         assert_revision_counts_saves_once(&pool).await;
         assert_sender_rules(&pool).await;
         assert_home_rules(&pool).await;
@@ -492,7 +546,7 @@ async fn assert_enabled_at_rules(pool: &PgPool) {
 async fn zusatzspalten_lassen_bestandszeilen_stehen() {
     upgrade_from(BASE_SCHEMA, |pool| async move {
         seed_changed_tables(&pool).await;
-        migrate_all(&pool).await;
+        migrate_server_packages(&pool).await;
         for table in CHANGED_TABLES {
             let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
                 .fetch_one(&pool)

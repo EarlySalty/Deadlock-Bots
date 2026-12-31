@@ -736,6 +736,73 @@ async fn expiry_of_old_reward_keeps_role_of_newer_reward() {
     assert!(old_marked);
 }
 
+#[tokio::test]
+async fn the_coaching_tick_removes_an_expired_reward_role() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    port.role_ids
+        .lock()
+        .expect("role_ids lock")
+        .push((PLAYER, vec![COACHING_REWARD_ROLE_ID]));
+    sqlx::query(
+        r#"
+        INSERT INTO coaching.sessions(
+            id, discord_user_id, status, completed_at, created_at, reward_role_expires_at
+        )
+        VALUES ('reward-due', $1, 'completed', now(), now(), now() - interval '1 hour')
+        "#,
+    )
+    .bind(i64::try_from(PLAYER).expect("player fits bigint"))
+    .execute(db.pool())
+    .await
+    .expect("seed expired reward session");
+
+    coaching.run_coaching_tick().await;
+
+    assert_eq!(removed_role_ids(&port), [COACHING_REWARD_ROLE_ID]);
+}
+
+#[tokio::test]
+async fn the_coaching_tick_deletes_queued_coaching_posts_and_retries_failures() {
+    let (db, port, coaching, _clock) = launched_coaching().await;
+    sqlx::query(
+        "INSERT INTO coaching.discord_erasure_queue(kind, channel_id, message_id)
+         VALUES ('message', 600, 601), ('thread', 700, 0)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed queue");
+    port.delete_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    coaching.run_coaching_tick().await;
+
+    let attempts: Vec<i32> =
+        sqlx::query_scalar("SELECT attempts FROM coaching.discord_erasure_queue")
+            .fetch_all(db.pool())
+            .await
+            .expect("attempts");
+    assert_eq!(attempts, [1, 1]);
+
+    port.delete_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    coaching.run_coaching_tick().await;
+
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM coaching.discord_erasure_queue")
+        .fetch_one(db.pool())
+        .await
+        .expect("left");
+    assert_eq!(left, 0);
+    assert!(port
+        .deleted
+        .lock()
+        .expect("deleted lock")
+        .contains(&(600, 601)));
+    assert_eq!(
+        *port.deleted_threads.lock().expect("deleted_threads lock"),
+        [700]
+    );
+}
+
 async fn seed_closed_coaching_with_newer_request(
     db: &TestDb,
     coaching: &Arc<CoachingRequests>,

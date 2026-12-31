@@ -714,6 +714,7 @@ pub async fn deadlock_upsert_hero(
         )
         .execute(&mut *tx)
         .await?;
+        dl_central_db::clear_hero_removal(&mut tx, hero_id).await?;
 
         if let Some(b) = &builds {
             apply_snapshot(&mut tx, hero_id, b, ts).await?;
@@ -798,6 +799,9 @@ pub async fn deadlock_delete_hero(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if deleted > 0 {
+            dl_central_db::mark_hero_removed(&mut tx, hero_id).await?;
+        }
         tx.commit().await?;
         Ok(deleted)
     }
