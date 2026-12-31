@@ -243,6 +243,71 @@ mod db {
             .expect("execute statement");
     }
 
+    async fn retired_row_value(pool: &sqlx::PgPool, user_id: u64) -> String {
+        sqlx::query_scalar("SELECT v FROM bot.kv_store WHERE ns = 'voice_pair_never' AND k = $1")
+            .bind(user_id.to_string())
+            .fetch_one(pool)
+            .await
+            .expect("retired row")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a central Postgres DSN; run with --include-ignored"]
+    async fn own_click_lifts_retired_survey_block_and_nothing_else_does() {
+        if !has_dsn() {
+            eprintln!(
+                "skipping: CENTRAL_TEST_DSN, DATABASE_URL or DEADLOCK_CENTRAL_DSN is required"
+            );
+            return;
+        }
+        let db = test_pool().await.expect("create migrated test pool");
+        let pool = db.pool();
+        setup_keys(pool).await;
+        let kv_on = "INSERT INTO bot.kv_store (ns, k, v) VALUES ('voice_pair_never', $1::BIGINT::TEXT, 'true')";
+
+        let survey_only = 5_201_u64;
+        let untouched = 5_202_u64;
+        let second_source = 5_203_u64;
+        for user_id in [survey_only, untouched, second_source] {
+            exec(pool, kv_on, user_id).await;
+        }
+        dl_central_db::dm_optout::set_dm_opted_out(pool, survey_only, "dm_optout_button")
+            .await
+            .unwrap();
+        let generation = dl_central_db::dm_optout::consent_generation(pool, survey_only)
+            .await
+            .unwrap()
+            .expect("button offered");
+        assert!(opted_out(pool, survey_only).await, "no click yet");
+        assert!(dl_central_db::dm_optout::confirm_dm_opt_in(
+            pool,
+            survey_only,
+            &generation,
+            &generation
+        )
+        .await
+        .unwrap());
+        assert!(!opted_out(pool, survey_only).await);
+        assert_eq!(retired_row_value(pool, survey_only).await, "false");
+        assert!(opted_out(pool, untouched).await);
+        assert_eq!(retired_row_value(pool, untouched).await, "true");
+
+        exec(
+            pool,
+            "INSERT INTO turnier.tournament_dm_optout (discord_id, scope, created_at) VALUES ($1, 'fun', now())",
+            second_source,
+        )
+        .await;
+        assert!(
+            dl_central_db::dm_optout::consent_generation(pool, second_source)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(opted_out(pool, second_source).await);
+        assert_eq!(retired_row_value(pool, second_source).await, "true");
+    }
+
     #[tokio::test]
     #[ignore = "requires a central Postgres DSN; run with --include-ignored"]
     async fn legacy_reversal_requires_explicit_global_consent_and_keeps_button() {

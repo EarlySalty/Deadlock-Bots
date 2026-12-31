@@ -541,6 +541,7 @@ impl dl_activity::lfg::LfgPort for LfgGlue {
     async fn post_text(&self, channel_id: u64, content: &str) -> Result<(), String> {
         let mut body = serde_json::Map::new();
         body.insert("content".into(), json!(content));
+        body.insert("allowed_mentions".into(), json!({ "parse": [] }));
         self.adapter
             .send_raw_bounded(channel_id, &body)
             .await

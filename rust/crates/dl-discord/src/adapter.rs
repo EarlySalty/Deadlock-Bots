@@ -1631,6 +1631,7 @@ impl crate::interactions::ChannelSender for DiscordAdapter {
         if !embeds.is_empty() {
             body.insert("embeds".into(), json!(embeds));
         }
+        body.insert("allowed_mentions".into(), json!({ "parse": ["users"] }));
         self.send_raw_bounded(channel_id, &body).await
     }
 }
