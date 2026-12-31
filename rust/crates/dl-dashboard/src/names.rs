@@ -71,10 +71,22 @@ const STORED_NAMES: &str = r#"
       FROM activity.user_co_players
 "#;
 
+const SERVER_NAMES: &str = r#"
+    SELECT discord_id AS user_id,
+           COALESCE(NULLIF(global_name, ''), NULLIF(username, '')) AS name,
+           last_seen AS seen_at
+      FROM core.users
+    UNION ALL
+    SELECT user_id, NULLIF(display_name, ''), occurred_at FROM activity.member_events WHERE guild_id = $2
+    UNION ALL
+    SELECT user_id, NULLIF(display_name, ''), ended_at FROM activity.voice_session_log WHERE guild_id = $2
+"#;
+
 /// Erst aktuelle Broker-Namen, dann der jüngste gespeicherte Name derselben ID.
 pub async fn resolve_with_history(
     pool: &PgPool,
     resolver: &dyn NameResolver,
+    guild: Option<i64>,
     user_ids: &[u64],
 ) -> HashMap<u64, String> {
     let mut names = resolver.resolve(user_ids).await;
@@ -89,16 +101,17 @@ pub async fn resolve_with_history(
     if missing.is_empty() {
         return names;
     }
+    let stored = guild.map_or(STORED_NAMES, |_| SERVER_NAMES);
     let query = format!(
-        "SELECT DISTINCT ON (user_id) user_id, name FROM ({STORED_NAMES}) names \
+        "SELECT DISTINCT ON (user_id) user_id, name FROM ({stored}) names \
          WHERE user_id = ANY($1) AND name IS NOT NULL \
          ORDER BY user_id, seen_at DESC NULLS LAST, name"
     );
-    match sqlx::query_as::<_, (i64, String)>(&query)
-        .bind(&missing)
-        .fetch_all(pool)
-        .await
-    {
+    let mut read = sqlx::query_as::<_, (i64, String)>(&query).bind(&missing);
+    if let Some(guild) = guild {
+        read = read.bind(guild);
+    }
+    match read.fetch_all(pool).await {
         Ok(rows) => {
             for (id, name) in rows {
                 if let Ok(id) = u64::try_from(id) {
@@ -197,12 +210,38 @@ mod identity_tests {
             "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at,display_name) \
              VALUES(1,1411350229747241010,1,'join','2026-08-01T00:00:00Z','Alter Name')",
         ).execute(db.pool()).await.expect("gültige Testdaten");
-        let names =
-            resolve_with_history(db.pool(), &EmptyResolver, &[1_411_350_229_747_241_010]).await;
+        let names = resolve_with_history(
+            db.pool(),
+            &EmptyResolver,
+            None,
+            &[1_411_350_229_747_241_010],
+        )
+        .await;
         assert_eq!(
             names.get(&1_411_350_229_747_241_010).map(String::as_str),
             Some("Philipp")
         );
+        sqlx::query(
+            "INSERT INTO activity.member_events(id,user_id,guild_id,event_type,occurred_at,display_name) \
+             VALUES(2,1411350229747241011,1,'join','2026-08-01T00:00:00Z','Hier'), \
+                   (3,1411350229747241011,2,'join','2026-10-01T00:00:00Z','Woanders')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("gültige Testdaten");
+        for (guild, expected) in [(Some(1), "Hier"), (Some(2), "Woanders"), (None, "Woanders")] {
+            let names = resolve_with_history(
+                db.pool(),
+                &EmptyResolver,
+                guild,
+                &[1_411_350_229_747_241_011],
+            )
+            .await;
+            assert_eq!(
+                names.get(&1_411_350_229_747_241_011).map(String::as_str),
+                Some(expected)
+            );
+        }
         let found = search_users(db.pool(), &EmptyResolver, "alter name")
             .await
             .expect("gültige Testdaten");

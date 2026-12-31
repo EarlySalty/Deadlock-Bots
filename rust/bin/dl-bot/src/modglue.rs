@@ -1,5 +1,6 @@
 //! Discord-Glue für dl-moderation (ModPort + aimod:*-Review-Buttons).
 
+use crate::brain_names::BrainEmojiIndex;
 use dl_core::ranks::{self, Rank};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -56,43 +57,6 @@ const BRAIN_EMBED_TITLE_QUESTION_LIMIT: usize = 250;
 const BRAIN_V2_FLAG: u64 = 1 << 15;
 const BRAIN_EPHEMERAL_FLAG: u64 = 1 << 6;
 const BRAIN_V2_TEXT_LIMIT: usize = 4000;
-
-#[derive(Debug, Clone, Default)]
-pub struct BrainEmojiIndex {
-    entries: Vec<(String, String)>,
-}
-
-impl BrainEmojiIndex {
-    #[cfg(test)]
-    fn markup_for(&self, name: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-            .map(|(_, markup)| markup.as_str())
-    }
-
-    #[cfg(test)]
-    fn decorate_name(&self, name: &str) -> String {
-        self.markup_for(name)
-            .map(|markup| format!("{markup} {name}"))
-            .unwrap_or_else(|| name.to_string())
-    }
-
-    fn annotate_inline(&self, text: &str) -> String {
-        let mut result = text.to_string();
-        for (name, markup) in &self.entries {
-            if name.chars().count() < 6 && !name.contains(' ') {
-                continue;
-            }
-            let decorated = format!("{markup} {name}");
-            if result.contains(&decorated) {
-                continue;
-            }
-            result = dl_brain::links::replace_outside_links(&result, name, &decorated).into_owned();
-        }
-        result
-    }
-}
 
 pub struct LfgFreetextGlue {
     pub adapter: Arc<DiscordAdapter>,
@@ -1253,6 +1217,21 @@ fn direct_brain_reply_body(event: &dl_discord::MessageEvent, text: &str) -> Map<
     body
 }
 
+fn direct_brain_text(answer: &str, receipt: &str, emoji_index: &BrainEmojiIndex) -> String {
+    let gap = if receipt.is_empty() { 0 } else { 2 };
+    let limit = BRAIN_V2_TEXT_LIMIT.saturating_sub(gap);
+    let [receipt, answer] = emoji_index.annotate_reply(receipt, answer, limit);
+    let answer = truncate_above_graphics(
+        &answer,
+        limit.saturating_sub(receipt.encode_utf16().count()),
+    );
+    if receipt.is_empty() {
+        answer
+    } else {
+        dl_brain::with_receipt(&answer, &receipt)
+    }
+}
+
 impl BrainHandler {
     async fn conversation_question(
         &self,
@@ -2108,6 +2087,15 @@ impl BrainHandler {
         );
         let voiced = context.voiced;
         let notice = |kind: dl_brain::BrainNotice| kind.text(voiced).to_owned();
+        let parts = match &outcome {
+            Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => {
+                Some((answer.clone(), String::new()))
+            }
+            Some(dl_brain::BrainOutcome::ActionAnswer { answer, receipt }) => {
+                Some((answer.clone(), receipt.clone()))
+            }
+            _ => None,
+        };
         let text = match outcome {
             Some(dl_brain::BrainOutcome::DailyLimit) => notice(dl_brain::BrainNotice::DailyLimit),
             Some(dl_brain::BrainOutcome::Answer(answer)) if !answer.trim().is_empty() => answer,
@@ -2186,7 +2174,11 @@ impl BrainHandler {
                 }
                 *pending = None;
             }
-            let body = direct_brain_reply_body(event, &text);
+            let shown = match &parts {
+                Some((answer, receipt)) => direct_brain_text(answer, receipt, &self.emoji_index),
+                None => text.clone(),
+            };
+            let body = direct_brain_reply_body(event, &shown);
             match replies.reply(event, &body).await {
                 Ok(message_id) if extend_conversation && !proactive && !guide_channel(event) => {
                     let question =
@@ -2410,7 +2402,7 @@ fn brain_answer_embed_body(
     if budget <= " …".encode_utf16().count() {
         return None;
     }
-    let answer = truncate_brain_chars(emoji_index.annotate_inline(&answer).trim(), budget, " …");
+    let answer = truncate_above_graphics(emoji_index.annotate(&answer, budget).trim(), budget);
     if answer.trim().is_empty() {
         return None;
     }
@@ -2425,18 +2417,22 @@ fn brain_action_embed_body(
 ) -> Map<String, Value> {
     let heading = brain_answer_heading(question);
     let footer = format!("-# {BRAIN_EMBED_FOOTER}");
-    let reserved: usize = [heading.as_str(), receipt, footer.as_str()]
+    let framing: usize = [heading.as_str(), footer.as_str()]
         .iter()
         .map(|block| block.encode_utf16().count())
         .sum();
-    let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(reserved);
-    let answer = emoji_index.annotate_inline(&clean_brain_markdown(raw_answer));
+    let [receipt, answer] = emoji_index.annotate_reply(
+        receipt,
+        &clean_brain_markdown(raw_answer),
+        BRAIN_V2_TEXT_LIMIT.saturating_sub(framing),
+    );
+    let budget = BRAIN_V2_TEXT_LIMIT.saturating_sub(framing + receipt.encode_utf16().count());
     let answer = if budget > " …".encode_utf16().count() {
         truncate_above_graphics(answer.trim(), budget)
     } else {
         String::new()
     };
-    brain_v2_body(&[heading, answer, receipt.to_owned(), footer], Vec::new())
+    brain_v2_body(&[heading, answer, receipt, footer], Vec::new())
 }
 
 fn truncate_above_graphics(answer: &str, budget: usize) -> String {
@@ -8658,6 +8654,18 @@ mod tests {
             let (mut handler, _) = direct_test_handler();
             handler.all_guild_channels = true;
             handler.answerer = real_brain(&endpoint);
+            handler.emoji_index.replace(&[
+                crate::brain_names::BrainName {
+                    english: "Alley".into(),
+                    german: Some("Lane".into()),
+                    markup: Some("<:dli_alley:7>".into()),
+                },
+                crate::brain_names::BrainName {
+                    english: "Tournament".into(),
+                    german: Some("Turnier".into()),
+                    markup: Some("<:dli_tournament:8>".into()),
+                },
+            ]);
             let replies = RecordingBrainReplies::default();
             let mut bodies = Vec::new();
             for event in [
@@ -11394,24 +11402,6 @@ mod tests {
     }
 
     #[test]
-    fn brain_emoji_index_dekoriert_build_entitaeten_wie_patchnotes() {
-        let index = BrainEmojiIndex {
-            entries: vec![
-                (
-                    "Extended Magazine".into(),
-                    "<:dli_extended_magazine:5>".into(),
-                ),
-                ("Warden".into(), "<:dlh_warden:7>".into()),
-            ],
-        };
-        assert_eq!(index.decorate_name("Warden"), "<:dlh_warden:7> Warden");
-        assert_eq!(
-            index.annotate_inline("Warden kauft Extended Magazine."),
-            "<:dlh_warden:7> Warden kauft <:dli_extended_magazine:5> Extended Magazine."
-        );
-    }
-
-    #[test]
     fn brain_answer_body_ist_goldener_v2_container_ohne_mentions() {
         let body = brain_answer_embed_body(
             "Wie spiel ich Seven?",
@@ -11457,9 +11447,11 @@ mod tests {
     #[test]
     fn brain_answer_body_schneidet_und_veraendert_keinen_forenlink() {
         let link = "<https://forums.playdeadlock.com/threads/Warden.1/post-2>";
-        let index = BrainEmojiIndex {
-            entries: vec![("Warden".into(), "<:warden:1>".into())],
-        };
+        let index = BrainEmojiIndex::from_names(&[crate::brain_names::BrainName {
+            english: "Warden".into(),
+            german: None,
+            markup: Some("<:warden:1>".into()),
+        }]);
         let block = |raw: &str| {
             let body = brain_answer_embed_body(&"q".repeat(300), raw, &index)
                 .unwrap_or_else(|| panic!("answer should create body"));
@@ -11858,6 +11850,60 @@ mod tests {
             .map(|block| block.encode_utf16().count())
             .sum();
         assert!(units <= BRAIN_V2_TEXT_LIMIT);
+    }
+
+    fn magazine_index() -> BrainEmojiIndex {
+        BrainEmojiIndex::from_names(&[crate::brain_names::BrainName {
+            english: "Extended Magazine".into(),
+            german: Some("Erweitertes Magazin".into()),
+            markup: Some("<:dli_em:2>".into()),
+        }])
+    }
+
+    #[test]
+    fn a_build_receipt_shows_english_names_with_icons() {
+        let body = brain_action_embed_body(
+            "Build?",
+            "Nimm Erweitertes Magazin.",
+            "Im Build: Erweitertes Magazin, Build-ID 4711",
+            &magazine_index(),
+        );
+        let blocks = v2_blocks(&body);
+        assert_eq!(blocks[1], "Nimm <:dli_em:2> Extended Magazine.");
+        assert_eq!(
+            blocks[2],
+            "Im Build: <:dli_em:2> Extended Magazine, Build-ID 4711"
+        );
+    }
+
+    #[test]
+    fn a_direct_reply_keeps_its_receipt_within_the_limit() {
+        let answer = "ä".repeat(BRAIN_V2_TEXT_LIMIT);
+        let text = direct_brain_text(
+            &answer,
+            "Erweitertes Magazin, Build-ID 4711",
+            &magazine_index(),
+        );
+        assert!(text.ends_with("\n\nExtended Magazine, Build-ID 4711"));
+        assert!(text.encode_utf16().count() <= BRAIN_V2_TEXT_LIMIT);
+    }
+
+    #[test]
+    fn a_name_inside_a_quote_stays_and_outside_it_is_annotated_on_both_routes() {
+        let receipt = "Build „Erweitertes Ma\u{ad}gazin“ mit Erweitertes Magazin";
+        let shown = "Build „Erweitertes Ma\u{ad}gazin“ mit <:dli_em:2> Extended Magazine";
+        let body = brain_action_embed_body("Build?", receipt, receipt, &magazine_index());
+        let blocks = v2_blocks(&body);
+        assert_eq!(blocks[1], shown);
+        assert_eq!(blocks[2], shown);
+        assert_eq!(
+            direct_brain_text(receipt, receipt, &magazine_index()),
+            format!("{shown}\n\n{shown}")
+        );
+        assert_eq!(
+            direct_brain_text("Nimm „Erweitertes Magazin“.", "", &magazine_index()),
+            "Nimm „<:dli_em:2> Extended Magazine“."
+        );
     }
 
     #[tokio::test]

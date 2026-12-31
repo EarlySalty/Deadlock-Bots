@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT COALESCE(NULLIF(dm_status, ''), 'unknown') AS \"status!\",\n                   COUNT(*) AS \"count!\"\n              FROM activity.member_leave_surveys\n             WHERE guild_id = $1\n             GROUP BY COALESCE(NULLIF(dm_status, ''), 'unknown')\n             ORDER BY 1 ASC\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "b8fd6b49ae759ef12fa24e5f9bfe165e05dfcbc3c51ab44f40b8d2938fe5608c"
+}

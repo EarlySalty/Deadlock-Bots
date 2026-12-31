@@ -28,6 +28,7 @@ pub const AGENT_RULES: &[Rule] = &[
         Blocked(Category::Other),
     ),
     ("GET", "/fonts/{name}", Read),
+    ("GET", "/brand/{name}", Read),
     ("GET", "/assets/chart-4.4.6.umd.min.js", Read),
     ("GET", "/api/auth/me", Read),
     ("GET", "/auth/discord/login", Blocked(Category::Oauth)),
@@ -106,6 +107,7 @@ pub const AGENT_RULES: &[Rule] = &[
     ("GET", "/api/voice-history", Read),
     ("GET", "/api/repo-activity", Read),
     ("GET", "/api/user-retention", Read),
+    ("GET", "/api/leave-timing", Read),
     ("GET", "/api/voice-stats", Read),
     ("GET", "/api/audit-log", Read),
     (

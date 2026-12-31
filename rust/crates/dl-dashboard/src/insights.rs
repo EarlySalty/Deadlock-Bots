@@ -118,17 +118,7 @@ fn parse_query(params: HashMap<String, String>) -> Result<InsightQuery, Response
             "Das Startdatum muss vor dem Enddatum liegen.",
         ));
     }
-    let guild_id = match params
-        .get("guild_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        None => None,
-        Some(raw) => Some(
-            raw.parse::<i64>()
-                .map_err(|_| invalid_input("guild_id must be an integer"))?,
-        ),
-    };
+    let guild_id = Some(crate::analytics::server_guild(&params)?);
     Ok(InsightQuery {
         interval,
         from,
@@ -382,6 +372,10 @@ pub async fn overview(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    overview_data(&app, params).await
+}
+
+pub(crate) async fn overview_data(app: &DashboardApp, params: HashMap<String, String>) -> Response {
     let query = match parse_query(params) {
         Ok(query) => query,
         Err(resp) => return resp,
@@ -581,6 +575,10 @@ pub async fn growth(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    growth_data(&app, params).await
+}
+
+pub(crate) async fn growth_data(app: &DashboardApp, params: HashMap<String, String>) -> Response {
     let query = match parse_query(params) {
         Ok(query) => query,
         Err(resp) => return resp,
@@ -842,6 +840,13 @@ pub async fn retention(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    retention_data(&app, params).await
+}
+
+pub(crate) async fn retention_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+) -> Response {
     let query = match parse_query(params) {
         Ok(query) => query,
         Err(resp) => return resp,
@@ -1002,6 +1007,13 @@ pub async fn engagement(
     if let Err(resp) = app.guard_read(&headers).await {
         return resp;
     }
+    engagement_data(&app, params).await
+}
+
+pub(crate) async fn engagement_data(
+    app: &DashboardApp,
+    params: HashMap<String, String>,
+) -> Response {
     let query = match parse_query(params) {
         Ok(query) => query,
         Err(resp) => return resp,
