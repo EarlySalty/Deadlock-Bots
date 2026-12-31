@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_slow_privacy_command_requests_an_immediate_defer() {
         let mut router = InteractionRouter::new();
-        register(&mut router, unavailable_pool(), Arc::new(|_| {}));
+        register(&mut router, unavailable_pool(), 7, Arc::new(|_| {}));
         assert_eq!(
             router.command_immediate_defer("datenschutz-optin"),
             ImmediateDefer::Ephemeral
