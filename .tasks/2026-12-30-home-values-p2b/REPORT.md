@@ -139,6 +139,8 @@ The live reader is in the sibling repo `Deadlock-Steam-Bot` at commit `6259769`,
 
 The seed query uses the same `role_id > 0` filter.
 
+Checked again on 2026-12-31 against `origin/main` of `Deadlock-Steam-Bot`: every role sync loads the table, and its rows override matches by role name. The live table holds 66 rows for one server, all with a role.
+
 ## Open points
 
 - Main rank roles have no target in `guild_config.rank_role`: the Steam bot takes them from its own config (`discord.rank_roles`, `steam-flows/src/rank.rs:1882`).
