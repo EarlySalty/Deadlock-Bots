@@ -18,6 +18,7 @@ pub mod dispatch;
 pub mod dispatcher;
 pub mod dm_gate;
 pub mod gateway;
+pub mod guild_gate;
 pub mod guild_scope;
 pub mod interactions;
 pub mod invite_tracker;

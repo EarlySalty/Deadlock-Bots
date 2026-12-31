@@ -3,6 +3,7 @@ pub mod cache;
 mod change_log;
 mod error;
 pub mod features;
+pub mod gate_state;
 pub mod home_catalog;
 pub mod home_compare;
 pub mod home_legacy;
