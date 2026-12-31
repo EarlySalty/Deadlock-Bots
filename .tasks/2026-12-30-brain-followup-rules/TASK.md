@@ -21,9 +21,9 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 - Question (answered without the classifier only if the newest human or own-bot message before it is the latest Brain reply of this conversation, nothing addresses the room and the text is not quoted):
   - ending in `?` (trailing thanks, laughter and emoji ignored): question word, question-position verb first, request start, imperative, or `und`/`and` plus preposition.
-  - without `?`: two independent conditions, both required.
+  - without `?`: shape and content, both required.
     - Shape: `welche/r/s/n/m` with at least two more words; `wie counter/baue` followed by `ich` or `man`; question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can` (not `which`, not when the message speaks about oneself); or an imperative to the bot (`sag mir`, `erklär mir`, `erzähl mir`, `zeig mir`, `nenn mir`, `kannst du mir`, `tell me`, `show me`, `can you tell me`) without a negation (`nicht`, `nichts`, `nix`, `kein`, `keine`, `keinen`, `not`, `nothing`, `tell me about it`).
-    - Content: the message names a game topic (`GAME_TOPICS`: meta, item, build, held/hero, patch and patchnotes, event, counter and its verb forms, rang/rank, lane, ability/fähigkeit, whole words only) and carries no rhetorical particle (`denn`, `doch`, `nur`, `mal`, `halt`, `bloß`, `bloss`, `so`).
+    - Content: the message names a game topic (`GAME_TOPICS`: meta, item, build, held/hero, patch and patchnotes, event, counter and its verb forms, rang/rank, lane, ability/fähigkeit, whole words only) and carries no rhetorical particle (`denn`, `doch`, `nur`, `mal`, `halt`, `bloß`, `bloss`, `so`) and no word that points at a member (`dein`, `deine`, `deinen`, `deinem`, `deiner`, `dir`, `dich`, `euer`, `eure`, `your`).
 - Not for Brain by rule: no `?` anywhere and every word is thanks, laughter or a pure exclamation (emoji and punctuation aside; thumbs, check and cross emoji count as a possible answer). Reply to or mention of another member and the acknowledgment list are unchanged from main.
 - Everything else goes to the classifier, including yes/no answers.
 - Public channel, reply permission and requester opt-out run before every rule.
@@ -33,19 +33,19 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 - Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
 - An adjacent question ending in `?`, meant for a friend and without any room word, is answered by the rules.
-- Without `?`, everything that misses one of the two conditions depends on the classifier and stays silent while the provider is down. That includes short follow-ups ("Und ab Minute 10"), questions that name only a hero ("was ist mit Mirage"; the repo has no hero name list), questions with a particle ("sag mir mal die besten Items"), compounds such as "Itembuild", most questions about oneself ("Was soll ich bauen") and question words with no listed verb right after them.
-- Open: the rules read word shape and topic, not intent. A message without `?` that has a listed shape, names a game topic and carries no listed particle or negation is answered even when it is meant as a remark or as a request to another member. Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
-- The topic and particle lists have not been shown to the user.
+- Without `?`, everything that misses the shape or a content condition depends on the classifier and stays silent while the provider is down. That includes short follow-ups ("Und ab Minute 10"), questions that name only a hero ("was ist mit Mirage"; the repo has no hero name list), questions with a particle ("sag mir mal die besten Items") or a second-person word ("welche Items passen zu deinem Build"), compounds such as "Itembuild", most questions about oneself ("Was soll ich bauen") and question words with no listed verb right after them.
+- Open, not fixed: the rules read words, not intent. A message without `?` that meets shape and content is answered even when it is a remark or meant for another member, for example "welche Items der wieder baut", "wie kann man solche Items bauen" or "kannst du mir das Item geben". Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
+- The topic, particle and second-person lists have not been shown to the user.
 
 ## Twin sweep, gate round 3
 
-Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs shape, topic and no particle.
+Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs shape, topic, no particle and no second-person word.
 
-Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_with|asks_without|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded).
+Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_with|asks_without|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded). Sixteen paths in twelve rows.
 
 | Path | Result | State |
 |---|---|---|
-| no `?`: `welche` shape | Question | fixed: topic and no particle |
+| no `?`: `welche` shape | Question | fixed: topic, no particle, no second-person word |
 | no `?`: `wie counter/baue ich/man` shape | Question | fixed: same condition |
 | no `?`: interrogative plus verb shape | Question | fixed: same condition |
 | no `?`: imperative to the bot | Question | fixed: same condition, more negation words |
@@ -56,6 +56,7 @@ Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(R
 | not public, no reply permission, requester opt-out | NotForBrain | exempt: access gates, not wording |
 | classifier `for_brain` true or false | ForBrain, NotForBrain | exempt: the classifier decided |
 | `owner == Some(Mention)` in `handle_direct_message_event` | ForBrain | exempt: explicit mention, not a rule |
+| cached verdict replay in `followup_verdict` | any | exempt: replays the decision of the same message |
 
 ## Proof
 

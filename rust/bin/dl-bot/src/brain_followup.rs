@@ -126,6 +126,9 @@ const GAME_TOPICS: &[&str] = &[
 ];
 const RHETORICAL_PARTICLES: &[&str] =
     &["denn", "doch", "nur", "mal", "halt", "bloß", "bloss", "so"];
+const WORDS_AT_A_MEMBER: &[&str] = &[
+    "dein", "deine", "deinen", "deinem", "deiner", "dir", "dich", "euer", "eure", "your",
+];
 const REQUEST_STARTS: &[&str] = &[
     "erklär",
     "erkläre",
@@ -265,7 +268,10 @@ fn asks_without_question_mark(rest: &[String]) -> bool {
     let request = starts_with_phrase(rest, IMPERATIVES)
         && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
         && !has(NOT_A_REQUEST_WORDS);
-    (which || how_to || interrogative || request) && has(GAME_TOPICS) && !has(RHETORICAL_PARTICLES)
+    (which || how_to || interrogative || request)
+        && has(GAME_TOPICS)
+        && !has(RHETORICAL_PARTICLES)
+        && !has(WORDS_AT_A_MEMBER)
 }
 
 fn starts_like_question(words: &[String], question_mark: bool) -> bool {
@@ -841,6 +847,12 @@ mod tests {
             "tell me about it, that item is broken",
             "which is why the meta sucks",
             "was kann ich sagen, der Patch ist Müll",
+            "zeig mir dein Build",
+            "sag mir deinen Rang",
+            "was ist dein Build",
+            "kannst du mir deine Items zeigen",
+            "welche Items hast du bei dir",
+            "show me your build",
         ] {
             assert_eq!(rule_for(text), Rule::Unclear, "{text}");
         }
