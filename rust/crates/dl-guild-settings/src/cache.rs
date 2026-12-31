@@ -5,6 +5,7 @@ use std::time::Duration;
 use dl_core::feature_key::FeatureKey;
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 use crate::installs::{Install, InstallService};
@@ -13,6 +14,13 @@ use crate::store::{self, Stored, Switch};
 use crate::{Notice, StoreError, CHANNEL};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const SIGNAL_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Changed(Notice),
+    Resync,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -33,6 +41,7 @@ enum Entry {
 #[derive(Default)]
 struct State {
     listening: bool,
+    multi_server_off: bool,
     generation: u64,
     fresh: HashMap<Key, Entry>,
     last_read: HashMap<Key, (u64, Entry)>,
@@ -42,6 +51,7 @@ struct State {
 pub struct SettingsCache {
     pool: PgPool,
     state: Arc<RwLock<State>>,
+    signals: broadcast::Sender<Signal>,
 }
 
 impl SettingsCache {
@@ -49,7 +59,12 @@ impl SettingsCache {
         Self {
             pool,
             state: Arc::default(),
+            signals: broadcast::channel(SIGNAL_CAPACITY).0,
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Signal> {
+        self.signals.subscribe()
     }
 
     pub fn is_listening(&self) -> bool {
@@ -108,6 +123,8 @@ impl SettingsCache {
             Ok(Some(row)) => row.interpret().ok(),
             _ => None,
         };
+        let was_off = self
+            .write_state(|state| std::mem::replace(&mut state.multi_server_off, read.is_none()));
         match read {
             Some(value) => {
                 self.keep(
@@ -117,7 +134,12 @@ impl SettingsCache {
                 );
                 value
             }
-            None => MultiServer::off(),
+            None => {
+                if !was_off {
+                    tracing::warn!("multi_server unreadable, foreign servers are off");
+                }
+                MultiServer::off()
+            }
         }
     }
 
@@ -166,6 +188,9 @@ impl SettingsCache {
             state.generation += 1;
             state.fresh.clear();
         });
+        if listening {
+            let _ = self.signals.send(Signal::Resync);
+        }
     }
 
     fn invalidate(&self, payload: &str) {
@@ -186,6 +211,7 @@ impl SettingsCache {
                 _ => state.fresh.clear(),
             }
         });
+        let _ = self.signals.send(Signal::Changed(notice));
     }
 
     fn lookup(&self, key: Key) -> (Option<Entry>, u64) {

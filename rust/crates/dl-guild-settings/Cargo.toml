@@ -10,6 +10,7 @@ version = "0.1.0"
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz.workspace = true
+dl-central-db.workspace = true
 dl-core.workspace = true
 hex.workspace = true
 serde.workspace = true

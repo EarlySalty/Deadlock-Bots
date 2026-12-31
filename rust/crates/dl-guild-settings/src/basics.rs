@@ -5,7 +5,7 @@ use sqlx::{PgConnection, PgPool};
 use crate::change_log::{self, Change};
 use crate::error::invalid_field;
 use crate::store::Editor;
-use crate::{Notice, StoreError};
+use crate::{person, Notice, StoreError};
 
 #[derive(Clone, Debug, Default, sqlx::FromRow, PartialEq, Eq)]
 pub struct Basics {
@@ -99,7 +99,10 @@ pub async fn load(pool: &PgPool, guild_id: i64) -> Result<Option<Basics>, StoreE
     .await?)
 }
 
-async fn require_install(conn: &mut PgConnection, guild_id: i64) -> Result<(), StoreError> {
+pub(crate) async fn require_install(
+    conn: &mut PgConnection,
+    guild_id: i64,
+) -> Result<(), StoreError> {
     let installed: Option<i64> = sqlx::query_scalar(
         "SELECT guild_id FROM core.guild_installs \
          WHERE guild_id = $1 AND status <> 'deleting' FOR SHARE",
@@ -118,6 +121,10 @@ pub async fn update(
     editor: Editor,
 ) -> Result<Basics, StoreError> {
     let mut tx = pool.begin().await?;
+    let editor = Editor {
+        actor_id: person::storable(&mut tx, editor.actor_id).await?,
+        ..editor
+    };
     require_install(&mut tx, guild_id).await?;
     sqlx::query(
         "INSERT INTO core.guild_settings (guild_id) VALUES ($1) ON CONFLICT (guild_id) DO NOTHING",
