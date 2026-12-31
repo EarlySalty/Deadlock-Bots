@@ -1008,21 +1008,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_passes_every_scope_before_the_gate_knows_anything() {
+    async fn home_passes_every_scope_with_an_empty_and_a_lost_database() {
         let lost = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(
             sqlx::postgres::PgConnectOptions::new()
                 .host("127.0.0.1")
                 .port(1),
         );
-        let dispatcher = Dispatcher::gated(GuildGate::new(lost, HOME, None));
-        let scopes = [Scope::HomeOnly, Scope::AlwaysOn, Scope::BotOwner, ACTIVITY];
-        let mut receivers: Vec<_> = scopes
-            .into_iter()
-            .map(|scope| dispatcher.subscribe_voice(scope))
-            .collect();
-        dispatcher.publish_voice(join(HOME, 1));
-        for voice in &mut receivers {
-            assert_eq!(joined(voice.recv().await.expect("home")), (HOME, 1));
+        for gate in [
+            GuildGate::new(lost, HOME, None),
+            GuildGate::testing(HOME, &[]),
+        ] {
+            let dispatcher = Dispatcher::gated(gate);
+            let scopes = [Scope::HomeOnly, Scope::AlwaysOn, Scope::BotOwner, ACTIVITY];
+            let mut receivers: Vec<_> = scopes
+                .into_iter()
+                .map(|scope| dispatcher.subscribe_voice(scope))
+                .collect();
+            dispatcher.publish_voice(join(HOME, 1));
+            for voice in &mut receivers {
+                assert_eq!(joined(voice.recv().await.expect("home")), (HOME, 1));
+            }
         }
     }
 

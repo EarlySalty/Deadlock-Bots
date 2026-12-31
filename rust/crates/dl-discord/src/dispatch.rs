@@ -2504,7 +2504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn home_passes_every_scope_before_the_gate_ever_read_the_database() {
+    async fn home_passes_every_scope_with_an_empty_and_a_lost_database() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_millis(100))
             .connect_lazy_with(
@@ -2512,17 +2512,20 @@ mod tests {
                     .host("127.0.0.1")
                     .port(1),
             );
-        let gate = crate::GuildGate::new(pool, 7, None);
-        for scope in [
-            crate::Scope::HomeOnly,
-            crate::Scope::AlwaysOn,
-            crate::Scope::BotOwner,
-            crate::Scope::Feature(crate::FeatureKey::Lfg),
-        ] {
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let router = command_router(gate.clone(), scope, &calls);
-            calls_for(router, test_command_interaction("gated")).await;
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "{}", scope.label());
+        let lost = crate::GuildGate::new(pool, 7, None);
+        let empty = crate::GuildGate::testing(7, &[]);
+        for gate in [lost, empty] {
+            for scope in [
+                crate::Scope::HomeOnly,
+                crate::Scope::AlwaysOn,
+                crate::Scope::BotOwner,
+                crate::Scope::Feature(crate::FeatureKey::Lfg),
+            ] {
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let router = command_router(gate.clone(), scope, &calls);
+                calls_for(router, test_command_interaction("gated")).await;
+                assert_eq!(calls.load(Ordering::SeqCst), 1, "{}", scope.label());
+            }
         }
     }
 }

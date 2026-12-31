@@ -5037,7 +5037,8 @@ mod tests {
     #[tokio::test]
     async fn every_guild_reload_recovers_but_cache_ready_alone_does_not() {
         let setup = recovery_setup(&[11, 12], Duration::from_millis(20)).await;
-        let dispatcher = dl_discord::Dispatcher::new(dl_discord::GuildScope::new(1, [2]));
+        let gate = dl_discord::GuildGate::testing(1, &[(2, &[dl_discord::FeatureKey::VoiceLanes])]);
+        let dispatcher = dl_discord::Dispatcher::gated(gate);
         let listener = setup.router.spawn_outage_recovery(&dispatcher, 1);
 
         dispatcher.publish_gateway(GatewayEvent::CacheReady { guild_ids: vec![1] });

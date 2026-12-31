@@ -35,10 +35,10 @@ impl InteractionHandler for RetiredButtonHandler {
 pub fn register(router: &mut InteractionRouter, pool: PgPool) {
     let optout: Arc<dyn InteractionHandler> = DmOptoutHandler::new(pool);
     for custom_id in LEGACY_OPTOUT_IDS {
-        router.on_custom_id(*custom_id, Scope::AlwaysOn, optout.clone());
+        router.on_custom_id(*custom_id, Scope::HomeOnly, optout.clone());
     }
     for prefix in LEGACY_OPTOUT_PREFIXES {
-        router.on_prefix(*prefix, Scope::AlwaysOn, optout.clone());
+        router.on_prefix(*prefix, Scope::HomeOnly, optout.clone());
     }
     let retired: Arc<dyn InteractionHandler> = Arc::new(RetiredButtonHandler);
     for prefix in RETIRED_PREFIXES {
