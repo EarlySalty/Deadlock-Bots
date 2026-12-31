@@ -40,6 +40,13 @@ pub(super) struct Line {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    ForBrain,
+    NotForBrain,
+    Unavailable,
+}
+
 #[derive(Deserialize)]
 struct MessageIdentity {
     id: MessageId,
@@ -210,7 +217,7 @@ pub(super) async fn is_addressed_to_brain(
     previous_question: &str,
     recent_chat: &[Line],
     deadline: tokio::time::Instant,
-) -> bool {
+) -> Verdict {
     let recent_chat: Vec<_> = recent_chat
         .iter()
         .map(|line| {
@@ -241,19 +248,19 @@ pub(super) async fn is_addressed_to_brain(
     };
     let raw = match tokio::time::timeout_at(deadline, classifier.generate_text(request)).await {
         Ok(Some(raw)) => raw,
-        Ok(None) => return false,
-        Err(_) => {
-            tracing::warn!("brain_followup_classifier_timeout");
-            return false;
-        }
+        Ok(None) => return unavailable("provider"),
+        Err(_) => return unavailable("timeout"),
     };
     match serde_json::from_str::<Decision>(&raw) {
-        Ok(decision) => decision.for_brain,
-        Err(_) => {
-            tracing::warn!("brain_followup_classifier_invalid_json");
-            false
-        }
+        Ok(Decision { for_brain: true }) => Verdict::ForBrain,
+        Ok(Decision { for_brain: false }) => Verdict::NotForBrain,
+        Err(_) => unavailable("invalid_json"),
     }
+}
+
+pub(super) fn unavailable(reason: &'static str) -> Verdict {
+    tracing::warn!(reason, "brain_followup_classifier_unavailable");
+    Verdict::Unavailable
 }
 
 #[cfg(test)]
@@ -376,7 +383,7 @@ mod tests {
             budget,
         )
         .await;
-        assert!(result);
+        assert_eq!(result, Verdict::ForBrain);
         let seen = classifier.0.lock().await;
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["current_message_from_requester"], "Mirage");
