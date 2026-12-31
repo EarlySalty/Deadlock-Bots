@@ -1901,10 +1901,47 @@ impl BrainHandler {
             );
             return Verdict::ForBrain;
         }
-        let Some(classifier) = self.followup_classifier.as_deref() else {
-            return brain_followup::unavailable("not_configured");
+        let verdict = match self.followup_classifier.as_deref() {
+            Some(classifier) => {
+                self.ask_followup_classifier(
+                    classifier,
+                    text,
+                    previous_question,
+                    previous_question_quoted_author_id,
+                    history.lines,
+                    deadline,
+                )
+                .await
+            }
+            None => brain_followup::unavailable("not_configured"),
         };
-        let mut recent_chat = history.lines;
+        if verdict != Verdict::Unavailable {
+            tracing::info!(
+                channel_id = event.channel_id,
+                message_id = event.message_id,
+                ?verdict,
+                "brain_followup_classifier_decided"
+            );
+        } else if answers_brain_directly && brain_followup::asks_during_outage(text) {
+            tracing::info!(
+                channel_id = event.channel_id,
+                message_id = event.message_id,
+                "brain_followup_outage_rule_for_brain"
+            );
+            return Verdict::ForBrain;
+        }
+        verdict
+    }
+
+    async fn ask_followup_classifier(
+        &self,
+        classifier: &dyn dl_ai::TextGenerator,
+        text: &str,
+        previous_question: &str,
+        previous_question_quoted_author_id: Option<u64>,
+        mut recent_chat: Vec<brain_followup::Line>,
+        deadline: tokio::time::Instant,
+    ) -> brain_followup::Verdict {
         let mut checked_authors = HashMap::new();
         let member_privacy_deadline =
             deadline.min(tokio::time::Instant::now() + self.privacy_budget);
@@ -1940,23 +1977,14 @@ impl BrainHandler {
                 line.text = "[entfernt]".to_owned();
             }
         }
-        let verdict = brain_followup::is_addressed_to_brain(
+        brain_followup::is_addressed_to_brain(
             classifier,
             text,
             previous_question,
             &recent_chat,
             deadline,
         )
-        .await;
-        if verdict != Verdict::Unavailable {
-            tracing::info!(
-                channel_id = event.channel_id,
-                message_id = event.message_id,
-                ?verdict,
-                "brain_followup_classifier_decided"
-            );
-        }
-        verdict
+        .await
     }
 
     async fn with_referenced_message(
@@ -9106,7 +9134,7 @@ mod tests {
         for classifier in [true, false] {
             let (mut handler, answerer) = direct_test_handler();
             let outage = Arc::new(TestFollowupClassifier {
-                responses: Mutex::new([None, None, None].into()),
+                responses: Mutex::new([None, None, None, None].into()),
                 ..Default::default()
             });
             handler.followup_classifier =
@@ -9153,7 +9181,7 @@ mod tests {
                 .await;
             assert_eq!(answerer.calls.lock().await.len(), 2);
             assert_eq!(replies.sent.lock().await.len(), 2);
-            assert_eq!(outage.seen.lock().await.len(), 2 * usize::from(classifier));
+            assert_eq!(outage.seen.lock().await.len(), 3 * usize::from(classifier));
 
             let mut later_unclear = test_message_event(Some(1), "Dann eben morgen");
             later_unclear.message_id = 14;
@@ -9165,7 +9193,7 @@ mod tests {
             handler
                 .handle_message_event_with_replies(&bare, 42, &replies)
                 .await;
-            assert_eq!(outage.seen.lock().await.len(), 3 * usize::from(classifier));
+            assert_eq!(outage.seen.lock().await.len(), 4 * usize::from(classifier));
             let sent = replies.sent.lock().await;
             assert_eq!(sent.len(), 3);
             assert_eq!(brain_v2_text(&sent[2].2), "Was möchtest du wissen?");
@@ -9183,14 +9211,22 @@ mod tests {
             }
         }
 
-        for (latest, deny, private, opted_out, answers) in [
+        for ((latest, deny, private, opted_out, answers), text) in [
             (Some(1001), false, false, false, 2),
             (Some(1002), false, false, false, 1),
             (None, false, false, false, 1),
             (Some(1001), true, false, false, 1),
             (Some(1001), false, true, false, 1),
             (Some(1001), false, false, true, 1),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| {
+            [
+                "Und welche Items passen dazu?",
+                "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
+            ]
+            .map(|text| (case, text))
+        }) {
             let (mut handler, answerer) = direct_test_handler();
             handler.followup_classifier = None;
             let mut replies = RecordingBrainReplies {
@@ -9207,12 +9243,73 @@ mod tests {
             if opted_out {
                 handler.privacy_gate = Arc::new(OptOutGate);
             }
-            let mut followup = test_message_event(Some(1), "Und welche Items passen dazu?");
+            let mut followup = test_message_event(Some(1), text);
             followup.message_id = 11;
             handler
                 .handle_message_event_with_replies(&followup, 42, &replies)
                 .await;
             assert_eq!(answerer.calls.lock().await.len(), answers);
+        }
+    }
+
+    #[tokio::test]
+    async fn followups_without_a_question_mark_go_to_the_classifier_first() {
+        const YES: &str = r#"{"for_brain":true}"#;
+        const NO: &str = r#"{"for_brain":false}"#;
+        let symptom = "Was wird über die aktuelle meta gesagt und zu dem Event und den items";
+        let statements = [
+            "Und mit dem Build hab ich gestern verloren",
+            "und danach geh ich schlafen",
+            "so was hab ich noch nie gesehen",
+            "wie gesagt",
+            "sag ich doch",
+            "Welche Items gut sind hängt vom Gegner ab",
+        ];
+        let cases = statements
+            .iter()
+            .flat_map(|text| {
+                [
+                    (*text, None, brain_followup::Verdict::Unavailable),
+                    (*text, Some(NO), brain_followup::Verdict::NotForBrain),
+                ]
+            })
+            .chain([
+                (symptom, None, brain_followup::Verdict::ForBrain),
+                (symptom, Some(NO), brain_followup::Verdict::NotForBrain),
+                (symptom, Some(YES), brain_followup::Verdict::ForBrain),
+            ]);
+        for (text, response, verdict) in cases {
+            let (mut handler, answerer) = direct_test_handler();
+            let classifier = Arc::new(TestFollowupClassifier {
+                responses: Mutex::new([response].into()),
+                ..Default::default()
+            });
+            handler.followup_classifier = Some(classifier.clone());
+            let replies = RecordingBrainReplies {
+                latest_message_id: Some(1001),
+                ..Default::default()
+            };
+            let mut first = test_message_event(Some(1), "<@42> Was ist gerade in der Meta?");
+            first.message_id = 10;
+            handler
+                .handle_message_event_with_replies(&first, 42, &replies)
+                .await;
+            let mut followup = test_message_event(Some(1), text);
+            followup.message_id = 11;
+            handler
+                .handle_message_event_with_replies(&followup, 42, &replies)
+                .await;
+            assert_eq!(classifier.seen.lock().await.len(), 1, "{text}");
+            assert_eq!(
+                handler.cached_followup_decision(11, 1001).await,
+                Some(verdict),
+                "{text}"
+            );
+            assert_eq!(
+                answerer.calls.lock().await.len(),
+                1 + usize::from(verdict == brain_followup::Verdict::ForBrain),
+                "{text}"
+            );
         }
     }
 

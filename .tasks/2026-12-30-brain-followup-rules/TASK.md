@@ -2,7 +2,7 @@
 
 ## Goal and boundaries
 
-The bot decides clear untagged follow-ups by fixed rules. The AI classifier only decides unclear ones. A provider outage never silences a clear question.
+The bot answers clear untagged follow-ups after its own Brain answer. A question ending in `?` is decided by a fixed rule. Everything else is decided by the AI classifier. Only while the classifier is unavailable, a strict fallback rule answers messages that open like a main-clause question about the game.
 
 Out of scope: provider, model or cost changes, Brain prompts, emojis, Deadlock-Brain, the `!brain` and `/brain` paths (they record no conversation).
 
@@ -19,49 +19,54 @@ With a failing or missing classifier, the exchange of 2026-12-30 (Brain answer, 
 
 ## Rules
 
-- Question (answered without the classifier only if the newest human or own-bot message before it is the latest Brain reply of this conversation, nothing addresses the room and the text is not quoted):
-  - ending in `?` (trailing thanks, laughter and emoji ignored): question word, question-position verb first, request start, imperative, or `und`/`and` plus preposition.
-  - without `?`: one of four shapes and the content conditions. Leading fillers (`und`, `also`, `ok`, ...), thanks and laughter are skipped first. Word lists are named by their constants in `brain_followup.rs`.
-    - `welche/r/s/n/m` with at least three words and a game topic as second or third word. The word after the topic must not open a clause (`CLAUSE_STARTS`: pronouns, `der/die/das`, `dieser`, `man`, `alle`, `auch`, `hab`, ...).
-    - `wie counter/kontere/kontert/baue/baut` followed by `ich` or `man`.
-    - Question word directly followed by `ist/sind/wird/werden/gibt/kann/sollte/lohnt/is/are/does/should/can`. Not with `warum/wieso/weshalb/why/which`, not when the message speaks about oneself (`SELF_WORDS`), and not in these forms:
-      - pointing: `dieser/diese/dieses/diesen/sein/this/that/these/those` right after the verb, or `der/die/das` after the verb followed by a word that makes it a pronoun (`AFTER_A_PRONOUN`: `für`, `ein`, `wieder`, `hier`, ...). "Was ist das für ein Patch" is unclear, "Wie ist das Build für Haze" is a question.
-      - verdict: exactly question word, `ist/sind/wird/werden/is/are`, article, topic and one last word that is not a time word ("Was ist der Held stark").
-      - disbelief: `wie kann ein/eine`, `how can a/an`, or `wie ... noch`.
-    - Request to the bot: `sag/zeig/zeige/erklär/erkläre/erzähl/nenn/nenne mir`, `tell me`, `show me`, `can you tell me`, or `kannst du mir` together with `erklären`, `sagen`, `zeigen`, `nennen` or `erzählen`. Not with a negation or `dass` (`NOT_A_REQUEST_WORDS`), a word for later (`DEFERRED_WORDS`), the phrases `tell me about it` and `erzähl mir was neues`, a pointing form as above, a claim ("sag mir der Patch ist gut"), or when it only asks to see one thing ("zeig mir das Build").
-    - The `welche` and question-word shapes also need a neutral tone: no final `!`, no laughter at the end, no laughing or crying emoji, no `bitte/los/geil/krass/wrong`, no third person (`THIRD_PERSON_WORDS`: `er`, `sie`, `seine`, `he`, `their`, ...).
-    - Content, for every shape: a whole-word game topic (`GAME_TOPICS`), no rhetorical particle and no `solche`, `sowas` or `such` (`RHETORICAL_PARTICLES`), no word of contempt or indifference (`JUDGEMENT_WORDS`: `müll`, `egal`, `ahnung`, `trash`, ...), and no word for the other person, the group or a buddy (`WORDS_AT_A_MEMBER`: `du`, `dein`, `wir`, `hast`, `you`, `digga`, ...). The `du/you` inside the request phrase itself does not count.
-- Not for Brain by rule: no `?` anywhere and every word is thanks, laughter or a pure exclamation (emoji and punctuation aside; thumbs, check and cross emoji count as a possible answer). Reply to or mention of another member and the acknowledgment list are unchanged from main.
-- Everything else goes to the classifier, including yes/no answers.
-- Public channel, reply permission and requester opt-out run before every rule.
-- A follow-up Brain does not answer releases the bare-mention suppression, whatever the reason: rule, classifier no, outage, timeout, history failure, no classifier, or a silent end of the answer path. An outage stays `Unavailable` and is not logged as a "no".
+Checked in this order:
+
+1. Public channel, reply permission and requester opt-out. Failing one is a no.
+2. Not for Brain by rule: no `?` anywhere, no thumbs, check or cross emoji, and every word is thanks, laughter or a pure exclamation (custom and other emoji aside). The classifier is not asked.
+3. The history is loaded. If that fails or times out, the verdict is unavailable and nothing else runs.
+4. "Directly after Brain" means: the newest human or own-bot message before the follow-up is the latest Brain reply of this conversation. Both rule paths below need it.
+5. Fast path without classifier, all of:
+   - the message ends in `?` (trailing thanks, laughter and emoji ignored),
+   - directly after Brain,
+   - not quoted (starts with `>`, `*` or a backtick) and no room word (`ROOM_WORDS`),
+   - shape, after leading fillers, thanks and laughter: `und`/`and` plus preposition, or at least two words starting with a question word, a listed verb, a request start or an imperative.
+6. Everything else goes to the classifier, including every message without `?` and yes/no answers. A classifier "no" is a no.
+7. Fallback, only when the classifier is unavailable (provider returns nothing, timeout, invalid JSON, not configured), all of:
+   - directly after Brain,
+   - the first word is an interrogative (`QUESTION_WORDS` without the welche forms, plus `wer` and `who`) directly followed by a verb from `QUESTION_VERBS`, or it is a welche form or `which` followed by a game topic and then such a verb,
+   - at least four words,
+   - a game topic (`GAME_TOPICS`) somewhere,
+   - no word for the other person, the group or a buddy (`WORDS_AT_A_MEMBER`),
+   - no final `!`, no laughter at the end, no laughing or crying emoji,
+   - not quoted and no room word.
+
+   There is no `und`/`and` form, no filler skipping and no imperative in the fallback.
+
+A follow-up Brain does not answer releases the bare-mention suppression, whatever the reason: rule, classifier no, outage, timeout, history failure, no classifier, or a silent end of the answer path. An outage stays `Unavailable` and is not logged as a "no".
 
 ## Limits
 
-- Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom.
-- An adjacent question ending in `?`, meant for a friend and without any room word, is answered by the rules.
-- Without `?`, everything that misses a shape or a condition depends on the classifier and stays silent while the provider is down. That includes real questions: "Und ab Minute 10", "was ist mit Mirage" (the repo has no hero name list), "Warum ist Haze in der Meta", "sag mir mal die besten Items", "welche Items passen zu deinem Build", "Was soll ich bauen", "welche Items braucht er" about a hero, "zeig mir das Build", and compounds such as "Itembuild".
-- Open, not fixed: word lists cannot read intent. These remarks are still answered, but only directly after Brain answered the same member: "Was gibt der Patch her", "wie kann man das Item kaufen", "What is the point of the item", "How is Haze meta", "welches Item ist broken", "Was gibt es Schlimmeres als die Meta", "sag mir einen Held der schlechter ist", "zeig mir das Build von gestern", "Was ist mit dem Build" when meant for a friend. Closing that completely means sending every message without `?` to the classifier, which would leave the symptom question silent during an outage.
-- The word lists have not been shown to the user.
+Accepted outage trade-off (set by the gate manager's rebuild instruction, not yet seen by the user): a question without `?` waits for the classifier and stays silent during an outage unless it meets the fallback.
 
-Open product decision: every narrowing sends more questions without `?` back to the AI provider, against the wish that the provider should not decide what the bot does.
+- Silent during an outage, among others: "Und ab Minute 10", "Und was ist mit dem Build", "Was ist mit Mirage" (no game topic, the repo has no hero name list), "Wie kontere ich Haze", "Welche Items passen dazu" (verb not listed), "sag mir die besten Items", "Was soll ich bauen", "Was ist die Meta digga", and compounds such as "Itembuild".
+- Answered during an outage although they are remarks or may be meant for a friend, only directly after Brain answered the same member: "Was ist der Held stark", "Was ist mit dem Build", "Wie ist mir egal, der Held ist broken", "wie kann man nur solche Items bauen", "Was gibt es Schlimmeres als die Meta".
+- An adjacent question ending in `?`, meant for a friend and without any room word, is answered by the fast path.
+- Real history was not replayed: `activity.message_archive` stores content encrypted. The examples come from the exchange in PR #481 and the symptom. The symptom message has no `?`.
 
-## Twin sweep, gate round 3
+Open product decision: while the AI provider is suspended, how many questions without `?` may stay silent against how many remarks may get a public Brain answer. The fallback's word lists have not been shown to the user.
 
-Class: a fixed rule decides `Question` or `NotForBrain` from wording that a remark shares with a question, so the classifier is skipped. Without `?`, `Question` needs a shape and every condition listed under Rules.
+## Twin sweep, gate manager rebuild round
 
-Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_with|asks_without|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded). Sixteen paths in twelve rows.
+Class: a fixed rule returns `ForBrain` or a final no from wording that a remark shares with a question, so the classifier is skipped.
+
+Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(Rule::(Question|NotForBrain)|Verdict::(ForBrain|NotForBrain)|fn (asks_|opens_a_question|is_chatter|rule_for))'`, then every branch of each hit (test lines excluded).
 
 | Path | Result | State |
 |---|---|---|
-| no `?`: `welche` shape | Question | narrowed: clause check, neutral tone, content conditions |
-| no `?`: `wie counter/baue ich/man` shape | Question | narrowed: content conditions |
-| no `?`: question word plus verb shape | Question | narrowed: no why-words, no pointing, verdict or disbelief form, neutral tone, content conditions |
-| no `?`: request to the bot | Question | narrowed: information verb after `kannst du mir`, no claim, no bare object to show, content conditions |
-| `?`: question word, verb first, request start, imperative, `und`/`and` plus preposition (five members) | Question | exempt: the `?` is the second independent signal; the finding is limited to messages without it |
-| `is_chatter` | NotForBrain | exempt: no `?`, no answer emoji and every word is thanks, laughter or a pure exclamation |
-| `rule == NotForBrain` in `evaluate_followup_for_brain` | NotForBrain | exempt: only consumes `is_chatter` |
-| `rule == Question` in `evaluate_followup_for_brain` | ForBrain | exempt: only consumes `rule_for`, and needs the Brain reply directly before it |
+| old fast path without `?` (`welche`, how-to, question word plus verb, request to the bot) | removed | fixed: these go to the classifier |
+| `?` fast path | ForBrain | exempt: the `?` is the structural signal; shape check unchanged |
+| fallback, two question shapes | ForBrain | only when the classifier is unavailable; accepted outage trade-off |
+| `is_chatter` and its consumer | NotForBrain | exempt: no `?`, no answer emoji and every word is thanks, laughter or a pure exclamation |
 | not public, no reply permission, requester opt-out | NotForBrain | exempt: access gates, not wording |
 | classifier `for_brain` true or false | ForBrain, NotForBrain | exempt: the classifier decided |
 | `owner == Some(Mention)` in `handle_direct_message_event` | ForBrain | exempt: explicit mention, not a rule |
@@ -69,9 +74,11 @@ Pattern: `git diff origin/main...HEAD -- rust/bin/dl-bot/src | grep -nE '^\+.*(R
 
 ## Proof
 
-- After the round 3 fix: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 681 passed, 0 failed, 11 ignored. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
+- After the rebuild: `test-db-run dlcentral_test_followup -- cargo-slot test -p dl-bot -- --test-threads=4`: 683 passed, 0 failed, 11 ignored. `cargo-slot clippy -p dl-bot --all-targets -- -D warnings`, `cargo fmt --check --package dl-bot`, `git diff --check`: clean.
+- The symptom sentence with a failing classifier: classifier called, unavailable, answered by the fallback. With a classifier "no": silent (`followups_without_a_question_mark_go_to_the_classifier_first`).
+- The five statements of the gate finding and "Welche Items gut sind hängt vom Gegner ab" reach the classifier and are silent on "no" and on failure (same test).
 - Symptom case, `activity.message_archive` metadata only: no other member wrote between the Brain answer (21:32:22 CET) and the follow-up (21:33:25 CET).
-- An unavailable verdict is kept per message id, so the classifier still runs once per message. It is never stored as "no". Like every unanswered follow-up it releases the bare-mention suppression.
+- An unavailable or fallback verdict is kept per message id, so the classifier runs once per message. An outage is never stored as "no".
 
 ## Layer four: other consumers of `TextGenerator` returning `None`
 
@@ -87,7 +94,7 @@ No new send site. The existing Brain reply gets a new trigger.
 
 | Send site | Trigger | Recipient | Block |
 |---|---|---|---|
-| `BrainHandler::answer_discord_event` (generated answer) | untagged follow-up accepted by rule or classifier | the asking member, public channel | public channel, reply permission, requester opt-out, `brain_command_enabled` |
+| `BrainHandler::answer_discord_event` (generated answer) | untagged follow-up accepted by fast path, classifier or outage fallback | the asking member, public channel | public channel, reply permission, requester opt-out, `brain_command_enabled` |
 
 The trigger itself is the user's request to answer without @.
 

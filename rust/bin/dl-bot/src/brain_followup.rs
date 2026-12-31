@@ -71,8 +71,9 @@ const QUESTION_WORDS: &[&str] = &[
     "welcher", "welches", "welchen", "welchem", "womit", "wofür", "wogegen", "what", "how", "why",
     "when", "where", "which",
 ];
-const WHICH_WORDS: &[&str] = &["welche", "welcher", "welches", "welchen", "welchem"];
-const HOW_TO_VERBS: &[&str] = &["counter", "kontere", "kontert", "baue", "baut"];
+const WHICH_WORDS: &[&str] = &[
+    "welche", "welcher", "welches", "welchen", "welchem", "which",
+];
 const QUESTION_VERBS: &[&str] = &[
     "ist", "sind", "wird", "werden", "gibt", "kann", "sollte", "lohnt", "is", "are", "does",
     "should", "can",
@@ -91,66 +92,7 @@ const IMPERATIVES: &[&str] = &[
     "kannst du mir",
     "can you tell me",
 ];
-const INFORMATION_VERBS: &[&str] = &["erklären", "sagen", "zeigen", "nennen", "erzählen"];
-const NOT_A_REQUEST_WORDS: &[&str] = &[
-    "nicht", "nichts", "nix", "kein", "keine", "keinen", "not", "nothing", "isn", "aren", "don",
-    "doesn", "dass",
-];
-const NOT_A_REQUEST_PHRASES: &[&str] = &["tell me about it", "erzähl mir was neues"];
-const REMARK_QUESTION_WORDS: &[&str] = &["which", "warum", "wieso", "weshalb", "why"];
-const SELF_WORDS: &[&str] = &["ich", "wir", "i", "we", "mir", "mein", "meine", "my"];
-const CLAUSE_STARTS: &[&str] = &[
-    "ich", "du", "wir", "er", "sie", "der", "die", "das", "dieser", "diese", "dieses", "man",
-    "alle", "jeder", "auch", "hab", "habe", "hatte", "i", "you", "we",
-];
-const DEMONSTRATIVES: &[&str] = &[
-    "dieser", "diese", "dieses", "diesen", "sein", "this", "that", "these", "those",
-];
-const ARTICLES: &[&str] = &["der", "die", "das", "den", "the"];
-const AFTER_A_PRONOUN: &[&str] = &[
-    "für",
-    "ein",
-    "eine",
-    "einen",
-    "der",
-    "die",
-    "das",
-    "den",
-    "wieder",
-    "schon",
-    "nun",
-    "jetzt",
-    "noch",
-    "eigentlich",
-    "überhaupt",
-    "bitte",
-    "alles",
-    "hier",
-    "möglich",
-];
-const STATE_VERBS: &[&str] = &["ist", "sind", "wird", "werden", "is", "are"];
-const TIME_WORDS: &[&str] = &[
-    "gerade",
-    "aktuell",
-    "momentan",
-    "jetzt",
-    "heute",
-    "genau",
-    "eigentlich",
-    "now",
-    "currently",
-    "today",
-];
-const THIRD_PERSON_WORDS: &[&str] = &[
-    "er", "ihm", "ihn", "sie", "seine", "seinen", "seinem", "seiner", "he", "him", "his", "she",
-    "they", "their",
-];
-const REMARK_WORDS: &[&str] = &["bitte", "los", "geil", "krass", "wrong"];
 const LAUGHTER_EMOJI: &[char] = &['😂', '🤣', '😅', '💀', '😭', '🙄', '🤡'];
-const DEFERRED_WORDS: &[&str] = &[
-    "wenn", "when", "bescheid", "gleich", "dann", "sobald", "nachher", "später", "morgen", "later",
-    "tomorrow",
-];
 const GAME_TOPICS: &[&str] = &[
     "meta",
     "item",
@@ -180,43 +122,6 @@ const GAME_TOPICS: &[&str] = &[
     "abilities",
     "fähigkeit",
     "fähigkeiten",
-];
-const RHETORICAL_PARTICLES: &[&str] = &[
-    "denn", "doch", "nur", "mal", "halt", "bloß", "bloss", "so", "schon", "endlich", "immer",
-    "derart", "solch", "solche", "solchen", "solcher", "solches", "solchem", "sowas", "even",
-    "still", "ever", "finally", "such",
-];
-const JUDGEMENT_WORDS: &[&str] = &[
-    "müll",
-    "scheiß",
-    "scheiße",
-    "scheisse",
-    "dreck",
-    "kacke",
-    "witz",
-    "lächerlich",
-    "hölle",
-    "egal",
-    "ahnung",
-    "weiß",
-    "weiss",
-    "trash",
-    "garbage",
-    "shit",
-    "bullshit",
-    "crap",
-    "sucks",
-    "joke",
-    "ridiculous",
-    "legal",
-    "wtf",
-    "hell",
-    "heck",
-    "fuck",
-    "fucking",
-    "idc",
-    "idk",
-    "whatever",
 ];
 const WORDS_AT_A_MEMBER: &[&str] = &[
     "du", "dein", "deine", "deinen", "deinem", "deiner", "dir", "dich", "euer", "eure", "wir",
@@ -355,119 +260,34 @@ fn sounds_like_a_remark(text: &str, words: &[String]) -> bool {
             .is_some_and(|word| LAUGHTER_WORDS.contains(&word.as_str()))
 }
 
-fn asks_which(words: &[&str]) -> bool {
-    let Some(topic) = words
-        .iter()
-        .take(3)
-        .rposition(|word| GAME_TOPICS.contains(word))
-    else {
-        return false;
-    };
-    words.len() > 2
-        && WHICH_WORDS.contains(&words[0])
-        && !words
-            .get(topic + 1)
-            .is_some_and(|word| CLAUSE_STARTS.contains(word))
+fn is_quoted_or_to_the_room(text: &str, words: &[String]) -> bool {
+    text.starts_with(['>', '*', '`'])
+        || words.iter().any(|word| ROOM_WORDS.contains(&word.as_str()))
 }
 
-fn asks_how_to(words: &[&str]) -> bool {
-    matches!(words, ["wie", verb, "ich" | "man", ..] if HOW_TO_VERBS.contains(verb))
-}
-
-fn points_at_something(words: &[&str]) -> bool {
+fn opens_a_question(words: &[&str]) -> bool {
     match words {
-        [first, ..] if DEMONSTRATIVES.contains(first) => true,
-        ["der" | "die" | "das", next, ..] => AFTER_A_PRONOUN.contains(next),
-        _ => false,
-    }
-}
-
-fn is_verdict(words: &[&str]) -> bool {
-    matches!(
-        words,
-        [_, verb, article, topic, last]
-            if STATE_VERBS.contains(verb)
-                && ARTICLES.contains(article)
-                && GAME_TOPICS.contains(topic)
-                && !TIME_WORDS.contains(last)
-    )
-}
-
-fn is_claim(words: &[&str]) -> bool {
-    matches!(
-        words,
-        [article, topic, verb, ..]
-            if ARTICLES.contains(article)
-                && GAME_TOPICS.contains(topic)
-                && STATE_VERBS.contains(verb)
-    )
-}
-
-fn is_disbelief(words: &[&str]) -> bool {
-    match words {
-        ["wie" | "how", "kann" | "can", "ein" | "eine" | "a" | "an", ..] => true,
-        ["wie", rest @ ..] => rest.contains(&"noch"),
-        _ => false,
-    }
-}
-
-fn asks_with_verb(words: &[&str]) -> bool {
-    let [first, verb, rest @ ..] = words else {
-        return false;
-    };
-    QUESTION_WORDS.contains(first)
-        && !REMARK_QUESTION_WORDS.contains(first)
-        && QUESTION_VERBS.contains(verb)
-        && !has_any(words, SELF_WORDS)
-        && !points_at_something(rest)
-        && !is_verdict(words)
-        && !is_disbelief(words)
-}
-
-fn request_body<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    IMPERATIVES.iter().find_map(|phrase| {
-        let phrase: Vec<&str> = phrase.split(' ').collect();
-        words.strip_prefix(phrase.as_slice())
-    })
-}
-
-fn wants_to_see_one_thing(words: &[&str], body: &[&str]) -> bool {
-    (matches!(words, ["zeig" | "zeige" | "show", ..]) || body.contains(&"zeigen"))
-        && matches!(
-            body,
-            [article, topic] | [article, topic, "zeigen"]
-                if ARTICLES.contains(article) && GAME_TOPICS.contains(topic)
-        )
-}
-
-fn asks_for_information(words: &[&str], body: &[&str]) -> bool {
-    (words[0] != "kannst" || has_any(body, INFORMATION_VERBS))
-        && !starts_with_phrase(words, NOT_A_REQUEST_PHRASES)
-        && !has_any(body, NOT_A_REQUEST_WORDS)
-        && !has_any(body, DEFERRED_WORDS)
-        && !points_at_something(body)
-        && !is_claim(body)
-        && !wants_to_see_one_thing(words, body)
-}
-
-fn asks_without_question_mark(rest: &[String], remark: bool) -> bool {
-    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-    let body = request_body(&words);
-    let asks = match body {
-        Some(body) => asks_for_information(&words, body),
-        None => {
-            asks_how_to(&words)
-                || ((asks_which(&words) || asks_with_verb(&words))
-                    && !remark
-                    && !has_any(&words, THIRD_PERSON_WORDS)
-                    && !has_any(&words, REMARK_WORDS))
+        [which, topic, verb, _, ..] if WHICH_WORDS.contains(which) => {
+            GAME_TOPICS.contains(topic) && QUESTION_VERBS.contains(verb)
         }
-    };
-    let content = body.unwrap_or(&words);
-    asks && has_any(content, GAME_TOPICS)
-        && !has_any(content, RHETORICAL_PARTICLES)
-        && !has_any(content, JUDGEMENT_WORDS)
-        && !has_any(content, WORDS_AT_A_MEMBER)
+        [word, verb, _, _, ..] => {
+            !WHICH_WORDS.contains(word)
+                && (QUESTION_WORDS.contains(word) || matches!(*word, "wer" | "who"))
+                && QUESTION_VERBS.contains(verb)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn asks_during_outage(text: &str) -> bool {
+    let text = text.trim();
+    let words = message_words(text);
+    let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
+    opens_a_question(&borrowed)
+        && has_any(&borrowed, GAME_TOPICS)
+        && !has_any(&borrowed, WORDS_AT_A_MEMBER)
+        && !sounds_like_a_remark(text, &words)
+        && !is_quoted_or_to_the_room(text, &words)
 }
 
 pub(super) fn rule_for(text: &str) -> Rule {
@@ -476,7 +296,9 @@ pub(super) fn rule_for(text: &str) -> Rule {
     if is_chatter(text, &words) {
         return Rule::NotForBrain;
     }
-    let remark = sounds_like_a_remark(text, &words);
+    if !ends_with_mark(text, '?') || is_quoted_or_to_the_room(text, &words) {
+        return Rule::Unclear;
+    }
     while words.last().is_some_and(|word| is_thanks_or_laughter(word)) {
         words.pop();
     }
@@ -485,14 +307,7 @@ pub(super) fn rule_for(text: &str) -> Rule {
         .take_while(|word| LEADING_FILLERS.contains(&word.as_str()) || is_thanks_or_laughter(word))
         .count();
     let (fillers, rest) = words.split_at(skipped);
-    let question = if ends_with_mark(text, '?') {
-        asks_with_question_mark(fillers, rest)
-    } else {
-        asks_without_question_mark(rest, remark)
-    };
-    let quoted = text.starts_with(['>', '*', '`']);
-    let to_the_room = words.iter().any(|word| ROOM_WORDS.contains(&word.as_str()));
-    if question && !quoted && !to_the_room {
+    if asks_with_question_mark(fillers, rest) {
         Rule::Question
     } else {
         Rule::Unclear
@@ -942,43 +757,14 @@ mod tests {
     #[test]
     fn rules_decide_clear_cases_without_a_classifier() {
         for text in [
-            "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
             "Und ab Minute 10?",
             "und gegen Haze?",
-            "Danke, und was ist mit dem Build",
-            "thx was ist mit dem Patch",
             "Welche Items passen dazu?",
             "Kannst du mir das Build erklären?",
             "Ist Ivy gerade stark?",
             "Ist Ivy stark? Danke!",
             "Ist Ivy stark ? 😂",
             "Und warum?",
-            "Danke, erzähl mir mehr über das Item",
-            "Wie kontere ich Haze",
-            "Welche Items passen dazu",
-            "welche items soll ich kaufen",
-            "Wie counter ich Haze",
-            "lol wie counter ich den",
-            "Kannst du mir das Build erklären",
-            "sag mir die besten Items für Ivy",
-            "Wie ist das Build für Haze",
-            "Was ist das beste Build für Haze",
-            "was ist das beste Item für einen Tank",
-            "Was ist die beste Lane für Ivy",
-            "Was ist der Unterschied zwischen den Items",
-            "Was ist in diesem Patch neu",
-            "welche Items sind in diesem Patch gut",
-            "wie baue ich Haze in der Meta",
-            "Wie counter ich Haze wenn ich wenig Souls habe",
-            "kannst du mir sagen welche Items gut sind",
-            "kannst du mir die besten Items nennen",
-            "can you tell me the best items for Haze",
-            "zeig mir die besten Items für Haze",
-            "show me the best build for Haze",
-            "erklär mir das Build",
-            "Danke! Was ist die Meta",
-            "Was ist die Meta gerade",
-            "tell me about items for Haze",
             "What items should I buy?",
             "How do I counter Haze?",
         ] {
@@ -996,6 +782,17 @@ mod tests {
             assert_eq!(rule_for(text), Rule::NotForBrain, "{text}");
         }
         for text in [
+            "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
+            "Danke, und was ist mit dem Build",
+            "Wie kontere ich Haze",
+            "Welche Items passen dazu",
+            "welche Items soll ich kaufen",
+            "Kannst du mir das Build erklären",
+            "sag mir die besten Items für Ivy",
+            "tell me about items for Haze",
+            "Welche Items gut sind hängt vom Gegner ab",
+            "Kannst du gleich ins Voice?",
+            "> Was ist die Meta?",
             "ja",
             "nein",
             "Yes",
@@ -1153,6 +950,45 @@ mod tests {
             "erzähl mir was Neues, die Meta ist tot",
         ] {
             assert_eq!(rule_for(text), Rule::Unclear, "{text}");
+        }
+    }
+
+    #[test]
+    fn outage_rule_accepts_only_a_leading_question_clause_about_the_game() {
+        for text in [
+            "Was wird über die aktuelle meta gesagt und zu dem Event und den items",
+            "Was ist das beste Build für Haze",
+            "Wie ist das Build für Haze",
+            "Wann wird der Held generft",
+            "Welche Items sind gerade gut",
+            "What is the best build for Haze",
+            "Which items are good on Haze",
+        ] {
+            assert!(asks_during_outage(text), "{text}");
+        }
+        for text in [
+            "Und mit dem Build hab ich gestern verloren",
+            "und danach geh ich schlafen",
+            "so was hab ich noch nie gesehen",
+            "wie gesagt",
+            "sag ich doch",
+            "Welche Items gut sind hängt vom Gegner ab",
+            "Und was ist mit dem Build",
+            "sag mir die besten Items",
+            "gib mir das Build",
+            "zeig mir die besten Items",
+            "Was geht in der Meta",
+            "Was ist die Meta digga",
+            "was ist dein Build",
+            "Was ist mit Mirage",
+            "Was ist mit dem Patch 😂",
+            "Was ist der Held stark!",
+            "Was ist die Meta bei euch",
+            "which is why the meta sucks",
+            "> Was ist die Meta",
+            "Meta?",
+        ] {
+            assert!(!asks_during_outage(text), "{text}");
         }
     }
 
