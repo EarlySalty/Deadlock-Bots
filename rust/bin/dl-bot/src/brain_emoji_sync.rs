@@ -295,6 +295,9 @@ async fn refresh(
         adapter: adapter.clone(),
         pool: pool.clone(),
         http: reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(
+                dl_core::runtime_config::HTTP_CONNECT_TIMEOUT_MS,
+            ))
             .timeout(adapter.upload_timeout())
             .redirect(reqwest::redirect::Policy::none())
             .build()
