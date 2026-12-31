@@ -1,0 +1,117 @@
+# Mandatory scope (P4b)
+
+Branch `feat/multi-server-scope`. Nothing here is deployed. `foreign_enabled` stays false and home behaves as before.
+
+## What is in the branch
+
+- `dl-discord/src/dispatcher.rs`: every `subscribe_*` takes a `Scope` and returns a `ScopedReceiver<T>`. Each event type has two broadcast channels, one for home and one for other servers, so a flood elsewhere cannot make a home consumer lag. `recv` asks the gate when the event is read and skips what is denied. Home events are not filtered, delayed or reordered. A home lag is returned to the consumer as before; a lag on the other channel is only logged. `HomeOnly` and `BotOwner` subscribers do not hold the other channel at all.
+- Events without a server reach `MessageEvent` and `InteractionEvent` subscribers only when they declare `with_direct_messages()`.
+- `dl-discord/src/interactions.rs` and `dispatch.rs`: every `on_*` takes a `Scope`. Commands, components and forms are checked after the route is found and before any defer. A denied one gets one ephemeral message in the language of the server.
+- `dl-discord/src/gateway.rs`: the event handler asks the gate. Table in `SCOPES.md`.
+- `dl-bot`: one `GuildGate` is created, passed to the dispatcher and the router, and started by the gateway wiring. One log line per scope lists the registrations at start. Denials are counted per scope and reason and logged at most once a minute when they changed; a denial for home is logged as a warning.
+- `SCOPES.md` lists all 197 registrations; `check_scopes.py` fails when a call is missing or its scope differs.
+
+## Decisions made while building
+
+All of these are choices of this package, not instructions.
+
+- Events without a server: private messages go to the four readers that handle them (voice feedback, concierge, brain command, owner control). Interaction events without a server count the same way; the only reader of interaction events drops them, so nobody declares for them. `Ready` carries no server and reaches every gateway subscriber. `CacheReady` is split: home on the home channel, other served servers on the other channel. `GuildReloaded` follows its server.
+- An interaction without a server counts as home, as before.
+- All retired buttons are `HomeOnly`, including the legacy private message opt-out ids that still run the opt-out. Clicks at home and in private messages pass.
+- One loop that serves two feature keys, or a feature and home only commands, is `HomeOnly` until it is split: faq and ticket messages, beginner and duo lanes, voice stats commands.
+- Reactions on another server need `Feature(ReactionRoles)`, which is stricter than "active".
+- Install and outage handling is keyed on "not home", so active other servers keep their outage and removal tracking.
+- Refusal texts for reasons without an own text: not installed or removed gives "Dieser Knopf ist nicht mehr aktiv." on components and the setup text on commands; paused, not entitled and budget reached give "Die KI-Antworten pausieren gerade."; outage, stopped, schema not ready, store unavailable and foreign disabled give "Diese Funktion ist gerade nicht verfügbar.".
+- `AlwaysOn` still needs a registered server; without a row the gate answers `NotInstalled`.
+- A `Dispatcher` or router without a gate (tests, loopback gateway) serves home only.
+- After a deploy, installed other servers get answers where they got silence before: refusals, and the `AlwaysOn` handlers (privacy commands, private message opt-out and opt-in). These act on the person. One exception is visible in `privacy_ui.rs`: a confirmed deletion also writes the count only opt-out aggregate under the id of the server where it was clicked.
+
+## Entry points without a scope of their own
+
+- `steam:openid` is a second value of the steam link button and follows the steam link feature.
+- Reaction backfill and the timer driven jobs (invite sync, qualified invites, streamer suggestion retry, build publisher, server sync jobs, permission audit, audit log, gateway watchdog, AI transparency) have no subscription or route. Privacy commands and the core user sync are keyed on the person; the sync is called from the gateway handler.
+
+## Remaining uses of `GuildScope`
+
+Live, the allowed set holds home only (`main.rs` passes no extra server). None of these records or answers for another server; making them work per server is feature work of a later wave.
+
+| Place | Use |
+|---|---|
+| `dispatcher.rs` `new`, `gateway.rs` loopback and `Installs`, `dispatch.rs`, `wiring/mod.rs`, `main.rs`, `mcp.rs` | home id only |
+| `adapter.rs` `member_access` | allowed set: refuses access data of other servers to feature code |
+| `adapter.rs` voice members, name lookup, guild statistics; `scoped_guild_ids` | allowed set: cache sweeps of features |
+| `dl-voice/src/glue.rs`, `dl-activity/src/glue.rs`, `wiring/activity.rs`, `master.rs` status, `wiring/mod.rs` channel lookup | allowed set through `scoped_guild_ids`: feature sweeps over the cache |
+
+## Fields and variants, edge values and readers
+
+| Name | Edge values | Reader |
+|---|---|---|
+| `Scope` (now `Hash`, `Ord`, `label`, `listens_abroad`) | `HomeOnly`, `BotOwner`: no other-server channel, refused elsewhere. `AlwaysOn`, `Feature`: listen abroad | dispatcher, router, gate, start log |
+| `ScopedReceiver::home` | lag is returned unchanged; closed ends the receiver once the other channel is drained | every consumer |
+| `ScopedReceiver::home_closed` | false until the home channel reported closed | `recv` |
+| `ScopedReceiver::foreign` | none for `HomeOnly`, `BotOwner` and without a gate; set to none after close; lag is logged only | `recv`, `try_recv` |
+| `ScopedReceiver::direct_messages` | false: events without a server are skipped; true: delivered | `recv`, `try_recv` |
+| `ScopedReceiver::scope`, `stream` | used for the gate question and the lag log | `recv`, `try_recv` |
+| `Lanes::home`, `Lanes::foreign` | home takes home and server-less events; foreign takes only served servers | `Dispatcher::route` |
+| `Dispatcher::gate`, `InteractionRouter::gate` | none: home only | routing, `admit` |
+| `Dispatcher::registrations`, `InteractionRouter::registrations` | empty logs nothing | `log_scope_registrations` |
+| `Registration::scope`, `entry` | entry is call, id and source line | start log |
+| `Route::scope`, `handler` | a later registration of the same id replaces both, as before | `dispatch`, `admit` |
+| `Refusal::reason`, `language` | language German at home and when unknown | `dispatch::refuse` |
+| `Surface` | `Command`, `Component` (forms count as component) | `denial_text` |
+| `Denials::counts`, `changed` | saturating count; `changed` emptied on each report | `report_denials`, 60 second tick |
+| `GuildGate::is_active` | home true; else active, not stopped and foreign enabled | `Dispatcher::serves` |
+| `GuildGate::language` | German without a row or snapshot | refusal |
+| `Shared::gate` | the single instance | router, gateway wiring |
+
+## Proof and its limits
+
+Run on commit `dab366559`, which already contains `origin/main`. Everything compiled off this host.
+
+| Command (in `rust/`) | Result |
+|---|---|
+| `cargo fmt --check --all` | exit 0 |
+| `cargo-slot clippy --workspace --all-targets -- -D warnings` | exit 0 |
+| `cargo-slot test -p dl-discord -p dl-activity -p dl-bridges -p dl-community -p dl-moderation -p dl-voice -p dl-bot -- --include-ignored` (under `test-db-run`) | exit 0, 19 targets, 2175 passed, 0 failed, 0 ignored |
+| `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries` | exit 0, baseline unchanged |
+| `python3 .tasks/2026-12-31-mandatory-scope/check_scopes.py` | 197 calls, 197 matched, 0 failures |
+
+Checker output:
+
+```
+AlwaysOn: 7
+BotOwner: 1
+Feature(ActivityStats): 6
+Feature(Brain): 2
+Feature(ClipStudio): 1
+Feature(Coaching): 6
+Feature(DmRouterFeedback): 3
+Feature(DmRouterIntro): 1
+Feature(DmSteamNudge): 2
+Feature(DmVoiceFeedback): 3
+Feature(Faq): 4
+Feature(Feedback): 2
+Feature(LeaveSurvey): 3
+Feature(Lfg): 17
+Feature(LiveDot): 3
+Feature(Mentors): 5
+Feature(MissYou): 4
+Feature(Moderation): 3
+Feature(PassiveHelp): 1
+Feature(PlaytestInvites): 2
+Feature(Pugs): 2
+Feature(RankRoles): 2
+Feature(RankVoice): 3
+Feature(Scrims): 6
+Feature(SteamLink): 11
+Feature(SurveyPulse): 1
+Feature(Tags): 7
+Feature(TeamApplications): 1
+Feature(Tournaments): 2
+Feature(VoiceLanes): 14
+Feature(VoiceStatus): 3
+HomeOnly: 69
+calls: 197, matched: 197, failures: 0
+```
+
+No test sends gateway events through the event handler; the handler checks are verified by reading only. Nothing ran against Discord or the live database.
