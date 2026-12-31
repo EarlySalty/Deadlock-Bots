@@ -93,7 +93,11 @@ const NOT_A_REQUEST_WORDS: &[&str] = &[
     "nicht", "nichts", "nix", "kein", "keine", "keinen", "not", "nothing",
 ];
 const NOT_A_REQUEST_PHRASES: &[&str] = &["tell me about it"];
-const SELF_WORDS: &[&str] = &["ich", "wir", "i", "we"];
+const SELF_WORDS: &[&str] = &["ich", "wir", "i", "we", "mir", "mein", "meine", "my"];
+const CLAUSE_SUBJECTS: &[&str] = &[
+    "ich", "du", "wir", "er", "der", "die", "man", "i", "you", "we",
+];
+const DEFERRED_WORDS: &[&str] = &["wenn", "when", "bescheid", "nachher", "später", "later"];
 const GAME_TOPICS: &[&str] = &[
     "meta",
     "item",
@@ -124,8 +128,9 @@ const GAME_TOPICS: &[&str] = &[
     "fähigkeit",
     "fähigkeiten",
 ];
-const RHETORICAL_PARTICLES: &[&str] =
-    &["denn", "doch", "nur", "mal", "halt", "bloß", "bloss", "so"];
+const RHETORICAL_PARTICLES: &[&str] = &[
+    "denn", "doch", "nur", "mal", "halt", "bloß", "bloss", "so", "even", "derart",
+];
 const WORDS_AT_A_MEMBER: &[&str] = &[
     "dein", "deine", "deinen", "deinem", "deiner", "dir", "dich", "euer", "eure", "your",
 ];
@@ -252,7 +257,13 @@ fn asks_with_question_mark(fillers: &[String], rest: &[String]) -> bool {
 fn asks_without_question_mark(rest: &[String]) -> bool {
     let words: Vec<&str> = rest.iter().map(String::as_str).collect();
     let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
-    let which = matches!(words.as_slice(), [first, _, _, ..] if WHICH_WORDS.contains(first));
+    let which = matches!(
+        words.as_slice(),
+        [first, second, third, ..]
+            if WHICH_WORDS.contains(first)
+                && (GAME_TOPICS.contains(second) || GAME_TOPICS.contains(third))
+                && !CLAUSE_SUBJECTS.contains(third)
+    );
     let how_to = matches!(
         words.as_slice(),
         ["wie", verb, "ich" | "man", ..] if HOW_TO_VERBS.contains(verb)
@@ -267,7 +278,8 @@ fn asks_without_question_mark(rest: &[String]) -> bool {
         );
     let request = starts_with_phrase(rest, IMPERATIVES)
         && !starts_with_phrase(rest, NOT_A_REQUEST_PHRASES)
-        && !has(NOT_A_REQUEST_WORDS);
+        && !has(NOT_A_REQUEST_WORDS)
+        && !has(DEFERRED_WORDS);
     (which || how_to || interrogative || request)
         && has(GAME_TOPICS)
         && !has(RHETORICAL_PARTICLES)
@@ -835,6 +847,16 @@ mod tests {
             "zeig mir mal",
             "kannst du mir glauben",
             "welche Idioten spielen sowas",
+            "Welcher Vollidiot hat diesen Patch gemacht",
+            "Welche Frechheit dieser Patch",
+            "Welche Items ich kaufe ist meine Sache",
+            "Welches Item du meinst keine Ahnung",
+            "Wie ist mir egal, der Held ist broken",
+            "Wo sind meine Items hin",
+            "How is this hero even legal",
+            "Wie kann ein Held bitte derart broken sein",
+            "Sag mir Bescheid wenn der Patch da ist",
+            "Kannst du mir nachher beim Build helfen",
             "was ist das denn für ein Build",
             "sag mir mal was zur Meta",
             "wie kann man nur solche Items bauen",

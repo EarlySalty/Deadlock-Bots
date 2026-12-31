@@ -87,3 +87,11 @@ Classifier decisions are logged with ids and verdict only, never with message te
 WIRKUNGSPRUEFUNG[WP-1]: 1 Befunde | Zwillingssuche: grep-belegt | Fremddienst-Pfade: 2/2 geprüft | Außenwirkung: 1 Sendestellen, 1 im Inventar, 1 fail-closed, 0/0 Jobs mit Launch-Anker
 
 Finding 1 (F6, fixed): a classifier "yes" was not logged.
+
+## Adversary pass after the round 2 fix
+
+A read-only agent produced 12 statement lines without `?` that the rule accepted. Added on top: a `welche` message needs the game topic as second or third word and no subject pronoun third; requests with `wenn/when/bescheid/nachher/später/later` and questions with `mir/mein/meine/my`, `even` or `derart` go to the classifier. These conditions override the wider wording above.
+
+Accepted limit: word lists cannot read intent. A complaint shaped like a question about a game topic ("Was ist das für ein Patch") is still answered, but only directly after the Brain answered the same member.
+
+Open product decision: every narrowing sends more questions without `?` back to the AI provider, against the wish that the provider should not decide what the bot does.
