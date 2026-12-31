@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT user_id, MAX(display_name) AS \"display_name?\",\n                   COALESCE(SUM(duration_seconds), 0)::BIGINT AS \"total_seconds!\",\n                   COALESCE(SUM(points), 0)::BIGINT AS \"total_points!\",\n                   COUNT(*) AS \"sessions!\"\n              FROM activity.voice_session_log\n             WHERE started_at >= $1\n               AND ($2::BIGINT IS NULL OR user_id = $2)\n               AND ($4::BIGINT IS NULL OR guild_id = $4)\n               AND NOT EXISTS (SELECT 1 FROM core.user_privacy p\n                                WHERE p.user_id = voice_session_log.user_id\n                                  AND (p.opted_out = TRUE OR p.deleted_at IS NOT NULL))\n               AND NOT EXISTS (SELECT 1 FROM activity.guild_member_directory b\n                                WHERE b.guild_id = voice_session_log.guild_id\n                                  AND b.user_id = voice_session_log.user_id AND b.is_bot)\n             GROUP BY user_id\n             ORDER BY SUM(duration_seconds) DESC, SUM(points) DESC\n             LIMIT $3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "total_seconds!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 3,
+        "name": "total_points!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "sessions!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "183b9df82b051fed797e660403c6b45d6b87d13baae1c972a78c477e37fd2eb1"
+}

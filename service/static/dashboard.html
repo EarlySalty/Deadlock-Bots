@@ -44,30 +44,41 @@
             src: url("/fonts/barlow-condensed-bold.ttf") format("truetype");
         }
 
+        @font-face {
+            font-family: "Skranji";
+            font-weight: 700;
+            font-display: swap;
+            src: url("/fonts/skranji-bold.ttf") format("truetype");
+        }
+
         :root {
             color-scheme: dark;
-            --bg-0: #0e0d0b;
-            --bg-1: #141210;
-            --surface: #1a1815;
-            --surface-hover: #211e1a;
-            --line: rgba(205, 168, 92, 0.18);
-            --line-hover: rgba(205, 168, 92, 0.34);
-            --brass: #cfa85c;
-            --brass-bright: #e0bc73;
-            --brass-ink: #0e0d0b;
-            --brass-bg: rgba(207, 168, 92, 0.1);
+            --bg-0: #0d0c0b;
+            --bg-1: #131110;
+            --surface: #1b1815;
+            --surface-hover: #28231d;
+            --line: #342d25;
+            --line-hover: #5a4c39;
+            --brass: #e5bc73;
+            --brass-bright: #f3d496;
+            --brass-ink: #14110d;
+            --brass-bg: #2d2519;
             --patina: #3e7b6f;
             --patina-bg: rgba(62, 123, 111, 0.16);
             --patina-text: #8cc7b8;
             --crimson: #b84a4a;
             --crimson-bg: rgba(184, 74, 74, 0.12);
             --crimson-text: #e79a92;
-            --parchment: #f2ece1;
-            --muted: #9e9689;
+            --parchment: #f7e9d5;
+            --muted: #b9ab96;
+            --paper: #f0dfc4;
+            --paper-ink: #17130f;
+            --tape: #d95d2f;
             --font-head: "Barlow Condensed", "Sora", sans-serif;
             --font-body: "Manrope", "Segoe UI", Arial, sans-serif;
-            --head-tracking: 0.06em;
-            --radius: 6px;
+            --font-poster: "Skranji", "Barlow Condensed", sans-serif;
+            --head-tracking: 0.01em;
+            --radius: 2px;
             --focus: 0 0 0 2px var(--bg-0), 0 0 0 4px var(--brass);
             --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
             --dur: 160ms;
@@ -89,7 +100,7 @@
             line-height: 1.6;
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
-            background: radial-gradient(ellipse 90% 60% at 50% -10%, #1f1b15, transparent 70%), linear-gradient(180deg, var(--bg-1), var(--bg-0)) fixed;
+            background: var(--bg-0);
             color: var(--parchment);
             position: relative;
             overflow-x: clip;
@@ -124,17 +135,16 @@
         }
         h1 {
             margin: 0;
-            font-size: 1.75rem;
             font-weight: 700;
         }
         h2 {
             margin: 0 0 1rem;
-            font-size: 1.25rem;
+            font-size: 1.625rem;
             font-weight: 700;
         }
         h3 {
             margin: 0 0 0.625rem;
-            font-size: 1.0625rem;
+            font-size: 1.25rem;
             font-weight: 700;
         }
         h4 {
@@ -177,7 +187,7 @@
             background: transparent;
             color: var(--parchment);
             font-size: 0.9375rem;
-            font-weight: 700;
+            font-weight: 800;
             text-decoration: none;
             cursor: pointer;
         }
@@ -297,27 +307,26 @@
         .dashboard-shell {
             position: relative;
             display: grid;
-            grid-template-columns: 220px minmax(0, 1fr);
-            gap: 2.5rem;
-            padding: 1.5rem 1.5rem 3rem;
-            max-width: 86rem;
-            margin: 0 auto;
+            grid-template-columns: 232px minmax(0, 1fr);
+            min-height: 100vh;
         }
         .dashboard-sidebar {
             min-width: 0;
             align-self: start;
             position: sticky;
-            top: 1.5rem;
+            top: 0;
             z-index: 20;
+            height: 100vh;
+            background: var(--bg-1);
+            border-right: 1px solid var(--line);
         }
         .tab-nav {
             display: flex;
             flex-direction: column;
             gap: 0.75rem;
-            max-height: calc(100vh - 3rem);
+            max-height: 100vh;
             overflow-y: auto;
-            margin: -4px;
-            padding: 4px;
+            padding: 20px 0;
         }
         .sidebar-top {
             display: flex;
@@ -327,10 +336,18 @@
         .nav-brand {
             display: flex;
             align-items: center;
+            gap: 12px;
             min-height: 44px;
-            padding: 0 0.75rem;
+            padding: 0 20px;
             color: var(--parchment);
             text-decoration: none;
+        }
+        .nav-brand::before {
+            content: "";
+            flex: none;
+            width: 48px;
+            height: 48px;
+            background: url("/brand/logo-192.png") center / contain no-repeat;
         }
         .nav-brand-text {
             min-width: 0;
@@ -340,8 +357,8 @@
             gap: 0.25rem;
         }
         .nav-brand-title {
-            font-family: var(--font-head);
-            font-size: 1.25rem;
+            font-family: var(--font-poster);
+            font-size: 1.375rem;
             font-weight: 700;
             letter-spacing: var(--head-tracking);
             text-transform: uppercase;
@@ -368,24 +385,24 @@
             flex-direction: column;
             gap: 0.125rem;
         }
-        .nav-divider {
-            height: 1px;
-            background: var(--line);
-            margin: 0.75rem 0;
-        }
         .nav-group {
-            font-size: 0.8125rem;
-            font-weight: 600;
-            color: var(--muted);
-            padding: 0 0.75rem 0.25rem;
+            padding: 20px 20px 6px;
+            font-family: var(--font-head);
+            font-size: 1rem;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            text-transform: uppercase;
+            color: var(--brass);
         }
         .tab-btn {
             justify-content: flex-start;
             width: 100%;
+            min-height: 42px;
             text-align: left;
-            padding: 0.5rem 0.75rem;
+            padding: 0.5rem 20px;
             color: var(--muted);
-            border-color: transparent;
+            border: 0;
+            border-radius: 0;
             font-weight: 600;
         }
         .tab-btn:hover {
@@ -393,50 +410,102 @@
             border-color: transparent;
             color: var(--parchment);
         }
-        .tab-btn.active {
-            background: var(--brass-bg);
-            color: var(--parchment);
-            border-color: transparent;
+        .tab-btn.active, .tab-btn.active:hover {
+            width: calc(100% - 12px);
+            background: var(--brass);
+            color: var(--brass-ink);
+            font-weight: 800;
+            clip-path: polygon(0 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
+        }
+        .tab-btn:focus-visible {
+            border-radius: 0;
+            box-shadow: inset 0 0 0 2px var(--brass);
+        }
+        .tab-btn.active:focus-visible {
+            clip-path: none;
+            box-shadow: inset 0 0 0 2px var(--brass), inset 0 0 0 4px var(--brass-ink);
         }
         .dashboard-content {
             min-width: 0;
             display: flex;
             flex-direction: column;
-            gap: 1.5rem;
         }
         .top-nav {
+            position: relative;
+            isolation: isolate;
             display: flex;
+            flex-direction: column;
             align-items: flex-start;
             justify-content: space-between;
             gap: 1rem;
-            flex-wrap: wrap;
+            min-height: 212px;
+            padding: 20px 32px 34px;
+            background: #17110c url("/brand/alley-1920.webp") right 30% / cover no-repeat;
+        }
+        .top-nav::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            z-index: -1;
+            background: linear-gradient(90deg, #0d0c0bf2 0%, #0d0c0b99 38%, #0d0c0b00 66%);
+        }
+        .top-nav::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: -1px;
+            height: 16px;
+            background: var(--bg-0);
+            clip-path: polygon(0 60%, 6% 30%, 14% 72%, 23% 38%, 33% 66%, 45% 26%, 57% 64%, 68% 34%, 80% 68%, 91% 32%, 100% 62%, 100% 100%, 0 100%);
         }
         .page-heading {
             min-width: 0;
+            max-width: 100%;
+        }
+        .page-heading h1 {
+            font-family: var(--font-poster);
+            font-size: clamp(2.5rem, 4.6vw, 4rem);
+            line-height: 1;
+            transform: rotate(-2deg);
+            transform-origin: left bottom;
+            text-shadow: 3px 4px 0 var(--bg-0);
         }
         .page-heading p {
-            margin: 0.25rem 0 0;
-            color: var(--muted);
-            font-size: 0.9375rem;
+            margin: 12px 0 0;
+            color: var(--parchment);
+            font-size: 1rem;
             max-width: 65ch;
         }
-        .top-nav-left, .top-nav-right {
+        .top-nav-left {
             display: flex;
             align-items: center;
             flex-wrap: wrap;
             gap: 10px;
+            order: -1;
+            align-self: flex-end;
+            justify-content: flex-end;
+            max-width: 100%;
+        }
+        .top-nav-left a {
+            min-height: 40px;
+            background: #0d0c0be0;
         }
         .auth-user {
             display: inline-flex;
             align-items: center;
             max-width: 100%;
             overflow-wrap: anywhere;
+            padding: 6px 12px;
+            background: #0d0c0be0;
             font-size: 0.875rem;
-            color: var(--muted);
+            color: var(--parchment);
         }
         #dashboard-main {
             outline: none;
             min-width: 0;
+            max-width: 1480px;
+            padding: 20px 32px 48px;
         }
         .tab-panel {
             display: none;
@@ -447,7 +516,7 @@
         }
         section {
             min-width: 0;
-            margin: 0 0 2.5rem;
+            margin: 0 0 28px;
         }
         .card {
             min-width: 0;
@@ -465,7 +534,7 @@
             justify-content: space-between;
             gap: 0.75rem 1rem;
             flex-wrap: wrap;
-            margin-bottom: 1rem;
+            margin-bottom: 12px;
         }
         .section-header h2, summary h2, summary h3 {
             margin: 0;
@@ -507,6 +576,7 @@
             overflow-y: auto;
         }
         .session-messages {
+            margin-top: 28px;
             border-top: 1px solid var(--line);
             padding-top: 0.5rem;
         }
@@ -645,9 +715,6 @@
         }
         tbody tr:hover {
             background: var(--surface-hover);
-        }
-        #server-stats-summary {
-            grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
         }
         .member-source-layout {
             display: grid;
@@ -1122,43 +1189,69 @@
         .attention-list {
             display: grid;
             margin: 0;
-            padding: 0;
+            padding: 6px 22px;
             list-style: none;
+            color: var(--paper-ink);
+            background: url("/brand/grain.svg"), var(--paper);
+            clip-path: polygon(0 5px, 12% 0, 31% 4px, 52% 1px, 74% 5px, 100% 0, calc(100% - 4px) 48%, 100% calc(100% - 4px), 83% 100%, 61% calc(100% - 5px), 38% 100%, 17% calc(100% - 4px), 0 100%, 4px 52%);
+        }
+        .attention-list:empty {
+            padding: 0;
         }
         .attention-list li + li {
-            border-top: 1px solid var(--line);
+            border-top: 1px solid #17130f33;
         }
         .attention-list a {
             display: flex;
             align-items: center;
             gap: 1rem;
-            min-height: 52px;
+            min-height: 60px;
             padding: 0.5rem 0.25rem;
-            color: var(--parchment);
+            color: var(--paper-ink);
+            font-size: 1.0625rem;
+            font-weight: 700;
             text-decoration: none;
         }
         .attention-list a:hover {
-            background: var(--surface-hover);
+            background: #17130f14;
+        }
+        .attention-list a:focus-visible {
+            box-shadow: inset 0 0 0 2px var(--paper-ink);
         }
         .attention-list strong {
             flex: none;
-            min-width: 2ch;
-            color: var(--brass-bright);
-            font-size: 1.25rem;
+            min-width: 42px;
+            padding: 2px 8px;
+            background: var(--tape);
+            color: var(--paper-ink);
+            font-family: var(--font-head);
+            font-size: 1.625rem;
+            line-height: 1.2;
             font-variant-numeric: tabular-nums;
-            text-align: right;
+            text-align: center;
+            transform: rotate(-3deg);
         }
         .attention-list a > span:last-child {
             margin-left: auto;
             flex: none;
-            color: var(--muted);
+            color: var(--paper-ink);
             font-size: 0.875rem;
+            font-weight: 800;
+            text-decoration: underline;
+            text-underline-offset: 4px;
         }
         .attention-note {
+            display: flex;
+            align-items: center;
+            min-height: 56px;
             padding: 0.75rem 0.25rem;
-            color: var(--muted);
+            color: #4b4034;
+            font-weight: 600;
         }
-        .attention-note.error, .clips-counts .error {
+        .attention-note.error {
+            color: #8c2413;
+        }
+        .clips-counts .error {
             color: var(--crimson-text);
         }
         .clips-counts dl {
@@ -1186,6 +1279,166 @@
         }
         .clips-counts .failed {
             color: var(--crimson-text);
+        }
+        .detail-link {
+            font-size: 0.875rem;
+            white-space: nowrap;
+        }
+        .week-grid, .trend-grid, .rank-grid {
+            display: grid;
+            gap: 12px;
+            align-items: stretch;
+        }
+        .week-grid {
+            display: flex;
+            flex-wrap: wrap;
+        }
+        .week-grid > .week-card {
+            flex: 1 1 150px;
+        }
+        .trend-grid, .rank-grid {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+        }
+        .fact-panel, .week-card {
+            min-width: 0;
+            padding: 14px 16px;
+            background: var(--surface);
+            border: 1px solid var(--line);
+        }
+        .fact-panel h3 {
+            margin: 0 0 8px;
+        }
+        .fact-panel + .fact-panel {
+            margin-top: 12px;
+        }
+        .trend-grid .fact-panel + .fact-panel, .rank-grid .fact-panel + .fact-panel {
+            margin-top: 0;
+        }
+        .fact-panel p, .week-card p {
+            margin: 0;
+        }
+        .fact-panel > div > p + p, .fact-panel > p + p {
+            margin-top: 8px;
+        }
+        .fact-label {
+            color: var(--muted);
+            font-size: 0.875rem;
+        }
+        .fact-value {
+            font-family: var(--font-head);
+            font-size: 2.5rem;
+            line-height: 1.1;
+            color: var(--parchment);
+            font-variant-numeric: tabular-nums;
+        }
+        .fact-change {
+            font-size: 0.875rem;
+            font-weight: 700;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+        .fact-change.good {
+            color: var(--patina-text);
+        }
+        .fact-change.bad {
+            color: var(--crimson-text);
+        }
+        .fact-note {
+            color: var(--muted);
+            font-size: 0.8125rem;
+        }
+        .week-card .fact-note {
+            margin-top: 4px;
+        }
+        .trend-chart {
+            position: relative;
+            height: 200px;
+            margin-top: 8px;
+        }
+        .fact-list {
+            margin: 0;
+            padding: 0;
+            list-style: none;
+        }
+        .fact-list li {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            gap: 2px 12px;
+            padding: 7px 0;
+            font-variant-numeric: tabular-nums;
+        }
+        .fact-list li + li {
+            border-top: 1px solid var(--line);
+        }
+        .fact-list .who {
+            overflow-wrap: anywhere;
+        }
+        .fact-list .amount {
+            text-align: right;
+        }
+        .fact-list .share {
+            grid-column: 1 / -1;
+            height: 5px;
+            background: var(--brass-bg);
+        }
+        .fact-list .share i {
+            display: block;
+            height: 100%;
+            background: var(--brass);
+        }
+        .all-time {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            gap: 4px 16px;
+            margin-top: 10px;
+        }
+        .all-time p {
+            margin: 0;
+        }
+        .voice-note {
+            margin: 8px 0 0;
+        }
+        .move-list {
+            margin: 0;
+            padding: 0 16px;
+            list-style: none;
+            background: var(--surface);
+            border: 1px solid var(--line);
+        }
+        .move-list li {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-height: 42px;
+        }
+        .move-list li + li {
+            border-top: 1px solid var(--line);
+        }
+        .move-list .move {
+            flex: none;
+            width: 64px;
+            font-family: var(--font-head);
+            font-size: 1.0625rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            color: var(--patina-text);
+        }
+        .move-list .move.gone {
+            color: #ef9a7c;
+        }
+        .move-list .who {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            font-weight: 600;
+        }
+        .move-list time {
+            margin-left: auto;
+            flex: none;
+            color: var(--muted);
+            font-size: 0.8125rem;
         }
         details.group {
             border-top: 1px solid var(--line);
@@ -2329,22 +2582,38 @@
         }
         @media (max-width: 1023px) {
             .dashboard-shell {
-                grid-template-columns: minmax(0, 1fr);
-                gap: 16px;
-                padding: 14px 14px 28px;
+                display: block;
             }
             .dashboard-sidebar {
                 position: static;
+                height: auto;
+                border-right: 0;
+                border-bottom: 1px solid var(--line);
             }
             .tab-nav {
                 max-height: none;
                 overflow: visible;
-                margin: 0;
-                padding: 0;
+                padding: 10px 16px;
                 gap: 8px;
             }
             .nav-brand {
                 padding: 0;
+            }
+            .nav-brand::before {
+                width: 38px;
+                height: 38px;
+            }
+            .top-nav {
+                min-height: 190px;
+                padding: 16px 16px 30px;
+                background-position: 82% 25%;
+            }
+            .top-nav-left {
+                align-self: flex-start;
+                justify-content: flex-start;
+            }
+            #dashboard-main {
+                padding: 16px 16px 40px;
             }
             .nav-mobile-toggle {
                 display: flex;
@@ -2462,23 +2731,29 @@
             }
         }
         @media (max-width: 720px) {
-            .dashboard-shell {
-                padding: 12px 12px 24px;
-                gap: 14px;
-            }
-            h1 {
-                font-size: 22px;
-            }
             .page-heading p {
-                font-size: 0.8125rem;
+                max-width: 24ch;
+                font-size: 0.9375rem;
+            }
+            .top-nav {
+                min-height: 208px;
             }
             .top-nav-left {
-                width: 100%;
-                justify-content: flex-start;
                 gap: 8px;
             }
-            .auth-user {
-                max-width: 100%;
+            .attention-list {
+                padding: 6px 14px;
+            }
+            .attention-list a {
+                flex-wrap: wrap;
+                gap: 4px 12px;
+                padding: 10px 0;
+            }
+            .attention-list a > span:nth-child(2) {
+                flex: 1 1 60%;
+            }
+            .attention-list a > span:last-child {
+                margin-left: 54px;
             }
             .card {
                 padding: 14px;
@@ -2497,6 +2772,17 @@
             .section-actions .voice-meta {
                 flex-basis: 100%;
                 font-size: 0.8125rem;
+            }
+            .tab-panel[data-tab="overview"] .section-actions {
+                width: 100%;
+                justify-content: space-between;
+            }
+            .tab-panel[data-tab="overview"] .section-actions .reload {
+                margin-left: auto;
+                padding-right: 0;
+            }
+            .tab-panel[data-tab="overview"] .section-actions .voice-meta {
+                flex: 0 1 auto;
             }
             .member-source-chart-wrap {
                 min-height: 220px;
@@ -2646,7 +2932,6 @@
                 </button>
             </div>
             <div class="nav-menu" id="nav-mobile-menu">
-                <div class="nav-divider"></div>
                 <span class="nav-group">Community</span>
                 <button class="tab-btn active" data-tab="overview">Übersicht</button>
                 <button class="tab-btn" data-tab="clips">Clips</button>
@@ -2654,7 +2939,6 @@
                 <button class="tab-btn" data-tab="activity">Voice &amp; Mitspieler</button>
                 <button class="tab-btn" data-tab="scrims">Scrims</button>
                 <button class="tab-btn" data-tab="brain">Zweitgehirn</button>
-                <div class="nav-divider"></div>
                 <span class="nav-group">Verwaltung</span>
                 <button class="tab-btn" data-tab="deadlock">Helden &amp; Rollen</button>
                 <button class="tab-btn" data-tab="audit">Protokoll</button>
@@ -2693,12 +2977,57 @@
             </div>
             <ul id="attention-list" class="attention-list" aria-live="polite"></ul>
         </section>
+        <section id="facts-week">
+            <div class="section-header">
+                <h2 id="facts-week-title">Die letzte Woche</h2>
+                <div class="section-actions"><a class="detail-link" href="#insights" data-section="insights-kpis">Zur Statistik</a></div>
+            </div>
+            <p id="facts-server" class="voice-meta" hidden></p>
+            <div id="facts-week-body"></div>
+            <div class="all-time"><div id="server-stats-summary"></div><span class="voice-meta" id="server-stats-updated"></span></div>
+        </section>
+        <section id="facts-trend">
+            <div class="section-header">
+                <h2>Die letzten 30 Tage</h2>
+                <div class="section-actions"><a class="detail-link" href="#insights" data-section="insights-engagement">Verläufe in der Statistik</a></div>
+            </div>
+            <div class="trend-grid">
+                <div class="fact-panel"><h3>Mitglieder insgesamt</h3><div id="facts-members"></div></div>
+                <div class="fact-panel"><h3>Nachrichten pro Tag</h3><div id="facts-messages"></div></div>
+                <div class="fact-panel"><h3>Stunden im Voice pro Tag</h3><div id="facts-voice"></div></div>
+            </div>
+        </section>
         <section>
             <div class="section-header">
-                <h2>Kennzahlen</h2>
-                <div class="section-actions"><span class="voice-meta" id="server-stats-updated"></span></div>
+                <h2>Kommen, bleiben, gehen</h2>
+                <div class="section-actions">
+                    <a class="detail-link" href="#insights" data-section="insights-growth">Wachstum und Herkunft</a>
+                    <a class="detail-link" href="#insights" data-section="insights-retention">Alles zur Bindung</a>
+                </div>
             </div>
-            <div id="server-stats-summary" class="grid"></div>
+            <div class="rank-grid">
+                <div class="fact-panel"><h3>Woher neue Mitglieder kommen</h3><div id="facts-sources"></div></div>
+                <div class="fact-panel"><h3>Wie viele aktiv werden</h3><div id="facts-retention"></div></div>
+                <div class="fact-panel"><h3>Wann Leute wieder gehen</h3><div id="facts-leaving"></div></div>
+            </div>
+        </section>
+        <section>
+            <div class="section-header">
+                <h2>Wer trägt den Server</h2>
+                <div class="section-actions"><a class="detail-link" href="#activity" data-section="activity-chat">Zur Aktivität</a></div>
+            </div>
+            <div class="rank-grid">
+                <div class="fact-panel"><h3>Am meisten im Chat</h3><div id="facts-chat"></div></div>
+                <div class="fact-panel"><h3>Am längsten im Voice</h3><div id="facts-talk"></div></div>
+                <div class="fact-panel"><h3>Länger weg</h3><div id="facts-away"></div></div>
+            </div>
+        </section>
+        <section>
+            <div class="section-header">
+                <h2>Gekommen und gegangen</h2>
+                <div class="section-actions"><a class="detail-link" href="#insights" data-section="member-events-container">Letzte Beitritte und Austritte</a></div>
+            </div>
+            <div id="overview-moves"></div>
         </section>
     </div>
 
@@ -2749,11 +3078,11 @@
 
         <section>
             <div class="section-header"><h2>Wer spielt mit wem?</h2><div class="section-actions"><button class="reload" id="co-network-refresh">Neu laden</button><span class="voice-meta" id="co-network-meta" aria-live="polite"></span></div></div>
-            <p class="voice-meta">Gemeinsame Zeit im selben Sprachkanal. Wähle oben ein Mitglied, um nur dessen Mitspieler zu sehen. Wer gerade im Voice ist, zählt erst nach dem Verlassen.</p>
+            <p class="voice-meta">Gemeinsame Zeit im selben Sprachkanal. Wähle oben ein Mitglied, um nur dessen Mitspieler zu sehen. Wer gerade im Voice ist, zählt erst nach dem Verlassen. Gilt für alle Server.</p>
             <div class="filter-row"><label for="co-network-range">Zeitraum <select id="co-network-range"><option value="7">7 Tage</option><option value="30" selected>30 Tage</option><option value="90">90 Tage</option></select></label><span id="co-network-generated" class="voice-meta"></span></div>
             <div id="co-network-list" class="coplayer-list"></div>
         </section>
-        <section>
+        <section id="activity-chat">
             <h2>Aktiv im Chat</h2>
             <div id="message-activity-container" class="table-box"></div>
         </section>
@@ -3547,6 +3876,7 @@
       <h3>Länger nicht mehr gesehen</h3>
       <div class="section-actions"><span class="voice-meta" id="retention-updated"></span><button class="reload" id="retention-refresh">Neu laden</button></div>
     </div>
+    <p class="hint">Gilt für alle Server.</p>
     <div id="retention-summary" class="retention-summary"></div>
     <div id="retention-recent"></div>
   </section>
@@ -3610,11 +3940,12 @@
       <div class="import-row">
         <div>
           <label for="insights-guildId">Server-ID</label>
-          <input type="text" id="insights-guildId" value="1289721245281292288" inputmode="numeric" spellcheck="false">
+          <input type="text" id="insights-guildId" value="1289721245281292288" inputmode="numeric" spellcheck="false" autocomplete="off">
         </div>
         <button class="secondary" id="insights-pickFiles">Dateien wählen…</button>
         <input type="file" id="insights-fileInput" accept=".csv,text/csv" multiple hidden>
       </div>
+      <p class="hint">Die Server-ID gilt für die Startseite, den Überblick zu Voice und Chat, die Statistik, das Protokoll, das Zweitgehirn und den CSV-Import. Ein ausgewähltes Mitglied, „Wer spielt mit wem?“ und „Länger nicht mehr gesehen“ zählen immer alle Server.</p>
       <button type="button" class="dropzone" id="insights-dropzone">CSV-Dateien hierher ziehen oder auswählen</button>
       <div class="import-log" id="insights-importLog"></div>
       <div class="note" id="insights-importedKinds"></div>
@@ -3630,13 +3961,13 @@
 <script type="application/json" id="page-data">{{PAGE_DATA}}</script>
 <script>
     const DASHBOARD_CHART_THEME = Object.freeze({
-        text: '#e8e5dd', ticks: '#c8c5bd', grid: 'rgba(255,255,255,0.14)',
-        tooltip: '#202126', tooltipText: '#f5f2eb', surface: '#111216',
-        font: 'system-ui, -apple-system, "Segoe UI", sans-serif',
+        text: '#f7e9d5', ticks: '#b9ab96', grid: 'rgba(247,233,213,0.12)',
+        tooltip: '#28231d', tooltipText: '#f7e9d5', surface: '#1b1815',
+        font: 'Manrope, system-ui, sans-serif',
     });
     const DASHBOARD_CHART_COLORS = Object.freeze({
-        blue: '#00D9FF', orange: '#E8A33D', teal: '#43B581',
-        purple: '#D6B676', rose: '#FF5A3C', neutral: '#9d968a', gold: '#C5A059',
+        paper: '#f0dfc4', orange: '#e07a35', patina: '#6fb3a2',
+        brass: '#e5bc73', crimson: '#c24d4d', neutral: '#8a7f70', bronze: '#a0733a',
     });
 
     // Canvas erbt keine CSS-Textfarben. Jede Instanz bekommt daher ihr vollständiges
@@ -3771,7 +4102,7 @@
                         ...tooltip, backgroundColor: theme.tooltip, titleColor: theme.tooltipText,
                         bodyColor: theme.tooltipText, footerColor: theme.tooltipText,
                         titleFont: font(tooltip.titleFont, 14), bodyFont: font(tooltip.bodyFont), footerFont: font(tooltip.footerFont),
-                        borderColor: '#696763', borderWidth: 1, padding: 12,
+                        borderColor: '#5a4c39', borderWidth: 1, padding: 12,
                     },
                     title: { ...plugins.title, color: theme.text, font: font(plugins.title?.font, 14) },
                     subtitle: { ...plugins.subtitle, color: theme.ticks, font: font(plugins.subtitle?.font) },
@@ -3879,6 +4210,7 @@
     const memberSourcePersonal = document.getElementById('member-source-personal');
     const memberSourceBotInvite = document.getElementById('member-source-bot-invite');
     const memberEventsContainer = document.getElementById('member-events-container');
+    const overviewMovesContainer = document.getElementById('overview-moves');
     const messageActivityContainer = document.getElementById('message-activity-container');
     const serverStatsRefreshButton = document.getElementById('server-stats-refresh');
     const serverStatsUpdated = document.getElementById('server-stats-updated');
@@ -4017,6 +4349,12 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
             openingSignal = before;
         }
     }
+    const SERVER_ROUTES = /^\/api\/(server-stats|member-events|message-activity|voice-history(?!\?(?:[^#]*&)?(?:user_id|search)=)|user-retention\?view=away|leave-surveys|leave-timing|audit-log|brain\/overview|insights\/)/;
+
+    function forServer(url) {
+        return SERVER_ROUTES.test(url) ? `${url}${url.includes('?') ? '&' : '?'}${guildParam()}` : url;
+    }
+
     const activePollers = [];
     const agentFailures = new Map();
     const agentRetryTimers = new Map();
@@ -4158,12 +4496,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
     function latestRuns() {
         let sequence = 0;
         let newest = null;
-        return task => {
+        const run = task => {
             const mine = ++sequence;
             const isCurrent = () => mine === sequence;
             newest = task(isCurrent).then(result => isCurrent() ? result : newest);
             return newest;
         };
+        run.drop = () => { sequence++; newest = null; };
+        return run;
     }
 
     const drafts = (() => {
@@ -4397,7 +4737,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
                 }, delayMs);
             },
             async tick(requested = false) {
-                if (stopped) return;
+                if (stopped && !requested) return;
                 if (!requested && activeCheck && !activeCheck()) {
                     poller.schedule();
                     return;
@@ -4505,13 +4845,14 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         return authReady;
     }
 
-    async function fetchJSON(url, { trackAgentFailure = true, ...options } = {}) {
+    async function fetchJSON(url, { trackAgentFailure = true, anyServer = false, ...options } = {}) {
         const method = String(options.method || 'GET').toUpperCase();
         const isRead = ['GET','HEAD','OPTIONS'].includes(method);
         const failureKey = isRead ? agentFailureKey(url) : agentWriteKey(method, url);
+        const address = anyServer ? url : forServer(url);
         if (!isRead) await ensureAuth();
         const signal = options.signal || (isRead ? readSignal() : undefined);
-        const response = await fetch(url, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
+        const response = await fetch(address, { ...options, signal, credentials: 'same-origin', headers: { ...headers(), ...(options.headers || {}) } }).catch(rethrowFetchError);
         if (!response.ok) {
             const rejection = await readAgentRejection(response);
             if (rejection) {
@@ -7112,7 +7453,7 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         hint.textContent = 'Mitglieder werden gesucht…';
         searchResults.appendChild(hint);
         try {
-            const data = await fetchJSON('/api/voice-history?search=' + encodeURIComponent(query), { trackAgentFailure: false });
+            const data = await fetchJSON(`/api/voice-history?search=${encodeURIComponent(query)}`, { trackAgentFailure: false });
             if (sequence !== voiceSearchSequence) return;
             clearAgentRejection('/api/voice-history:search');
             searchResults.replaceChildren();
@@ -7145,19 +7486,22 @@ Wir melden uns bei dir, sobald die Gruppen stehen. Bis gleich! 🎮`;
         currentVoiceUser = String(user.user_id);
         voiceHistoryUser.value = user.display_name || currentVoiceUser;
         searchResults.replaceChildren();
-        document.getElementById('voice-search-hint').textContent = 'Ausgewählt: ' + (user.display_name || currentVoiceUser);
+        document.getElementById('voice-search-hint').textContent = `Ausgewählt: ${user.display_name || currentVoiceUser}. Die Werte zu diesem Mitglied zählen alle Server.`;
         loadVoiceHistory();
         loadCoNetwork();
     }
     function resetVoiceMember() {
+        forgetVoiceMember();
+        loadVoiceHistory();
+        loadCoNetwork();
+    }
+    function forgetVoiceMember() {
         ++voiceSearchSequence;
         clearTimeout(voiceSearchTimer);
         currentVoiceUser = '';
         voiceHistoryUser.value = '';
         searchResults.replaceChildren();
         document.getElementById('voice-search-hint').textContent = 'Alle Mitglieder. Suche nach einem Namen, um einzelne Verläufe zu sehen.';
-        loadVoiceHistory();
-        loadCoNetwork();
     }
     voiceUserApply.addEventListener('click', searchVoiceMembers);
     document.getElementById('voice-user-reset').addEventListener('click', resetVoiceMember);
@@ -7377,27 +7721,31 @@ function formatSeconds(seconds) {
     return parts.join(' ');
 }
 
+function parseTimestamp(value) {
+    let normalized = value;
+    if (typeof normalized === 'string') {
+        const trimmed = normalized.trim();
+        if (/^[0-9]+$/.test(trimmed)) {
+            const numeric = Number(trimmed);
+            if (!Number.isNaN(numeric)) {
+                normalized = numeric;
+            }
+        } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+            normalized = trimmed.replace(' ', 'T') + 'Z';
+        }
+    }
+    if (typeof normalized === 'number' && normalized < 1e12) {
+        normalized = normalized * 1000;
+    }
+    return new Date(normalized);
+}
+
 function formatTimestamp(value) {
     if (value === null || value === undefined || value === '') {
         return 'unbekannt';
     }
     try {
-        let normalized = value;
-        if (typeof normalized === 'string') {
-            const trimmed = normalized.trim();
-            if (/^[0-9]+$/.test(trimmed)) {
-                const numeric = Number(trimmed);
-                if (!Number.isNaN(numeric)) {
-                    normalized = numeric;
-                }
-            } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
-                normalized = trimmed.replace(' ', 'T') + 'Z';
-            }
-        }
-        if (typeof normalized === 'number' && normalized < 1e12) {
-            normalized = normalized * 1000;
-        }
-        const date = new Date(normalized);
+        const date = parseTimestamp(value);
         if (Number.isNaN(date.getTime())) {
             return value;
         }
@@ -7437,8 +7785,8 @@ function renderVoiceHourlyChart(rows, mode, userInfo) {
                 {
                     label: `${baseLabel}: Stunden im Voice`,
                     data: hoursData,
-                    borderColor: DASHBOARD_CHART_COLORS.blue,
-                    backgroundColor: 'rgba(101,181,239,0.16)',
+                    borderColor: DASHBOARD_CHART_COLORS.paper,
+                    backgroundColor: 'rgba(240,223,196,0.16)',
                     fill: true,
                     tension: 0.35,
                     yAxisID: 'yHours',
@@ -7447,8 +7795,8 @@ function renderVoiceHourlyChart(rows, mode, userInfo) {
                 {
                     label: `${baseLabel}: im Schnitt gleichzeitig`,
                     data: peakData,
-                    borderColor: DASHBOARD_CHART_COLORS.purple,
-                    backgroundColor: 'rgba(188,156,234,0.15)',
+                    borderColor: DASHBOARD_CHART_COLORS.brass,
+                    backgroundColor: 'rgba(229,188,115,0.15)',
                     borderDash: [6, 4],
                     fill: false,
                     tension: 0.35,
@@ -7661,8 +8009,9 @@ async function loadVoiceHistoryRun() {
         if (voiceHistoryShown !== params.toString()) {
             keptStands.delete('voice-history');
             resetVoiceHistoryView();
+            showWaiting(voiceRecentSessions);
         }
-        const data = await fetchJSON('/api/voice-history?' + params.toString());
+        const data = await fetchJSON(`/api/voice-history?${params}`);
         if (sequence !== voiceHistorySequence) return null;
         renderVoiceHistory(data);
         voiceHistoryShown = params.toString();
@@ -7773,7 +8122,7 @@ const ATTENTION_SOURCES = [
     {
         name: 'Zweitgehirn',
         seed: 'brain',
-        load: () => fetchJSON('/api/brain/overview'),
+        load: () => fetchJSON('/api/brain/overview', { anyServer: true }),
         items: data => [
             { count: data?.report_stale ? 1 : 0, one: 'Wochenbericht des Zweitgehirns fehlt', many: '', href: '#brain', target: 'Zum Zweitgehirn' },
         ],
@@ -7909,10 +8258,60 @@ async function loadPart(key, containers, fallback, task, reset = () => {}, isCur
 
 let memberEventTotals = null;
 let seededServerStats = null;
+let seededMemberEvents = null;
 let seededScrims = null;
 let seededScrimRuntime = null;
 let seededBrain = null;
+let seededFacts = null;
 let serverLinkKnown = false;
+function clearBlock(...nodes) {
+    for (const node of nodes) node?.replaceChildren();
+}
+
+function showWaiting(node) {
+    const text = 'Wird geladen…';
+    if (node.tagName !== 'TBODY') {
+        node.replaceChildren(overviewNote(text));
+        return;
+    }
+    node.replaceChildren();
+    const cell = node.insertRow().insertCell();
+    cell.colSpan = node.closest('table').tHead.rows[0].cells.length;
+    cell.textContent = text;
+}
+
+function dropServerData() {
+    for (const runs of [serverStatsRuns, overviewFactRuns, leaveSurveyRuns]) runs.drop();
+    seededServerStats = seededMemberEvents = seededFacts = null;
+    for (const key of ['server-stats', 'member-events', 'message-activity', 'leave-surveys', ...FACT_PARTS.map(([part]) => `overview-${part}`)]) keptStands.delete(key);
+    resetServerStats();
+    for (const [, id] of FACT_PARTS) dropFactChart(id);
+    if (!currentVoiceUser) dropServerVoice();
+    clearBlock(serverStatsUpdated, leaveSurveysUpdated);
+    window.clearInsights?.();
+    window.clearAuditLog?.();
+    window.clearBrain?.();
+    const blocks = [
+        '#server-stats-summary', ...FACT_PARTS.map(([, id]) => `#${id}`), '#overview-moves',
+        '#message-activity-container',
+        '#member-source-summary', '#member-events-container',
+        '#leave-surveys-summary', '#leave-surveys-reasons', '#leave-surveys-recent',
+        '#insights-kpiGrid', '#insights-invitesTable tbody', '#insights-activation-counts', '#insights-activation-values',
+        '#insights-retention-counts', '#insights-retention-values', '#insights-importStatus',
+        '#audit-entries', '#brain-effectiveness', '#brain-ledger-body', '#brain-report-text',
+    ];
+    for (const selector of blocks) showWaiting(document.querySelector(selector));
+}
+
+function dropServerVoice() {
+    ++voiceHistorySequence;
+    voiceHistoryShown = '';
+    keptStands.delete('voice-history');
+    resetVoiceHistoryView();
+    clearBlock(voiceHistoryUpdated);
+    showWaiting(voiceRecentSessions);
+}
+
 function resetServerStats() {
     memberEventTotals = null;
     if (memberSourceChart) { memberSourceChart.destroy(); memberSourceChart = null; }
@@ -7937,10 +8336,14 @@ async function loadServerStatsRun(isCurrent) {
         }, resetServerStats, isCurrent);
     const results = await Promise.all([
         statsLoad,
-        loadPart('member-events', [memberEventsContainer],
+        loadPart('member-events', [memberEventsContainer, overviewMovesContainer],
             'Die Beitritte und Austritte konnten nicht geladen werden. Bitte neu laden.', async () => {
-                const [data] = await Promise.all([fetchJSON('/api/member-events?limit=50'), statsLoad]);
-                if (isCurrent()) renderMemberEvents(data, memberEventTotals);
+                const seeded = seededMemberEvents;
+                seededMemberEvents = null;
+                const [data] = await Promise.all([seeded || fetchJSON('/api/member-events?limit=50'), statsLoad]);
+                if (!isCurrent()) return;
+                renderMemberEvents(data, memberEventTotals);
+                renderOverviewMoves(data);
             }, undefined, isCurrent),
         loadPart('message-activity', [messageActivityContainer],
             'Die Nachrichtenzahlen konnten nicht geladen werden. Bitte neu laden.', async () => {
@@ -8001,14 +8404,14 @@ function renderMemberSourceAnalytics(data) {
     const total = Number(analytics.tracked_joins || 0);
 
     const series = [
-        { key: 'public', label: 'Server entdecken', color: DASHBOARD_CHART_COLORS.teal },
-        { key: 'vanity', label: 'Server-Link', color: DASHBOARD_CHART_COLORS.gold },
-        { key: 'website', label: 'Website', color: DASHBOARD_CHART_COLORS.blue },
-        { key: 'twitch', label: 'Twitch', color: DASHBOARD_CHART_COLORS.purple },
+        { key: 'public', label: 'Server entdecken', color: DASHBOARD_CHART_COLORS.patina },
+        { key: 'vanity', label: 'Server-Link', color: DASHBOARD_CHART_COLORS.bronze },
+        { key: 'website', label: 'Website', color: DASHBOARD_CHART_COLORS.paper },
+        { key: 'twitch', label: 'Twitch', color: DASHBOARD_CHART_COLORS.brass },
         { key: 'personal', label: 'Persönlich', color: DASHBOARD_CHART_COLORS.orange },
-        { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.rose },
+        { key: 'bot_invite', label: 'Bot-Einladungen', color: DASHBOARD_CHART_COLORS.crimson },
         { key: 'pretracking', label: 'Vor Tracking', color: '#6c675e' },
-        { key: 'unknown', label: 'Unbekannt', color: DASHBOARD_CHART_COLORS.neutral },
+        { key: 'unknown', label: 'Nicht zugeordnet', color: DASHBOARD_CHART_COLORS.neutral },
     ];
 
     if (memberSourceSummary) {
@@ -8174,22 +8577,479 @@ function renderMemberSourceAnalytics(data) {
 
 function renderServerStats(data) {
     if (!serverStatsSummary) return;
-    serverStatsSummary.innerHTML = '';
-
-    const growth = data.growth_30d || {};
-    const net = Number(growth.net) || 0;
-    const cards = [
-        { label: 'Wachstum in 30 Tagen', value: (net > 0 ? '+' : '') + net.toLocaleString('de-DE'), sub: `${(Number(growth.joins) || 0).toLocaleString('de-DE')} Beitritte, ${(Number(growth.leaves) || 0).toLocaleString('de-DE')} Austritte` },
-        { label: 'Schreibende Mitglieder', value: Number(data.active_users_7d) || 0, sub: 'In den letzten 7 Tagen' },
-        { label: 'Nachrichten', value: Number(data.total_messages) || 0, sub: 'Seit Beginn der Aufzeichnung' },
-        { label: 'Stunden im Voice', value: Math.round(Number(data.total_voice_hours) || 0), sub: 'Seit Beginn der Aufzeichnung' },
-    ];
-    serverStatsSummary.append(...cards.map(statCard));
+    const messages = (Number(data.total_messages) || 0).toLocaleString('de-DE');
+    const hours = Math.round(Number(data.total_voice_hours) || 0).toLocaleString('de-DE');
+    serverStatsSummary.replaceChildren(overviewNote(`Seit Beginn der Aufzeichnung: ${messages} Nachrichten, ${hours} Stunden im Voice`));
 
     renderMemberSourceAnalytics(data);
 }
 
 const MEMBER_EVENT_LABELS = { join: 'Beigetreten', leave: 'Ausgetreten', ban: 'Gebannt', unban: 'Entbannt' };
+
+const JOIN_SOURCES = [
+  { key: "personal", label: "Persönlich",       color: DASHBOARD_CHART_COLORS.orange },
+  { key: "website",  label: "Website",          color: DASHBOARD_CHART_COLORS.paper },
+  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.bronze },
+  { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.brass },
+  { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.patina },
+  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.crimson },
+  { key: "unknown",  label: "Nicht zugeordnet",        color: DASHBOARD_CHART_COLORS.neutral },
+];
+const KPI_META = {
+  new_members:         { label: "Beigetretene Mitglieder" },
+  new_contributors:    { label: "Erstmals aktiv" },
+  week1_retention:     { label: "Bindung neuer Mitglieder", pct: true },
+  visitors:            { label: "Besucher", approx: true },
+  contributors:        { label: "Aktive Mitglieder" },
+  messages_total:      { label: "Gesendete Nachrichten" },
+  voice_minutes_total: { label: "Sprachminuten" },
+};
+
+const MOVE_LABELS = { join: 'Kam', leave: 'Ging' };
+const OVERVIEW_MOVES = 6;
+const FACT_DAYS = 30;
+const FACT_COHORTS = 6;
+const FACT_RANKS = 5;
+
+function overviewNote(text) {
+    const note = document.createElement('p');
+    note.className = 'voice-meta voice-note';
+    note.textContent = text;
+    return note;
+}
+
+function moveTime(value) {
+    const time = document.createElement('time');
+    const date = value ? parseTimestamp(value) : null;
+    if (!date || Number.isNaN(date.getTime())) return time;
+    time.dateTime = date.toISOString();
+    time.textContent = date.toDateString() === new Date().toDateString()
+        ? date.toLocaleTimeString('de-DE', { timeStyle: 'short' })
+        : date.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
+    return time;
+}
+
+function moveRow(event) {
+    const item = document.createElement('li');
+    const move = document.createElement('span');
+    const who = document.createElement('span');
+    move.className = event.event_type === 'leave' ? 'move gone' : 'move';
+    move.textContent = MOVE_LABELS[event.event_type];
+    who.className = 'who';
+    who.textContent = event.display_name || (event.user_id ? `Mitglied ${event.user_id}` : 'Ohne Namen');
+    who.title = who.textContent;
+    item.append(move, who, moveTime(event.timestamp));
+    return item;
+}
+
+function renderOverviewMoves(data) {
+    const moves = (data.events || []).filter(event => Object.hasOwn(MOVE_LABELS, event.event_type)).slice(0, OVERVIEW_MOVES);
+    if (!moves.length) {
+        overviewMovesContainer.replaceChildren(overviewNote('Noch keine Beitritte oder Austritte erfasst.'));
+        return;
+    }
+    const list = document.createElement('ul');
+    list.className = 'move-list';
+    list.append(...moves.map(moveRow));
+    overviewMovesContainer.replaceChildren(list);
+}
+
+function voiceHours(seconds) {
+    if (seconds > 0 && seconds < 1800) return '<1';
+    return Math.round(seconds / 3600).toLocaleString('de-DE');
+}
+
+function isoDay(value) {
+    return new Date(value).toISOString().slice(0, 10);
+}
+
+function addDays(day, amount) {
+    return isoDay(Date.parse(`${day}T00:00:00Z`) + amount * 86400000);
+}
+
+function dayText(day, month = 'long') {
+    return new Date(`${day}T00:00:00Z`).toLocaleDateString('de-DE', { day: 'numeric', month, timeZone: 'UTC' });
+}
+
+function weekTitle(start, end) {
+    const last = addDays(end, -1);
+    const from = start.slice(0, 7) === last.slice(0, 7) ? `${Number(start.slice(8))}.` : dayText(start);
+    return `${from} bis ${dayText(last)} gegen die Woche davor`;
+}
+
+function factText(tag, className, text) {
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
+}
+
+function factNumber(value) {
+    return Number.isFinite(value) ? Math.round(value).toLocaleString('de-DE') : 'Keine Daten';
+}
+
+function factChange(value, previous, moreIsGood) {
+    if (!Number.isFinite(value) || !Number.isFinite(previous)) return factText('p', 'fact-change', 'Kein Vergleichswert');
+    const difference = Math.round(value) - Math.round(previous);
+    if (!difference) return factText('p', 'fact-change', 'Unverändert');
+    const percent = previous > 0
+        ? ` (${difference > 0 ? '+' : '-'}${Math.abs(difference / previous * 100).toLocaleString('de-DE', { maximumFractionDigits: 1 })}\u00a0%)`
+        : '';
+    const tone = (difference > 0) === moreIsGood ? 'good' : 'bad';
+    return factText('p', `fact-change ${tone}`, `${Math.abs(difference).toLocaleString('de-DE')} ${difference > 0 ? 'mehr' : 'weniger'}${percent}`);
+}
+
+function weekCard({ label, value, previous, moreIsGood = true, note, failed }) {
+    const card = document.createElement('div');
+    card.className = 'week-card';
+    card.append(factText('p', 'fact-label', label));
+    if (failed) {
+        card.append(factText('p', 'fact-note', 'Konnte nicht geladen werden.'));
+        return card;
+    }
+    card.append(factText('p', 'fact-value', factNumber(value)), factChange(value, previous, moreIsGood));
+    if (Number.isFinite(previous)) card.append(factText('p', 'fact-note', `Woche davor: ${factNumber(previous)}`));
+    if (note) card.append(factText('p', 'fact-note', note));
+    return card;
+}
+
+let committedGuild = document.getElementById('insights-guildId').value.trim();
+
+function selectedGuild() {
+    return committedGuild;
+}
+
+function isGuildId(value) {
+    return /^[1-9][0-9]{16,18}$/.test(value) && BigInt(value) <= 9223372036854775807n;
+}
+
+function guildParam() {
+    const guild = selectedGuild();
+    return `guild_id=${guild && !isGuildId(guild) ? 'invalid' : encodeURIComponent(guild)}`;
+}
+
+function factRequests() {
+    const today = isoDay(Date.now());
+    const window30 = `from=${addDays(today, -FACT_DAYS)}&to=${addDays(today, -1)}`;
+    const insights = (name, interval, range = '') => `/api/insights/${name}?interval=${interval}${range && `&${range}`}`;
+    return {
+        today,
+        overview: insights('overview', 'weekly'),
+        weeklyGrowth: insights('growth', 'weekly'),
+        dailyGrowth: insights('growth', 'daily', window30),
+        dailyEngagement: insights('engagement', 'daily', window30),
+        retention: insights('retention', 'weekly'),
+        voice: `/api/voice-history?range=${FACT_DAYS + 1}&top=${FACT_RANKS}&top_range=${FACT_DAYS}&mode=hour`,
+        chatRanking: `/api/message-activity?days=${FACT_DAYS}&limit=${FACT_RANKS}`,
+        leaving: '/api/leave-timing',
+        away: '/api/user-retention?view=away',
+    };
+}
+
+function factsMatch(facts, urls) {
+    return facts?.today === urls.today && facts.guild === selectedGuild();
+}
+
+function factsDelivered(urls) {
+    return factsMatch(seededFacts, urls) && Object.keys(urls).every(name => name === 'today' || name in seededFacts.bodies);
+}
+
+function takeSeededFacts(urls) {
+    const facts = seededFacts;
+    seededFacts = null;
+    if (!factsMatch(facts, urls)) return [];
+    return Object.entries(facts.bodies).map(([name, body]) => [urls[name], Promise.resolve(body)]);
+}
+
+function factDays(today) {
+    return Array.from({ length: FACT_DAYS }, (_, index) => addDays(today, index - FACT_DAYS));
+}
+
+function voiceSeconds(data) {
+    return new Map((data.daily || []).map(entry => [entry.day, Number(entry.total_seconds) || 0]));
+}
+
+function sumValues(values) {
+    return Object.values(values || {}).reduce((total, value) => total + (Number(value) || 0), 0);
+}
+
+async function factWeek(read, urls) {
+    const compared = read(urls.overview);
+    const beside = Promise.allSettled([read(urls.weeklyGrowth), read(urls.voice)]);
+    let overview;
+    try {
+        overview = await compared;
+    } catch (error) {
+        if (error.status !== 400) throw error;
+        return () => {
+            document.getElementById('facts-week-title').textContent = 'Die letzte Woche';
+            document.getElementById('facts-week-body').replaceChildren(overviewNote(error.message));
+        };
+    }
+    const [growth, voice] = await beside;
+    const { start, end } = overview.live.period;
+    const before = addDays(start, -7);
+    const kpi = (key, note) => {
+        const card = overview.live.cards.find(item => item.key === key) || {};
+        return { label: KPI_META[key].label, value: card.value ?? NaN, previous: card.previous ?? NaN, note };
+    };
+    const leaves = day => {
+        const period = growth.value?.live.periods.find(item => item.period_start === day);
+        return period ? sumValues(period.leaves) : NaN;
+    };
+    const hours = from => {
+        if (!voice.value) return NaN;
+        const seconds = voiceSeconds(voice.value);
+        return Array.from({ length: 7 }, (_, index) => seconds.get(addDays(from, index)) || 0).reduce((a, b) => a + b, 0) / 3600;
+    };
+    const cards = [
+        kpi('new_members'),
+        { label: 'Ausgetretene Mitglieder', value: leaves(start), previous: leaves(before), moreIsGood: false, failed: growth.status === 'rejected' },
+        kpi('contributors', 'Mindestens 3 Nachrichten geschrieben oder im Voice gewesen.'),
+        kpi('messages_total'),
+        { label: 'Stunden im Voice', value: hours(start), previous: hours(before), failed: voice.status === 'rejected', note: 'Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.' },
+    ];
+    return () => {
+        document.getElementById('facts-week-title').textContent = weekTitle(start, end);
+        const grid = document.createElement('div');
+        grid.className = 'week-grid';
+        grid.append(...cards.map(weekCard));
+        document.getElementById('facts-week-body').replaceChildren(grid);
+    };
+}
+
+const factCharts = {};
+
+function dropFactChart(id) {
+    factCharts[id]?.destroy();
+    delete factCharts[id];
+}
+
+function drawTrend(id, days, values, { label, color, summary, fromZero = true, note }) {
+    const container = document.getElementById(id);
+    dropFactChart(id);
+    const wrap = document.createElement('div');
+    wrap.className = 'trend-chart';
+    const canvas = document.createElement('canvas');
+    canvas.id = `${id}-chart`;
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', `${label} vom ${dayText(days[0])} bis ${dayText(days[days.length - 1])}. ${summary}`);
+    wrap.appendChild(canvas);
+    container.replaceChildren(factText('p', 'fact-note', summary), wrap);
+    if (note) container.append(factText('p', 'fact-note', note));
+    factCharts[id] = createDashboardChart(canvas, {
+        type: 'line',
+        data: {
+            labels: days.map(day => dayText(day, 'short')),
+            datasets: [{ label, data: values, borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, tension: 0.25 }],
+        },
+        options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            scales: {
+                x: { grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 16 } },
+                y: { beginAtZero: fromZero, ticks: { precision: 0 } },
+            },
+            plugins: { legend: { display: false } },
+        },
+    });
+}
+
+function trendNote(id, text) {
+    dropFactChart(id);
+    document.getElementById(id).replaceChildren(overviewNote(text));
+}
+
+function dailyValues(periods, days, pick) {
+    const byDay = new Map(periods.map(period => [period.period_start, pick(period)]));
+    return days.map(day => byDay.get(day) ?? null);
+}
+
+async function factMembers(read, urls) {
+    const data = await read(urls.dailyGrowth);
+    const days = factDays(urls.today);
+    const values = dailyValues(data.live.periods, days, period => period.member_total);
+    return () => {
+        if (!values.some(value => value > 0)) return trendNote('facts-members', 'Noch keine Mitgliederzahlen erfasst.');
+        const known = values.filter(value => value !== null);
+        const change = data.live.periods.filter(period => days.includes(period.period_start))
+            .reduce((sum, period) => sum + sumValues(period.joins) - sumValues(period.leaves), 0);
+        drawTrend('facts-members', days, values, {
+            label: 'Mitglieder', color: DASHBOARD_CHART_COLORS.paper, fromZero: false,
+            summary: `Zuletzt ${factNumber(known[known.length - 1])}, ${change > 0 ? '+' : ''}${factNumber(change)} in 30 Tagen`,
+        });
+    };
+}
+
+async function factMessages(read, urls) {
+    const data = await read(urls.dailyEngagement);
+    const days = factDays(urls.today);
+    const values = dailyValues(data.live.periods, days, period => period.messages_total);
+    return () => {
+        const total = values.reduce((sum, value) => sum + (value || 0), 0);
+        if (!total) return trendNote('facts-messages', 'In den letzten 30 Tagen wurde nichts geschrieben.');
+        drawTrend('facts-messages', days, values, {
+            label: 'Nachrichten', color: DASHBOARD_CHART_COLORS.orange,
+            summary: `${factNumber(total)} Nachrichten, im Schnitt ${factNumber(total / FACT_DAYS)} am Tag`,
+        });
+    };
+}
+
+async function factVoice(read, urls) {
+    const data = await read(urls.voice);
+    const days = factDays(urls.today);
+    const seconds = voiceSeconds(data);
+    const values = days.map(day => Math.round((seconds.get(day) || 0) / 360) / 10);
+    return () => {
+        const total = values.reduce((sum, value) => sum + value, 0);
+        if (!total) return trendNote('facts-voice', 'In den letzten 30 Tagen war niemand im Voice.');
+        drawTrend('facts-voice', days, values, {
+            label: 'Stunden', color: DASHBOARD_CHART_COLORS.brass,
+            summary: `${factNumber(total)} Stunden, im Schnitt ${factNumber(total / FACT_DAYS)} am Tag`,
+            note: 'Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.',
+        });
+    };
+}
+
+function factList(rows) {
+    const list = document.createElement('ul');
+    list.className = 'fact-list';
+    list.append(...rows.map(({ name, amount, share }) => {
+        const item = document.createElement('li');
+        item.append(factText('span', 'who', name), factText('span', 'amount', amount));
+        if (share !== undefined) {
+            const track = document.createElement('span');
+            const bar = document.createElement('i');
+            track.className = 'share';
+            track.setAttribute('aria-hidden', 'true');
+            bar.style.width = `${Math.max(0, Math.min(100, share))}%`;
+            track.appendChild(bar);
+            item.appendChild(track);
+        }
+        return item;
+    }));
+    return list;
+}
+
+function drawFactList(id, rows, empty, ...notes) {
+    const container = document.getElementById(id);
+    if (!rows.length) return container.replaceChildren(overviewNote(empty));
+    container.replaceChildren(factList(rows), ...notes.map(note => factText('p', 'fact-note', note)));
+}
+
+function joinSourceLabel(key) {
+    return JOIN_SOURCES.find(source => source.key === key)?.label || unknownLabel('Unbekannte Quelle', key);
+}
+
+async function factSources(read, urls) {
+    const data = await read(urls.dailyGrowth);
+    const counts = {};
+    for (const period of data.live.periods) {
+        for (const [key, count] of Object.entries(period.joins || {})) counts[key] = (counts[key] || 0) + (Number(count) || 0);
+    }
+    const total = sumValues(counts);
+    const rows = Object.entries(counts).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).map(([key, count]) => ({
+        name: joinSourceLabel(key),
+        amount: `${factNumber(count)} · ${factNumber(count / total * 100)} %`,
+        share: count / total * 100,
+    }));
+    return () => drawFactList('facts-sources', rows, 'In den letzten 30 Tagen ist niemand beigetreten.',
+        `${factNumber(total)} Beitritte in den letzten 30 Tagen, nach benutztem Einladungslink.`);
+}
+
+function cohortRow(cohort) {
+    const name = `Beigetreten ab ${dayText(cohort.cohort_week, 'short')}`;
+    if (cohort.data_available === false || cohort.retained === null) return { name, amount: 'Keine Daten' };
+    if (!cohort.joined) return { name, amount: 'Keine Beitritte' };
+    const share = cohort.retained / cohort.joined * 100;
+    return { name, amount: `${factNumber(share)} % (${factNumber(cohort.retained)} von ${factNumber(cohort.joined)})`, share };
+}
+
+async function factRetention(read, urls) {
+    const data = await read(urls.retention);
+    const rows = data.live.cohorts.slice(-FACT_COHORTS).map(cohortRow);
+    return () => drawFactList('facts-retention', rows, 'Noch keine abgeschlossene Beitrittswoche.',
+        'Anteil der Neuen, die in der Woche nach dem Beitritt geschrieben haben oder im Voice waren.');
+}
+
+const STAY_GROUPS = [
+    ['under_day', 'Am ersten Tag'],
+    ['under_month', 'Im ersten Monat'],
+    ['under_half_year', 'Nach 1 bis 6 Monaten'],
+    ['under_year', 'Nach 6 bis 12 Monaten'],
+    ['over_year', 'Nach über einem Jahr'],
+    ['unknown', 'Beitritt unbekannt'],
+];
+
+async function factLeaving(read, urls) {
+    const data = await read(urls.leaving);
+    const rows = !data.total ? [] : STAY_GROUPS.filter(([key]) => key !== 'unknown' || data.stayed.unknown).map(([key, name]) => {
+        const share = data.stayed[key] / data.total * 100;
+        return { name, amount: `${factNumber(data.stayed[key])} · ${factNumber(share)} %`, share };
+    });
+    return () => drawFactList('facts-leaving', rows, `In den letzten ${data.days} Tagen ist niemand gegangen.`,
+        `${factNumber(data.total)} Austritte in den letzten ${data.days} Tagen. Bei ${factNumber(data.never_active)} davon ist weder eine Nachricht noch ein Voice-Besuch aufgezeichnet.`);
+}
+
+function memberName(user) {
+    return user.display_name || `Mitglied ${user.user_id}`;
+}
+
+async function factChat(read, urls) {
+    const data = await read(urls.chatRanking);
+    const rows = data.top_users.slice(0, FACT_RANKS).map(user => ({ name: memberName(user), amount: `${factNumber(user.message_count)} Nachrichten` }));
+    return () => drawFactList('facts-chat', rows, 'In den letzten 30 Tagen wurde nichts geschrieben.', 'Letzte 30 Tage.');
+}
+
+async function factTalk(read, urls) {
+    const data = await read(urls.voice);
+    const rows = data.top_users.slice(0, FACT_RANKS).map(user => ({ name: memberName(user), amount: `${voiceHours(user.total_seconds)} Std.` }));
+    return () => drawFactList('facts-talk', rows, 'In den letzten 30 Tagen war niemand im Voice.',
+        'Letzte 30 Tage. Die Zählung startet zu zweit oder mehr, Stummschaltung beendet sie.');
+}
+
+async function factAway(read, urls) {
+    const data = await read(urls.away);
+    const rows = (data.recently_away || []).map(user => ({ name: memberName(user), amount: `seit ${factNumber(user.days_inactive)} Tagen` }));
+    return () => drawFactList('facts-away', rows, 'Kein Stammgast fehlt gerade länger.',
+        'Stammgäste, die noch auf dem Server sind, aber seit mindestens 14 Tagen nicht aktiv waren. Die zuletzt Verschwundenen zuerst.');
+}
+
+const FACT_PARTS = [
+    ['week', 'facts-week-body', factWeek, 'Der Wochenvergleich konnte nicht geladen werden.'],
+    ['members', 'facts-members', factMembers, 'Die Mitgliederzahlen konnten nicht geladen werden.'],
+    ['messages', 'facts-messages', factMessages, 'Die Nachrichtenzahlen konnten nicht geladen werden.'],
+    ['voice', 'facts-voice', factVoice, 'Die Stunden im Voice konnten nicht geladen werden.'],
+    ['sources', 'facts-sources', factSources, 'Die Herkunft konnte nicht geladen werden.'],
+    ['retention', 'facts-retention', factRetention, 'Die Bindung konnte nicht geladen werden.'],
+    ['leaving', 'facts-leaving', factLeaving, 'Die Austritte konnten nicht geladen werden.'],
+    ['chat', 'facts-chat', factChat, 'Die Chat-Rangliste konnte nicht geladen werden.'],
+    ['talk', 'facts-talk', factTalk, 'Die Voice-Rangliste konnte nicht geladen werden.'],
+    ['away', 'facts-away', factAway, 'Die Liste konnte nicht geladen werden.'],
+];
+
+const overviewFactRuns = latestRuns();
+
+function loadOverviewFacts() {
+    return overviewFactRuns(loadOverviewFactsRun);
+}
+
+async function loadOverviewFactsRun(isCurrent) {
+    const urls = factRequests();
+    const requests = new Map(takeSeededFacts(urls));
+    const read = url => {
+        if (!requests.has(url)) requests.set(url, fetchJSON(url, { trackAgentFailure: false }));
+        return requests.get(url);
+    };
+    const results = await Promise.all(FACT_PARTS.map(([key, id, part, fallback]) => loadPart(`overview-${key}`,
+        [document.getElementById(id)], `${fallback} Bitte neu laden.`, async () => {
+            const draw = await part(read, urls);
+            if (isCurrent()) draw();
+        }, () => dropFactChart(id), isCurrent)));
+    if (!isCurrent()) return null;
+    const failure = results.find(error => error?.isAgentRejection) || results.find(Boolean) || null;
+    return trackPageLoad('/api/overview-facts:page', failure, loadOverviewFacts);
+}
 
 function renderMemberEvents(data, totals) {
     if (!memberEventsContainer) return;
@@ -8776,11 +9636,11 @@ async function loadCoNetworkRun() {
     if (currentVoiceUser) params.set('user_id', currentVoiceUser);
     if (coNetworkShown !== params.toString()) {
         keptStands.delete('co-network');
-        coNetworkList.replaceChildren();
+        showWaiting(coNetworkList);
         coNetworkGenerated.textContent = '';
     }
     try {
-        const data = await fetchJSON('/api/co-player-network?' + params.toString());
+        const data = await fetchJSON(`/api/co-player-network?${params}`);
         if (sequence !== coNetworkSequence) return null;
         renderCoNetwork(data);
         coNetworkShown = params.toString();
@@ -8805,7 +9665,7 @@ async function loadCoNetworkRun() {
 document.getElementById('co-network-range').addEventListener('change', loadCoNetwork);
 
     (function () {
-        const REPO_COLORS = [DASHBOARD_CHART_COLORS.blue, DASHBOARD_CHART_COLORS.purple, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.teal, DASHBOARD_CHART_COLORS.rose, DASHBOARD_CHART_COLORS.neutral, DASHBOARD_CHART_COLORS.gold];
+        const REPO_COLORS = [DASHBOARD_CHART_COLORS.paper, DASHBOARD_CHART_COLORS.brass, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.patina, DASHBOARD_CHART_COLORS.crimson, DASHBOARD_CHART_COLORS.neutral, DASHBOARD_CHART_COLORS.bronze];
         let data = null;
         let period = 30;     // Tage; 0 = Gesamt
         let metric = 'c';    // 'c' | 'lines' | 'f'
@@ -9340,6 +10200,17 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             load(true);
         });
         more.addEventListener('click', () => load(false));
+        window.clearAuditLog = function() {
+            auditSequence++;
+            offset = 0;
+            loaded = 0;
+            total = 0;
+            keptStands.delete('audit-log');
+            clearAuditView();
+            summary.textContent = '';
+            more.disabled = false;
+            document.getElementById('audit-retry').classList.add('audit-hidden');
+        };
         window.loadAuditLog = function() {
             if (initialized) return loaded > limit ? null : load(true, true);
             initialized = true;
@@ -9551,6 +10422,19 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
             loadOverview();
         });
 
+        window.clearBrain = function() {
+            overviewSequence++;
+            seededBrain = null;
+            keptStands.delete('brain-overview');
+            statusEl.textContent = '';
+            document.getElementById('brain-verdict').textContent = '';
+            document.getElementById('brain-evaluation-note').textContent = '';
+            document.getElementById('brain-reasons').replaceChildren();
+            document.getElementById('brain-ledger-empty').classList.add('audit-hidden');
+            const period = document.getElementById('brain-report-period');
+            period.textContent = '';
+            period.classList.remove('status-warn');
+        };
         window.loadBrain = loadOverview;
     })();
 
@@ -9558,18 +10442,9 @@ document.getElementById('co-network-range').addEventListener('change', loadCoNet
 
 "use strict";
 
-const SOURCES = [
-  { key: "personal", label: "Persönlich",       color: DASHBOARD_CHART_COLORS.orange },
-  { key: "website",  label: "Website",          color: DASHBOARD_CHART_COLORS.blue },
-  { key: "vanity",   label: "Server-Link",       color: DASHBOARD_CHART_COLORS.gold },
-  { key: "twitch",   label: "Twitch",           color: DASHBOARD_CHART_COLORS.purple },
-  { key: "public",   label: "Server entdecken", color: DASHBOARD_CHART_COLORS.teal },
-  { key: "bot_invite", label: "Bot-Einladungen", color: DASHBOARD_CHART_COLORS.rose },
-  { key: "unknown",  label: "Unbekannt",        color: DASHBOARD_CHART_COLORS.neutral },
-];
 const SURFACE = DASHBOARD_CHART_THEME.surface;
-const ACCENT = DASHBOARD_CHART_COLORS.gold;
-const AUDIENCE_COLORS = [DASHBOARD_CHART_COLORS.blue, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.teal, DASHBOARD_CHART_COLORS.purple];
+const ACCENT = DASHBOARD_CHART_COLORS.brass;
+const AUDIENCE_COLORS = [DASHBOARD_CHART_COLORS.paper, DASHBOARD_CHART_COLORS.orange, DASHBOARD_CHART_COLORS.patina, DASHBOARD_CHART_COLORS.brass];
 
 const nf = new Intl.NumberFormat("de-DE");
 const nf1 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
@@ -9581,7 +10456,7 @@ function renderChart(id, config) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { credentials: "same-origin", signal: readSignal() }).catch(rethrowFetchError);
+  const res = await fetch(forServer(url), { credentials: "same-origin", signal: readSignal() }).catch(rethrowFetchError);
   const rejection = await readAgentRejection(res);
   if (rejection) throw rejection;
   if (res.status === 401) {
@@ -9599,8 +10474,8 @@ function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').rep
 
 function insightsGuildId() {
   const field = document.getElementById("insights-guildId");
-  const value = field.value.trim();
-  if (!/^[1-9][0-9]{16,18}$/.test(value) || BigInt(value) > 9223372036854775807n) {
+  const value = selectedGuild();
+  if (!isGuildId(value)) {
     field.setAttribute('aria-invalid', 'true');
     throw new Error('Bitte trage unter „Discord-Zahlen von Hand nachladen“ eine gültige Server-ID ein.');
   }
@@ -9612,7 +10487,8 @@ function qs() {
   const interval = document.getElementById("insights-interval").value;
   const from = document.getElementById("insights-from").value;
   const to = document.getElementById("insights-to").value;
-  const p = new URLSearchParams({ interval, guild_id: insightsGuildId() });
+  insightsGuildId();
+  const p = new URLSearchParams({ interval });
   if (from) p.set("from", from);
   if (to) p.set("to", to);
   return p.toString();
@@ -9623,16 +10499,6 @@ function fmtPeriod(iso, interval) {
   const label = d.toLocaleDateString("de-DE", { day: "numeric", month: "short", timeZone: "UTC" });
   return interval === "weekly" ? "ab " + label : label;
 }
-
-const KPI_META = {
-  new_members:         { label: "Beigetretene Mitglieder" },
-  new_contributors:    { label: "Erstmals aktiv" },
-  week1_retention:     { label: "Bindung neuer Mitglieder", pct: true },
-  visitors:            { label: "Besucher", approx: true },
-  contributors:        { label: "Aktive Mitglieder" },
-  messages_total:      { label: "Gesendete Nachrichten" },
-  voice_minutes_total: { label: "Sprachminuten" },
-};
 
 function renderKpis(overview) {
   const grid = document.getElementById("insights-kpiGrid");
@@ -9670,7 +10536,7 @@ function renderGrowth(growth, interval) {
     type: "bar",
     data: {
       labels,
-      datasets: SOURCES.map(src => ({
+      datasets: JOIN_SOURCES.map(src => ({
         label: src.label,
         data: periods.map(p => p.joins[src.key] ?? 0),
         backgroundColor: src.color,
@@ -9704,8 +10570,8 @@ function renderGrowth(growth, interval) {
       datasets: [{
         label: "Mitglieder",
         data: periods.map(p => p.member_total),
-        borderColor: DASHBOARD_CHART_COLORS.blue,
-        backgroundColor: "rgba(101, 181, 239, 0.12)",
+        borderColor: DASHBOARD_CHART_COLORS.paper,
+        backgroundColor: "rgba(240,223,196,0.12)",
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -9722,7 +10588,7 @@ function renderGrowth(growth, interval) {
 
   const leaveSeries = [
     { key: "lt_1_month", label: "Unter 1 Monat dabei", color: DASHBOARD_CHART_COLORS.orange },
-    { key: "ge_1_month", label: "1 Monat+ dabei", color: DASHBOARD_CHART_COLORS.blue },
+    { key: "ge_1_month", label: "1 Monat+ dabei", color: DASHBOARD_CHART_COLORS.paper },
     { key: "unknown", label: "Unbekannt", color: DASHBOARD_CHART_COLORS.neutral },
   ];
   renderChart("insights-leavesChart", {
@@ -9795,8 +10661,8 @@ function renderActivation(activation, interval) {
       datasets: [{
         label: "% mit Nachricht oder Voice am Beitrittstag",
         data: rows.map(r => ratePercent(r, 'same_day_interaction_rate')),
-        borderColor: DASHBOARD_CHART_COLORS.blue,
-        backgroundColor: DASHBOARD_CHART_COLORS.blue,
+        borderColor: DASHBOARD_CHART_COLORS.paper,
+        backgroundColor: DASHBOARD_CHART_COLORS.paper,
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -9843,8 +10709,8 @@ function renderRetention(retention) {
       datasets: [{
         label: "Woche-1-Bindung",
         data: rows.map(r => ratePercent(r, 'retention_rate')),
-        borderColor: DASHBOARD_CHART_COLORS.teal,
-        backgroundColor: DASHBOARD_CHART_COLORS.teal,
+        borderColor: DASHBOARD_CHART_COLORS.patina,
+        backgroundColor: DASHBOARD_CHART_COLORS.patina,
         borderWidth: 2,
         pointRadius: 3,
         pointHoverRadius: 5,
@@ -9892,14 +10758,14 @@ function renderEngagement(engagement, interval) {
         {
           label: "Besucher",
           data: rows.map(r => r.visitors),
-          backgroundColor: DASHBOARD_CHART_COLORS.blue,
+          backgroundColor: DASHBOARD_CHART_COLORS.paper,
           borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
           maxBarThickness: 22,
         },
         {
           label: "Aktive",
           data: rows.map(r => r.contributors),
-          backgroundColor: DASHBOARD_CHART_COLORS.teal,
+          backgroundColor: DASHBOARD_CHART_COLORS.patina,
           borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
           maxBarThickness: 22,
         },
@@ -9963,7 +10829,7 @@ function renderEngagement(engagement, interval) {
       datasets: [{
         label: "Sprachminuten",
         data: rows.map(r => Math.round(r.voice_minutes_total)),
-        backgroundColor: DASHBOARD_CHART_COLORS.purple,
+        backgroundColor: DASHBOARD_CHART_COLORS.brass,
         borderColor: SURFACE, borderWidth: 2, borderRadius: 3, borderSkipped: false,
         maxBarThickness: 28,
       }],
@@ -10088,9 +10954,10 @@ function importFailure(status, text) {
 
 async function uploadCsvs(files) {
   const log = document.getElementById("insights-importLog");
-  let guildId;
+  let target;
   try {
-    guildId = insightsGuildId();
+    insightsGuildId();
+    target = forServer('/api/insights/import');
   } catch (error) {
     log.innerHTML = `<div class="err">${esc(error.message)}</div>`;
     return;
@@ -10105,7 +10972,7 @@ async function uploadCsvs(files) {
   for (const f of csvs) form.append("files", f, f.name);
   try {
     const token = await ensureCsrf();
-    const res = await fetch(`/api/insights/import?guild_id=${encodeURIComponent(guildId)}`, {
+    const res = await fetch(target, {
       method: "POST",
       credentials: "same-origin",
       headers: token ? { "X-CSRF-Token": token } : {},
@@ -10221,6 +11088,28 @@ const insightsRefreshButton = document.getElementById("insights-refreshInsights"
 function loadAll() {
   return whileBusy(insightsRefreshButton, loadAllRun);
 }
+function resetInsights() {
+  keptStands.delete('insights');
+  insightsShown = '';
+  Object.values(charts).forEach(chart => chart.destroy());
+  for (const key of Object.keys(charts)) delete charts[key];
+  importedRows = [];
+  const select = document.getElementById('insights-importMetric');
+  select.replaceChildren(); select.disabled = true;
+  document.getElementById('insights-importedValues').replaceChildren();
+  document.getElementById('insights-metric-period').textContent = '';
+  document.getElementById('insights-importedKinds').textContent = '';
+  document.getElementById("insights-memberTotalBasis").textContent = memberTotalBasisDefault;
+  document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
+  document.getElementById('insights-importedChart').parentElement.hidden = true;
+}
+function clearInsights() {
+  ++insightsSequence;
+  resetInsights();
+  document.getElementById('insights-importedEmpty').hidden = true;
+  document.getElementById('insights-stale').hidden = true;
+  document.querySelector('.insights-panel').classList.remove("loading");
+}
 async function loadAllRun() {
   const sequence = ++insightsSequence;
   const interval = document.getElementById("insights-interval").value;
@@ -10268,19 +11157,7 @@ async function loadAllRun() {
     stale.textContent = hint;
     stale.hidden = !hint;
     if (hint) return;
-    keptStands.delete('insights');
-    insightsShown = '';
-    Object.values(charts).forEach(chart => chart.destroy());
-    for (const key of Object.keys(charts)) delete charts[key];
-    importedRows = [];
-    const select = document.getElementById('insights-importMetric');
-    select.replaceChildren(); select.disabled = true;
-    document.getElementById('insights-importedValues').replaceChildren();
-    document.getElementById('insights-metric-period').textContent = '';
-    document.getElementById('insights-importedKinds').textContent = '';
-    document.getElementById("insights-memberTotalBasis").textContent = memberTotalBasisDefault;
-    document.getElementById("insights-tenureBasis").textContent = tenureBasisDefault;
-    document.getElementById('insights-importedChart').parentElement.hidden = true;
+    resetInsights();
     const empty = document.getElementById('insights-importedEmpty');
     const agentError = Boolean(err && err.isAgentRejection) || rejected;
     empty.hidden = false; empty.textContent = agentError ? err.message : 'Keine aktuellen Daten verfügbar. Bitte erneut laden.';
@@ -10300,11 +11177,12 @@ async function loadAllRun() {
   }
 }
 
-for (const id of ["insights-interval", "insights-from", "insights-to", "insights-guildId"]) {
+for (const id of ["insights-interval", "insights-from", "insights-to"]) {
   document.getElementById(id).addEventListener("change", loadAll);
 }
 wireImport();
 window.loadInsights = loadAll;
+window.clearInsights = clearInsights;
 insightsRefreshButton.addEventListener("click", loadAll);
 
 })();
@@ -10344,6 +11222,29 @@ insightsRefreshButton.addEventListener("click", loadAll);
         let shown = null;
         let switchToken = 0;
         let firstParts = {};
+        let generation = 0;
+        let pending = null;
+        const serverTabs = new Set(['overview', 'activity', 'insights', 'audit', 'brain']);
+        const serverField = document.getElementById('insights-guildId');
+        const nameOtherServer = () => {
+            const note = document.getElementById('facts-server');
+            note.hidden = !isGuildId(committedGuild) || committedGuild === serverField.defaultValue;
+            note.textContent = note.hidden ? '' : `Zahlen für Server ${committedGuild}.`;
+        };
+        nameOtherServer();
+        serverField.addEventListener('change', () => {
+            committedGuild = serverField.value.trim();
+            nameOtherServer();
+            generation++;
+            firstParts = {};
+            for (const tab of serverTabs) {
+                firstViews.delete(tab);
+                completeViews.delete(tab);
+            }
+            dropServerData();
+            if (serverTabs.has(shown)) firstView(shown);
+            if (pending) openWhenLoaded(pending);
+        });
         const scriptsReady = new Promise(resolve => {
             if (document.readyState !== 'loading') { resolve(); return; }
             document.addEventListener('DOMContentLoaded', resolve, { once: true });
@@ -10387,12 +11288,12 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         function startLoads(target, signal) {
             const part = (name, again) => firstParts[name]?.() || again();
-            const serverStats = () => signal ? part('serverStats', () => serverStatsPoller.runNow()) : serverStatsFirst;
+            const serverStats = () => part('serverStats', () => serverStatsPoller.runNow());
             const serverLink = () => signal && !serverLinkKnown ? serverStats().then(() => serverLinkKnown ? null : withSignal(signal, () => serverStatsPoller.runNow())) : serverStats();
-            if (target === 'overview') return [attentionPoller.runNow(), serverStats()];
+            if (target === 'overview') return [...part('overview', () => [attentionPoller.runNow(), serverStats()]), overviewFactsPoller.runNow()];
             if (target === 'clips') return [clipsPoller.runNow()];
-            if (target === 'activity') return [loadVoiceHistory(), loadCoNetwork(), serverStats()];
-            if (target === 'insights') return [window.loadInsights?.(), serverLink(), part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
+            if (target === 'activity') return [currentVoiceUser && keptStands.has('voice-history') ? null : loadVoiceHistory(), keptStands.has('co-network') ? null : loadCoNetwork(), serverStats()];
+            if (target === 'insights') return [window.loadInsights?.(), serverLink(), keptStands.has('user-retention') ? null : part('userRetention', () => userRetentionPoller.runNow()), part('leaveSurveys', () => leaveSurveysPoller.runNow())];
             if (target === 'entwicklung') return [window.loadRepoActivity?.()];
             if (target === 'deadlock') return [loadDeadlockHeroes(), loadReactionRoles()];
             if (target === 'scrims') return [loadScrims()];
@@ -10401,10 +11302,21 @@ insightsRefreshButton.addEventListener("click", loadAll);
             if (target === 'brain') return [part('brain', () => window.loadBrain?.()), loadBrainMap(signal, openedViews.has(target))];
             return [];
         }
+        let pendingSection = null;
+        function revealSection() {
+            const section = pendingSection && document.getElementById(pendingSection);
+            if (!section || !section.closest('.tab-panel.active')) return;
+            pendingSection = null;
+            for (let node = section.closest('details'); node; node = node.parentElement.closest('details')) node.open = true;
+            section.tabIndex = -1;
+            section.focus({ preventScroll: true });
+            section.scrollIntoView({ block: 'start' });
+        }
         function refresh(target) {
             if (target === 'overview') {
                 attentionPoller.runNow();
                 serverStatsPoller.runNow();
+                overviewFactsPoller.runNow();
                 return;
             }
             if (target === 'activity') {
@@ -10434,10 +11346,12 @@ insightsRefreshButton.addEventListener("click", loadAll);
         async function loadFirstView(target) {
             const signal = AbortSignal.timeout(PART_LIMIT_MS);
             const panel = panelFor(target);
+            const made = generation;
             if (panel.querySelector('canvas')) loadChartLibrary().catch(() => {});
             const loads = withSignal(signal, () => startLoads(target, signal));
             const results = await Promise.allSettled(loads);
             await drawCharts(panel);
+            if (serverTabs.has(target) && made !== generation) return;
             const late = signal.aborted || loads.some(run => lateRuns.has(run)) || results.some(result => result.status === 'rejected');
             if (late) firstViews.delete(target);
             else completeViews.add(target);
@@ -10445,6 +11359,22 @@ insightsRefreshButton.addEventListener("click", loadAll);
         function firstView(target) {
             if (!firstViews.has(target)) firstViews.set(target, loadFirstView(target));
             return firstViews.get(target);
+        }
+        function whenLoaded(target, then) {
+            const made = generation;
+            firstView(target).then(() => {
+                if (made === generation) then();
+            });
+        }
+        function openWhenLoaded(target) {
+            const token = ++switchToken;
+            pending = target;
+            announce(target);
+            whenLoaded(target, () => {
+                if (token !== switchToken) return;
+                announce(null);
+                show(target, false);
+            });
         }
         function announce(target) {
             for (const item of buttons) item.removeAttribute('aria-busy');
@@ -10463,9 +11393,11 @@ insightsRefreshButton.addEventListener("click", loadAll);
             if (mobileCurrent) mobileCurrent.textContent = button.textContent;
             document.title = button.textContent + ' · Discord-Verwaltung';
             shown = target;
+            if (pending === target) pending = null;
             openedViews.add(target);
             if (draw) drawCharts(panel);
             if (target === 'brain') window.drawVisualBrain?.();
+            revealSection();
         }
         function activate(target, updateHash = true, fresh = true) {
             if (!buttonFor(target)) target = 'overview';
@@ -10473,11 +11405,13 @@ insightsRefreshButton.addEventListener("click", loadAll);
             setMobileMenuOpen(false);
             if (menuHadFocus) mobileToggle?.focus();
             if (updateHash && location.hash !== '#' + target) history.pushState(null,'','#'+target);
-            const token = ++switchToken;
+            ++switchToken;
+            pending = null;
             if (target === shown) {
                 announce(null);
                 if (updateHash && openedViews.has(target)) refresh(target);
                 drawCharts(panelFor(target));
+                revealSection();
                 return;
             }
             if (completeViews.has(target)) {
@@ -10486,23 +11420,27 @@ insightsRefreshButton.addEventListener("click", loadAll);
                 if (fresh) refresh(target);
                 return;
             }
-            announce(target);
-            firstView(target).then(() => {
-                if (token !== switchToken) return;
-                announce(null);
-                show(target, false);
-            });
+            openWhenLoaded(target);
         }
         function boot(target, delivered) {
             for (const name of delivered.complete) completeViews.add(name);
             firstParts = delivered.parts;
             for (const name of delivered.preload) firstView(name);
-            if (completeViews.has('overview')) show('overview');
-            else firstView('overview');
+            if (delivered.overview) whenLoaded('overview', () => { if (!shown) show('overview'); });
             document.title = buttonFor('overview').textContent + ' · Discord-Verwaltung';
             activate(target, false, false);
         }
-        buttons.forEach(button => button.addEventListener('click', () => activate(button.dataset.tab)));
+        buttons.forEach(button => button.addEventListener('click', () => {
+            pendingSection = null;
+            activate(button.dataset.tab);
+        }));
+        panelFor('overview').addEventListener('click', event => {
+            const link = event.target.closest('a[data-section]');
+            if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            pendingSection = link.dataset.section;
+            activate(link.getAttribute('href').slice(1));
+        });
         const followAddress = () => {
             const target = location.hash.slice(1);
             if (target === 'dashboard-main') return;
@@ -10522,6 +11460,8 @@ insightsRefreshButton.addEventListener("click", loadAll);
     const activeTab = () => document.querySelector('.tab-panel.active')?.dataset.tab;
     const attentionPoller = createPoller(loadAttention, 60000, () => activeTab() === 'overview' || hasAgentFailure('/api/attention:page'));
     attentionPoller.schedule();
+    const overviewFactsPoller = createPoller(loadOverviewFacts, 300000, () => activeTab() === 'overview' || hasAgentFailure('/api/overview-facts:page'));
+    overviewFactsPoller.schedule();
     const clipsPoller = createPoller(loadClips, 60000, () => activeTab() === 'clips' || hasAgentFailure('/api/clips:page'));
     clipsPoller.schedule();
     const voiceHistoryPoller = createPoller(loadVoiceHistory, 60000, () => document.querySelector('.tab-panel.active')?.dataset.tab === 'activity' || hasAgentFailure('/api/voice-history'));
@@ -10584,26 +11524,29 @@ insightsRefreshButton.addEventListener("click", loadAll);
         }
         if (data.brain) seededBrain = data.brain;
         seededServerStats = data.server_stats || null;
+        seededMemberEvents = data.member_events || null;
+        seededFacts = data.facts || null;
         const known = ATTENTION_SOURCES.filter(source => data[source.seed]);
         const missing = ATTENTION_SOURCES.filter(source => !data[source.seed]).map(source => source.name);
         const items = known.flatMap(source => keepAttention(source, source.items(data[source.seed])));
         if (!missing.length) renderAttention(items, []);
         if (data.server_stats) serverStatsUpdated.textContent = `Stand ${formatClock()} Uhr`;
         panel('overview').classList.add('ready');
-        if (data.server_stats && !missing.length) complete.add('overview');
-        return { complete, preload };
+        const figures = Boolean(data.server_stats && data.member_events && !missing.length);
+        return { complete, preload, figures, overview: figures && factsDelivered(factRequests()) };
     }
 
     const delivered = renderPageData();
     const serverStatsPoller = createPoller(loadServerStats, 60000);
     bootParts.serverStats = bootPart(() => serverStatsPoller.runNow());
-    const serverStatsFirst = bootParts.serverStats();
+    bootParts.serverStats();
     if (seededBrain) bootParts.brain = bootPart(() => window.loadBrain());
+    if (delivered.figures) bootParts.overview = () => [];
     delivered.parts = bootParts;
 
     if (serverStatsRefreshButton) {
         serverStatsRefreshButton.addEventListener('click', () => {
-            whileBusy(serverStatsRefreshButton, () => Promise.allSettled([serverStatsPoller.runNow(), attentionPoller.runNow()]));
+            whileBusy(serverStatsRefreshButton, () => Promise.allSettled([serverStatsPoller.runNow(), attentionPoller.runNow(), overviewFactsPoller.runNow()]));
         });
     }
     for (const id of ['insights-refreshInsights', 'voice-history-refresh']) {
