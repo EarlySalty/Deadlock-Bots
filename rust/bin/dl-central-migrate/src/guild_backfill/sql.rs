@@ -1,6 +1,6 @@
 use sqlx::PgConnection;
 
-use super::origin::{noted_value, noting, Origin};
+use super::origin::{holds_noted_value, noting, Origin};
 use super::tables::{Fill, Pair, Parent, SourceGuild, Target};
 
 pub async fn count(conn: &mut PgConnection, sql: &str) -> Result<i64, sqlx::Error> {
@@ -172,15 +172,32 @@ pub fn differing_home_rows_of_others(pair: &Pair, home: i64, origin: &Origin) ->
     )
 }
 
+pub fn unknown_foreign_rows(pair: &Pair, home: i64, origin: &Origin) -> String {
+    format!(
+        "SELECT count(*) FROM {} n WHERE {}",
+        pair.new,
+        origin.unknown_foreign_row(pair, home)
+    )
+}
+
+pub fn unknown_foreign_without_source(pair: &Pair, home: i64, origin: &Origin) -> String {
+    format!(
+        "{} AND NOT {}",
+        unknown_foreign_rows(pair, home, origin),
+        has_source(pair, home)
+    )
+}
+
 pub fn undo_copies(pair: &Pair, origin: &Origin) -> String {
     format!("DELETE FROM {} n WHERE {}", pair.new, origin.wrote_row("n"))
 }
 
-pub fn count_copies(pair: &Pair, origin: &Origin) -> String {
+pub fn rows_left_by_undo(pair: &Pair, home: i64, origin: &Origin) -> String {
     format!(
-        "SELECT count(*) FROM {} n WHERE {}",
+        "SELECT count(*) FROM {} n WHERE n.guild_id = {home} OR {} OR {}",
         pair.new,
-        origin.wrote_row("n")
+        origin.wrote_row("n"),
+        origin.unknown_foreign_row(pair, home)
     )
 }
 
@@ -229,12 +246,17 @@ pub fn differs_from_parent(fill: &Fill, parent: &Parent, origin: &Origin) -> Str
     )
 }
 
-pub fn set_by_others(fill: &Fill, parent: &Parent, origin: &Origin) -> String {
+pub fn set_by_others(fill: &Fill, origin: &Origin) -> String {
+    let same_as_parent = fill.parent.as_ref().map_or("false".into(), |parent| {
+        format!(
+            "EXISTS (SELECT 1 FROM {} p WHERE {} AND p.guild_id = c.guild_id)",
+            parent.table,
+            parent_join(parent)
+        )
+    });
     format!(
-        "SELECT count(*) FROM {} c, {} p WHERE {} AND c.guild_id <> p.guild_id AND NOT {}",
+        "SELECT count(*) FROM {} c WHERE c.guild_id IS NOT NULL AND NOT {} AND NOT {same_as_parent}",
         fill.target.table,
-        parent.table,
-        parent_join(parent),
         origin.wrote_value(&fill.target)
     )
 }
@@ -248,11 +270,19 @@ pub fn undo_values(target: &Target, origin: &Origin) -> String {
     )
 }
 
-pub fn count_noted_values(target: &Target) -> String {
+pub fn noted_values(target: &Target) -> String {
     format!(
         "SELECT count(*) FROM {} c WHERE {}",
         target.table,
-        noted_value(target)
+        holds_noted_value(target)
+    )
+}
+
+pub fn unproven_values(target: &Target, origin: &Origin) -> String {
+    format!(
+        "{} AND NOT {}",
+        noted_values(target),
+        origin.wrote_value(target)
     )
 }
 

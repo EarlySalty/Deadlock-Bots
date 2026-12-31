@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 
 use super::origin::Origin;
 use super::sql::{self, count};
-use super::tables::{Pair, SourceGuild, CASES, FILLS, PAIRS};
+use super::tables::{Pair, Proof, SourceGuild, CASES, FILLS, PAIRS};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Column {
@@ -180,42 +180,110 @@ pub async fn blockers(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
     Ok(found)
 }
 
-pub async fn replaced_writers(
+pub async fn case_blockers(
     conn: &mut PgConnection,
     home: i64,
+    review_channel: i64,
     origin: &Origin,
+) -> Result<Vec<String>, sqlx::Error> {
+    let table = CASES.table;
+    let open = format!(
+        "SELECT count(*) FROM {table} c WHERE c.guild_id = {home} AND c.review_post IS NULL"
+    );
+    let undated = count(
+        conn,
+        &format!(
+            "{open} AND c.review_channel_id IS NULL \
+               AND (c.created_at IS NULL OR c.created_at > clock_timestamp())"
+        ),
+    )
+    .await?;
+    let same_channel = count(
+        conn,
+        &format!(
+            "{open} AND c.review_channel_id = {review_channel} AND NOT {}",
+            origin.wrote_value(&CASES)
+        ),
+    )
+    .await?;
+    Ok([
+        (undated, "offene Fälle ohne brauchbaren Zeitpunkt"),
+        (
+            same_channel,
+            "offene Fälle tragen den Kanal schon von einem anderen Programm",
+        ),
+    ]
+    .into_iter()
+    .filter(|(rows, _)| *rows > 0)
+    .map(|(rows, text)| format!("{table}: {rows} {text}"))
+    .collect())
+}
+
+async fn pair_blockers(
+    conn: &mut PgConnection,
+    query: impl Fn(&Pair) -> String,
+    text: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
     let mut found = Vec::new();
     for pair in &PAIRS {
-        let rows = count(
-            conn,
-            &sql::differing_home_rows_of_others(pair, home, origin),
-        )
-        .await?;
+        let rows = count(conn, &query(pair)).await?;
         if rows > 0 {
-            found.push(format!(
-                "{}: {rows} abweichende Heimatzeilen von anderen Programmen, ersetzen nur mit --replace-home",
-                pair.new
-            ));
+            found.push(format!("{}: {rows} {text}", pair.new));
         }
     }
     Ok(found)
 }
 
-pub async fn active_writers(
+pub async fn replaced_writers(
     conn: &mut PgConnection,
     home: i64,
     origin: &Origin,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut found = Vec::new();
-    for pair in &PAIRS {
-        let rows = count(conn, &sql::home_rows_of_others(pair, home, origin)).await?;
-        if rows > 0 {
-            found.push(format!(
-                "{}: {rows} Heimatzeilen von anderen Programmen, der Rückweg gilt nur vor der Umstellung der Schreibwege",
-                pair.new
-            ));
+    let mut found = pair_blockers(
+        conn,
+        |pair| sql::differing_home_rows_of_others(pair, home, origin),
+        "abweichende Heimatzeilen von anderen Programmen, ersetzen nur mit --replace-home",
+    )
+    .await?;
+    let unknown = pair_blockers(
+        conn,
+        |pair| sql::unknown_foreign_without_source(pair, home, origin),
+        "Zeilen anderer Server ohne alte Zeile und mit unbekannter Herkunft, stehen lassen nur mit --replace-home",
+    )
+    .await?;
+    found.extend(unknown);
+    Ok(found)
+}
+
+pub async fn undo_blockers(
+    conn: &mut PgConnection,
+    home: i64,
+    origin: &Origin,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut found = pair_blockers(
+        conn,
+        |pair| sql::home_rows_of_others(pair, home, origin),
+        "Heimatzeilen von anderen Programmen, der Rückweg gilt nur vor der Umstellung der Schreibwege",
+    )
+    .await?;
+    let unknown = pair_blockers(
+        conn,
+        |pair| sql::unknown_foreign_rows(pair, home, origin),
+        "Zeilen anderer Server mit unbekannter Herkunft, der Rückweg könnte eigene Kopien übersehen",
+    )
+    .await?;
+    found.extend(unknown);
+    for target in FILLS.iter().map(|fill| &fill.target).chain([&CASES]) {
+        let rows = count(conn, &sql::unproven_values(target, origin)).await?;
+        if rows == 0 {
+            continue;
         }
+        let text = if target.proof == Proof::OpenCase {
+            "Fälle mit übernommenem Kanal führt schon der neue Schreibweg"
+        } else {
+            "Werte seit der Übernahme geändert oder von einem anderen Programm gesetzt, Herkunft nicht beweisbar"
+        };
+        found.push(format!("{}: {rows} {text}", target.table));
     }
     Ok(found)
 }

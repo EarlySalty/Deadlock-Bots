@@ -54,12 +54,18 @@ impl Pair {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    Row(&'static str),
+    Run,
+    OpenCase,
+}
+
 #[derive(Debug)]
 pub struct Target {
     pub table: &'static str,
     pub column: &'static str,
-    pub row: &'static str,
-    pub row_is_unique: bool,
+    pub proof: Proof,
 }
 
 #[derive(Debug)]
@@ -75,12 +81,11 @@ pub struct Parent {
     pub parent_column: &'static str,
 }
 
-const fn server_of(table: &'static str, row: &'static str) -> Target {
+const fn server_of(table: &'static str, proof: Proof) -> Target {
     Target {
         table,
         column: "guild_id",
-        row,
-        row_is_unique: true,
+        proof,
     }
 }
 
@@ -110,8 +115,7 @@ const fn orphan(target: Target) -> Fill {
 pub const CASES: Target = Target {
     table: "moderation.ai_moderation_cases",
     column: "review_channel_id",
-    row: "case_id",
-    row_is_unique: true,
+    proof: Proof::OpenCase,
 };
 
 pub const LATER: [&str; 3] = [
@@ -122,43 +126,40 @@ pub const LATER: [&str; 3] = [
 
 pub const FILLS: [Fill; 9] = [
     child(
-        server_of("activity.voice_feedback_responses", "id"),
+        server_of("activity.voice_feedback_responses", Proof::Row("id")),
         "request_id",
         "activity.voice_feedback_requests",
         "id",
     ),
     child(
-        server_of("activity.voice_mate_ratings", "id"),
+        server_of("activity.voice_mate_ratings", Proof::Row("id")),
         "channel_id",
         "voice.tempvoice_lanes",
         "channel_id",
     ),
-    orphan(server_of("bot.survey_waves", "id")),
+    orphan(server_of("bot.survey_waves", Proof::Row("id"))),
     child(
-        Target {
-            row_is_unique: false,
-            ..server_of("bot.survey_responses", "wave_id")
-        },
+        server_of("bot.survey_responses", Proof::Run),
         "wave_id",
         "bot.survey_waves",
         "id",
     ),
-    orphan(server_of("bot.claimed_threads", "thread_id")),
-    orphan(server_of("bot.notification_log", "id")),
+    orphan(server_of("bot.claimed_threads", Proof::Run)),
+    orphan(server_of("bot.notification_log", Proof::Row("id"))),
     child(
-        server_of("bot.faq_chat_messages", "id"),
+        server_of("bot.faq_chat_messages", Proof::Row("id")),
         "session_id",
         "bot.faq_chat_sessions",
         "session_id",
     ),
     child(
-        server_of("voice.rename_requests", "id"),
+        server_of("voice.rename_requests", Proof::Row("id")),
         "channel_id",
         "voice.tempvoice_lanes",
         "channel_id",
     ),
     child(
-        server_of("voice.tempvoice_lane_tag_filter", "channel_id"),
+        server_of("voice.tempvoice_lane_tag_filter", Proof::Run),
         "channel_id",
         "voice.tempvoice_lanes",
         "channel_id",

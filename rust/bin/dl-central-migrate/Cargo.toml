@@ -17,4 +17,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 dl-central-db = { workspace = true, features = ["testing"] }
+dl-community.workspace = true
 tempfile.workspace = true

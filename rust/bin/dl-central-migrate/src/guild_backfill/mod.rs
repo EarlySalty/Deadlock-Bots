@@ -194,8 +194,8 @@ async fn work(
     let home: i64 = sqlx::query_scalar("SELECT core.home_guild_id()")
         .fetch_one(&mut *conn)
         .await?;
-    let origin = Origin::load(conn, mode.copies()).await?;
-    report.blockers = blockers(conn, order, home, &origin).await?;
+    let origin = Origin::load(conn, mode.copies(), order.replace_home).await?;
+    report.blockers = blockers(conn, order, home, review_channel, &origin).await?;
     if !report.blockers.is_empty() {
         return Ok(report);
     }
@@ -209,8 +209,8 @@ async fn work(
             .push(fill_step(conn, fill, mode, &origin).await?);
     }
     report.cases = cases_step(conn, mode, home, review_channel, &origin).await?;
-    if mode.copies() && report.changed_rows() > 0 {
-        origin::note_run(conn).await?;
+    if mode.copies() {
+        origin.note(conn, report.changed_rows() > 0).await?;
     }
     if mode == Mode::Undo && report.is_clean() {
         origin::forget(conn).await?;
@@ -222,14 +222,19 @@ async fn blockers(
     conn: &mut PgConnection,
     order: Order,
     home: i64,
+    review_channel: i64,
     origin: &Origin,
 ) -> Result<Vec<String>, sqlx::Error> {
     if order.mode == Mode::Undo {
-        return preflight::active_writers(conn, home, origin).await;
+        return preflight::undo_blockers(conn, home, origin).await;
     }
-    let found = preflight::blockers(conn).await?;
-    if found.is_empty() && order.mode.copies() && !order.replace_home {
-        return preflight::replaced_writers(conn, home, origin).await;
+    let mut found = preflight::blockers(conn).await?;
+    if !found.is_empty() || !order.mode.copies() {
+        return Ok(found);
+    }
+    found.extend(preflight::case_blockers(conn, home, review_channel, origin).await?);
+    if !order.replace_home {
+        found.extend(preflight::replaced_writers(conn, home, origin).await?);
     }
     Ok(found)
 }
@@ -261,9 +266,16 @@ async fn pair_step(
     .await?;
     counts.foreign_without_source =
         sql::count(conn, &sql::foreign_without_source(pair, home, origin)).await?;
+    counts.unknown_foreign =
+        sql::count(conn, &sql::unknown_foreign_rows(pair, home, origin)).await?;
     if mode == Mode::Undo {
-        counts.extra_in_new = sql::count(conn, &sql::count_copies(pair, origin)).await?;
+        counts.extra_in_new = sql::count(conn, &sql::rows_left_by_undo(pair, home, origin)).await?;
     } else {
+        counts.unknown_without_source = sql::count(
+            conn,
+            &sql::unknown_foreign_without_source(pair, home, origin),
+        )
+        .await?;
         counts.missing_in_new = sql::count(conn, &sql::missing_in_new(pair, home)).await?;
         counts.extra_in_new = sql::count(conn, &sql::extra_in_new(pair, home, origin)).await?;
     }
@@ -319,8 +331,8 @@ async fn fill_step(
             counts.differences =
                 sql::count(conn, &sql::differs_from_parent(fill, parent, origin)).await?;
         }
-        counts.set_by_others = sql::count(conn, &sql::set_by_others(fill, parent, origin)).await?;
     }
+    counts.set_by_others = sql::count(conn, &sql::set_by_others(fill, origin)).await?;
     counts.with_guild = sql::count(conn, &sql::rows_with_guild(table, true)).await?;
     counts.without_guild = sql::count(conn, &sql::rows_with_guild(table, false)).await?;
     Ok(counts)
@@ -333,7 +345,7 @@ async fn undo_values(
     counts: &mut FillCounts,
 ) -> Result<(), sqlx::Error> {
     counts.changed = sql::execute(conn, &sql::undo_values(target, origin)).await?;
-    counts.differences = sql::count(conn, &sql::count_noted_values(target)).await?;
+    counts.differences = sql::count(conn, &sql::noted_values(target)).await?;
     Ok(())
 }
 
@@ -359,13 +371,20 @@ async fn cases_step(
         undo_values(conn, &CASES, origin, &mut counts).await?;
     }
     let open: i64;
-    (counts.with_guild, counts.without_guild, open) = sqlx::query_as(
-        "SELECT count(review_channel_id),
-                count(*) FILTER (WHERE review_channel_id IS NULL),
-                count(*) FILTER (WHERE review_channel_id IS NULL AND review_post IS NULL)
-           FROM moderation.ai_moderation_cases WHERE guild_id = $1",
-    )
-    .bind(home)
+    (
+        counts.with_guild,
+        counts.without_guild,
+        counts.set_by_others,
+        open,
+    ) = sqlx::query_as(&format!(
+        "SELECT count(c.review_channel_id),
+                count(*) FILTER (WHERE c.review_channel_id IS NULL),
+                count(*) FILTER (WHERE c.review_channel_id IS NOT NULL
+                                   AND c.review_post IS NULL AND NOT {}),
+                count(*) FILTER (WHERE c.review_channel_id IS NULL AND c.review_post IS NULL)
+           FROM moderation.ai_moderation_cases c WHERE c.guild_id = {home}",
+        origin.wrote_value(&CASES)
+    ))
     .fetch_one(conn)
     .await?;
     if mode != Mode::Undo {
@@ -441,6 +460,10 @@ mod tests {
             },
             PairCounts {
                 extra_in_new: 1,
+                ..pair()
+            },
+            PairCounts {
+                unknown_without_source: 1,
                 ..pair()
             },
         ] {

@@ -98,21 +98,42 @@ Stand halten.
 
 Zeilen anderer Server ändert oder löscht das Werkzeug nur, wenn es sie selbst
 geschrieben hat. Steht dort eine fremde Zeile mit gleichem Schlüssel und anderen
-Werten, wird der ganze Lauf zurückgerollt.
+Werten, wird der ganze Lauf zurückgerollt. Zeilen anderer Server, die schon vor
+dem ersten Lauf da waren, merkt es sich als fremd. Kommt später eine Zeile ohne
+alte Zeile und ohne bekannte Herkunft dazu, hält der Lauf an, denn es könnte eine
+eigene Kopie sein, die inzwischen geändert wurde. `--replace-home` lässt solche
+Zeilen stehen und merkt sie sich ebenfalls als fremd.
 
 Was das Werkzeug geschrieben hat, merkt es sich in `bot.kv_store` unter
-`guild_backfill`: die Nummern der eigenen Transaktionen und je Tabelle die
-Zeilennummern der Füllwerte. Personen-IDs stehen dort nicht. Diesen Eintrag
+`guild_backfill`:
+
+- die Nummern der eigenen Transaktionen und die der fremden Zeilen, beide nur
+  gültig für den Datenbankcluster, in dem sie entstanden sind
+- je Tabelle mit eigener Zeilennummer diese Nummer und den gesetzten Server
+- für Umfrageantworten, Threads und Sprachkanal-Filter nur den gesetzten Server
+- für Moderationsfälle den gesetzten Kanal und den Zeitpunkt
+
+Personen-IDs, Fallnummern und Nachrichten-IDs stehen dort nicht. Diesen Eintrag
 nicht von Hand ändern.
 
-`--undo` gilt nur bis zur Umstellung der Schreibwege. Findet es Heimatzeilen
-anderer Programme, ändert es nichts und endet mit einem Fehler. Dasselbe gilt,
-wenn sich ein eigener Füllwert nicht mehr sicher zuordnen lässt. Nach dem
-Einspielen einer Sicherung per Dump erkennt es die eigenen Zeilen nicht mehr und
-hält ebenfalls an.
+`--undo` gilt nur bis zur Umstellung der Schreibwege. Es prüft vor dem ersten
+Schreiben und ändert nichts, wenn eines davon zutrifft:
+
+- Heimatzeilen stammen von einem anderen Programm
+- Zeilen anderer Server haben eine unbekannte Herkunft
+- ein Füllwert wurde seit der Übernahme geändert oder lässt sich nicht zuordnen
+- einen Fall mit übernommenem Kanal führt schon der neue Schreibweg
+
+Nach dem Einspielen einer Sicherung per Dump erkennt das Werkzeug seine eigenen
+Zeilen nicht mehr und hält ebenfalls an, auch in einem neuen Cluster mit
+zufällig gleichen Transaktionsnummern.
 
 `gesperrte_personen` zählt alte Zeilen von Personen mit Datenschutzsperre,
-`anders_gesetzt` Füllwerte anderer Programme, die von der Elternzeile abweichen.
+`anders_gesetzt` Werte, die nicht nachweislich vom Werkzeug stammen und nicht der
+Elternzeile entsprechen, bei Moderationsfällen die Kanäle offener Fälle.
+`fremd_unbekannt` zählt Zeilen anderer Server mit unbekannter Herkunft,
+`davon_ohne_quelle` den Teil ohne alte Zeile. Beim Rückweg steht `-` bei Zahlen,
+die dort nicht verglichen werden.
 
 Während `--dry-run`, `--apply` und `--undo` wartet eine Personenlöschung auf das
 Ende des Laufs und entfernt danach auch die Kopien. Alle anderen Schreibzugriffe

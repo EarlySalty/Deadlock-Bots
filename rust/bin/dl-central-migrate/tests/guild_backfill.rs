@@ -66,9 +66,9 @@ INSERT INTO activity.voice_mate_ratings(rater_user_id, mate_user_id, rating, cha
  VALUES (1, 2, 'ok', 81, now()), (2, 1, 'ok', NULL, now());
 INSERT INTO bot.survey_waves(started_at, config_snapshot) VALUES (now(), '{}');
 INSERT INTO bot.survey_responses(wave_id, user_id, answered_at) SELECT id, 1, now() FROM bot.survey_waves;
-INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id, review_post) VALUES
- ('heimat', core.home_guild_id(), 1, 1, 1, NULL), ('wartet', core.home_guild_id(), 1, 2, 1, 'waiting'),
- ('fremd', 77, 1, 3, 3, NULL);
+INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id, review_post,
+ created_at) VALUES ('heimat', core.home_guild_id(), 1, 1, 1, NULL, now()),
+ ('wartet', core.home_guild_id(), 1, 2, 1, 'waiting', now()), ('fremd', 77, 1, 3, 3, NULL, now());
 INSERT INTO activity.user_retention_tracking(user_id, guild_id, first_seen_at, last_active_at, total_active_days,
  opted_out, updated_at) VALUES (2, core.home_guild_id(), now(), now(), 1, true, now());
 "#;
@@ -353,6 +353,18 @@ async fn rueckweg_raeumt_auch_kopien_deren_quelle_inzwischen_fehlt_oder_anders_i
     );
 }
 
+async fn assert_undo_refused(db: &TestDb, expected: &[&str]) {
+    let before = state(db).await;
+    let undone = go(db, Mode::Undo).await;
+    assert!(!undone.is_clean() && !undone.committed, "{undone}");
+    assert_eq!(undone.blockers.len(), expected.len(), "{undone}");
+    for (blocker, text) in undone.blockers.iter().zip(expected) {
+        assert!(blocker.starts_with(text), "{undone}");
+    }
+    assert!(!undone.to_string().contains("blieben zurück"), "{undone}");
+    assert_eq!(before, state(db).await);
+}
+
 async fn assert_undone(db: &TestDb, before: &[(String, String)]) {
     let undone = go(db, Mode::Undo).await;
     assert!(undone.is_clean() && undone.committed, "{undone}");
@@ -500,7 +512,7 @@ async fn rueckweg_nimmt_nur_eigene_fuellwerte_auch_ohne_elternzeile_und_mit_neue
         "INSERT INTO voice.rename_requests(channel_id, guild_id, new_name, status)
            VALUES (81, core.home_guild_id(), 'neu', 'done');
          INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id,
-           review_channel_id) VALUES ('schreiber', core.home_guild_id(), 1, 9, 1, 4242);
+           review_channel_id, created_at) VALUES ('schreiber', core.home_guild_id(), 1, 9, 1, 4242, now());
          UPDATE voice.rename_requests SET status = 'open' WHERE new_name = 'x';
          UPDATE moderation.ai_moderation_cases SET action = 'nichts' WHERE case_id = 'heimat';
          DELETE FROM voice.tempvoice_lanes;",
@@ -542,11 +554,273 @@ async fn rueckweg_meldet_uebernommene_werte_die_er_nicht_sicher_entfernen_kann()
     assert_undone(&db, &before).await;
     go(&db, Mode::Apply).await;
     exec(&db, "UPDATE bot.survey_responses SET answered_at = now()").await;
+    assert_undo_refused(&db, &["bot.survey_responses: 1 Werte"]).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn rueckweg_haelt_an_sobald_der_neue_schreibweg_einen_fall_fuehrt() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE moderation.ai_moderation_cases SET review_post = 'posted', review_channel_id = 4242,
+           mod_review_message_id = 5 WHERE case_id = 'heimat'",
+    )
+    .await;
+    assert_undo_refused(&db, &["moderation.ai_moderation_cases: 1 Fälle"]).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn echte_personenloeschung_laesst_weder_kopien_noch_verweise_zurueck() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id, created_at)
+           VALUES ('123456789012345678-1700000000', core.home_guild_id(), 1, 123456789012345678, 1, now())",
+    )
+    .await;
+    assert!(go(&db, Mode::Apply).await.is_clean());
+    dl_community::privacy::delete_user_data(db.pool(), 1, "Test".into(), 1_798_700_000)
+        .await
+        .expect("Personenlöschung");
+    let noted = "SELECT count(*) FROM bot.kv_store WHERE ns = 'guild_backfill'";
+    assert!(number(&db, noted).await > 0);
+    assert_eq!(
+        number(
+            &db,
+            &format!("{noted} AND (v LIKE '%123456789012345678%' OR v LIKE '%heimat%')")
+        )
+        .await,
+        0
+    );
+    for pair in PAIRS.iter().filter(|pair| pair.keys.contains(&"user_id")) {
+        assert_eq!(
+            number(
+                &db,
+                &format!("SELECT count(*) FROM {} WHERE user_id = 1", pair.new)
+            )
+            .await,
+            0,
+            "{}",
+            pair.new
+        );
+    }
+    let check = go(&db, Mode::Check).await;
+    assert!(check.is_clean(), "{check}");
+    let undone = go(&db, Mode::Undo).await;
+    assert!(undone.is_clean() && undone.committed, "{undone}");
+}
+
+const REWRITE_TICKETS: &str = "ALTER TABLE steam.guild_beta_invite_tickets
+    ALTER COLUMN closed_at TYPE timestamptz USING closed_at + interval '0'";
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn kopien_anderer_server_ohne_herkunft_halten_rueckweg_und_naechsten_lauf_an() {
+    for change in [
+        "UPDATE steam.guild_beta_invite_tickets SET updated_at = updated_at WHERE guild_id = 77",
+        REWRITE_TICKETS,
+    ] {
+        let db = seeded().await;
+        exec(
+            &db,
+            "DELETE FROM steam.beta_invite_tickets WHERE guild_id <> 77",
+        )
+        .await;
+        go(&db, Mode::Apply).await;
+        exec(&db, change).await;
+        let check = go(&db, Mode::Check).await;
+        assert!(check.is_clean(), "{check}");
+        assert_eq!(check.pairs[13].unknown_foreign, 1, "{check}");
+        let refused = "steam.guild_beta_invite_tickets: 1 Zeilen anderer Server";
+        assert_undo_refused(&db, &[refused]).await;
+
+        exec(&db, "DELETE FROM steam.beta_invite_tickets").await;
+        let check = go(&db, Mode::Check).await;
+        assert_eq!(check.differences(), 1, "{check}");
+        let before = state(&db).await;
+        let applied = go(&db, Mode::Apply).await;
+        assert_eq!(applied.blockers.len(), 1, "{applied}");
+        assert!(applied.blockers[0].starts_with(refused), "{applied}");
+        assert_eq!(before, state(&db).await);
+        let accepting = Order {
+            mode: Mode::Apply,
+            replace_home: true,
+        };
+        let applied = run(&db, accepting, CHANNEL).await.expect("Lauf");
+        assert!(applied.is_clean() && applied.committed, "{applied}");
+        assert!(go(&db, Mode::Check).await.is_clean());
+        assert!(go(&db, Mode::Undo).await.is_clean());
+        assert_eq!(
+            number(&db, "SELECT count(*) FROM steam.guild_beta_invite_tickets").await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn neu_angelegter_filter_unter_gleichem_schluessel_gilt_nicht_als_eigener() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "DELETE FROM voice.tempvoice_lane_tag_filter WHERE channel_id = 81;
+         INSERT INTO voice.tempvoice_lane_tag_filter(channel_id, guild_id) VALUES (81, core.home_guild_id());",
+    )
+    .await;
+    assert_undo_refused(&db, &["voice.tempvoice_lane_tag_filter: 1 Werte"]).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn umfragewert_bleibt_bekannt_wenn_die_welle_den_server_wechselt() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "UPDATE bot.survey_waves SET guild_id = core.home_guild_id();
+         INSERT INTO bot.survey_responses(wave_id, user_id) SELECT id, 2 FROM bot.survey_waves;",
+    )
+    .await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE bot.survey_responses SET freitext = 'x' WHERE user_id = 1;
+         UPDATE bot.survey_waves SET guild_id = 77;",
+    )
+    .await;
+    let applied = go(&db, Mode::Apply).await;
+    assert!(applied.is_clean(), "{applied}");
+    assert_eq!(applied.changed_rows(), 1, "{applied}");
+    assert_undo_refused(&db, &["bot.survey_responses: 1 Werte seit der Übernahme geändert oder von einem anderen Programm gesetzt"]).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn umfrageantwort_eines_anderen_programms_wird_nicht_als_eigener_rest_gemeldet() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "UPDATE bot.survey_waves SET guild_id = core.home_guild_id()",
+    )
+    .await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "INSERT INTO bot.survey_responses(wave_id, user_id, guild_id)
+           SELECT id, 3, core.home_guild_id() FROM bot.survey_waves",
+    )
+    .await;
+    assert_undo_refused(&db, &["bot.survey_responses: 1 Werte seit der Übernahme geändert oder von einem anderen Programm gesetzt"]).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn laufnummern_eines_anderen_clusters_beweisen_keine_eigene_zeile() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "INSERT INTO steam.guild_beta_invite_tickets(guild_id, discord_id, channel_id, status, created_at, updated_at)
+           VALUES (78, 900, 9, 'open', now(), now());
+         INSERT INTO voice.guild_voice_stats(guild_id, user_id, total_seconds, total_points)
+           VALUES (core.home_guild_id(), 900, 5, 5);",
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE bot.kv_store s SET k = 'runs:1', v = jsonb_build_array(n.xmin::text)::text
+           FROM voice.guild_voice_stats n
+          WHERE n.user_id = 900 AND s.ns = 'guild_backfill' AND s.k LIKE 'runs%'",
+    )
+    .await;
+    let noted = "SELECT count(*) FROM bot.kv_store s JOIN steam.guild_beta_invite_tickets n
+                    ON s.v::jsonb = jsonb_build_array(n.xmin::text)
+                 WHERE s.k LIKE 'runs%' AND n.discord_id = 900";
+    assert_eq!(number(&db, noted).await, 1);
+    let before = state(&db).await;
+    for mode in [Mode::Apply, Mode::Undo] {
+        let report = go(&db, mode).await;
+        assert!(
+            !report.is_clean() && !report.blockers.is_empty(),
+            "{report}"
+        );
+        assert_eq!(before, state(&db).await);
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn werte_anderer_programme_werden_bei_faellen_und_fuellungen_gezaehlt() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE moderation.ai_moderation_cases SET review_channel_id = 1 WHERE case_id = 'heimat';
+         UPDATE voice.rename_requests SET guild_id = 999;
+         UPDATE bot.survey_waves SET guild_id = 78;
+         UPDATE bot.survey_responses SET guild_id = 78;",
+    )
+    .await;
+    let check = go(&db, Mode::Check).await;
+    assert!(check.is_clean(), "{check}");
+    assert_eq!(check.cases.set_by_others, 1, "{check}");
+    let others: Vec<(&str, i64)> = check
+        .fills
+        .iter()
+        .filter(|fill| fill.set_by_others > 0)
+        .map(|fill| (fill.table, fill.set_by_others))
+        .collect();
+    assert_eq!(
+        others,
+        vec![("bot.survey_waves", 1), ("voice.rename_requests", 2)]
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn faelle_ohne_beweisbare_herkunft_halten_den_lauf_an() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id,
+           review_channel_id, created_at) VALUES
+           ('ohne-zeit', core.home_guild_id(), 1, 8, 1, NULL, NULL),
+           ('schreiber', core.home_guild_id(), 1, 9, 1, 4242, now())",
+    )
+    .await;
+    assert_blocked(
+        &db,
+        &[
+            "1 offene Fälle ohne brauchbaren Zeitpunkt",
+            "1 offene Fälle tragen den Kanal schon von einem anderen Programm",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn wirkungsloses_entfernen_wird_erkannt_und_zurueckgerollt() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "CREATE FUNCTION public.schlucken() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER schlucker BEFORE DELETE ON voice.guild_voice_stats
+           FOR EACH ROW EXECUTE FUNCTION public.schlucken();
+         CREATE TRIGGER schlucker BEFORE UPDATE ON moderation.ai_moderation_cases
+           FOR EACH ROW EXECUTE FUNCTION public.schlucken();",
+    )
+    .await;
     let before = state(&db).await;
     let undone = go(&db, Mode::Undo).await;
-    assert!(undone.blockers.is_empty(), "{undone}");
-    assert!(!undone.is_clean() && !undone.committed, "{undone}");
-    assert_eq!(undone.differences(), 1, "{undone}");
+    assert!(undone.blockers.is_empty() && !undone.committed, "{undone}");
+    assert_eq!(undone.pairs[0].extra_in_new, 2, "{undone}");
+    assert_eq!(undone.cases.differences, 1, "{undone}");
+    assert!(undone.to_string().contains("blieben zurück"), "{undone}");
     assert_eq!(before, state(&db).await);
 }
 
@@ -958,8 +1232,8 @@ async fn datenmenge_wie_im_betrieb_bleibt_weit_unter_der_zeitgrenze() {
            SELECT i, i, i FROM generate_series(1000, 2900) i;
          INSERT INTO voice.rename_requests(channel_id, new_name, status)
            SELECT i, 'x', 'done' FROM generate_series(1000, 19800) i;
-         INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id)
-           SELECT 'c' || i, core.home_guild_id(), 1, 100 + i, 1 FROM generate_series(1, 2200) i;",
+         INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id, created_at)
+           SELECT 'c' || i, core.home_guild_id(), 1, 100 + i, 1, now() FROM generate_series(1, 2200) i;",
     )
     .await;
     let mut seconds = Vec::new();

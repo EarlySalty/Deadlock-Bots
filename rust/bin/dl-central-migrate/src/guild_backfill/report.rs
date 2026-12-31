@@ -13,6 +13,8 @@ pub struct PairCounts {
     pub deleted: i64,
     pub without_source: i64,
     pub foreign_without_source: i64,
+    pub unknown_foreign: i64,
+    pub unknown_without_source: i64,
     pub missing_in_new: i64,
     pub extra_in_new: i64,
     pub hidden_persons: i64,
@@ -54,7 +56,7 @@ impl Report {
         let pairs: i64 = self
             .pairs
             .iter()
-            .map(|pair| pair.missing_in_new + pair.extra_in_new)
+            .map(|pair| pair.missing_in_new + pair.extra_in_new + pair.unknown_without_source)
             .sum();
         let fills: i64 = self.fills.iter().map(|fill| fill.differences).sum();
         pairs + fills + self.cases.differences
@@ -72,6 +74,14 @@ impl Report {
 
     pub fn is_clean(&self) -> bool {
         self.blockers.is_empty() && self.differences() == 0
+    }
+
+    fn compared(&self, rows: i64) -> String {
+        if self.mode == Mode::Undo {
+            "-".into()
+        } else {
+            rows.to_string()
+        }
     }
 
     fn outcome(&self) -> &'static str {
@@ -99,7 +109,7 @@ impl fmt::Display for Report {
         for pair in &self.pairs {
             writeln!(
                 f,
-                "{}: alt={} heimat={} neu={} geändert={} gelöscht={} ohne_quelle={} fremd_ohne_quelle={} fehlt_in_neu={} zu_viel_in_neu={} gesperrte_personen={}",
+                "{}: alt={} heimat={} neu={} geändert={} gelöscht={} ohne_quelle={} fremd_ohne_quelle={} fremd_unbekannt={} davon_ohne_quelle={} fehlt_in_neu={} zu_viel_in_neu={} gesperrte_personen={}",
                 pair.table,
                 pair.old_rows,
                 pair.home_rows,
@@ -108,7 +118,9 @@ impl fmt::Display for Report {
                 pair.deleted,
                 pair.without_source,
                 pair.foreign_without_source,
-                pair.missing_in_new,
+                pair.unknown_foreign,
+                self.compared(pair.unknown_without_source),
+                self.compared(pair.missing_in_new),
                 pair.extra_in_new,
                 pair.hidden_persons
             )?;
