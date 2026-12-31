@@ -65,8 +65,28 @@ Pattern: pairs with a person id in key or value. 20 members: 19 count now (`Pair
 
 ## 7. Second source for empty servers (finding 12)
 
-Pattern: tables with the same id and a server, for each of the 9 tables. Counts and the open decision are in `TASK.md` "Left empty after a run". Not built: the session log is not a parent row. 3 tables have rows left empty (mate ratings, rename requests, tag filter), plus 2 feedback responses without any source.
+Pattern: tables with the same id and a server, for each of the 9 tables. Counts and the decision of the orchestrator are in `TASK.md` "Left empty after a run". Not built: the session log is not a parent row. 3 tables have rows left empty (mate ratings, rename requests, tag filter), plus 2 feedback responses without any source.
 
 ## 8. Statements the source scan cannot see (finding 14)
 
 Pattern: `format!` with `FROM`, `UPDATE`, `INTO` or `JOIN` followed by a placeholder, non-test code. 23 statements in this branch: 18 in `sql.rs`, 3 in `preflight.rs`, 2 in `pair_step`. All exempt as code, because the table lists are fixed in `tables.rs` and every statement is meant to cover the whole table or is limited by server or origin. The claim in `TASK.md` "Checks" is corrected: the scan covers only the literals with a table name, which are the two statements in `cases_step`.
+
+## 9. Proof against the old code
+
+Run on 31 December 2026 in a scratch copy of 699d40a70. The test file of this branch was adapted only where it names items the old code does not have: type names, the `--replace-home` halves of two tests, and the counters `set_by_others` and `hidden_persons`. All other assertions are unchanged. On the old code 16 tests pass and 10 fail, each on its own assertion; on this branch all 26 pass.
+
+| Finding | Test, or probe of the reviewer | Old code | This branch |
+|---|---|---|---|
+| 1, 11 copies of other servers stay | `kopien_anderer_server_folgen_...` | red: 2 rows for one person instead of 1 | green |
+| 2 undo leaves such copies | reviewer's probe for moved sources; reviewer's fuzz run | 2 rows left; 7, 9, 12 and 9 rows left in the four tables with the row's own server | 0 left in both |
+| 3, 10 undo removes values of others | `rueckweg_ohne_lauf_laesst_werte_...` | red: clears a value it never wrote | green |
+| 3, 10 apply replaces home rows of others | `heimatzeilen_anderer_programme_...` | red: overwrites and deletes them | green |
+| 4 foreign row overwritten | `ungleichheit_nach_der_kopie_...`; reviewer's probe | red: overwritten, and gone after undo | green: nothing changed, row still there |
+| 5, 9 leftovers after undo | `rueckweg_nimmt_nur_eigene_fuellwerte_...` | red: case, tag filter, rename request and rating keep their values | green |
+| 6 changed parent blocks every run | `fuellwerte_folgen_einem_serverwechsel_...` | red: run rolls back | green |
+| 7 number notation | `gleiche_zahl_in_anderer_schreibweise_...` | red: difference not seen | green |
+| 8 commit rule without a test | `ungleichheit_nach_der_kopie_...` | red only because of finding 4. The rule itself was correct there; its proof is the mutant in class 5 | green |
+| 13 hidden persons not shown | `zeilen_gesperrter_personen_...` | red: no warning in the output | green |
+| 12, 14 documentation only | none | not testable | documented |
+
+Two more red tests, `rueckweg_meldet_uebernommene_werte_...` and `eigene_zeilen_bleiben_nach_aufraeumen_...`, check the new record of origin: the old undo also clears a value or row that can no longer be proven to be its own. They belong to no single finding. The reviewer's nine probes only print results; they were run on both states. The two that found no defect (killed connections; two runs at once and active writers) behave the same on both.

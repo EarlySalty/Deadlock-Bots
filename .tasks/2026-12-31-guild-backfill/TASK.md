@@ -18,18 +18,18 @@
 
 `core.user_tags.set_at` allows an empty value, `core.guild_user_tags.set_at` does not. Live there are 2 such rows (31 December 2026). The tool names the column and the count and ends without a change, in the dry run as well. Filling in a time would be a made-up value.
 
-Needed in `dl-central-db`, outside this package:
+The migration comes from the parallel package P1d (decided by the orchestrator) and is not part of this branch. What this tool needs from it:
 
 ```sql
 ALTER TABLE core.guild_user_tags ALTER COLUMN set_at DROP NOT NULL;
 ALTER TABLE core.guild_user_mod_tags ALTER COLUMN set_at DROP NOT NULL;
 ```
 
-The second table has the same difference but no affected row (0 rows today). The tool reads the rule from the catalog and works after that migration without a code change; a test covers this.
+The second table has the same difference but no affected row (0 rows today). The tool reads the rule from the catalog and works after that migration without a code change; a test covers this. The tests set the column rule they need themselves, so they stay valid before and after that migration.
 
 ## When to run it
 
-Not now. Do the real run directly before the step that switches the writers (S4), with the bot stopped, and only dry runs before.
+Decided by the orchestrator: not now. The real run is done directly before the step that switches the writers (S4), with the bot stopped. Only dry runs come before it.
 
 - Old rows disappear in normal operation: `dl-voice/src/status.rs` replaces the voice watch in every cycle, `dl-central-db/src/brain_usage.rs` drops old days, `tempvoice/store.rs` and `tags.rs` delete bans, presets and tags. Nothing but a person's erasure removes the copies, so they would be kept longer than the originals, including who sits in which voice channel.
 - S4 repeats the copy with the bot stopped anyway, and nobody reads the new tables before that.
@@ -97,11 +97,11 @@ Live counts, 31 December 2026. For each of the nine tables, every table with the
 | `bot.survey_waves`, `bot.claimed_threads`, `bot.notification_log` | 0 | 0 | no parent table |
 | `bot.survey_responses` | 0 | 0 | parent `bot.survey_waves` is empty |
 
-No channel in the session log belongs to more than one server. The log is evidence, not the parent row, so it is not used here. Decision for the orchestrator: allow the log as a second source, or keep the rows empty (all of them are home rows today, and the purge of another server never matches an empty value).
+No channel in the session log belongs to more than one server. The log is evidence, not the parent row. Decided by the orchestrator: rows without a parent row keep an empty `guild_id`, the log is not used as a second source. All of them are home rows today, and the purge of another server never matches an empty value.
 
 ## Deploy notes
 
-The binary is not part of today's release list (`dl-bot dl-web dl-ai-gateway dl-central-migrate`); the release that carries S4 has to include `guild_backfill`. Order: migration for `set_at`, dry run, stop the bot, `--apply`, start the new release.
+`scripts/deploy.sh` builds `dl-bot dl-web dl-ai-gateway` by default and refuses every binary that is not already in the live release. `guild_backfill` is not in it, so the script cannot bring it there the first time. The script also switches the release and restarts the bot in one go, without a stop in which `--apply` could run. The integrator has to build and place the binary separately before S4. Order: migration for `set_at`, dry run, stop the bot, `--apply`, start the new release.
 
 ```
 sudo -n /bin/sh -c 'exec /opt/deadlock/bots/current/dl-infisical-env --token-pipe --child-no-new-privileges --config /etc/deadlock-turniere/infisical-launcher.json --uid 1000 --gid 1000 -- <release>/guild_backfill --dry-run --config /home/nathanael/.config/deadlock-bots/bot.toml < /home/nathanael/.config/infisical-tokens/infisical-token-bots'
@@ -111,25 +111,30 @@ The database role needs the right to set `session_replication_role`; the live ro
 
 ## Checks
 
+Run on 31 December 2026 with the current `origin/main` merged in.
+
 - `cargo fmt --check -p dl-central-migrate`: clean.
 - `cargo-slot clippy -p dl-central-migrate --all-targets -- -D warnings`: exit 0.
 - `test-db-run ... cargo-slot test -p dl-central-migrate -- --include-ignored`: 6 + 5 + 26 passed, 0 failed.
-- Five deliberate defects in the code, each caught by at least one test: `SWEEP.md` class 5.
-- `cargo-slot test -p dl-central-db --features testing --test guild_scope_queries -- --include-ignored`: 3 passed. This says little about this crate: the scan sees only literals with a table name, here the two statements in `cases_step`. The statements for the 20 pairs and 9 fills get their table names from `tables.rs` and are covered only by the tests here.
+- The tests for the review findings and the reviewer's own probes were run against 699d40a70 as well: `SWEEP.md` class 9.
+- Five deliberate defects in the code, each caught by at least one test: `SWEEP.md` class 5 (run at 0565e6a05, the code has not changed since).
+- `cargo-slot test -p dl-central-db --features testing`, tests `guild_scope_queries`, `migrationsversionen_eindeutig`, `migration_grants_guarded`: 8 passed, 1 FAILED. `abfragen_auf_servertabellen_nennen_den_server` reports one query in `bin/dl-bot/src/scrimglue.rs`. The same test fails with the same single line on a clean checkout of `origin/main` 1def4485f; no statement of this package is reported. The scan sees only literals with a table name, here the two statements in `cases_step`. The statements for the 20 pairs and 9 fills get their table names from `tables.rs` and are covered only by the tests here.
 - `cargo-slot test -p dl-discord --test dm_gate_contract -- --include-ignored`: 3 passed (scans sources).
-- `cargo-slot test -p dl-guild-settings -- --include-ignored`: exit 0, 36 passed (scans sources for ids).
-- `cargo-slot test -p dl-core -- --include-ignored`, run for 699d40a70 only: FAILED. `http_client_limits` reports an HTTP client without a connect limit in `bin/dl-bot/src/brain_emoji_sync.rs`. That file is unchanged from `origin/main` and outside this package.
-- Duration on 51,000 co-player rows, 18,800 rename requests and 2,200 cases in the throwaway database: dry run 2.4 s, first run 2.0 s, second run 1.7 s with 0 changed rows, check 0.6 s, way back 0.4 s.
+- `cargo-slot test -p dl-guild-settings -- --include-ignored`: exit 0 (scans sources for ids).
+- `cargo-slot test -p dl-core -- --include-ignored`: exit 0. `http_client_limits`, red in an earlier run, is green since the fix on `main`.
+- Duration on 51,000 co-player rows, 18,800 rename requests and 2,200 cases in the throwaway database: dry run 3.7 s, first run 3.2 s, second run 2.2 s with 0 changed rows, check 0.8 s, way back 0.7 s.
 
 Both orders of a concurrent erasure, a writer colliding with the run and an expired lock wait are tested with separate connections. The binary was started through the private file descriptor against a throwaway database. It was not run against the live database.
 
 ## Open points
 
-1. `set_at` migration above, before the first live dry run can pass.
-2. S4 adds the three opt-out tables and the binary to the release list.
-3. Live, one row in `activity.text_stats` and one in `bot.onboarding_pending_verify` belong to a person who opted out in `core.user_privacy`. The text row was updated after the opt-out entry, the other one before it. The run copies them as they are. They should be removed and their cause found before the real run. The dry run now shows them under `gesperrte_personen` and in the final warning.
-4. The red `http_client_limits` test on `main`.
-5. Second source for the server of old channel rows, see "Left empty after a run".
+1. The `set_at` migration from package P1d has to be live before the first live dry run can pass.
+2. S4 adds the three opt-out tables. The binary has to be placed for the real run, see "Deploy notes".
+3. Live, one row in `activity.text_stats` and one in `bot.onboarding_pending_verify` belong to a person who opted out in `core.user_privacy`. The text row was updated after the opt-out entry, the other one before it. The run copies them as they are. They should be removed and their cause found before the real run. The dry run shows them under `gesperrte_personen` and in the final warning.
+4. `--replace-home` must not be used from S9 on. This is written down here and in the README; the tool does not enforce it.
+5. The red `guild_scope_queries` test on `main`, outside this package.
+
+Settled by the orchestrator: time of the real run ("When to run it"), rows without a parent row ("Left empty after a run"), origin of the `set_at` migration ("Blocker found").
 
 ## Review of 699d40a70
 
