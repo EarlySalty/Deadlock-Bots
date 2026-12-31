@@ -754,7 +754,7 @@ mod tests {
     }
 
     async fn body_text(response: Response) -> String {
-        let bytes = to_bytes(response.into_body(), 1024 * 64)
+        let bytes = to_bytes(response.into_body(), 1024 * 256)
             .await
             .expect("response body");
         String::from_utf8(bytes.to_vec()).expect("utf8 body")
