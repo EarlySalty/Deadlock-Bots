@@ -54,6 +54,8 @@ const DEFAULT_SCOPE: &str = "identify guilds.members.read";
 const OWN_LOGIN_STATE_TTL: f64 = 21_600.0; // 6 h, wie der OAuth-State
 const ADMIN_LOGIN_URL: &str = "/auth/discord/login";
 const ADMIN_STATE_PREFIX: &str = "admin.";
+const TIERLIST_ADMIN_PATH: &str = "/builds/admin/";
+const TIERLIST_ADMIN_URL: &str = "https://deutsche-deadlock-community.de/builds/admin/";
 /// Scope des Twitch-Verknuepfungs-Flows (Button "Twitch verknüpfen").
 pub const TWITCH_LINK_SCOPE: &str = "identify connections";
 /// `requesting_service` und Flow-Typ des Twitch-Verknuepfungs-Flows.
@@ -97,6 +99,7 @@ struct Inner {
 
 struct LoginState {
     next_path: String,
+    retry_next: String,
     redirect_uri: String,
     browser_token_hash: String,
     created_at: f64,
@@ -986,7 +989,8 @@ async fn login(
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
     }
-    let next_path = public_dashboard_redirect_url(app.cfg(), requested_next);
+    let next_path = login_next_path(app.cfg(), requested_next);
+    let retry_next = retry_next(requested_next);
     let redirect_uri = app.cfg().discord_redirect_uri.clone();
     let state = format!("{ADMIN_STATE_PREFIX}{}", crate::token::session_token());
     let browser_token = crate::token::session_token();
@@ -998,6 +1002,7 @@ async fn login(
             state.clone(),
             LoginState {
                 next_path,
+                retry_next,
                 redirect_uri: redirect_uri.clone(),
                 browser_token_hash,
                 created_at: now,
@@ -1030,13 +1035,13 @@ async fn callback(
     let state = params.get("state").map(|s| s.trim()).unwrap_or("");
     let admin = state.starts_with(ADMIN_STATE_PREFIX);
     if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now_f) {
-        return callback_page(app.cfg(), admin, CallbackFailure::TooMany);
+        return callback_page(&app, admin, state, CallbackFailure::TooMany);
     }
     if !app.cfg().discord_oauth_configured() {
-        return callback_page(app.cfg(), admin, CallbackFailure::Misconfigured);
+        return callback_page(&app, admin, state, CallbackFailure::Misconfigured);
     }
     if state.is_empty() {
-        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
+        return callback_page(&app, admin, state, CallbackFailure::Expired);
     }
     let now = now_unix();
     let state_data = match app.inner.states.validate(state, now).await {
@@ -1045,15 +1050,15 @@ async fn callback(
             if admin || app.login_states().contains_key(state) {
                 return own_login_complete(&app, state, &params, &headers).await;
             }
-            return callback_page(app.cfg(), admin, CallbackFailure::Expired);
+            return callback_page(&app, admin, state, CallbackFailure::Expired);
         }
         Err(error) => {
             tracing::error!(%error, "OAuth-State nicht lesbar");
-            return callback_page(app.cfg(), admin, CallbackFailure::Store);
+            return callback_page(&app, admin, state, CallbackFailure::Store);
         }
     };
     if state_data.provider.trim().to_lowercase() != "discord" {
-        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
+        return callback_page(&app, admin, state, CallbackFailure::Expired);
     }
 
     let is_delegated = state_data.flow_type.starts_with("delegated:");
@@ -1062,17 +1067,17 @@ async fn callback(
         .as_ref()
         .is_some_and(|metadata| metadata.get(ORIGIN_STATE_KEY).is_some());
     if is_result_state {
-        return callback_page(app.cfg(), admin, CallbackFailure::Expired);
+        return callback_page(&app, admin, state, CallbackFailure::Expired);
     }
     match app.inner.states.consume(state, now).await {
         Ok(true) => {}
-        _ => return callback_page(app.cfg(), admin, CallbackFailure::Expired),
+        _ => return callback_page(&app, admin, state, CallbackFailure::Expired),
     }
 
     let redirect_after = auth::safe_href(&state_data.redirect_after, "/admin");
     let (result_state, metadata) = if is_delegated {
         let Some(issued) = issue_result_state(&app, &state_data, now).await else {
-            return callback_page(app.cfg(), admin, CallbackFailure::Store);
+            return callback_page(&app, admin, state, CallbackFailure::Store);
         };
         issued
     } else {
@@ -1146,10 +1151,10 @@ async fn own_callback(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now = now_unix_f64();
-    if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now) {
-        return callback_page(app.cfg(), true, CallbackFailure::TooMany);
-    }
     let state = params.get("state").map(|s| s.trim()).unwrap_or("");
+    if !app.rate_ok(&peer.ip().to_string(), 20, 60.0, now) {
+        return callback_page(&app, true, state, CallbackFailure::TooMany);
+    }
     own_login_complete(&app, state, &params, &headers).await
 }
 
@@ -1162,7 +1167,7 @@ async fn own_login_complete(
     headers: &HeaderMap,
 ) -> Response {
     if app.cfg().auth_misconfigured() {
-        return callback_page(app.cfg(), true, CallbackFailure::Misconfigured);
+        return callback_page(app, true, state, CallbackFailure::Misconfigured);
     }
     if !app.cfg().auth_enforced() {
         return redirect("/admin", None);
@@ -1174,13 +1179,14 @@ async fn own_login_complete(
             tracing::warn!(%error, "Discord OAuth abgelehnt");
             return sign_in_page(
                 app.cfg(),
+                "",
                 401,
                 "Anmeldung abgebrochen",
                 "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen. \
                  Du bist nicht angemeldet.",
             );
         }
-        return callback_page(app.cfg(), true, CallbackFailure::Expired);
+        return callback_page(app, true, state, CallbackFailure::Expired);
     }
 
     let now = now_unix_f64();
@@ -1198,14 +1204,16 @@ async fn own_login_complete(
         response
     };
 
+    let mut rejected_next = String::new();
     let outcome = {
         let mut states = app.login_states();
         prune_login_states(&mut states, now);
-        if states
+        if let Some(pending) = states
             .get(state)
-            .is_some_and(|pending| !started_by(pending, &browser_tokens))
+            .filter(|pending| !started_by(pending, &browser_tokens))
         {
             tracing::warn!("Admin-Login ohne Anmelde-Cookie dieses Browsers abgewiesen");
+            rejected_next.clone_from(&pending.retry_next);
             Err(CallbackFailure::WrongBrowser)
         } else {
             states.remove(state).ok_or(CallbackFailure::Expired)
@@ -1214,7 +1222,7 @@ async fn own_login_complete(
     let login_state = match outcome {
         Ok(login_state) => login_state,
         Err(CallbackFailure::WrongBrowser) => {
-            let response = callback_page(app.cfg(), true, CallbackFailure::WrongBrowser);
+            let response = retry_page(app.cfg(), &rejected_next, CallbackFailure::WrongBrowser);
             return if had_attempt_cookie {
                 clear_attempt(response)
             } else {
@@ -1226,13 +1234,14 @@ async fn own_login_complete(
                 tracing::warn!(%error, "Discord OAuth abgelehnt");
                 sign_in_page(
                     app.cfg(),
+                    "",
                     401,
                     "Anmeldung abgebrochen",
                     "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen. \
                      Du bist nicht angemeldet.",
                 )
             } else {
-                callback_page(app.cfg(), true, failure)
+                callback_page(app, true, state, failure)
             };
             return if had_attempt_cookie {
                 clear_attempt(response)
@@ -1246,6 +1255,7 @@ async fn own_login_complete(
         tracing::warn!(%error, "Discord OAuth abgelehnt");
         return clear_attempt(sign_in_page(
             app.cfg(),
+            &login_state.retry_next,
             401,
             "Anmeldung abgebrochen",
             "Die Anmeldung über Discord wurde abgebrochen oder ist fehlgeschlagen. \
@@ -1253,7 +1263,11 @@ async fn own_login_complete(
         ));
     }
     if code.is_empty() {
-        return clear_attempt(callback_page(app.cfg(), true, CallbackFailure::Expired));
+        return clear_attempt(retry_page(
+            app.cfg(),
+            &login_state.retry_next,
+            CallbackFailure::Expired,
+        ));
     }
 
     let token = app
@@ -1264,16 +1278,17 @@ async fn own_login_complete(
     let Some(token) = token.filter(|t| !t.access_token.trim().is_empty()) else {
         return clear_attempt(sign_in_page(
             app.cfg(),
+            &login_state.retry_next,
             401,
             "Anmeldung fehlgeschlagen",
             "Die Anmeldung über Discord hat nicht geklappt. Bitte versuche es erneut.",
         ));
     };
     let Some(user) = app.inner.oauth.fetch_user(&token.access_token).await else {
-        return clear_attempt(profile_failed_page(app.cfg()));
+        return clear_attempt(profile_failed_page(app.cfg(), &login_state.retry_next));
     };
     let Some(user_id) = user.id_u64() else {
-        return clear_attempt(profile_failed_page(app.cfg()));
+        return clear_attempt(profile_failed_page(app.cfg(), &login_state.retry_next));
     };
 
     let info = app
@@ -1291,6 +1306,7 @@ async fn own_login_complete(
             );
             return clear_attempt(sign_in_page(
                 app.cfg(),
+                &login_state.retry_next,
                 503,
                 "Rolle nicht prüfbar",
                 "Deine Rolle konnte gerade nicht geprüft werden. Bitte melde dich in ein paar \
@@ -1304,6 +1320,7 @@ async fn own_login_complete(
         );
         return clear_attempt(sign_in_page(
             app.cfg(),
+            &login_state.retry_next,
             403,
             "Kein Zugriff",
             "Kein Zugriff auf das Admin-Dashboard. Benötigt: Administrator-Recht, \
@@ -1329,7 +1346,11 @@ async fn own_login_complete(
         Ok(session_id) => session_id,
         Err(error) => {
             tracing::error!(%error, "Admin-Session konnte nicht persistiert werden");
-            return clear_attempt(callback_page(app.cfg(), true, CallbackFailure::Store));
+            return clear_attempt(retry_page(
+                app.cfg(),
+                &login_state.retry_next,
+                CallbackFailure::Store,
+            ));
         }
     };
     let cookie = build_session_cookie(
@@ -2513,20 +2534,27 @@ pub(crate) fn login_href(cfg: &DashboardConfig, next: &str) -> String {
     public_dashboard_redirect_url(cfg, &path)
 }
 
-fn sign_in_page(cfg: &DashboardConfig, status: u16, heading: &str, message: &str) -> Response {
+fn sign_in_page(
+    cfg: &DashboardConfig,
+    next: &str,
+    status: u16,
+    heading: &str,
+    message: &str,
+) -> Response {
     ErrorPage {
         status,
         heading,
         message,
         way_label: "Erneut anmelden",
-        way_href: &login_href(cfg, ""),
+        way_href: &login_href(cfg, next),
     }
     .into_response()
 }
 
-fn profile_failed_page(cfg: &DashboardConfig) -> Response {
+fn profile_failed_page(cfg: &DashboardConfig, next: &str) -> Response {
     sign_in_page(
         cfg,
+        next,
         401,
         "Anmeldung fehlgeschlagen",
         "Dein Discord-Profil konnte nicht geladen werden. Bitte melde dich erneut an.",
@@ -2542,8 +2570,8 @@ enum CallbackFailure {
     Store,
 }
 
-fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -> Response {
-    let (status, heading, message) = match failure {
+fn callback_failure_text(failure: CallbackFailure) -> (u16, &'static str, &'static str) {
+    match failure {
         CallbackFailure::TooMany => (
             429,
             "Kurz warten",
@@ -2572,10 +2600,28 @@ fn callback_page(cfg: &DashboardConfig, admin: bool, failure: CallbackFailure) -
             "Anmeldung fehlgeschlagen",
             "Die Anmeldung konnte nicht gespeichert werden. Bitte versuche es erneut.",
         ),
-    };
-    if admin {
-        return sign_in_page(cfg, status, heading, message);
     }
+}
+
+fn retry_page(cfg: &DashboardConfig, next: &str, failure: CallbackFailure) -> Response {
+    let (status, heading, message) = callback_failure_text(failure);
+    sign_in_page(cfg, next, status, heading, message)
+}
+
+fn callback_page(
+    app: &DashboardApp,
+    admin: bool,
+    state: &str,
+    failure: CallbackFailure,
+) -> Response {
+    let pending_next = app
+        .login_states()
+        .get(state)
+        .map(|pending| pending.retry_next.clone());
+    if admin || pending_next.is_some() {
+        return retry_page(app.cfg(), &pending_next.unwrap_or_default(), failure);
+    }
+    let (status, heading, message) = callback_failure_text(failure);
     ErrorPage {
         status,
         heading,
@@ -2897,6 +2943,17 @@ fn attempt_cookie_names(headers: &HeaderMap, prefix: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn login_next_path(cfg: &DashboardConfig, requested: &str) -> String {
+    if retry_next(requested) == TIERLIST_ADMIN_PATH {
+        return TIERLIST_ADMIN_URL.to_string();
+    }
+    public_dashboard_redirect_url(cfg, requested)
+}
+
+fn retry_next(requested: &str) -> String {
+    dl_webcore::redirect::safe_local_redirect(requested).unwrap_or_default()
 }
 
 fn public_dashboard_redirect_url(cfg: &DashboardConfig, candidate: &str) -> String {
@@ -4229,6 +4286,167 @@ mod tests {
                         && v.contains("SameSite=Lax")),
                 "{set_cookies:?}"
             );
+        }
+    }
+
+    const ADMIN_LOGIN: &str = "https://admin.deutsche-deadlock-community.de/auth/discord/login";
+    const TIERLIST_NEXT: &str = "%2Fbuilds%2Fadmin%2F";
+
+    fn owner_cfg(api_base: &str) -> DashboardConfig {
+        let mut cfg = twitch_link_cfg(api_base);
+        cfg.owner_user_id = 4242;
+        cfg
+    }
+
+    async fn login_attempt(app: &Router, next: &str) -> (String, String) {
+        let login = app
+            .clone()
+            .oneshot(loopback_get(&format!("/auth/discord/login?next={next}")))
+            .await
+            .expect("login");
+        let authorize_url = login
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("authorize url");
+        (query_param(authorize_url, "state"), cookie_pair(&login))
+    }
+
+    async fn finish_login(
+        app: &Router,
+        state: &str,
+        query: &str,
+        cookie: Option<&str>,
+    ) -> Response {
+        app.clone()
+            .oneshot(with_cookie(
+                &format!("/auth/discord/callback?state={state}{query}"),
+                cookie,
+            ))
+            .await
+            .expect("callback")
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_tierlist_path_returns_to_the_user_host() {
+        let api = mock_discord(json!([])).await;
+        let admin = "https://admin.deutsche-deadlock-community.de";
+        let (_dir, _db, app) = test_app(owner_cfg(&api)).await;
+        let limits = app.clone();
+        let app = router(app);
+        for (next, expected) in [
+            (TIERLIST_NEXT, TIERLIST_ADMIN_URL.to_string()),
+            ("%20%2Fbuilds%2Fadmin%2F%20", TIERLIST_ADMIN_URL.to_string()),
+            ("%2Fbuilds%2Fadmin", format!("{admin}/builds/admin")),
+            ("%2Fbuilds%2Fadmin%2Fx", format!("{admin}/builds/admin/x")),
+            ("%2F%2Fevil", format!("{admin}/admin")),
+            (
+                "https%3A%2F%2Fevil.example%2Fbuilds%2Fadmin%2F",
+                format!("{admin}/admin"),
+            ),
+            ("", format!("{admin}/admin")),
+        ] {
+            limits.inner.rate.lock().expect("rate").clear();
+            let (state, cookie) = login_attempt(&app, next).await;
+            let response = finish_login(&app, &state, "&code=abc", Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::FOUND, "{next}");
+            assert_eq!(response.headers()[header::LOCATION], expected, "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_browser_is_rejected_and_the_retry_keeps_the_tierlist() {
+        let api = mock_discord(json!([])).await;
+        let (_dir, _db, app) = test_app(owner_cfg(&api)).await;
+        let app = router(app);
+        let tierlist = format!("{ADMIN_LOGIN}?next={TIERLIST_NEXT}");
+
+        let (state, cookie) = login_attempt(&app, TIERLIST_NEXT).await;
+        let (_, other_cookie) = login_attempt(&app, TIERLIST_NEXT).await;
+        let other_browser = finish_login(&app, &state, "&code=abc", Some(&other_cookie)).await;
+        let no_cookie = finish_login(&app, &state, "&code=abc", None).await;
+        for rejected in [other_browser, no_cookie] {
+            assert!(set_cookie_headers(&rejected)
+                .iter()
+                .all(|v| !v.starts_with(&format!("{SESSION_COOKIE}="))));
+            let (_, way) = assert_error_page(rejected, StatusCode::BAD_REQUEST).await;
+            assert_eq!(way, tierlist);
+        }
+
+        let accepted = app
+            .clone()
+            .oneshot(with_cookie(
+                &format!("/callback/discord?state={state}&code=abc"),
+                Some(&cookie),
+            ))
+            .await
+            .expect("callback");
+        assert_eq!(accepted.status(), StatusCode::FOUND);
+        assert_eq!(accepted.headers()[header::LOCATION], TIERLIST_ADMIN_URL);
+    }
+
+    #[tokio::test]
+    async fn retry_after_a_failed_sign_in_keeps_the_return_target() {
+        let api = mock_discord(json!([])).await;
+        let (_dir, db, app) = test_app(owner_cfg(&api)).await;
+        let limits = app.clone();
+        let app = router(app);
+        let tierlist = format!("{ADMIN_LOGIN}?next={TIERLIST_NEXT}");
+
+        for (query, status) in [
+            ("&error=access_denied", StatusCode::UNAUTHORIZED),
+            ("", StatusCode::BAD_REQUEST),
+        ] {
+            let (state, cookie) = login_attempt(&app, TIERLIST_NEXT).await;
+            let failed = finish_login(&app, &state, query, Some(&cookie)).await;
+            let (_, way) = assert_error_page(failed, status).await;
+            assert_eq!(way, tierlist, "{query}");
+        }
+
+        let mut attempts = Vec::new();
+        for (next, expected) in [
+            (TIERLIST_NEXT, tierlist.as_str()),
+            ("%2F%2Fevil", ADMIN_LOGIN),
+            ("%2F%255Cevil", ADMIN_LOGIN),
+            ("https%3A%2F%2Fevil.example%2F", ADMIN_LOGIN),
+            ("", ADMIN_LOGIN),
+        ] {
+            attempts.push((next, expected, login_attempt(&app, next).await));
+        }
+        db.pool().close().await;
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let now = now_unix_f64();
+                while limits.rate_ok("127.0.0.1", 20, 60.0, now) {}
+            }
+            for (next, expected, (state, cookie)) in &attempts {
+                let live = app
+                    .clone()
+                    .oneshot(with_cookie(
+                        &format!("/callback/discord?state={state}&code=abc"),
+                        Some(cookie),
+                    ))
+                    .await
+                    .expect("callback");
+                let (_, way) = assert_error_page(live, status).await;
+                assert_eq!(way, *expected, "live route {status} {next}");
+            }
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                for (next, expected, (state, cookie)) in &attempts {
+                    let own = finish_login(&app, state, "&code=abc", Some(cookie)).await;
+                    let (_, way) = assert_error_page(own, status).await;
+                    assert_eq!(way, *expected, "own route {status} {next}");
+                }
+            }
+        }
+        limits.inner.rate.lock().expect("rate").clear();
+        for (next, expected, (state, cookie)) in attempts {
+            let failed = finish_login(&app, &state, "&code=abc", Some(&cookie)).await;
+            let (_, way) = assert_error_page(failed, StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert_eq!(way, expected, "{next}");
         }
     }
 
