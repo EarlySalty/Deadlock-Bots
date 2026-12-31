@@ -3,10 +3,10 @@ use std::{collections::BTreeSet, time::Duration};
 use dl_central_db::testing::test_pool;
 use sqlx::{Connection, PgPool, Row};
 
-use crate::guild_rollbacks::{execute, migrate_all, upgrade_from, ROLLBACKS};
+use crate::guild_rollbacks::{execute, migrate_all, migrate_to, rollbacks, upgrade_from};
 
 const BEFORE_MODULES: i64 = 20261230173600;
-const MODULE_ROLLBACKS: usize = 9;
+const LAST_MODULE: i64 = 20261231090800;
 const MODULE_TABLES: usize = 99;
 const MODULE_EDGES: usize = 174;
 const FOREIGN: i64 = 7;
@@ -728,7 +728,7 @@ async fn neue_indizes_aendern_heutige_schreibwege_nicht() {
         execute(pool, &SLOW_INDEX_FIRST.replace("{table}", table)).await;
         with_new.push(two_sessions(pool, table, statement).await);
     }
-    for rollback in &ROLLBACKS[..MODULE_ROLLBACKS] {
+    for rollback in rollbacks(BEFORE_MODULES, i64::MAX) {
         execute(pool, rollback).await;
     }
     let mut today = Vec::new();
@@ -802,7 +802,7 @@ async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
             .into_iter()
             .map(|table| format!("column {table}.guild_id bigint t core.home_guild_id()"))
             .collect();
-        migrate_all(&pool).await;
+        migrate_to(&pool, LAST_MODULE).await;
         let migrated = catalog(&pool).await;
         let registry_migrated = registry(&pool).await;
         let changed: Vec<String> = registry_migrated
@@ -816,7 +816,7 @@ async fn rueckweg_laesst_nur_serverspalten_und_registerzeilen_stehen() {
             MODULE_TABLES + MODULE_INDEXES.len() + MODULE_EDGES + 1
         );
         for _ in 0..2 {
-            for rollback in &ROLLBACKS[..MODULE_ROLLBACKS] {
+            for rollback in rollbacks(BEFORE_MODULES, LAST_MODULE) {
                 execute(&pool, rollback).await;
             }
             let rolled_back = catalog(&pool).await;

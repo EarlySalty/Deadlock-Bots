@@ -66,7 +66,8 @@ team_applications.reviewer_role_ids	code	setting	team_applications.reviewer_role
 team_applications.offered_kinds	code	setting	team_applications.offered_kinds
 invite_tracking.excluded_channel_ids	config:twitch_invites.excluded_voice_channel_ids	setting	invite_tracking.excluded_channel_ids
 coaching.panel_channel_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_PANEL_CHANNEL_ID*1	setting	coaching.panel_channel_id
-coaching.request_channel_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_REQUESTS_CHANNEL_ID*1+crates/dl-community/src/coaching_requests.rs#REQUEST_CHANNEL_ID*1	setting	coaching.request_channel_id
+coaching.request_channel_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_REQUESTS_CHANNEL_ID*1	setting	coaching.request_channel_id
+coaching.thread_channel_id	code:crates/dl-community/src/coaching_requests.rs#REQUEST_CHANNEL_ID*1	setting	coaching.thread_channel_id
 coaching.coach_chat_channel_id	code:crates/dl-community/src/coaching_requests.rs#COACH_CHAT_CHANNEL_ID*1	setting	coaching.coach_chat_channel_id
 coaching.feedback_channel_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_FEEDBACK_CHANNEL_ID*1	setting	coaching.feedback_channel_id
 coaching.voice_category_id	code:crates/dl-community/src/coaching_requests.rs#COACHING_VOICE_CATEGORY_ID*1	setting	coaching.voice_category_id

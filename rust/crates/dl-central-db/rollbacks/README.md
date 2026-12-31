@@ -126,3 +126,8 @@ done
 
 Auch hier gilt: Vor einem erneuten Vorwärtsrollen muss eine neue Migration die
 Trigger, die Funktion und die Indizes wieder anlegen.
+
+## 20261231120000: Kanal für Coaching-Threads
+
+`guild_config.coaching.thread_channel_id` ist eine neue leere Spalte. Der Rückweg
+lässt sie stehen, das alte Binary nennt sie nicht.
