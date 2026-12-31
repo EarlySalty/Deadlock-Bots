@@ -29,6 +29,7 @@ listed_enum!(Notice {
     AlreadyInvited,
     InvalidCode,
     Rejected,
+    LimitedUser,
     NotAccepted,
     CheckIn,
     Confirmed,
@@ -49,6 +50,7 @@ impl Notice {
             InviteLoungeUpdate::Problem { problem } => match problem {
                 InviteProblem::InvalidFriendCode => Self::InvalidCode,
                 InviteProblem::SteamRejected => Self::Rejected,
+                InviteProblem::AccountLimited => Self::LimitedUser,
                 InviteProblem::FriendRequestNotAccepted => Self::NotAccepted,
             },
             InviteLoungeUpdate::CheckIn {} => Self::CheckIn,
@@ -65,6 +67,7 @@ impl Notice {
             Self::AlreadyInvited => status(InviteStatus::AlreadyHasGame),
             Self::InvalidCode => problem(InviteProblem::InvalidFriendCode),
             Self::Rejected => problem(InviteProblem::SteamRejected),
+            Self::LimitedUser => problem(InviteProblem::AccountLimited),
             Self::NotAccepted => problem(InviteProblem::FriendRequestNotAccepted),
             Self::CheckIn => InviteLoungeUpdate::CheckIn {},
             Self::Confirmed => InviteLoungeUpdate::Confirmed {},
@@ -78,6 +81,7 @@ impl Notice {
             Self::AlreadyInvited => "already_invited",
             Self::InvalidCode => "invalid_code",
             Self::Rejected => "rejected",
+            Self::LimitedUser => "account_limited",
             Self::NotAccepted => "not_accepted",
             Self::CheckIn => "check_in",
             Self::Confirmed => "confirmed",
@@ -297,6 +301,7 @@ pub(super) enum InviteReply {
     AlreadyInvited,
     InvalidCode,
     Rejected,
+    LimitedUser,
     Busy,
     Unreachable,
     Unclear,
@@ -317,6 +322,10 @@ pub(super) fn classify_invite_reply(result: &Result<String, String>) -> InviteRe
         InviteReply::InvalidCode
     } else if text.starts_with("Steam hat die Einladung abgelehnt") {
         InviteReply::Rejected
+    } else if without_mention(text)
+        .starts_with("Steam hat den Invite abgelehnt.\nDein Account ist eingeschränkt.")
+    {
+        InviteReply::LimitedUser
     } else if text.starts_with('⏳') {
         InviteReply::Busy
     } else if text.starts_with("⚠️") {
@@ -326,11 +335,18 @@ pub(super) fn classify_invite_reply(result: &Result<String, String>) -> InviteRe
     }
 }
 
+fn without_mention(text: &str) -> &str {
+    text.strip_prefix("<@")
+        .and_then(|rest| rest.split_once('>'))
+        .map_or(text, |(_, rest)| rest.trim_start())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SteamOutcome {
     Sent,
     AlreadyHasGame,
     Rejected,
+    LimitedUser,
     Expired,
 }
 
@@ -338,6 +354,7 @@ pub(super) fn steam_outcome(decision: &str, code: Option<i64>) -> Option<SteamOu
     match decision {
         "sent" if code == Some(5) => Some(SteamOutcome::AlreadyHasGame),
         "sent" => Some(SteamOutcome::Sent),
+        "rejected" if code == Some(6) => Some(SteamOutcome::LimitedUser),
         "rejected" => Some(SteamOutcome::Rejected),
         "timeout" => Some(SteamOutcome::Expired),
         _ => None,
@@ -381,6 +398,7 @@ pub(super) fn after_invite(reply: InviteReply, now: i64) -> Step {
         InviteReply::AlreadyInvited => Step::Finish(Some(Notice::AlreadyInvited)),
         InviteReply::InvalidCode => Step::Finish(Some(Notice::InvalidCode)),
         InviteReply::Rejected => Step::Finish(Some(Notice::Rejected)),
+        InviteReply::LimitedUser => Step::Finish(Some(Notice::LimitedUser)),
         InviteReply::Unclear => Step::Finish(None),
     }
 }
@@ -390,6 +408,7 @@ pub(super) fn after_progress(wait: SteamWait, progress: SteamProgress, now: i64)
         Some(SteamOutcome::Sent) => Step::Finish(Some(Notice::Invite)),
         Some(SteamOutcome::AlreadyHasGame) => Step::Finish(Some(Notice::AlreadyInvited)),
         Some(SteamOutcome::Rejected) => Step::Finish(Some(Notice::Rejected)),
+        Some(SteamOutcome::LimitedUser) => Step::Finish(Some(Notice::LimitedUser)),
         Some(SteamOutcome::Expired) => Step::Finish(Some(Notice::NotAccepted)),
         None if progress.open => Step::Wait {
             wait: SteamWait::Delivery,
@@ -598,6 +617,28 @@ mod tests {
         assert_eq!(
             steam_outcome("rejected", Some(4)),
             Some(SteamOutcome::Rejected)
+        );
+        assert_eq!(
+            steam_outcome("rejected", None),
+            Some(SteamOutcome::Rejected)
+        );
+        assert_eq!(
+            steam_outcome("rejected", Some(6)),
+            Some(SteamOutcome::LimitedUser)
+        );
+        assert_eq!(
+            after_progress(SteamWait::Delivery, outcome(SteamOutcome::LimitedUser), NOW),
+            Step::Finish(Some(Notice::LimitedUser))
+        );
+        assert_eq!(
+            Notice::LimitedUser.update(),
+            InviteLoungeUpdate::Problem {
+                problem: InviteProblem::AccountLimited
+            }
+        );
+        assert_eq!(
+            Notice::of(Notice::LimitedUser.update()),
+            Some(Notice::LimitedUser)
         );
         assert_eq!(steam_outcome("timeout", None), Some(SteamOutcome::Expired));
         assert_eq!(steam_outcome("failed", None), None);
