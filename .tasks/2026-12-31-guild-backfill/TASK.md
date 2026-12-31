@@ -14,11 +14,11 @@
 - A second run changes 0 rows; a run after changes and deletions in the old tables reaches equality again.
 - Dry run and aborted runs leave nothing behind. The way back removes exactly what the tool wrote, or changes nothing and exits non-zero.
 
-## Blocker found: the live run stops today
+## Blocker found and solved: empty `set_at`
 
-`core.user_tags.set_at` allows an empty value, `core.guild_user_tags.set_at` does not. Live there are 2 such rows (31 December 2026). The tool names the column and the count and ends without a change, in the dry run as well. Filling in a time would be a made-up value.
+`core.user_tags.set_at` allows an empty value, `core.guild_user_tags.set_at` did not until migration `20261231120700` (live since 31 December 2026). Live there are 2 such rows (31 December 2026). Against a database without that migration the tool names the column and the count and ends without a change, in the dry run as well. Filling in a time would be a made-up value.
 
-The migration comes from the parallel package P1d (decided by the orchestrator) and is not part of this branch. What this tool needs from it:
+The migration came with package P1d (decided by the orchestrator) and is not part of this branch. What this tool needs from it:
 
 ```sql
 ALTER TABLE core.guild_user_tags ALTER COLUMN set_at DROP NOT NULL;
@@ -40,7 +40,7 @@ If it is run earlier, every further `--apply` removes what has disappeared in th
 
 | Difference | Handling |
 |---|---|
-| `user_tags.set_at`, `user_mod_tags.set_at` empty in the old table | stops the run, see above |
+| `user_tags.set_at`, `user_mod_tags.set_at` empty in the old table | copied as empty; stops the run only without migration `20261231120700`, see above |
 | `user_mod_tags.set_by` required in the old, optional in the new table | copied unchanged |
 | `rename_global_state.id` has no counterpart | not copied, named in every output; more than one old row stops the run |
 | `deadlock_voice_watch.guild_id` optional in the old, required in the new table | own value copied; empty or zero stops the run |
@@ -139,7 +139,7 @@ Both orders of a concurrent erasure, a writer colliding with the run and an expi
 4. `--replace-home` must not be used from S9 on. This is written down here and in the README; the tool does not enforce it.
 5. The red `guild_scope_queries` test on `main`, outside this package.
 
-Settled by the orchestrator: time of the real run ("When to run it"), rows without a parent row ("Left empty after a run"), origin of the `set_at` migration ("Blocker found").
+Settled by the orchestrator: time of the real run ("When to run it"), rows without a parent row ("Left empty after a run"), origin of the `set_at` migration ("Blocker found and solved").
 
 ## Review of 699d40a70
 
