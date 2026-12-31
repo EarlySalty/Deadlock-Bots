@@ -5,15 +5,15 @@ Branch `feat/multi-server-guild-gate`. Nothing here is deployed. `foreign_enable
 ## What is in the branch
 
 - `dl-discord/src/guild_gate.rs`: `GuildGate` with `check`, `check_cleanup`, `guilds_with`, `refresh`, `reload`. An immutable snapshot is swapped as a whole; a check never waits for the database. Home is answered by the program. Every other server is closed until a load succeeds, and closed again when a load fails.
-- Refresh: `NOTIFY` listener of `dl-guild-settings`, reload of the named server, full load every 60 seconds and after a reconnect. A full load reads everything, so the switches of the clip studio and the patch notes (no notice) are at most 60 seconds old.
+- Refresh: `NOTIFY` listener of `dl-guild-settings`, reload of the named server, full load every 60 seconds and after a reconnect. The switches of the clip studio and the patch notes send no notice, so their answer from the snapshot is marked `provisional`; before anything is sent or written for them, a caller asks `check_current`, which reads the server again from the database and refuses when it cannot.
 - Start check: program home, `core.home_guild_id()` and the `is_home` row must agree, and the live application accepts only the built-in home. Otherwise other servers are closed, an error is logged and home goes on. A test instance has its own application and its own home.
 - `dl-discord/src/gateway.rs`: arrival, outage and removal from the gateway events; reconcile at ready, on resume and every 6 hours. A server counts as gone only when Discord answers 403 or 404 with code 10004 or 50001.
-- `dl-guild-settings`: `store::update` refuses a server that is being deleted, a removal closes the waiting work of that server, the cache publishes its signals, the fallback of `multi_server` to off is logged once.
+- `dl-guild-settings`: `store::update` refuses a server that is being deleted, a removal closes the waiting jobs of that server, a person who has erased their data or opted out is never stored as owner, installer or editor, the cache publishes its signals, the fallback of `multi_server` to off is logged once.
 - Start in `dl-bot`, with one log line about the state of the gate.
 
 ## Who asks the gate
 
-Only `guilds_with` calls `check`. The event handler does not ask the gate in this package: member records, invite snapshots, member chunks and reactions stay behind `GuildScope`, so only home gets them. The mandatory `Scope` for subscriptions and handlers is the next package.
+Only `guilds_with` calls `check`, and nothing calls `check_current` yet. The event handler does not ask the gate in this package: member records, invite snapshots, member chunks and reactions stay behind `GuildScope`, so only home gets them. The mandatory `Scope` for subscriptions and handlers is the next package.
 
 ## Fields and variants, edge values and readers
 
@@ -21,7 +21,7 @@ Only `guilds_with` calls `check`. The event handler does not ask the gate in thi
 |---|---|---|
 | `Scope` | `HomeOnly`, `BotOwner`: denied on every other server. `AlwaysOn`: ignores setup, outage, stop, pause and the global flag. `Feature`: all rules | `Snapshot::check` |
 | `Denied` | `NotInstalled` no row; `SetupIncomplete` pending setup; `Removed` removed, deleting, deletion requested or unknown status; `Paused` Brain only; `StoreUnavailable` never loaded, load failed or home not accepted; `SchemaNotReady`, `NotEntitled`, `BudgetReached` have no source yet | callers from the next package on |
-| `GuildContext` | home: active, German, revision 0. Other: revision of the switch for a feature, else of the server settings (0 without a row); language English only for `en` | none yet |
+| `GuildContext` | home: active, German, revision 0. Other: revision of the switch for a feature, else of the server settings (0 without a row); language English only for `en`; `provisional` true only for another server's clip studio or patch notes answer from the snapshot, false for home and after `check_current` | none yet |
 | `GateError` | id above `i64::MAX`, load slower than 10 seconds, store error | `follow`, `refresh_logged` |
 | `Signal::Changed` | with server id: reload that server; without one (global row, unreadable payload): full load; negative id: ignored until the 60 second load | `GuildGate::follow` |
 | `Signal::Resync` | listener connected or reconnected: full load (a lost listener is covered by the 60 second load) | `GuildGate::follow` |
@@ -39,7 +39,7 @@ Workspace clippy, all tests of `dl-discord`, `dl-guild-settings` and `dl-bot` in
 
 ## Removal
 
-`observe_removed` now switches the master bot patch notes of the server off and suppresses its pending rows in `bot.action_outbox`, in the same transaction and only when the state really changes. Handed on, because these have their own dispatchers: `patchnotes.guild_dispatch` rows, `bot.notification_queue`, `bot.brain_dm_origin`, the team application status messages (home only). `core.guild_job_runs` has no writer yet.
+`observe_removed` suppresses the pending rows of the server in `bot.action_outbox`, in the same transaction and only when the state really changes. It changes no setting, so a server that returns has what it had. The patch notes switch stays as the admin left it; while the server is removed the gate answers `Removed`, and the master bot sender of a later package has to ask the gate before it queues or sends. That sender also has to decide which patches published during the absence it skips. Handed on, because these have their own dispatchers: `patchnotes.guild_dispatch` rows, `bot.notification_queue`, `bot.brain_dm_origin`, the team application status messages (home only). `core.guild_job_runs` has no writer yet.
 
 ## Decisions made while building
 
