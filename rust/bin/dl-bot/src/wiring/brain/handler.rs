@@ -285,7 +285,8 @@ impl BrainHandler {
         question: &str,
         outcome: dl_brain::BrainOutcome,
     ) -> Vec<Map<String, Value>> {
-        match outcome {
+        let (outcome, actions) = outcome.split_links();
+        let mut bodies = match outcome {
             dl_brain::BrainOutcome::Usage => vec![brain_public_message_body(BRAIN_USAGE)],
             dl_brain::BrainOutcome::TooLong { .. } => vec![brain_public_message_body(
                 &BRAIN_TOO_LONG.replace("{max}", &self.config.max_question_len.to_string()),
@@ -311,8 +312,13 @@ impl BrainHandler {
             }
             dl_brain::BrainOutcome::OutOfDomain
             | dl_brain::BrainOutcome::NoAnswer
-            | dl_brain::BrainOutcome::BackendError => Vec::new(),
+            | dl_brain::BrainOutcome::BackendError
+            | dl_brain::BrainOutcome::Linked { .. } => Vec::new(),
+        };
+        if let Some(last) = bodies.last_mut() {
+            dl_community::concierge_community::append_link_row(last, &actions);
         }
+        bodies
     }
 
     fn visible_public_bodies(
@@ -994,6 +1000,10 @@ impl BrainHandler {
             self.send_privacy_notice(event, replies).await;
             return;
         }
+        let (outcome, actions) = match outcome.map(dl_brain::BrainOutcome::split_links) {
+            Some((outcome, actions)) => (Some(outcome), actions),
+            None => (None, Vec::new()),
+        };
         let mut failed = matches!(outcome, None | Some(dl_brain::BrainOutcome::BackendError));
         let extend_conversation = !matches!(
             outcome,
@@ -1070,7 +1080,8 @@ impl BrainHandler {
             Some(
                 dl_brain::BrainOutcome::NoAnswer
                 | dl_brain::BrainOutcome::OutOfDomain
-                | dl_brain::BrainOutcome::Answer(_),
+                | dl_brain::BrainOutcome::Answer(_)
+                | dl_brain::BrainOutcome::Linked { .. },
             ) => {
                 tracing::info!(
                     message_id = event.message_id,
@@ -1092,7 +1103,8 @@ impl BrainHandler {
                 Some((answer, receipt)) => direct_brain_text(answer, receipt, &self.emoji_index),
                 None => text.clone(),
             };
-            let body = direct_brain_reply_body(event, &shown);
+            let mut body = direct_brain_reply_body(event, &shown);
+            dl_community::concierge_community::append_link_row(&mut body, &actions);
             match replies.reply(event, &body).await {
                 Ok(message_id) if extend_conversation && !proactive && !guide_channel(event) => {
                     let question =

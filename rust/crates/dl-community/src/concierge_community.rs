@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const TWITCH_LINK_CUSTOM_ID: &str = "concierge:twitch:link";
 pub const TWITCH_LINK_BUTTON_LABEL: &str = "Twitch verknüpfen";
@@ -21,6 +21,46 @@ pub fn twitch_link_button() -> Value {
         "label": TWITCH_LINK_BUTTON_LABEL,
         "custom_id": TWITCH_LINK_CUSTOM_ID,
     })
+}
+
+pub const TWITCH_LINK_OPEN_CUSTOM_ID: &str = "twitch_link_panel:open";
+
+pub fn link_buttons(actions: &[dl_brain::AnswerAction]) -> Vec<Value> {
+    actions
+        .iter()
+        .map(|action| match action {
+            dl_brain::AnswerAction::TwitchLink => json!({
+                "type": 2,
+                "style": 2,
+                "label": TWITCH_LINK_BUTTON_LABEL,
+                "custom_id": TWITCH_LINK_OPEN_CUSTOM_ID,
+            }),
+            dl_brain::AnswerAction::SteamLink => steam_link_button(),
+        })
+        .collect()
+}
+
+pub fn link_row(actions: &[dl_brain::AnswerAction]) -> Option<Value> {
+    let buttons = link_buttons(actions);
+    (!buttons.is_empty()).then(|| json!({ "type": 1, "components": buttons }))
+}
+
+pub fn link_rows(actions: &[dl_brain::AnswerAction]) -> Option<Value> {
+    link_row(actions).map(|row| json!([row]))
+}
+
+pub fn append_link_row(body: &mut Map<String, Value>, actions: &[dl_brain::AnswerAction]) {
+    let Some(row) = link_row(actions) else {
+        return;
+    };
+    if let Some(components) = body
+        .get_mut("components")
+        .and_then(|components| components.get_mut(0))
+        .and_then(|container| container.get_mut("components"))
+        .and_then(Value::as_array_mut)
+    {
+        components.push(row);
+    }
 }
 
 pub fn steam_link_button() -> Value {
@@ -74,6 +114,27 @@ mod tests {
         TWITCH_LINK_READY_TEXT,
         TWITCH_LINK_FALLBACK_TEXT,
     ];
+
+    #[test]
+    fn brain_aktionen_haengen_eine_knopfzeile_an_die_antwort() {
+        let actions = [
+            dl_brain::AnswerAction::TwitchLink,
+            dl_brain::AnswerAction::SteamLink,
+        ];
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "components".into(),
+            json!([{ "type": 17, "components": [{ "type": 10, "content": "Antwort" }] }]),
+        );
+        let unchanged = body.clone();
+        append_link_row(&mut body, &[]);
+        assert_eq!(body, unchanged);
+        append_link_row(&mut body, &actions);
+        let buttons = &body["components"][0]["components"][1]["components"];
+        assert_eq!(buttons[0]["custom_id"], TWITCH_LINK_OPEN_CUSTOM_ID);
+        assert_eq!(buttons[1]["custom_id"], STEAM_LINK_CUSTOM_ID);
+        assert_eq!(link_rows(&[]), None);
+    }
 
     #[test]
     fn texte_ohne_gedankenstriche_mit_umlauten_und_in_discord_grenzen() {

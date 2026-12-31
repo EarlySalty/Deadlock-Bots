@@ -55,6 +55,7 @@ pub trait VoiceHintReplyPort: Send + Sync {
         channel_id: u64,
         message_id: u64,
         content: &str,
+        components: Option<Value>,
     ) -> Result<u64, String>;
 }
 
@@ -65,9 +66,13 @@ impl VoiceHintReplyPort for dl_discord::DiscordAdapter {
         channel_id: u64,
         message_id: u64,
         content: &str,
+        components: Option<Value>,
     ) -> Result<u64, String> {
         let mut body = Map::new();
         body.insert("content".into(), Value::String(content.to_string()));
+        if let Some(components) = components {
+            body.insert("components".into(), components);
+        }
         body.insert(
             "message_reference".into(),
             json!({
@@ -169,10 +174,12 @@ impl VoiceChangeHintResponder {
             images: dl_brain::AttachedImages::default(),
             message: None,
         };
-        let text = match self.brain.converse(&request).await {
+        let (text, link_rows) = match self.brain.converse(&request).await {
             Ok(reply) => {
+                let mut link_rows = None;
                 let content = match reply {
-                    ConversationReply::Answered { text, .. } => {
+                    ConversationReply::Answered { text, actions } => {
+                        link_rows = crate::concierge_community::link_rows(&actions);
                         crate::answer_support::discord_content(&text, "voice_hint")
                     }
                     _ => None,
@@ -181,7 +188,7 @@ impl VoiceChangeHintResponder {
                     self.release_user_reply(event.author_id);
                     return;
                 };
-                content
+                (content, link_rows)
             }
             Err(err) => {
                 tracing::debug!(
@@ -196,7 +203,7 @@ impl VoiceChangeHintResponder {
         };
         if let Err(err) = self
             .port
-            .reply_text(event.channel_id, event.message_id, &text)
+            .reply_text(event.channel_id, event.message_id, &text, link_rows)
             .await
         {
             tracing::warn!(
@@ -315,6 +322,7 @@ mod tests {
             channel_id: u64,
             message_id: u64,
             content: &str,
+            _: Option<Value>,
         ) -> Result<u64, String> {
             if self.fail_replies {
                 return Err("Reply fehlgeschlagen".to_string());

@@ -32,6 +32,10 @@ async fn main() -> anyhow::Result<()> {
         let start = Instant::now();
         let (status, answer) = match brain.answer(question).await {
             Ok(BrainOutcome::Answer(text)) => ("answered", Some(text)),
+            Ok(BrainOutcome::Linked { outcome, .. }) => match *outcome {
+                BrainOutcome::Answer(text) => ("answered", Some(text)),
+                _ => ("answered", None),
+            },
             Ok(_) => ("no_answer", None),
             Err(_) => ("error", None),
         };

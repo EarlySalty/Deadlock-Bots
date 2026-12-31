@@ -866,7 +866,13 @@ struct VoiceHintReplies {
 
 #[async_trait::async_trait]
 impl dl_community::voice_change_hint::VoiceHintReplyPort for VoiceHintReplies {
-    async fn reply_text(&self, _: u64, _: u64, _: &str) -> Result<u64, String> {
+    async fn reply_text(
+        &self,
+        _: u64,
+        _: u64,
+        _: &str,
+        _: Option<serde_json::Value>,
+    ) -> Result<u64, String> {
         Ok(self.sent.fetch_add(1, Ordering::Relaxed) as u64 + 1)
     }
 }

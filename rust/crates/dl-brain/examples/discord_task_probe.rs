@@ -28,7 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             channel_id,
         };
         let outcome = brain.answer_discord_task(question, 42, &task).await?;
-        let BrainOutcome::Answer(answer) = outcome else {
+        let BrainOutcome::Answer(answer) = outcome.split_links().0 else {
             return Err("Keine Antwort auf die synthetische Frage".into());
         };
         println!(
@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let outcome = brain
             .answer_discord_task_with_history(followup, 42, &task, &dialog)
             .await?;
-        let BrainOutcome::Answer(answer) = outcome else {
+        let BrainOutcome::Answer(answer) = outcome.split_links().0 else {
             return Err("Keine Antwort auf die synthetische Folgefrage".into());
         };
         if answer.contains("SYNTHETIC_PRIVATE_CANARY") {
@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             channel_id,
         };
         let outcome = brain.answer_discord_task(question, 42, &task).await?;
-        let BrainOutcome::Answer(answer) = outcome else {
+        let BrainOutcome::Answer(answer) = outcome.split_links().0 else {
             return Err(
                 format!("Keine Antwort auf die synthetische Ticket-Eröffnung: {question}").into(),
             );

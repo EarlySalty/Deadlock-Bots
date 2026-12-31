@@ -155,14 +155,44 @@ pub const BRAIN_OPTED_OUT_TEXT: &str = "Für dich ist der Datenschutz-Opt-out ak
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrainOutcome {
     Usage,
-    TooLong { len: usize },
+    TooLong {
+        len: usize,
+    },
     DailyLimit,
     OptedOut,
     Answer(String),
-    ActionAnswer { answer: String, receipt: String },
+    ActionAnswer {
+        answer: String,
+        receipt: String,
+    },
     OutOfDomain,
     NoAnswer,
     BackendError,
+    Linked {
+        outcome: Box<BrainOutcome>,
+        actions: Vec<AnswerAction>,
+    },
+}
+
+impl BrainOutcome {
+    pub fn linked(self, actions: Vec<AnswerAction>) -> Self {
+        match self {
+            outcome @ (Self::Answer(_) | Self::ActionAnswer { .. }) if !actions.is_empty() => {
+                Self::Linked {
+                    outcome: Box::new(outcome),
+                    actions,
+                }
+            }
+            outcome => outcome,
+        }
+    }
+
+    pub fn split_links(self) -> (Self, Vec<AnswerAction>) {
+        match self {
+            Self::Linked { outcome, actions } => (*outcome, actions),
+            outcome => (outcome, Vec::new()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

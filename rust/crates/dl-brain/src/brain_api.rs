@@ -723,10 +723,12 @@ fn project_bounded(
                         units_above(receipt, max_units),
                     ),
                     receipt: receipt.to_owned(),
-                });
+                }
+                .linked(response.actions.clone()));
             }
             Ok(bounded_answer(&response, &response.text, max_units)
-                .map_or(BrainOutcome::NoAnswer, BrainOutcome::Answer))
+                .map_or(BrainOutcome::NoAnswer, BrainOutcome::Answer)
+                .linked(response.actions.clone()))
         }
         AnswerStatus::Unverified | AnswerStatus::UnauthorizedEvidence => {
             tracing::warn!(status = ?response.status, "Brain hat keine verwendbare Antwort geliefert");
@@ -2308,6 +2310,23 @@ mod tests {
             artifacts: vec![],
             uncited: None,
         }
+    }
+
+    #[test]
+    fn answer_actions_survive_the_projection_only_on_a_shown_answer() {
+        let mut wire = serde_json::to_value(answered("Antwort", vec![])).expect("Antwortvertrag");
+        wire["actions"] = serde_json::json!(["steam_link", "open_url"]);
+        let mut response: PublicAnswerResponse =
+            serde_json::from_value(wire).expect("Wortform der Aktionen");
+        assert_eq!(
+            project(response.clone()).expect("Projektion"),
+            BrainOutcome::Answer("Antwort".into()).linked(vec![crate::AnswerAction::SteamLink])
+        );
+        response.status = AnswerStatus::InsufficientEvidence;
+        assert_eq!(
+            project(response).expect("Projektion"),
+            BrainOutcome::NoAnswer
+        );
     }
 
     #[test]
