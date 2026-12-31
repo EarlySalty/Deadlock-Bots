@@ -44,6 +44,13 @@ pub const PERSONAL_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.person_requests", "twitch_ids"),
 ];
 
+pub const PERSONAL_COLUMNS_WITHOUT_WRITER: &[(&str, &str)] = &[
+    ("clip_studio.license_versions", "rights_holder"),
+    ("clip_studio.license_versions", "rights_contact"),
+    ("clip_studio.person_requests", "discord_id"),
+    ("clip_studio.person_requests", "twitch_ids"),
+];
+
 pub const NON_IDENTITY_COLUMNS: &[(&str, &str)] = &[
     ("clip_studio.license_versions", "version"),
     ("clip_studio.license_versions", "text"),

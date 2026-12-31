@@ -37,9 +37,9 @@ INSERT INTO core.privacy_field_registry
     (schema_name, table_name, column_name, data_category, retention_action, erasure_action, owner_service, reason)
 VALUES
     ('clip_studio', 'person_requests', 'discord_id', 'user_id', 'expire_with_domain', 'delete_after_bound_ack',
-     'dl-clip-studio', 'Person whose deletion is not confirmed yet; cleared with the confirmation'),
+     'dl-clip-studio', 'Person whose deletion is not confirmed yet; whoever writes it must export it and clear it with the confirmation'),
     ('clip_studio', 'person_requests', 'twitch_ids', 'user_id', 'expire_with_domain', 'delete_after_bound_ack',
-     'dl-clip-studio', 'Twitch accounts of that person; cleared with the confirmation'),
+     'dl-clip-studio', 'Twitch accounts of that person; whoever writes it must export it and clear it with the confirmation'),
     ('clip_studio', 'twitch_state', 'channel_name', 'display_name', 'expire_with_domain', 'retain_non_personal',
      'dl-clip-studio', 'Public name of the channel a server connected; leaves with the server'),
     ('clip_studio', 'license_versions', 'rights_holder', 'free_text', 'retain_audit', 'manual_review',

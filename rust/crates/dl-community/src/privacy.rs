@@ -6135,7 +6135,6 @@ mod privacy_contract_tests {
         );
         // Separater Export und bestätigungsgebundene Löschung in scout_privacy.
         out.insert(("community.scout_privacy_outbox".into(), "discord_id".into()));
-        out.insert(("clip_studio.person_requests".into(), "discord_id".into()));
         out
     }
 
@@ -6649,6 +6648,31 @@ mod privacy_contract_tests {
         .collect()
     }
 
+    fn personal_columns_without_writer() -> BTreeSet<(String, String)> {
+        dl_clip_studio::privacy::PERSONAL_COLUMNS_WITHOUT_WRITER
+            .iter()
+            .map(|(relation, column)| (relation.to_string(), column.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn spalten_ohne_schreiber_gelten_nicht_als_behandelt() {
+        let open = personal_columns_without_writer();
+        let unknown = open
+            .difference(&migration_columns())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(unknown.is_empty(), "Spalten ohne Schema: {unknown:?}");
+        let handled = open
+            .intersection(&privacy_user_table_columns())
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            handled.is_empty(),
+            "zugleich als behandelt und als offen geführt: {handled:?}"
+        );
+    }
+
     #[test]
     fn legacy_actor_column_backlog_enthaelt_nur_ungeregelte_spalten() {
         let schema_tables = migration_user_id_columns();
@@ -6699,9 +6723,11 @@ mod privacy_contract_tests {
         let privacy_tables = privacy_user_table_columns();
         let allowlist = privacy_contract_allowlist();
         let backlog = legacy_actor_column_backlog();
+        let without_writer = personal_columns_without_writer();
         let missing = schema_tables
             .difference(&privacy_tables)
             .filter(|entry| !allowlist.contains(*entry) && !backlog.contains(*entry))
+            .filter(|entry| !without_writer.contains(*entry))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
