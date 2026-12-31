@@ -47,3 +47,8 @@ crates/dl-community/src/privacy.rs	e977ec2bf2170757	Personenexport und Löschung
 crates/dl-community/src/privacy.rs	f745c59f37cb981d	Personenexport und Löschung erfassen gewollt jeden Server
 crates/dl-community/src/privacy.rs	f80f4670effccd67	Personenexport und Löschung erfassen gewollt jeden Server
 crates/dl-community/src/privacy.rs	faf21b54ea1205d5	Personenexport und Löschung erfassen gewollt jeden Server
+crates/dl-dashboard/src/brain.rs	42ed0b6a9a700d2e	Zeilen ohne Server (Ladefehler) bleiben unter jedem Server sichtbar
+crates/dl-dashboard/src/analytics.rs	14b11b9e96139ead	Mit gewähltem Mitglied zählen alle Server, ohne Mitglied nur der gewählte
+crates/dl-dashboard/src/analytics.rs	b6e494a8f0afeefd	Mit gewähltem Mitglied zählen alle Server, ohne Mitglied nur der gewählte
+crates/dl-dashboard/src/analytics.rs	d65d206e7186ce7c	Mit gewähltem Mitglied zählen alle Server, ohne Mitglied nur der gewählte
+crates/dl-dashboard/src/analytics.rs	e8c52a421b050318	Bindungs-Reiter zählt alle Server, die Startseite filtert im Aufsatz auf den gewählten
