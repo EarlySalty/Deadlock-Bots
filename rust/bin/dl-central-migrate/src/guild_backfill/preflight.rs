@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 
 use sqlx::PgConnection;
 
-use super::sql::count;
+use super::origin::Origin;
+use super::sql::{self, count};
 use super::tables::{Pair, SourceGuild, CASES, FILLS, PAIRS};
-
-const HIDDEN_PERSON: &str = dl_central_db::PRIVACY_HIDDEN_PREDICATE;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Column {
@@ -124,14 +123,7 @@ async fn row_blockers(conn: &mut PgConnection, pair: &Pair) -> Result<Vec<String
         }
     }
     if pair.gate.is_some() {
-        let rows = count(
-            conn,
-            &format!(
-                "SELECT count(*) FROM {} WHERE user_id IN (SELECT user_id FROM core.user_privacy WHERE {HIDDEN_PERSON})",
-                pair.old
-            ),
-        )
-        .await?;
+        let rows = count(conn, &sql::rows_of_hidden_persons(pair)).await?;
         if rows > 0 {
             blockers.push(format!(
                 "{}: {rows} Zeilen von Personen mit Datenschutzsperre",
@@ -146,8 +138,8 @@ async fn trigger_blockers(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::
     let targets: Vec<&str> = PAIRS.iter().map(|pair| pair.new).collect();
     let filled: Vec<&str> = FILLS
         .iter()
-        .map(|fill| fill.table)
-        .chain(std::iter::once(CASES))
+        .map(|fill| fill.target.table)
+        .chain(std::iter::once(CASES.table))
         .collect();
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT n.nspname || '.' || c.relname, t.tgname::text
@@ -184,6 +176,46 @@ pub async fn blockers(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
             found.extend(row_blockers(conn, pair).await?);
         }
         found.extend(schema);
+    }
+    Ok(found)
+}
+
+pub async fn replaced_writers(
+    conn: &mut PgConnection,
+    home: i64,
+    origin: &Origin,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut found = Vec::new();
+    for pair in &PAIRS {
+        let rows = count(
+            conn,
+            &sql::differing_home_rows_of_others(pair, home, origin),
+        )
+        .await?;
+        if rows > 0 {
+            found.push(format!(
+                "{}: {rows} abweichende Heimatzeilen von anderen Programmen, ersetzen nur mit --replace-home",
+                pair.new
+            ));
+        }
+    }
+    Ok(found)
+}
+
+pub async fn active_writers(
+    conn: &mut PgConnection,
+    home: i64,
+    origin: &Origin,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut found = Vec::new();
+    for pair in &PAIRS {
+        let rows = count(conn, &sql::home_rows_of_others(pair, home, origin)).await?;
+        if rows > 0 {
+            found.push(format!(
+                "{}: {rows} Heimatzeilen von anderen Programmen, der Rückweg gilt nur vor der Umstellung der Schreibwege",
+                pair.new
+            ));
+        }
     }
     Ok(found)
 }

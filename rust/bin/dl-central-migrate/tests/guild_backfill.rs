@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use dl_central_db::testing::{test_dsn, test_pool, TestDb};
 use dl_central_migrate::guild_backfill::tables::{CASES, FILLS, LATER, PAIRS};
-use dl_central_migrate::guild_backfill::{run, Mode, Report};
+use dl_central_migrate::guild_backfill::{run, Mode, Order, Report};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 
@@ -100,9 +100,14 @@ async fn table_state(pool: &PgPool, table: &str) -> (String, String) {
 
 async fn state(pool: &PgPool) -> Vec<(String, String)> {
     let mut tables: Vec<&str> = PAIRS.iter().flat_map(|pair| [pair.old, pair.new]).collect();
-    tables.extend(FILLS.iter().map(|fill| fill.table));
+    tables.extend(FILLS.iter().map(|fill| fill.target.table));
     tables.extend(LATER);
-    tables.extend([CASES, "core.dm_optout", "core.user_privacy"]);
+    tables.extend([
+        CASES.table,
+        "core.dm_optout",
+        "core.user_privacy",
+        "bot.kv_store",
+    ]);
     let mut out = Vec::new();
     for table in tables {
         out.push(table_state(pool, table).await);
@@ -346,6 +351,335 @@ async fn rueckweg_raeumt_auch_kopien_deren_quelle_inzwischen_fehlt_oder_anders_i
         number(&db, "SELECT count(*) FROM voice.voice_stats").await,
         1
     );
+}
+
+async fn assert_undone(db: &TestDb, before: &[(String, String)]) {
+    let undone = go(db, Mode::Undo).await;
+    assert!(undone.is_clean() && undone.committed, "{undone}");
+    assert_eq!(before, state(db).await);
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn kopien_anderer_server_folgen_ihrer_quelle_und_verschwinden_mit_ihr() {
+    let db = seeded().await;
+    let untouched = state(&db).await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE steam.beta_invite_tickets SET guild_id = core.home_guild_id() WHERE discord_id = 2;
+         UPDATE voice.router_automove_feedback SET status = 'responded' WHERE user_id = 3;
+         INSERT INTO voice.deadlock_voice_watch(steam_id, guild_id, updated_at) VALUES ('9', 77, now());
+         INSERT INTO steam.beta_invite_friendship_auto_poll(discord_id, invite_record_id, guild_id, channel_id,
+           steam_id64, active, started_at, next_check_at, attempts_completed, max_attempts)
+           VALUES (4, 32, 77, 21, 76561190000000004, true, now(), now(), 1, 9);",
+    )
+    .await;
+    assert!(!go(&db, Mode::Check).await.is_clean());
+    assert!(go(&db, Mode::Apply).await.is_clean());
+    let tickets = "SELECT count(*) FROM steam.guild_beta_invite_tickets WHERE discord_id = 2";
+    assert_eq!(number(&db, tickets).await, 1);
+    exec(
+        &db,
+        "DELETE FROM voice.router_automove_feedback WHERE user_id = 3;
+         DELETE FROM voice.deadlock_voice_watch WHERE steam_id = '9';
+         DELETE FROM steam.beta_invite_friendship_auto_poll WHERE discord_id = 4;",
+    )
+    .await;
+    let check = go(&db, Mode::Check).await;
+    assert_eq!(check.differences(), 3, "{check}");
+    assert!(go(&db, Mode::Apply).await.is_clean());
+    for pair in &PAIRS {
+        assert_eq!(
+            number(&db, &format!("SELECT count(*) FROM {}", pair.new)).await,
+            number(&db, &format!("SELECT count(*) FROM {}", pair.old)).await,
+            "{}",
+            pair.new
+        );
+    }
+    exec(&db, "DELETE FROM voice.router_automove_feedback").await;
+    let undone = go(&db, Mode::Undo).await;
+    assert!(undone.is_clean() && undone.committed, "{undone}");
+    let now = state(&db).await;
+    for ((table, before), (_, after)) in untouched.iter().zip(&now) {
+        if PAIRS.iter().any(|pair| pair.new == table) || table == "bot.kv_store" {
+            assert_eq!(before, after, "{table}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn ungleichheit_nach_der_kopie_rollt_alles_zurueck_und_laesst_fremde_zeilen_stehen() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "INSERT INTO steam.guild_beta_invite_tickets(guild_id, discord_id, channel_id, status, created_at, updated_at)
+           VALUES (77, 2, 999, 'open', now(), now())",
+    )
+    .await;
+    let before = state(&db).await;
+    let report = go(&db, Mode::Apply).await;
+    assert!(report.blockers.is_empty(), "{report}");
+    assert!(!report.is_clean() && !report.committed, "{report}");
+    assert_eq!(report.differences(), 1, "{report}");
+    assert_eq!(before, state(&db).await);
+    let replacing = Order {
+        mode: Mode::Apply,
+        replace_home: true,
+    };
+    let report = run(&db, replacing, CHANNEL).await.expect("Lauf");
+    assert!(!report.is_clean() && !report.committed, "{report}");
+    assert_eq!(before, state(&db).await);
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn heimatzeilen_anderer_programme_werden_nur_auf_ausdruecklichen_wunsch_ersetzt() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE voice.guild_voice_stats SET total_seconds = 777 WHERE user_id = 1;
+         INSERT INTO activity.guild_text_stats(guild_id, user_id, total_messages, total_points)
+           VALUES (core.home_guild_id(), 555, 1, 1);",
+    )
+    .await;
+    let before = state(&db).await;
+    for mode in [Mode::DryRun, Mode::Apply, Mode::Undo] {
+        let report = go(&db, mode).await;
+        assert!(!report.is_clean() && !report.committed, "{report}");
+        assert_eq!(report.blockers.len(), 2, "{report}");
+        assert!(report.blockers[0].starts_with("voice.guild_voice_stats: 1"));
+        assert!(report.blockers[1].starts_with("activity.guild_text_stats: 1"));
+    }
+    assert_eq!(before, state(&db).await);
+    let replacing = Order {
+        mode: Mode::Apply,
+        replace_home: true,
+    };
+    let report = run(&db, replacing, CHANNEL).await.expect("Lauf");
+    assert!(report.is_clean() && report.committed, "{report}");
+    assert_eq!(report.changed_rows(), 2, "{report}");
+    assert!(go(&db, Mode::Undo).await.is_clean());
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn rueckweg_ohne_lauf_laesst_werte_anderer_programme_stehen() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "UPDATE bot.faq_chat_messages SET guild_id = 77 WHERE session_id = 's2'",
+    )
+    .await;
+    let before = state(&db).await;
+    let undone = go(&db, Mode::Undo).await;
+    assert!(undone.is_clean(), "{undone}");
+    assert_eq!(undone.changed_rows(), 0);
+    assert!(undone.to_string().ends_with("Nichts zu entfernen."));
+    assert_eq!(before, state(&db).await);
+    exec(
+        &db,
+        "INSERT INTO voice.guild_voice_stats(guild_id, user_id, total_seconds, total_points)
+           VALUES (core.home_guild_id(), 555, 5, 5)",
+    )
+    .await;
+    let before = state(&db).await;
+    assert!(!go(&db, Mode::Undo).await.is_clean());
+    assert_eq!(before, state(&db).await);
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn rueckweg_nimmt_nur_eigene_fuellwerte_auch_ohne_elternzeile_und_mit_neuem_kanal() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "INSERT INTO voice.rename_requests(channel_id, guild_id, new_name, status)
+           VALUES (81, core.home_guild_id(), 'neu', 'done');
+         INSERT INTO moderation.ai_moderation_cases(case_id, guild_id, channel_id, message_id, user_id,
+           review_channel_id) VALUES ('schreiber', core.home_guild_id(), 1, 9, 1, 4242);
+         UPDATE voice.rename_requests SET status = 'open' WHERE new_name = 'x';
+         UPDATE moderation.ai_moderation_cases SET action = 'nichts' WHERE case_id = 'heimat';
+         DELETE FROM voice.tempvoice_lanes;",
+    )
+    .await;
+    let undone = run(&db, Mode::Undo, CHANNEL + 1).await.expect("Rückweg");
+    assert!(undone.is_clean() && undone.committed, "{undone}");
+    let left: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT 'umbenennung ' || new_name, guild_id FROM voice.rename_requests WHERE guild_id IS NOT NULL
+         UNION ALL SELECT 'tag', guild_id FROM voice.tempvoice_lane_tag_filter WHERE guild_id IS NOT NULL
+         UNION ALL SELECT 'wertung', guild_id FROM activity.voice_mate_ratings WHERE guild_id IS NOT NULL
+         UNION ALL SELECT 'fall ' || case_id, review_channel_id FROM moderation.ai_moderation_cases
+           WHERE review_channel_id IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("Reste");
+    let home = number(&db, "SELECT core.home_guild_id()").await;
+    assert_eq!(
+        left,
+        vec![
+            ("fall schreiber".to_string(), CHANNEL),
+            ("umbenennung neu".to_string(), home)
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn rueckweg_meldet_uebernommene_werte_die_er_nicht_sicher_entfernen_kann() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "UPDATE bot.survey_waves SET guild_id = core.home_guild_id()",
+    )
+    .await;
+    let before = state(&db).await;
+    go(&db, Mode::Apply).await;
+    assert_undone(&db, &before).await;
+    go(&db, Mode::Apply).await;
+    exec(&db, "UPDATE bot.survey_responses SET answered_at = now()").await;
+    let before = state(&db).await;
+    let undone = go(&db, Mode::Undo).await;
+    assert!(undone.blockers.is_empty(), "{undone}");
+    assert!(!undone.is_clean() && !undone.committed, "{undone}");
+    assert_eq!(undone.differences(), 1, "{undone}");
+    assert_eq!(before, state(&db).await);
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn fuellwerte_folgen_einem_serverwechsel_der_elternzeile_fremde_werte_nicht() {
+    let db = seeded().await;
+    let start = state(&db).await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE activity.voice_feedback_requests SET guild_id = 77 WHERE id = 51;
+         INSERT INTO voice.rename_requests(channel_id, guild_id, new_name, status) VALUES (81, 78, 'neu', 'done');
+         UPDATE voice.voice_stats SET total_seconds = 444 WHERE user_id = 1;",
+    )
+    .await;
+    assert!(!go(&db, Mode::Check).await.is_clean());
+    let report = go(&db, Mode::Apply).await;
+    assert!(report.is_clean() && report.committed, "{report}");
+    assert_eq!(report.changed_rows(), 2, "{report}");
+    let renamed = report
+        .fills
+        .iter()
+        .find(|fill| fill.table == "voice.rename_requests")
+        .expect("Umbenennungen");
+    assert_eq!(renamed.set_by_others, 1);
+    assert_eq!(
+        number(
+            &db,
+            "SELECT guild_id FROM activity.voice_feedback_responses WHERE id = 61"
+        )
+        .await,
+        FOREIGN
+    );
+    exec(
+        &db,
+        "UPDATE voice.voice_stats SET total_seconds = 100 WHERE user_id = 1;
+         DELETE FROM voice.rename_requests WHERE new_name = 'neu';",
+    )
+    .await;
+    assert_undone(&db, &start).await;
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn gleiche_zahl_in_anderer_schreibweise_wird_nachgezogen() {
+    let db = seeded().await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "UPDATE activity.user_activity_patterns SET typical_hours = '[18.0, 19.5]' WHERE user_id = 1",
+    )
+    .await;
+    assert_eq!(go(&db, Mode::Check).await.differences(), 2);
+    let report = go(&db, Mode::Apply).await;
+    assert!(report.is_clean(), "{report}");
+    assert_eq!(report.changed_rows(), 1);
+    assert_eq!(
+        number(
+            &db,
+            "SELECT count(*) FROM activity.guild_activity_patterns
+              WHERE user_id = 1 AND typical_hours::text = '[18.0, 19.5]'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn eigene_zeilen_bleiben_nach_aufraeumen_der_tabellen_erkennbar() {
+    let db = seeded().await;
+    let start = state(&db).await;
+    go(&db, Mode::Apply).await;
+    exec(&db, "VACUUM (FREEZE) voice.guild_voice_stats").await;
+    exec(&db, "VACUUM FULL steam.guild_beta_invite_tickets").await;
+    assert_eq!(go(&db, Mode::Apply).await.changed_rows(), 0);
+    assert_undone(&db, &start).await;
+    go(&db, Mode::Apply).await;
+    exec(
+        &db,
+        "ALTER TABLE voice.guild_voice_stats ALTER COLUMN total_points TYPE numeric;
+         ALTER TABLE voice.guild_voice_stats ALTER COLUMN total_points TYPE bigint;",
+    )
+    .await;
+    let before = state(&db).await;
+    assert!(!go(&db, Mode::Undo).await.is_clean());
+    assert_eq!(before, state(&db).await);
+}
+
+#[tokio::test]
+#[ignore = "braucht die Wegwerf-DB aus test-db-run"]
+async fn zeilen_gesperrter_personen_werden_in_jeder_tabelle_gezaehlt() {
+    let db = seeded().await;
+    exec(
+        &db,
+        "INSERT INTO core.users(discord_id) VALUES (1) ON CONFLICT DO NOTHING;
+         INSERT INTO core.steam_links(discord_id, steam_id) VALUES (1, '76561190000000001');
+         INSERT INTO core.user_privacy(user_id, opted_out, updated_at) VALUES (1, true, now());
+         DELETE FROM voice.router_automove_feedback WHERE user_id = 1;",
+    )
+    .await;
+    let report = go(&db, Mode::DryRun).await;
+    assert!(report.is_clean(), "{report}");
+    let hidden: Vec<(&str, i64)> = report
+        .pairs
+        .iter()
+        .map(|pair| (pair.table, pair.hidden_persons))
+        .collect();
+    for (table, rows) in &hidden {
+        let expected = match *table {
+            "voice.guild_router_feedback" | "voice.guild_rename_state" => 0,
+            "activity.guild_co_players" | "voice.guild_lane_bans" => 2,
+            _ => 1,
+        };
+        assert_eq!(*rows, expected, "{table}");
+    }
+    assert!(
+        report.to_string().contains("Achtung: 20 alte Zeilen"),
+        "{report}"
+    );
+    exec(
+        &db,
+        "UPDATE core.user_privacy SET user_id = 9 WHERE user_id = 1",
+    )
+    .await;
+    let report = go(&db, Mode::DryRun).await;
+    let tags = report
+        .pairs
+        .iter()
+        .find(|pair| pair.table == "core.guild_user_mod_tags")
+        .expect("Hinweise");
+    assert_eq!(tags.hidden_persons, 1);
 }
 
 async fn assert_blocked(db: &TestDb, expected: &[&str]) {

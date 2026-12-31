@@ -79,22 +79,40 @@ Spaltennamen.
 | `--dry-run` | führt alles aus, vergleicht und rollt zurück |
 | `--apply` | wie der Probelauf, speichert aber bei völliger Gleichheit |
 | `--check` | vergleicht nur, in einer lesenden Transaktion |
-| `--undo` | entfernt die übernommenen Zeilen und Füllwerte |
+| `--undo` | entfernt genau die Zeilen und Füllwerte, die dieses Werkzeug geschrieben hat |
 
 Der Exit-Code ist nur dann 0, wenn jedes Paar in beide Richtungen gleich ist.
 Zeilen, die sich nicht unverändert übertragen lassen, werden vor dem ersten
 Schreiben mit Tabelle, Spalte und Anzahl genannt, der Lauf endet dann ohne
 Änderung.
 
-Werte werden kopiert und nie neu berechnet. Die Heimatzeilen der neuen Tabellen
-gehören bis zur Umstellung der Schreibwege allein diesem Werkzeug: Jeder Lauf
-gleicht sie an die alten Tabellen an, auch durch Löschen. Sobald die alten
-Tabellen nicht mehr geschrieben werden, darf weder `--apply` noch `--undo`
-laufen, weil dann die neuen Tabellen den gültigen Stand halten.
+Werte werden kopiert und nie neu berechnet, auch die Schreibweise von Zahlen in
+JSON-Spalten bleibt. Jeder Lauf gleicht die Heimatzeilen der neuen Tabellen an
+die alten an, auch durch Löschen. Müsste er dabei eine Heimatzeile ändern, die
+ein anderes Programm geschrieben hat, hält er an und nennt Tabelle und Anzahl.
+`--replace-home` erlaubt das Ersetzen, zusammen mit `--dry-run` oder `--apply`.
+Gebraucht wird es nur, wenn die Umstellung der Schreibwege zurückgenommen wurde
+und wiederholt wird. Sobald die alten Tabellen nicht mehr geschrieben werden,
+darf es nicht mehr benutzt werden, weil dann die neuen Tabellen den gültigen
+Stand halten.
 
-`--undo` lässt Zeilen anderer Server stehen, außer sie sind wertgleich mit einer
-alten Zeile. Ein Füllwert bleibt stehen, wenn seine Elternzeile inzwischen
-fehlt; er wird in der Ausgabe weiter unter `gefüllt` gezählt.
+Zeilen anderer Server ändert oder löscht das Werkzeug nur, wenn es sie selbst
+geschrieben hat. Steht dort eine fremde Zeile mit gleichem Schlüssel und anderen
+Werten, wird der ganze Lauf zurückgerollt.
+
+Was das Werkzeug geschrieben hat, merkt es sich in `bot.kv_store` unter
+`guild_backfill`: die Nummern der eigenen Transaktionen und je Tabelle die
+Zeilennummern der Füllwerte. Personen-IDs stehen dort nicht. Diesen Eintrag
+nicht von Hand ändern.
+
+`--undo` gilt nur bis zur Umstellung der Schreibwege. Findet es Heimatzeilen
+anderer Programme, ändert es nichts und endet mit einem Fehler. Dasselbe gilt,
+wenn sich ein eigener Füllwert nicht mehr sicher zuordnen lässt. Nach dem
+Einspielen einer Sicherung per Dump erkennt es die eigenen Zeilen nicht mehr und
+hält ebenfalls an.
+
+`gesperrte_personen` zählt alte Zeilen von Personen mit Datenschutzsperre,
+`anders_gesetzt` Füllwerte anderer Programme, die von der Elternzeile abweichen.
 
 Während `--dry-run`, `--apply` und `--undo` wartet eine Personenlöschung auf das
 Ende des Laufs und entfernt danach auch die Kopien. Alle anderen Schreibzugriffe

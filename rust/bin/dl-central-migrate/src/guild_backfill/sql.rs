@@ -1,6 +1,7 @@
 use sqlx::PgConnection;
 
-use super::tables::{Fill, Pair, Parent, SourceGuild};
+use super::origin::{noted_value, noting, Origin};
+use super::tables::{Fill, Pair, Parent, SourceGuild, Target};
 
 pub async fn count(conn: &mut PgConnection, sql: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(sql).fetch_one(conn).await
@@ -18,6 +19,13 @@ fn list(columns: impl Iterator<Item = &'static str>, alias: &str) -> String {
         .join(", ")
 }
 
+fn exact(columns: impl Iterator<Item = &'static str>, alias: &str) -> String {
+    columns
+        .map(|column| format!("{alias}{column}::text COLLATE \"C\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn source_guild(pair: &Pair, home: i64) -> String {
     match pair.guild {
         SourceGuild::Home => format!("{home}::bigint"),
@@ -31,16 +39,54 @@ fn same_key(pair: &Pair, home: i64) -> String {
     parts.join(" AND ")
 }
 
-pub fn delete_without_source(pair: &Pair, home: i64) -> String {
+fn same_values(pair: &Pair) -> String {
     format!(
-        "DELETE FROM {} n WHERE n.guild_id = {home} AND NOT EXISTS (SELECT 1 FROM {} o WHERE {})",
-        pair.new,
+        "ROW({}) IS NOT DISTINCT FROM ROW({})",
+        exact(pair.values.iter().copied(), "n."),
+        exact(pair.values.iter().copied(), "o.")
+    )
+}
+
+fn has_source(pair: &Pair, home: i64) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM {} o WHERE {})",
         pair.old,
         same_key(pair, home)
     )
 }
 
-pub fn upsert(pair: &Pair, home: i64) -> String {
+fn managed(home: i64, origin: &Origin) -> String {
+    format!("(n.guild_id = {home} OR {})", origin.wrote_row("n"))
+}
+
+pub fn delete_without_source(pair: &Pair, home: i64, origin: &Origin) -> String {
+    format!(
+        "DELETE FROM {} n WHERE {} AND NOT {}",
+        pair.new,
+        managed(home, origin),
+        has_source(pair, home)
+    )
+}
+
+pub fn count_without_source(pair: &Pair, home: i64, origin: &Origin) -> String {
+    format!(
+        "SELECT count(*) FROM {} n WHERE {} AND NOT {}",
+        pair.new,
+        managed(home, origin),
+        has_source(pair, home)
+    )
+}
+
+pub fn foreign_without_source(pair: &Pair, home: i64, origin: &Origin) -> String {
+    format!(
+        "SELECT count(*) FROM {} n WHERE NOT {} AND NOT {}",
+        pair.new,
+        managed(home, origin),
+        has_source(pair, home)
+    )
+}
+
+pub fn upsert(pair: &Pair, home: i64, origin: &Origin) -> String {
     let conflict = std::iter::once("guild_id")
         .chain(pair.keys.iter().copied())
         .collect::<Vec<_>>()
@@ -56,7 +102,7 @@ pub fn upsert(pair: &Pair, home: i64) -> String {
            INSERT INTO {new} AS n (guild_id, {columns}) \
            SELECT {guild}, {source} FROM {old} o ORDER BY {conflict_order} \
            ON CONFLICT ({conflict}) DO UPDATE SET {assignments} \
-           WHERE ROW({current}) IS DISTINCT FROM ROW({incoming}) \
+           WHERE {managed} AND ROW({current}) IS DISTINCT FROM ROW({incoming}) \
            RETURNING (n.xmax = 0) AS inserted) \
          SELECT count(*) FILTER (WHERE inserted), count(*) FILTER (WHERE NOT inserted) FROM written",
         new = pair.new,
@@ -68,8 +114,9 @@ pub fn upsert(pair: &Pair, home: i64) -> String {
             .map(|position| position.to_string())
             .collect::<Vec<_>>()
             .join(", "),
-        current = list(pair.values.iter().copied(), "n."),
-        incoming = list(pair.values.iter().copied(), "EXCLUDED."),
+        managed = managed(home, origin),
+        current = exact(pair.values.iter().copied(), "n."),
+        incoming = exact(pair.values.iter().copied(), "EXCLUDED."),
     )
 }
 
@@ -77,7 +124,7 @@ fn old_rows(pair: &Pair, home: i64) -> String {
     format!(
         "SELECT {}, {} FROM {} o",
         source_guild(pair, home),
-        list(pair.copied(), "o."),
+        exact(pair.copied(), "o."),
         pair.old
     )
 }
@@ -85,7 +132,7 @@ fn old_rows(pair: &Pair, home: i64) -> String {
 fn new_rows(pair: &Pair) -> String {
     format!(
         "SELECT n.guild_id, {} FROM {} n",
-        list(pair.copied(), "n."),
+        exact(pair.copied(), "n."),
         pair.new
     )
 }
@@ -98,47 +145,52 @@ pub fn missing_in_new(pair: &Pair, home: i64) -> String {
     )
 }
 
-pub fn extra_in_new(pair: &Pair, home: i64) -> String {
+pub fn extra_in_new(pair: &Pair, home: i64, origin: &Origin) -> String {
     format!(
-        "SELECT count(*) FROM ({} WHERE n.guild_id = {home} EXCEPT ALL {}) d",
+        "SELECT count(*) FROM ({} WHERE {} EXCEPT ALL {}) d",
         new_rows(pair),
+        managed(home, origin),
         old_rows(pair, home)
     )
 }
 
-pub fn home_without_source(pair: &Pair, home: i64) -> String {
+pub fn home_rows_of_others(pair: &Pair, home: i64, origin: &Origin) -> String {
     format!(
-        "SELECT count(*) FROM {} n WHERE n.guild_id = {home} AND NOT EXISTS (SELECT 1 FROM {} o WHERE {})",
+        "SELECT count(*) FROM {} n WHERE n.guild_id = {home} AND NOT {}",
         pair.new,
-        pair.old,
-        same_key(pair, home)
+        origin.wrote_row("n")
     )
 }
 
-pub fn foreign_without_source(pair: &Pair, home: i64) -> String {
+pub fn differing_home_rows_of_others(pair: &Pair, home: i64, origin: &Origin) -> String {
     format!(
-        "SELECT count(*) FROM {} n WHERE n.guild_id <> {home} AND NOT EXISTS (SELECT 1 FROM {} o WHERE {})",
-        pair.new,
+        "{} AND NOT EXISTS (SELECT 1 FROM {} o WHERE {} AND {})",
+        home_rows_of_others(pair, home, origin),
         pair.old,
-        same_key(pair, home)
+        same_key(pair, home),
+        same_values(pair)
     )
 }
 
-pub fn undo_home(pair: &Pair, home: i64) -> String {
-    format!("DELETE FROM {} n WHERE n.guild_id = {home}", pair.new)
+pub fn undo_copies(pair: &Pair, origin: &Origin) -> String {
+    format!("DELETE FROM {} n WHERE {}", pair.new, origin.wrote_row("n"))
 }
 
-pub fn undo_foreign_copies(pair: &Pair, home: i64) -> Option<String> {
-    (pair.guild == SourceGuild::Own).then(|| {
-        format!(
-            "DELETE FROM {} n USING {} o WHERE n.guild_id <> {home} AND {} AND ROW({}) IS NOT DISTINCT FROM ROW({})",
-            pair.new,
-            pair.old,
-            same_key(pair, home),
-            list(pair.values.iter().copied(), "n."),
-            list(pair.values.iter().copied(), "o."),
-        )
-    })
+pub fn count_copies(pair: &Pair, origin: &Origin) -> String {
+    format!(
+        "SELECT count(*) FROM {} n WHERE {}",
+        pair.new,
+        origin.wrote_row("n")
+    )
+}
+
+pub fn rows_of_hidden_persons(pair: &Pair) -> String {
+    format!(
+        "SELECT count(*) FROM {} o WHERE EXISTS (SELECT 1 FROM core.user_privacy WHERE {} AND user_id IN ({}))",
+        pair.old,
+        dl_central_db::PRIVACY_HIDDEN_PREDICATE,
+        pair.persons
+    )
 }
 
 fn parent_join(parent: &Parent) -> String {
@@ -148,30 +200,59 @@ fn parent_join(parent: &Parent) -> String {
     )
 }
 
-pub fn fill_from_parent(fill: &Fill, parent: &Parent) -> String {
+fn to_fill(fill: &Fill, parent: &Parent, origin: &Origin) -> String {
     format!(
-        "UPDATE {} c SET guild_id = p.guild_id FROM {} p WHERE {} AND c.guild_id IS NULL",
-        fill.table,
-        parent.table,
-        parent_join(parent)
+        "{} AND (c.guild_id IS NULL OR (c.guild_id <> p.guild_id AND {}))",
+        parent_join(parent),
+        origin.wrote_value(&fill.target)
     )
 }
 
-pub fn differs_from_parent(fill: &Fill, parent: &Parent) -> String {
-    format!(
-        "SELECT count(*) FROM {} c JOIN {} p ON {} WHERE c.guild_id IS DISTINCT FROM p.guild_id",
-        fill.table,
-        parent.table,
-        parent_join(parent)
+pub fn fill_from_parent(fill: &Fill, parent: &Parent, origin: &Origin) -> String {
+    noting(
+        &fill.target,
+        &format!(
+            "UPDATE {} c SET guild_id = p.guild_id FROM {} p WHERE {}",
+            fill.target.table,
+            parent.table,
+            to_fill(fill, parent, origin)
+        ),
     )
 }
 
-pub fn undo_fill(fill: &Fill, parent: &Parent) -> String {
+pub fn differs_from_parent(fill: &Fill, parent: &Parent, origin: &Origin) -> String {
     format!(
-        "UPDATE {} c SET guild_id = NULL FROM {} p WHERE {} AND c.guild_id = p.guild_id",
-        fill.table,
+        "SELECT count(*) FROM {} c, {} p WHERE {}",
+        fill.target.table,
         parent.table,
-        parent_join(parent)
+        to_fill(fill, parent, origin)
+    )
+}
+
+pub fn set_by_others(fill: &Fill, parent: &Parent, origin: &Origin) -> String {
+    format!(
+        "SELECT count(*) FROM {} c, {} p WHERE {} AND c.guild_id <> p.guild_id AND NOT {}",
+        fill.target.table,
+        parent.table,
+        parent_join(parent),
+        origin.wrote_value(&fill.target)
+    )
+}
+
+pub fn undo_values(target: &Target, origin: &Origin) -> String {
+    format!(
+        "UPDATE {} c SET {} = NULL WHERE {}",
+        target.table,
+        target.column,
+        origin.wrote_value(target)
+    )
+}
+
+pub fn count_noted_values(target: &Target) -> String {
+    format!(
+        "SELECT count(*) FROM {} c WHERE {}",
+        target.table,
+        noted_value(target)
     )
 }
 

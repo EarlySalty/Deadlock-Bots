@@ -15,6 +15,7 @@ pub struct PairCounts {
     pub foreign_without_source: i64,
     pub missing_in_new: i64,
     pub extra_in_new: i64,
+    pub hidden_persons: i64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub struct FillCounts {
     pub with_guild: i64,
     pub without_guild: i64,
     pub differences: i64,
+    pub set_by_others: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +81,12 @@ impl Report {
         match (self.mode, self.is_clean()) {
             (Mode::Check, true) => "Prüfung bestanden, alle Paare sind gleich.",
             (Mode::Check, false) => "Prüfung nicht bestanden, es gibt Unterschiede.",
+            (Mode::Undo, false) => "Übernommene Werte blieben zurück, alles zurückgerollt.",
             (_, false) => "Gleichheit nicht erreicht, alles zurückgerollt.",
             (Mode::DryRun, true) => "Probelauf bestanden, alles zurückgerollt.",
             (Mode::Apply, true) => "Übernahme gespeichert, alle Paare sind gleich.",
-            (Mode::Undo, true) => "Übernommene Zeilen entfernt.",
+            (Mode::Undo, true) if self.changed_rows() == 0 => "Nichts zu entfernen.",
+            (Mode::Undo, true) => "Übernommene Zeilen und Werte entfernt.",
         }
     }
 }
@@ -95,7 +99,7 @@ impl fmt::Display for Report {
         for pair in &self.pairs {
             writeln!(
                 f,
-                "{}: alt={} heimat={} neu={} geändert={} gelöscht={} ohne_quelle={} fremd_ohne_quelle={} fehlt_in_neu={} zu_viel_in_neu={}",
+                "{}: alt={} heimat={} neu={} geändert={} gelöscht={} ohne_quelle={} fremd_ohne_quelle={} fehlt_in_neu={} zu_viel_in_neu={} gesperrte_personen={}",
                 pair.table,
                 pair.old_rows,
                 pair.home_rows,
@@ -105,7 +109,8 @@ impl fmt::Display for Report {
                 pair.without_source,
                 pair.foreign_without_source,
                 pair.missing_in_new,
-                pair.extra_in_new
+                pair.extra_in_new,
+                pair.hidden_persons
             )?;
         }
         for fill in self
@@ -115,8 +120,13 @@ impl fmt::Display for Report {
         {
             writeln!(
                 f,
-                "{}: geändert={} gefüllt={} leer={} abweichend={}",
-                fill.table, fill.changed, fill.with_guild, fill.without_guild, fill.differences
+                "{}: geändert={} gefüllt={} leer={} abweichend={} anders_gesetzt={}",
+                fill.table,
+                fill.changed,
+                fill.with_guild,
+                fill.without_guild,
+                fill.differences,
+                fill.set_by_others
             )?;
         }
         for pair in PAIRS.iter().filter(|pair| !pair.not_copied.is_empty()) {
@@ -127,6 +137,13 @@ impl fmt::Display for Report {
                     pair.old
                 )?;
             }
+        }
+        let hidden: i64 = self.pairs.iter().map(|pair| pair.hidden_persons).sum();
+        if hidden > 0 {
+            writeln!(
+                f,
+                "Achtung: {hidden} alte Zeilen betreffen Personen mit Datenschutzsperre"
+            )?;
         }
         writeln!(f, "Folgt mit S4: {}", LATER.join(", "))?;
         write!(
