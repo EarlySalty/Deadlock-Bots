@@ -66,9 +66,9 @@ fn job_marker(job_id: i64) -> String {
     format!("clip_studio:post:{job_id}")
 }
 
-async fn post_keep_pending(
+async fn post(
     studio: &Studio,
-    pending_ns: &str,
+    job_id: i64,
     channel_id: Option<i64>,
     body: &Map<String, Value>,
     marker: &str,
@@ -79,7 +79,7 @@ async fn post_keep_pending(
     crate::modglue::send_once_by_marker(
         &studio.pool,
         &studio.adapter,
-        pending_ns,
+        &job_marker(job_id),
         channel_id,
         body,
         marker,
@@ -89,19 +89,8 @@ async fn post_keep_pending(
     Ok(Outcome::Done)
 }
 
-async fn post(
-    studio: &Studio,
-    job_id: i64,
-    channel_id: Option<i64>,
-    body: &Map<String, Value>,
-    marker: &str,
-) -> Result<Outcome, String> {
-    let pending_ns = job_marker(job_id);
-    let outcome = post_keep_pending(studio, &pending_ns, channel_id, body, marker).await?;
-    if matches!(outcome, Outcome::Done) {
-        panel_post::clear_pending(&studio.pool, &pending_ns).await;
-    }
-    Ok(outcome)
+pub async fn forget_post(studio: &Studio, job_id: i64) {
+    panel_post::clear_pending(&studio.pool, &job_marker(job_id)).await;
 }
 
 pub async fn announce(
@@ -295,13 +284,11 @@ pub async fn post_result(
         .page_url(&format!("/abstimmung/{publication_id}#ergebnis"));
     let body = message(content, vec![("Ergebnis ansehen", result_url.clone())]);
     let channel_id = studio.settings().announce_channel_id;
-    let pending_ns = job_marker(job_id);
-    let outcome = post_keep_pending(studio, &pending_ns, channel_id, &body, &result_url).await?;
+    let outcome = post(studio, job_id, channel_id, &body, &result_url).await?;
     if matches!(outcome, Outcome::Done) {
         voting::mark_result_posted(&studio.pool, publication_id)
             .await
             .map_err(|e| e.to_string())?;
-        panel_post::clear_pending(&studio.pool, &pending_ns).await;
         studio
             .events
             .publish("publication", publication_id, publication.revision);
@@ -455,7 +442,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use dl_clip_studio::consent;
-    use dl_clip_studio::model::{MediaFacts, NewClip, SourceKind};
+    use dl_clip_studio::model::{outbox_kind, MediaFacts, NewClip, OutboxJob, SourceKind};
     use dl_clip_studio::store::settings;
     use dl_core::runtime_config::ClipStudioOptions;
     use dl_discord::DiscordAdapter;
@@ -554,14 +541,28 @@ mod tests {
         team_notify(&studio, 2, second, Utc::now()).await?;
         team_notify(&studio, 1, first, Utc::now()).await?;
         assert_eq!(state.posts(), 2);
-        assert!(panel_post::pending_since(db.pool(), &job_marker(1))
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?
-            .is_none());
-        assert!(panel_post::pending_since(db.pool(), &job_marker(2))
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?
-            .is_none());
+
+        team_notify(&studio, 2, second, Utc::now()).await?;
+        assert_eq!(state.posts(), 2);
+        for job_id in [1, 2] {
+            assert!(panel_post::pending_since(db.pool(), &job_marker(job_id))
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?
+                .is_some());
+            let job = OutboxJob {
+                id: job_id,
+                kind: outbox_kind::TEAM_NOTIFY.into(),
+                ref_id: first,
+                attempts: 1,
+                first_due_at: Utc::now(),
+                scheduled_at: Utc::now(),
+            };
+            super::super::jobs::settle(&studio, &job, Ok(Outcome::Done)).await;
+            assert!(panel_post::pending_since(db.pool(), &job_marker(job_id))
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?
+                .is_none());
+        }
         Ok(())
     }
 

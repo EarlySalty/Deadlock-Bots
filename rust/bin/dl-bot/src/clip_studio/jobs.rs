@@ -129,7 +129,8 @@ async fn run_job(studio: &Studio, job: &OutboxJob) -> Result<Outcome, String> {
     }
 }
 
-async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String>) {
+pub(super) async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String>) {
+    let done = matches!(result, Ok(Outcome::Done));
     let stored = match result {
         Ok(Outcome::Done) => outbox::complete(&studio.pool, job.id).await,
         Ok(Outcome::Retry(reason)) => {
@@ -154,6 +155,10 @@ async fn settle(studio: &Studio, job: &OutboxJob, result: Result<Outcome, String
     };
     if let Err(error) = stored {
         tracing::error!(%error, job_id = job.id, "Clip Studio: Auftragsstatus nicht gespeichert");
+        return;
+    }
+    if done && outbox_kind::is_discord_post(&job.kind) {
+        discord::forget_post(studio, job.id).await;
     }
 }
 
