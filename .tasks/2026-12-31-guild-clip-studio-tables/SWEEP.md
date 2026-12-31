@@ -57,3 +57,37 @@ Search rule: `git diff f7687abe1..origin/main -- rust/crates/dl-clip-studio rust
 | `store/outbox.rs`, `wait` | fits: updates attempts, error and due time by `id`; no key, no server column |
 | `clip_studio/jobs.rs`, `media.rs`, `mod.rs`, `upload.rs` | no new SQL outside tests; files and disk space only |
 | `clip_studio/preview.rs` | tests, use the home server and pass on the new schema |
+
+## 5. Server ids that `test-home` changes while the keys still check at once
+
+Class: an UPDATE of a server id in `dl-guild-admin/src/test_home.rs` that runs before the keys are deferred.
+
+Search rule: every UPDATE in that file, and in the live catalog every foreign key to `core.guild_installs` plus every foreign key to a server key whose own columns hold no `guild_id` (the command would not find it). One UPDATE, one key, no key of the second kind.
+
+| Member | Result |
+|---|---|
+| `UPDATE core.guild_installs`, refused by `feature_guild_id_fkey` | fixed: keys are deferred before any server id changes; test `takes_the_features_of_the_home_server_along`, which fails with the old order |
+| `UPDATE` of all server columns | already ran after the deferral |
+
+## 6. Main checks that this branch narrowed
+
+Class: a test of main that skips more than before.
+
+Search rule: `git diff origin/main...HEAD -- rust/crates/dl-central-db/tests`, every changed schema filter; take each one back and run the test. Two members.
+
+| Member | Result |
+|---|---|
+| `index_definitions` in `guild_rollbacks.rs` skipped `clip_studio` | fixed: the list is again the one of main |
+| dropped value checks in `guild_modules.rs` also cover `clip_studio` | exempt: the edge test now covers the two clip studio edges and writes placeholder rows. With main's list it fails at `clips_source_kind_check`. No check of coaching, scrim or turnier is affected |
+
+## 7. Text columns that accept an empty text
+
+Class: a new text column of this branch where an empty text would count as a value.
+
+Search rule: `git diff origin/main -- rust/crates/dl-central-db/migrations | grep -nE '^\+.*\btext\b'`. Eight columns, one member.
+
+| Member | Result |
+|---|---|
+| `clip_studio.person_requests.twitch_ids` | fixed in `20261231120500`, which is not applied anywhere; three refused cases in the test |
+| `language`, `rights_holder`, `rights_contact`, `channel_name` | exempt: a check refuses the empty text |
+| `scope`, `presence`, `youtube_state` | exempt: value lists |

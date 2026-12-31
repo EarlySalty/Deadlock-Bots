@@ -12,7 +12,7 @@ Commits read for the claims below: Deadlock-Bots `f7687abe1`, then everything up
 
 Changed outside that list because it was necessary:
 
-- `rust/bin/dl-guild-admin/src/test_home.rs`: `test-home` moves rows to another home server. Foreign keys that contain `guild_id` refuse this row by row, so the command makes these keys deferrable for its own transaction, moves the rows, checks and restores the keys. Proof: `takes_a_filled_clip_studio_along`, which compares every constraint before and after.
+- `rust/bin/dl-guild-admin/src/test_home.rs`: `test-home` moves rows to another home server. Foreign keys that contain `guild_id` refuse this row by row, so the command makes these keys deferrable for its own transaction before the first server id changes, moves the rows, checks and restores the keys. Proof: `takes_a_filled_clip_studio_along`, which compares every constraint before and after, and `takes_the_features_of_the_home_server_along` for the one key to `core.guild_installs`.
 - `rust/crates/dl-community/src/privacy.rs`, tests only: the guard no longer calls `clip_studio.person_requests.discord_id` handled. It accepts the column as open, by name, through `PERSONAL_COLUMNS_WITHOUT_WRITER` of `dl-clip-studio`.
 - `core.guild_user_tags` and `core.guild_user_mod_tags`: `set_at` may be empty (own commit).
 
@@ -67,7 +67,7 @@ Own choices, not given by the task:
 | `twitch_state.youtube_state` | `connected`, `reconnect`, `not_connected`, `unknown` (default) | none yet |
 | `twitch_state.channel_name`, `checked_at` | null = never checked; empty name refused | none yet |
 | `person_requests.scope`, `guild_id` | `guild` needs a server, `all` must not have one | purge deletes only rows with a server |
-| `person_requests.discord_id`, `twitch_ids` | null and empty exactly when `confirmed_at` is set; a null element is refused | none yet |
+| `person_requests.discord_id`, `twitch_ids` | null and empty exactly when `confirmed_at` is set; a null element and an empty text are refused | none yet |
 | `guild_config.coaching.thread_channel_id` | null = not set; `request_channel_id` keeps the channel of the request cards | `dl-guild-settings`; the bot keeps its constants |
 
 ## Rollback
@@ -122,3 +122,4 @@ On `416f82306` (main `1def4485f` merged, all migrations of this package), unless
 - `guild_scope_baseline.txt`: the entry of `scrimglue.rs` was outdated on main and is regenerated here. The file also has three queries of `dl-clip-studio/src/store/settings.rs`, because `license_versions` now counts as a server table. The package that moves the clip studio queries has to clear them.
 - `check_names.py` in this folder: 22 names, 0 hits.
 - Main then moved by one tier list commit (`2f6da2abd`, no migration). After merging it: `dl-central-db`, `dl-dashboard`, `dl-tierlist`, `dl-webcore`, `dl-clip-studio` 320 passed, 0 failed, and workspace clippy exit 0.
+- After the review of `bbd4a5906` (three findings, all confirmed and fixed, SWEEP.md 5 to 7) and the merge of main `71c229e5e`: `dl-central-db` with `testing` 145 passed, `dl-guild-admin`, `dl-clip-studio`, `dl-tierlist`, `dl-dashboard`, `dl-guild-settings` 189 passed, the privacy tests of `dl-community` 136 passed, 0 failed, workspace clippy exit 0. Migration `20261231120500` was changed in place; the newest one live is `20261231100200`.
