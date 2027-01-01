@@ -32,7 +32,7 @@ use sqlx::PgPool;
 pub use refresh::refresh_loop;
 pub use settings::SESSION_COOKIE;
 
-pub const DEADLOCK_API_BASE: &str = "https://api.deadlock-api.com";
+pub const DEADLOCK_API_BASE: &str = "http://127.0.0.1:8794/dl-web";
 
 pub struct TierlistApp {
     pub pool: PgPool,

@@ -11,8 +11,8 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use thiserror::Error;
 
 pub const ITEMS_ENDPOINT: &str =
-    "https://api.deadlock-api.com/v1/assets/items/by-type/upgrade?language=english";
-pub const HEROES_ENDPOINT: &str = "https://api.deadlock-api.com/v1/assets/heroes?language=english";
+    "http://127.0.0.1:8794/dl-bot/v1/assets/items/by-type/upgrade?language=english";
+pub const HEROES_ENDPOINT: &str = "http://127.0.0.1:8794/dl-bot/v1/assets/heroes?language=english";
 
 const SOURCE: &str = "deadlock_assets_api";
 const STATE_KIND: &str = "assets_api";
